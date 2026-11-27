@@ -180,3 +180,106 @@ def test_conveyor_crate_tracker_anti_duplicate():
 
     assert tracker.lifetime_crates_counted == 1
     assert tracker.lifetime_packets_counted == 24
+
+
+def test_adjacent_merged_crates_separation():
+    import app
+
+    app.camera_stream.stop()
+    app.snapshot_writer.stop()
+
+    worker = app.VideoCameraStream.__new__(app.VideoCameraStream)
+    img_w, img_h = 1280, 720
+    # Synthetic frame with two crates and a dark divider wall around x=640
+    frame = np.full((img_h, img_w, 3), 180, dtype=np.uint8)
+    frame[140:560, 634:646] = 25
+
+    # One merged giant Orange_Crater box spanning both crates (x=200..1080)
+    merged_crate = np.array([[200, 140, 1080, 560]], dtype=np.float32)
+    left_pkts = np.array(
+        [[220 + c * 64, 170 + r * 85, 276 + c * 64, 245 + r * 85] for r in range(4) for c in range(6)],
+        dtype=np.float32,
+    )
+    right_pkts = np.array(
+        [[660 + c * 64, 170 + r * 85, 716 + c * 64, 245 + r * 85] for r in range(4) for c in range(6)],
+        dtype=np.float32,
+    )
+    boxes = np.vstack([merged_crate, left_pkts, right_pkts])
+    scores = np.full((len(boxes),), 0.92, dtype=np.float32)
+    classes = np.array([1] + [2] * 48, dtype=int)
+
+    crates = worker._segment_crates_and_packets(
+        boxes,
+        scores,
+        classes,
+        img_w,
+        img_h,
+        axis_hint="horizontal",
+        ref_w=440.0,
+        ref_h=420.0,
+        raw_frame_bgr=frame,
+    )
+    assert len(crates) == 2
+    assert sorted(c["total_optical_packets"] for c in crates) == [24, 24]
+
+
+def test_partial_entry_crate_stays_scanning_no_premature_underfill():
+    import app
+
+    app.camera_stream.stop()
+    app.snapshot_writer.stop()
+
+    reg = app.CrateAccuracyRegulator()
+    img_w, img_h = 1280, 720
+
+    # 1. Calibrate reference crate width (~440px) with a clean full crate in ROI
+    for _ in range(4):
+        full_crate = [{
+            "bbox": [420, 150, 860, 570],
+            "raw_bbox": [420, 150, 860, 570],
+            "center": (640.0, 360.0),
+            "variant_counts": {"blue_500": 24},
+            "weighted_variants": {"blue_500": 22.0},
+            "total_optical_packets": 24,
+            "is_explicit_box": True,
+        }]
+        reg.update_and_regulate(full_crate, img_w, img_h, axis_hint="horizontal")
+
+    assert reg.ref_crate_w is not None and 430.0 <= reg.ref_crate_w <= 450.0
+
+    # 2. New crate partially enters from the right edge (only 12 packets visible, clipped/undersized)
+    for step in range(4):
+        x1 = 1000 - step * 15
+        partial = [{
+            "bbox": [x1, 150, 1272, 570],
+            "raw_bbox": [x1, 150, 1272, 570],
+            "center": ((x1 + 1272) / 2.0, 360.0),
+            "variant_counts": {"blue_500": 12},
+            "weighted_variants": {"blue_500": 11.0},
+            "total_optical_packets": 12,
+            "is_explicit_box": True,
+        }]
+        out, _, _ = reg.update_and_regulate(partial, img_w, img_h, axis_hint="horizontal")
+        assert out[0]["is_scanning"] is True
+        assert out[0]["in_roi"] is False
+        assert out[0]["in_center_gate"] is False
+        assert out[0]["compensation_type"] == "SCANNING"
+
+    # 3. Once fully inside safe margins with all 24 packets, it inspects and locks cleanly
+    for _ in range(6):
+        entered = [{
+            "bbox": [430, 150, 870, 570],
+            "raw_bbox": [430, 150, 870, 570],
+            "center": (650.0, 360.0),
+            "variant_counts": {"blue_500": 24},
+            "weighted_variants": {"blue_500": 22.0},
+            "total_optical_packets": 24,
+            "is_explicit_box": True,
+        }]
+        out, _, _ = reg.update_and_regulate(entered, img_w, img_h, axis_hint="horizontal")
+
+    assert out[0]["is_scanning"] is False
+    assert out[0]["in_roi"] is True
+    assert out[0]["in_center_gate"] is True
+    assert out[0]["verified_packets"] == 24
+    assert out[0]["compensation_type"] == "EXACT_OPTICAL"

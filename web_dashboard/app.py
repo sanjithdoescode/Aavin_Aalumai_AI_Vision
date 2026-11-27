@@ -1057,8 +1057,10 @@ class CrateTrackRecord:
     roi_variant_history: deque = field(default_factory=lambda: deque(maxlen=15))
     frames_seen: int = 0
     frames_in_roi: int = 0
+    consecutive_roi_frames: int = 0
     frames_since_seen: int = 0
     in_roi: bool = False
+    entered_center_gate: bool = False
     is_edge_clipped: bool = False
     is_logged: bool = False
 
@@ -1085,12 +1087,33 @@ class CrateAccuracyRegulator:
         self.iou_thresh = iou_thresh
         self.motion_axis = "auto"  # "horizontal", "vertical", or "auto"
         self._axis_votes = deque(maxlen=20)
+        self._ref_w_samples = deque(maxlen=30)
+        self._ref_h_samples = deque(maxlen=30)
+        self.ref_crate_w: Optional[float] = None
+        self.ref_crate_h: Optional[float] = None
 
     def reset(self) -> None:
         self.next_id = 1
         self.tracks.clear()
         self.motion_axis = "auto"
         self._axis_votes.clear()
+        self._ref_w_samples.clear()
+        self._ref_h_samples.clear()
+        self.ref_crate_w = None
+        self.ref_crate_h = None
+
+    def get_reference_crate_size(self) -> Tuple[Optional[float], Optional[float]]:
+        return self.ref_crate_w, self.ref_crate_h
+
+    def get_predicted_crate_centers(self) -> List[Tuple[int, Tuple[float, float]]]:
+        centers: List[Tuple[int, Tuple[float, float]]] = []
+        for tid, tr in self.tracks.items():
+            if tr.kf is not None:
+                pred = tr.kf.get_bbox()
+                centers.append((tid, ((pred[0] + pred[2]) / 2.0, (pred[1] + pred[3]) / 2.0)))
+            else:
+                centers.append((tid, tr.center))
+        return centers
 
     def mark_logged(self, track_id: Optional[int]) -> None:
         if track_id is not None and track_id in self.tracks:
@@ -1104,7 +1127,7 @@ class CrateAccuracyRegulator:
         is_explicit_box: bool = True,
         roi_margin: float = 0.20,
     ) -> Tuple[bool, bool]:
-        """Return (in_roi, is_edge_clipped) respecting detected conveyor travel axis."""
+        """Return (in_roi, is_edge_clipped) requiring full crate containment inside safe margins."""
         bx1, by1, bx2, by2 = bbox
         cx = (bx1 + bx2) / 2.0
         cy = (by1 + by2) / 2.0
@@ -1112,26 +1135,31 @@ class CrateAccuracyRegulator:
         bh = max(1, by2 - by1)
 
         roi_margin = max(0.08, min(0.35, float(roi_margin)))
-        mx = max(10, int(img_w * 0.015))
-        my = max(10, int(img_h * 0.015))
+        # Safe frame-border clearance (~4.5% of frame) so partially entered crates are never counted
+        mx = max(24, int(img_w * 0.045))
+        my = max(20, int(img_h * 0.045))
 
         clipped_x = (bx1 <= mx) or (bx2 >= img_w - mx)
         clipped_y = (by1 <= my) or (by2 >= img_h - my)
 
         if self.motion_axis == "horizontal":
             in_band = (roi_margin * img_w <= cx <= (1.0 - roi_margin) * img_w)
-            is_clipped = clipped_x and (bw < 0.85 * img_w)
-            min_span_ok = is_explicit_box or (bw >= 0.22 * img_w)
+            is_clipped = clipped_x
+            min_span_ok = is_explicit_box or (bw >= 0.25 * img_w)
+            if self.ref_crate_w is not None and bw < 0.78 * self.ref_crate_w:
+                min_span_ok = False
             return (in_band and not is_clipped and min_span_ok), is_clipped
 
         if self.motion_axis == "vertical":
             in_band = (roi_margin * img_h <= cy <= (1.0 - roi_margin) * img_h)
-            is_clipped = clipped_y and (bh < 0.85 * img_h)
-            min_span_ok = is_explicit_box or (bh >= 0.22 * img_h)
+            is_clipped = clipped_y
+            min_span_ok = is_explicit_box or (bh >= 0.25 * img_h)
+            if self.ref_crate_h is not None and bh < 0.78 * self.ref_crate_h:
+                min_span_ok = False
             return (in_band and not is_clipped and min_span_ok), is_clipped
 
-        # Axis unknown / static slideshow: accept centered crates (including full-frame photos)
-        is_full_frame = (bw >= 0.72 * img_w) or (bh >= 0.72 * img_h)
+        # Axis unknown / static photo: allow full-frame centered photos only when explicit box
+        is_full_frame = is_explicit_box and (bw >= 0.72 * img_w) and (bh >= 0.72 * img_h)
         if is_full_frame:
             in_band = (0.15 * img_w <= cx <= 0.85 * img_w) and (0.15 * img_h <= cy <= 0.85 * img_h)
             return in_band, False
@@ -1274,11 +1302,31 @@ class CrateAccuracyRegulator:
 
             if in_roi:
                 track.frames_in_roi += 1
+                track.consecutive_roi_frames += 1
                 track.roi_history.append(raw_pkt_count)
                 track.roi_variant_history.append(weighted_variants)
 
+                # Learn single-crate reference dimensions from clean, unclipped detections
+                bw_c = max(1, roi_box[2] - roi_box[0])
+                bh_c = max(1, roi_box[3] - roi_box[1])
+                aspect_c = bw_c / float(bh_c)
+                if bool(crate.get("is_explicit_box", True)) and not is_clipped and 0.50 <= aspect_c <= 1.75 and raw_pkt_count <= 32:
+                    self._ref_w_samples.append(float(bw_c))
+                    self._ref_h_samples.append(float(bh_c))
+                    if len(self._ref_w_samples) >= 3:
+                        self.ref_crate_w = float(np.median(self._ref_w_samples))
+                        self.ref_crate_h = float(np.median(self._ref_h_samples))
+            else:
+                track.consecutive_roi_frames = 0
+                # If crate flickered at entry edge before ever reaching center gate, clear partial ROI history
+                if not track.entered_center_gate:
+                    track.frames_in_roi = 0
+                    track.roi_history.clear()
+                    track.roi_variant_history.clear()
+                    track.locked_result = None
+
             # Use ROI-clean observations when available; otherwise fall back to locked ROI result or scanning state
-            if len(track.roi_history) > 0:
+            if len(track.roi_history) > 0 and (in_roi or track.locked_result is None):
                 dom_id = crate.get("dominant_id")
                 if not dom_id or dom_id == "none":
                     combined_variants = Counter()
@@ -1291,16 +1339,19 @@ class CrateAccuracyRegulator:
                         else "blue_500"
                     )
 
-                # Direct optical count: exact count of packets currently detected
+                # Stabilized optical count: mode across clean ROI window (ties favor higher count)
+                hist_counts = Counter(track.roi_history)
+                stabilized_pkts = max(hist_counts.items(), key=lambda kv: (kv[1], kv[0]))[0]
+
                 verif_pkts, exp_pkts, is_comp, overlap_note = resolve_crate_capacity(
-                    dom_id, raw_pkt_count, strict_mode=True
+                    dom_id, stabilized_pkts, strict_mode=True
                 )
-                track.temporal_smoothed_packets = raw_pkt_count
+                track.temporal_smoothed_packets = stabilized_pkts
                 track.verified_packets = verif_pkts
                 track.expected_packets = exp_pkts
                 track.is_compensated = False
                 track.regulation_note = overlap_note
-                track.regulation_confidence = 1.0
+                track.regulation_confidence = min(1.0, len(track.roi_history) / 6.0)
 
                 if verif_pkts == exp_pkts:
                     track.compensation_type = "EXACT_OPTICAL"
@@ -1309,24 +1360,24 @@ class CrateAccuracyRegulator:
                 else:
                     track.compensation_type = "OVERFILLED"
 
-                if track.frames_in_roi >= 3:
+                if track.consecutive_roi_frames >= 6:
                     track.locked_result = {
                         "dominant_id": dom_id,
-                        "temporal_smoothed_packets": raw_pkt_count,
+                        "temporal_smoothed_packets": stabilized_pkts,
                         "verified_packets": verif_pkts,
                         "expected_packets": exp_pkts,
                         "is_compensated": False,
                         "compensation_type": track.compensation_type,
                         "regulation_note": track.regulation_note,
-                        "regulation_confidence": 1.0,
+                        "regulation_confidence": track.regulation_confidence,
                         "variant_counts": dict(crate["variant_counts"]),
                     }
 
                 crate["is_scanning"] = False
                 crate["dominant_id"] = dom_id
 
-            elif track.locked_result is not None:
-                # Crate is exiting frame after full ROI inspection: preserve its locked verdict
+            elif track.locked_result is not None and track.entered_center_gate:
+                # Crate is exiting frame after full ROI & center-gate inspection: preserve its locked verdict
                 lr = track.locked_result
                 track.temporal_smoothed_packets = lr["temporal_smoothed_packets"]
                 track.verified_packets = lr["verified_packets"]
@@ -1379,16 +1430,22 @@ class CrateAccuracyRegulator:
             crate["is_logged"] = track.is_logged
             crate["velocity"] = track.velocity
 
-            # Center-gate readiness: on moving belts wait until well centered or exiting after ROI lock
+            # Center-gate readiness: on moving belts wait until well centered with consecutive clean ROI frames
             if self.motion_axis == "horizontal":
-                in_band = (0.26 * img_w <= cx <= 0.64 * img_w)
-                exiting_with_lock = (not track.in_roi) and (track.locked_result is not None)
-                crate["in_center_gate"] = bool((in_band and track.in_roi) or exiting_with_lock)
+                in_band = (0.26 * img_w <= cx <= 0.68 * img_w)
+                if in_band and track.in_roi and track.consecutive_roi_frames >= 3:
+                    track.entered_center_gate = True
+                exiting_with_lock = (not track.in_roi) and track.entered_center_gate and (track.locked_result is not None)
+                crate["in_center_gate"] = bool((in_band and track.in_roi and track.consecutive_roi_frames >= 3) or exiting_with_lock)
             elif self.motion_axis == "vertical":
-                in_band = (0.26 * img_h <= cy <= 0.64 * img_h)
-                exiting_with_lock = (not track.in_roi) and (track.locked_result is not None)
-                crate["in_center_gate"] = bool((in_band and track.in_roi) or exiting_with_lock)
+                in_band = (0.26 * img_h <= cy <= 0.68 * img_h)
+                if in_band and track.in_roi and track.consecutive_roi_frames >= 3:
+                    track.entered_center_gate = True
+                exiting_with_lock = (not track.in_roi) and track.entered_center_gate and (track.locked_result is not None)
+                crate["in_center_gate"] = bool((in_band and track.in_roi and track.consecutive_roi_frames >= 3) or exiting_with_lock)
             else:
+                if track.in_roi and track.consecutive_roi_frames >= 3:
+                    track.entered_center_gate = True
                 crate["in_center_gate"] = bool(track.in_roi)
 
         # Prune disappeared tracks
@@ -2427,6 +2484,213 @@ class VideoCameraStream:
             })
         return out_crates
 
+    @staticmethod
+    def _build_crate_dict(
+        raw_bbox: List[int],
+        packets: List[Tuple[np.ndarray, float, int]],
+        img_w: int,
+        img_h: int,
+        hud_height: int,
+        is_explicit_box: bool,
+    ) -> Dict[str, Any]:
+        bx1, by1_raw, bx2, by2 = [int(v) for v in raw_bbox]
+        bx1 = max(0, min(img_w - 1, bx1))
+        bx2 = max(bx1 + 1, min(img_w, bx2))
+        by1_raw = max(0, min(img_h - 1, by1_raw))
+        by2 = max(by1_raw + 1, min(img_h, by2))
+        by1_disp = max(hud_height + 2, by1_raw)
+
+        counts = Counter([VARIANTS[p[2]]["id"] for p in packets])
+        weighted: Dict[str, float] = {}
+        for _b, sc, cid in packets:
+            vid = VARIANTS[cid]["id"]
+            weighted[vid] = weighted.get(vid, 0.0) + float(sc)
+
+        return {
+            "bbox": [int(bx1), int(by1_disp), int(bx2), int(by2)],
+            "raw_bbox": [int(bx1), int(by1_raw), int(bx2), int(by2)],
+            "center": (float((bx1 + bx2) / 2.0), float((by1_raw + by2) / 2.0)),
+            "packets": packets,
+            "variant_counts": {str(k): int(v) for k, v in counts.items()},
+            "weighted_variants": weighted,
+            "total_optical_packets": int(len(packets)),
+            "is_explicit_box": is_explicit_box,
+        }
+
+    @classmethod
+    def _find_split_coord(
+        cls,
+        raw_bbox: List[int],
+        packets: List[Tuple[np.ndarray, float, int]],
+        split_axis: str,
+        raw_frame_bgr: Optional[np.ndarray],
+        predicted_centers: Optional[List[Tuple[int, Tuple[float, float]]]],
+        ref_span: Optional[float],
+    ) -> Optional[float]:
+        """Find the best coordinate along split_axis to separate two touching/merged crates."""
+        bx1, by1, bx2, by2 = raw_bbox
+        lo, hi = (bx1, bx2) if split_axis == "horizontal" else (by1, by2)
+        span = float(hi - lo)
+        if span < 80.0:
+            return None
+
+        # 1. Track-guided prior: 2+ tracked crate centers inside this oversized box
+        if predicted_centers:
+            min_sep = (0.52 * ref_span) if ref_span else (0.32 * span)
+            inside_coords = sorted(
+                c[0] if split_axis == "horizontal" else c[1]
+                for _tid, c in predicted_centers
+                if (bx1 <= c[0] <= bx2) and (by1 <= c[1] <= by2)
+            )
+            if len(inside_coords) >= 2 and (inside_coords[-1] - inside_coords[0]) >= min_sep:
+                # Pick midpoint between the two most separated adjacent centers inside [0.22, 0.78]
+                best_pair = None
+                best_gap = -1.0
+                for a, b in zip(inside_coords, inside_coords[1:]):
+                    mid = 0.5 * (a + b)
+                    if (lo + 0.22 * span <= mid <= lo + 0.78 * span) and (b - a) > best_gap:
+                        best_gap = b - a
+                        best_pair = mid
+                if best_pair is not None:
+                    return float(best_pair)
+
+        # 2. Visual crate-divider valley (dark gap + long edge along crate wall) in middle [0.28, 0.72]
+        if raw_frame_bgr is not None and raw_frame_bgr.size > 0:
+            fh, fw = raw_frame_bgr.shape[:2]
+            rx1, ry1 = max(0, int(bx1)), max(0, int(by1))
+            rx2, ry2 = min(fw, int(bx2)), min(fh, int(by2))
+            if (rx2 - rx1) >= 40 and (ry2 - ry1) >= 40:
+                crop = raw_frame_bgr[ry1:ry2, rx1:rx2]
+                gray = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY).astype(np.float32)
+                if split_axis == "horizontal":
+                    profile_int = np.mean(gray, axis=0)
+                    grad = np.mean(np.abs(np.diff(gray, axis=1, prepend=gray[:, :1])), axis=0)
+                    s0, s1 = int(0.28 * len(profile_int)), int(0.72 * len(profile_int))
+                    offset = rx1
+                else:
+                    profile_int = np.mean(gray, axis=1)
+                    grad = np.mean(np.abs(np.diff(gray, axis=0, prepend=gray[:1, :])), axis=1)
+                    s0, s1 = int(0.28 * len(profile_int)), int(0.72 * len(profile_int))
+                    offset = ry1
+
+                if s1 > s0 + 4:
+                    # Smooth profiles slightly to ignore packet-level wrinkles
+                    k = max(3, min(11, (s1 - s0) // 12 | 1))
+                    kernel = np.ones(k, dtype=np.float32) / k
+                    sm_int = np.convolve(profile_int, kernel, mode="same")[s0:s1]
+                    sm_grad = np.convolve(grad, kernel, mode="same")[s0:s1]
+                    int_std = float(np.std(sm_int))
+                    if int_std > 2.0:
+                        # Valley score: darker than local mean + strong wall edge
+                        norm_dark = (np.max(sm_int) - sm_int) / max(1e-3, np.max(sm_int) - np.min(sm_int))
+                        norm_grad = sm_grad / max(1e-3, float(np.max(sm_grad)))
+                        score = norm_dark + 0.5 * norm_grad
+                        best_idx = int(np.argmax(score))
+                        if float(score[best_idx]) >= 0.75:
+                            return float(offset + s0 + best_idx)
+
+        # 3. Packet-gap fallback: largest gap between sorted packet centers in [0.25, 0.75]
+        if len(packets) >= 6:
+            coords = sorted(
+                float((p[0][0] + p[0][2]) / 2.0) if split_axis == "horizontal" else float((p[0][1] + p[0][3]) / 2.0)
+                for p in packets
+            )
+            best_mid = None
+            best_gap = -1.0
+            for a, b in zip(coords, coords[1:]):
+                mid = 0.5 * (a + b)
+                if (lo + 0.25 * span <= mid <= lo + 0.75 * span) and (b - a) > best_gap:
+                    best_gap = b - a
+                    best_mid = mid
+            if best_mid is not None:
+                return float(best_mid)
+
+        return float(lo + 0.5 * span)
+
+    @classmethod
+    def _split_oversized_crate(
+        cls,
+        crate: Dict[str, Any],
+        img_w: int,
+        img_h: int,
+        hud_height: int,
+        axis_hint: str,
+        ref_w: Optional[float],
+        ref_h: Optional[float],
+        raw_frame_bgr: Optional[np.ndarray],
+        predicted_centers: Optional[List[Tuple[int, Tuple[float, float]]]],
+        depth: int = 0,
+    ) -> List[Dict[str, Any]]:
+        """Split a merged crate box or packet cluster into individual crates when oversized."""
+        if depth >= 2:
+            return [crate]
+
+        bx1, by1, bx2, by2 = crate["raw_bbox"]
+        bw = max(1.0, float(bx2 - bx1))
+        bh = max(1.0, float(by2 - by1))
+        packets = crate["packets"]
+        n_pkts = len(packets)
+
+        if axis_hint in ("horizontal", "vertical"):
+            split_axis = axis_hint
+        else:
+            split_axis = "horizontal" if bw >= bh * 1.15 else "vertical"
+
+        ref_span = ref_w if split_axis == "horizontal" else ref_h
+        curr_span = bw if split_axis == "horizontal" else bh
+        aspect = (bw / bh) if split_axis == "horizontal" else (bh / bw)
+
+        # Dominant expected capacity for packet-count sanity check
+        v_counts = crate.get("variant_counts", {})
+        dom_id = max(v_counts.items(), key=lambda x: x[1])[0] if v_counts else "blue_500"
+        exp_cap = next((v.get("expected_crate_pkts", 24) for v in VARIANTS.values() if v["id"] == dom_id), 24)
+
+        oversized_by_ref = (ref_span is not None) and (curr_span > 1.42 * ref_span) and (n_pkts >= 8)
+        oversized_by_geom = (aspect > 1.65) and (n_pkts > max(26, int(exp_cap * 1.12)))
+        oversized_by_pkts = (n_pkts > int(exp_cap * 1.32)) and (aspect > 1.20)
+
+        if not (oversized_by_ref or oversized_by_geom or oversized_by_pkts):
+            return [crate]
+
+        split_coord = cls._find_split_coord(
+            crate["raw_bbox"], packets, split_axis, raw_frame_bgr, predicted_centers, ref_span
+        )
+        if split_coord is None:
+            return [crate]
+
+        left_pkts: List[Tuple[np.ndarray, float, int]] = []
+        right_pkts: List[Tuple[np.ndarray, float, int]] = []
+        for p in packets:
+            pc = float((p[0][0] + p[0][2]) / 2.0) if split_axis == "horizontal" else float((p[0][1] + p[0][3]) / 2.0)
+            if pc <= split_coord:
+                left_pkts.append(p)
+            else:
+                right_pkts.append(p)
+
+        if len(left_pkts) < 2 or len(right_pkts) < 2:
+            return [crate]
+
+        sc = int(round(split_coord))
+        if split_axis == "horizontal":
+            box_a = [bx1, by1, sc, by2]
+            box_b = [sc, by1, bx2, by2]
+        else:
+            box_a = [bx1, by1, bx2, sc]
+            box_b = [bx1, sc, bx2, by2]
+
+        is_exp = bool(crate.get("is_explicit_box", True))
+        c_a = cls._build_crate_dict(box_a, left_pkts, img_w, img_h, hud_height, is_exp)
+        c_b = cls._build_crate_dict(box_b, right_pkts, img_w, img_h, hud_height, is_exp)
+
+        out: List[Dict[str, Any]] = []
+        for sub in (c_a, c_b):
+            out.extend(
+                cls._split_oversized_crate(
+                    sub, img_w, img_h, hud_height, axis_hint, ref_w, ref_h, raw_frame_bgr, predicted_centers, depth + 1
+                )
+            )
+        return out
+
     def _segment_crates_and_packets(
         self,
         boxes: np.ndarray,
@@ -2435,6 +2699,11 @@ class VideoCameraStream:
         img_w: int,
         img_h: int,
         hud_height: int = 56,
+        axis_hint: str = "auto",
+        ref_w: Optional[float] = None,
+        ref_h: Optional[float] = None,
+        raw_frame_bgr: Optional[np.ndarray] = None,
+        predicted_centers: Optional[List[Tuple[int, Tuple[float, float]]]] = None,
     ) -> List[Dict[str, Any]]:
         raw_crates = []
         raw_packets = []
@@ -2461,8 +2730,8 @@ class VideoCameraStream:
                     "bbox": [cx1, cy1_disp, cx2, cy2],
                     "raw_bbox": [cx1, cy1_raw, cx2, cy2],
                     "center": ((cx1 + cx2) / 2.0, (cy1_raw + cy2) / 2.0),
-                    "margin_x": cw * 0.05,
-                    "margin_y": ch * 0.05,
+                    "margin_x": cw * 0.02,
+                    "margin_y": ch * 0.02,
                     "packets": [],
                 })
 
@@ -2486,22 +2755,9 @@ class VideoCameraStream:
                     unassigned_pkts.append(p)
 
             for cr in crate_rects:
-                c_pkts = cr["packets"]
-                counts = Counter([VARIANTS[p[2]]["id"] for p in c_pkts])
-                weighted: Dict[str, float] = {}
-                for _b, sc, cid in c_pkts:
-                    vid = VARIANTS[cid]["id"]
-                    weighted[vid] = weighted.get(vid, 0.0) + float(sc)
-                crates_data.append({
-                    "bbox": [int(v) for v in cr["bbox"]],
-                    "raw_bbox": [int(v) for v in cr["raw_bbox"]],
-                    "center": (float(cr["center"][0]), float(cr["center"][1])),
-                    "packets": c_pkts,
-                    "variant_counts": {str(k): int(v) for k, v in counts.items()},
-                    "weighted_variants": weighted,
-                    "total_optical_packets": int(len(c_pkts)),
-                    "is_explicit_box": True,
-                })
+                crates_data.append(
+                    self._build_crate_dict(cr["raw_bbox"], cr["packets"], img_w, img_h, hud_height, is_explicit_box=True)
+                )
 
             # Cluster any remaining unassigned packets properly (don't dump multiple missed crates into one blob)
             if len(unassigned_pkts) >= 3:
@@ -2513,7 +2769,24 @@ class VideoCameraStream:
                 self._cluster_packets(raw_packets, img_w, img_h, hud_height, require_min_cluster=True)
             )
 
-        return crates_data
+        # Split any merged multi-crate boxes or bridged clusters before tracking
+        separated_crates: List[Dict[str, Any]] = []
+        for crate in crates_data:
+            separated_crates.extend(
+                self._split_oversized_crate(
+                    crate,
+                    img_w,
+                    img_h,
+                    hud_height,
+                    axis_hint=axis_hint,
+                    ref_w=ref_w,
+                    ref_h=ref_h,
+                    raw_frame_bgr=raw_frame_bgr,
+                    predicted_centers=predicted_centers,
+                )
+            )
+
+        return separated_crates
 
     def _process_detections(
         self,
@@ -2540,11 +2813,25 @@ class VideoCameraStream:
                 self._reset_motion_detector()
         self._prev_scene_thumb = thumb
 
-        # 1. Segment crates and isolate packets crate-by-crate
-        crates_data = self._segment_crates_and_packets(boxes, scores, classes, w, h, hud_height)
+        # 1. Segment crates and isolate packets crate-by-crate (with merged-crate splitting)
+        axis_hint = getattr(self.motion_detector, "dominant_axis", "auto") if self.motion_detector else "auto"
+        ref_w, ref_h = self.accuracy_regulator.get_reference_crate_size()
+        pred_centers = self.accuracy_regulator.get_predicted_crate_centers()
+        crates_data = self._segment_crates_and_packets(
+            boxes,
+            scores,
+            classes,
+            w,
+            h,
+            hud_height,
+            axis_hint=axis_hint,
+            ref_w=ref_w,
+            ref_h=ref_h,
+            raw_frame_bgr=raw_frame_bgr if raw_frame_bgr is not None else cv_frame,
+            predicted_centers=pred_centers,
+        )
 
         # 2. Motion-Predicted Tracking, Axis Detection & 2D ROI Regulation Engine
-        axis_hint = getattr(self.motion_detector, "dominant_axis", "auto") if self.motion_detector else "auto"
         crates_data, displacements, vectors = self.accuracy_regulator.update_and_regulate(
             crates_data,
             w,
@@ -2905,8 +3192,8 @@ class VideoCameraStream:
         frames_in_roi = int(summary.get("active_frames_in_roi", 0))
         reg_conf = float(summary.get("regulation_confidence", 0.0))
         exiting_roi = not bool(summary.get("active_in_roi", True))
-        min_frames = (4 if exiting_roi else 10) if self.conveyor_state == "MOVING" else 3
-        if frames_in_roi >= min_frames and (reg_conf >= 0.55 or frames_in_roi >= min_frames + 3):
+        min_frames = (6 if exiting_roi else 12) if self.conveyor_state == "MOVING" else 6
+        if frames_in_roi >= min_frames and (reg_conf >= 0.70 or frames_in_roi >= min_frames + 3):
             if state.auto_log_enabled and (now - state.last_logged_time > 0.4):
                 state.last_logged_time = now
                 if summary.get("active_crate_center") is not None:
