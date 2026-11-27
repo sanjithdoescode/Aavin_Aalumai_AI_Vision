@@ -1,0 +1,24 @@
+[Unit]
+Description=Aavin Dairy Conveyor Vision AI & Quality Inspection Server
+After=network.target
+
+[Service]
+Type=simple
+User=aavin
+Group=aavin
+WorkingDirectory=/home/aavin/Projects/Aavin-RFDETR
+ExecStart=/home/aavin/Projects/Aavin-RFDETR/launch_dashboard.sh
+RuntimeDirectory=aavin-vision
+RuntimeDirectoryMode=0775
+Restart=always
+RestartSec=3
+KillSignal=SIGTERM
+TimeoutStopSec=10
+LimitNOFILE=65536
+Environment=PYTHONUNBUFFERED=1
+Environment=AAVIN_VERSION=2.0.0
+Environment=PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
+Environment=AAVIN_USE_SOCKET=1
+
+[Install]
+WantedBy=multi-user.target

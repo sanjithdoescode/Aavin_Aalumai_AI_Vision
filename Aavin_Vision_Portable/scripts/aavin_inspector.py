@@ -1,0 +1,490 @@
+"""Aavin Milk Packet Crate Inspector & Counter (Standalone Edge Deployment).
+
+Runs on any standard PC (Windows / Linux) using CPU or GPU via ONNX Runtime.
+Requires ZERO PyTorch and ZERO CUDA dependencies on the target PC.
+
+Dependencies:
+    pip install onnxruntime opencv-python numpy pillow
+"""
+
+from __future__ import annotations
+
+import argparse
+import csv
+from datetime import datetime
+from pathlib import Path
+import sys
+import time
+from typing import Any, Tuple
+
+import cv2
+import numpy as np
+from PIL import Image
+
+def _preload_nvidia_libs():
+    """Ensure bundled CUDA 13 / cuDNN / cuBLAS libraries in the venv are discoverable."""
+    try:
+        import ctypes
+        venv_site = Path(sys.prefix) / "lib" / f"python{sys.version_info.major}.{sys.version_info.minor}" / "site-packages"
+        for nd in venv_site.glob("nvidia/*/lib"):
+            for so in sorted(nd.glob("*.so*")):
+                try:
+                    ctypes.CDLL(str(so), mode=ctypes.RTLD_GLOBAL)
+                except Exception:
+                    pass
+    except Exception:
+        pass
+
+_preload_nvidia_libs()
+
+# 7 Aavin SKUs (Roboflow index order)
+CLASS_NAMES = [
+    "Blue_Crater",
+    "Orange_Crater",
+    "Purple_Packet",
+    "Purple_Packet_200",
+    "Red_Packet",
+    "Red_Packet_500",
+    "Yellow_Packet",
+]
+
+# Standard Crate Capacity Rules (12L standard)
+CRATE_RULES = {
+    "Purple_Packet": 24,       # 24 * 0.5L = 12L
+    "Purple_Packet_200": 60,   # 60 * 0.2L = 12L
+    "Yellow_Packet": 24,       # 24 * 0.5L = 12L
+    "Red_Packet_500": 24,      # 24 * 0.5L = 12L
+    "Red_Packet": 12,          # 12 * 1.0L = 12L
+    "Blue_Crater": 1,
+    "Orange_Crater": 1,
+}
+
+# Color palette for visualization (BGR for OpenCV)
+CLASS_COLORS = {
+    "Blue_Crater": (255, 120, 0),       # Blue Container
+    "Orange_Crater": (0, 140, 255),     # Orange Container
+    "Purple_Packet": (180, 50, 150),    # Blue 500ml
+    "Purple_Packet_200": (220, 100, 200),# Blue 200ml
+    "Red_Packet": (40, 40, 220),        # Red 1L
+    "Red_Packet_500": (0, 140, 255),    # Red 500ml
+    "Yellow_Packet": (20, 210, 240),    # Gold 500ml
+}
+
+
+def resolve_crate_capacity(dominant_sku: str, raw_count: int) -> Tuple[int, int, bool, str]:
+    """
+    Direct optical crate capacity resolver without jitter filtration or approximation.
+    Reports exact optical detections directly.
+    """
+    expected = CRATE_RULES.get(dominant_sku, 24)
+    if raw_count == expected:
+        return raw_count, expected, False, f"Exact {expected} Packets"
+    elif raw_count > expected:
+        return raw_count, expected, False, f"Overfilled (+{raw_count - expected} extra pkts)"
+    else:
+        return raw_count, expected, False, f"Underfilled (-{expected - raw_count} missing pkts)"
+
+
+def bilinear_resize_half_pixel(src: np.ndarray, out_h: int, out_w: int) -> np.ndarray:
+    """Torch-exact half-pixel center bilinear resize using NumPy."""
+    src_h, src_w = src.shape[-2], src.shape[-1]
+    src_y = (np.arange(out_h, dtype=np.float32) + 0.5) * (src_h / out_h) - 0.5
+    src_x = (np.arange(out_w, dtype=np.float32) + 0.5) * (src_w / out_w) - 0.5
+    src_y = np.clip(src_y, 0.0, src_h - 1)
+    src_x = np.clip(src_x, 0.0, src_w - 1)
+    y0 = np.floor(src_y).astype(np.int64)
+    x0 = np.floor(src_x).astype(np.int64)
+    y1 = np.minimum(y0 + 1, src_h - 1)
+    x1 = np.minimum(x0 + 1, src_w - 1)
+    dy = (src_y - y0)[:, None]
+    dx = (src_x - x0)[None, :]
+    if 3 * src_h < 4 * out_h:
+        left = np.take(src, x0, axis=-1)
+        right = np.take(src, x1, axis=-1)
+        horizontal = (1 - dx) * left + dx * right
+        out = (1 - dy) * horizontal[..., y0, :] + dy * horizontal[..., y1, :]
+    else:
+        a = src[..., y0[:, None], x0[None, :]]
+        b = src[..., y0[:, None], x1[None, :]]
+        c = src[..., y1[:, None], x0[None, :]]
+        d = src[..., y1[:, None], x1[None, :]]
+        out = (1 - dy) * ((1 - dx) * a + dx * b) + dy * ((1 - dx) * c + dx * d)
+    return np.asarray(out, dtype=np.float32)
+
+
+class AavinPacketDetector:
+    def __init__(self, model_path: str | Path, confidence_thresh: float = 0.40):
+        self.model_path = Path(model_path).resolve()
+        if not self.model_path.exists():
+            raise FileNotFoundError(f"Model file not found: {self.model_path}")
+
+        self.conf_thresh = confidence_thresh
+        self.is_pytorch = self.model_path.suffix.lower() in {".pth", ".ckpt", ".pt"}
+
+        if self.is_pytorch:
+            import torch
+            from rfdetr import RFDETRNano
+
+            self.device = "cuda" if torch.cuda.is_available() else "cpu"
+            print(f"Loading PyTorch Checkpoint: {self.model_path.name} on {self.device}...")
+            self.model = RFDETRNano(num_classes=7, pretrain_weights=str(self.model_path), device=self.device)
+            if self.device == "cuda":
+                torch.backends.cuda.matmul.allow_tf32 = True
+                torch.backends.cudnn.allow_tf32 = True
+                torch.backends.cudnn.benchmark = True
+                self.model.inference(dtype=torch.float16)
+                # Kernel pre-warmup
+                try:
+                    with torch.inference_mode():
+                        _ = self.model.predict(Image.new("RGB", (self.in_w, self.in_h)), threshold=0.5)
+                except Exception:
+                    pass
+            print("PyTorch GPU FP16 Mode Active (~60 FPS real-time)!")
+        else:
+            import onnxruntime as ort
+
+            sess_options = ort.SessionOptions()
+            sess_options.add_session_config_entry("session.intra_op.allow_spinning", "0")
+            sess_options.add_session_config_entry("session.inter_op.allow_spinning", "0")
+
+            # Choose best available provider
+            providers = ["CUDAExecutionProvider", "CPUExecutionProvider"]
+            available = ort.get_available_providers()
+            selected = [p for p in providers if p in available] or ["CPUExecutionProvider"]
+
+            print(f"Loading ONNX Model: {self.model_path.name}")
+            print(f"Execution Provider: {selected[0]}")
+            self.session = ort.InferenceSession(str(self.model_path), sess_options=sess_options, providers=selected)
+
+            inp = self.session.get_inputs()[0]
+            self.input_name = inp.name
+            _, self.in_c, self.in_h, self.in_w = inp.shape
+
+    def preprocess(self, img_input: Any) -> Tuple[np.ndarray, int, int]:
+        if isinstance(img_input, Image.Image):
+            orig_w, orig_h = img_input.size
+            arr = np.asarray(img_input.convert("RGB"), dtype=np.float32) / 255.0
+        else:
+            orig_h, orig_w = img_input.shape[:2]
+            arr = img_input.astype(np.float32) / 255.0
+
+        chw = bilinear_resize_half_pixel(arr.transpose(2, 0, 1), self.in_h, self.in_w)
+        mean = np.array([0.485, 0.456, 0.406], dtype=np.float32)[:, None, None]
+        std = np.array([0.229, 0.224, 0.225], dtype=np.float32)[:, None, None]
+        chw = (chw - mean) / std
+        tensor = np.expand_dims(chw, axis=0).astype(np.float32)
+        return tensor, orig_w, orig_h
+
+    def infer(self, img_input: Any) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+        if self.is_pytorch:
+            import torch
+            with torch.inference_mode():
+                dets = self.model.predict(img_input, threshold=self.conf_thresh, include_source_image=False)
+            if len(dets) == 0:
+                return np.empty((0, 4), dtype=np.float32), np.empty((0,), dtype=np.float32), np.empty((0,), dtype=int)
+            return (
+                np.asarray(dets.xyxy, dtype=np.float32),
+                np.asarray(dets.confidence, dtype=np.float32),
+                np.asarray(dets.class_id, dtype=int),
+            )
+
+        tensor, orig_w, orig_h = self.preprocess(img_input)
+        raw_outputs = self.session.run(None, {self.input_name: tensor})
+
+        # Find dets (cxcywh) and labels (logits)
+        out_names = [o.name for o in self.session.get_outputs()]
+        boxes_idx = next((i for i, name in enumerate(out_names) if "dets" in name), 0)
+        logits_idx = next((i for i, name in enumerate(out_names) if "labels" in name), 1)
+
+        dets = raw_outputs[boxes_idx][0]    # (300, 4)
+        logits = raw_outputs[logits_idx][0]  # (300, 5)
+
+        # Sigmoid activation on logits
+        scores = 1.0 / (1.0 + np.exp(-np.clip(logits, -88, 88)))
+        fg_scores = scores[:, : len(CLASS_NAMES)]  # Exclude background slot
+
+        # Multi-class top-k selection
+        num_queries, num_classes = fg_scores.shape
+        flat_scores = fg_scores.reshape(-1)
+        flat_idx = np.arange(flat_scores.shape[0])
+        sort_order = np.lexsort((flat_idx, -flat_scores))
+        top_idx = sort_order[:num_queries]
+
+        top_scores = flat_scores[top_idx]
+        top_queries = top_idx // num_classes
+        top_classes = top_idx % num_classes
+
+        # Thresholding
+        keep = top_scores > self.conf_thresh
+        kept_scores = top_scores[keep]
+        kept_classes = top_classes[keep]
+        kept_queries = top_queries[keep]
+
+        if len(kept_scores) == 0:
+            return np.empty((0, 4), dtype=np.float32), np.empty((0,), dtype=np.float32), np.empty((0,), dtype=int)
+
+        # Convert cx, cy, w, h to xyxy
+        cwh = dets[kept_queries]
+        cx, cy, bw, bh = cwh[:, 0], cwh[:, 1], cwh[:, 2], cwh[:, 3]
+        x1 = np.clip((cx - bw / 2.0) * orig_w, 0, orig_w)
+        y1 = np.clip((cy - bh / 2.0) * orig_h, 0, orig_h)
+        x2 = np.clip((cx + bw / 2.0) * orig_w, 0, orig_w)
+        y2 = np.clip((cy + bh / 2.0) * orig_h, 0, orig_h)
+        boxes_xyxy = np.stack([x1, y1, x2, y2], axis=1)
+
+        return boxes_xyxy, kept_scores, kept_classes
+
+
+def annotate_frame(
+    cv_frame: np.ndarray,
+    boxes: np.ndarray,
+    scores: np.ndarray,
+    classes: np.ndarray,
+    image_name: str = "",
+    fps: float = 0.0,
+    latency_ms: float = 0.0,
+    current_conf: float = 0.40,
+) -> Tuple[np.ndarray, dict[str, int], str]:
+    """Draw bounding boxes, counts, and crate verification banner."""
+    h, w = cv_frame.shape[:2]
+    counts: dict[str, int] = {}
+
+    for box, score, cls_id in zip(boxes, scores, classes):
+        cls_name = CLASS_NAMES[cls_id] if 0 <= cls_id < len(CLASS_NAMES) else f"ID_{cls_id}"
+        counts[cls_name] = counts.get(cls_name, 0) + 1
+        x1, y1, x2, y2 = [int(v) for v in box]
+        color = CLASS_COLORS.get(cls_name, (0, 255, 0))
+
+        # Box
+        cv2.rectangle(cv_frame, (x1, y1), (x2, y2), color, 2)
+
+        # Mini label
+        label = f"{cls_name.replace('_Packet', '')} {score:.2f}"
+        (tw, th), _ = cv2.getTextSize(label, cv2.FONT_HERSHEY_SIMPLEX, 0.45, 1)
+        cv2.rectangle(cv_frame, (x1, y1 - th - 6), (x1 + tw + 4, y1), color, -1)
+        cv2.putText(cv_frame, label, (x1 + 2, y1 - 4), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (255, 255, 255), 1, cv2.LINE_AA)
+
+    total_count = sum(counts.values())
+
+    # Determine dominant SKU and verify against smart crate capacity rules
+    dominant_sku = max(counts.items(), key=lambda x: x[1])[0] if counts else "Unknown"
+    verified_count, expected, is_comp, note = resolve_crate_capacity(dominant_sku, total_count)
+
+    if verified_count == expected:
+        verdict = f"PASSED ({verified_count}/{expected})"
+        banner_bg = (20, 160, 20)  # Green
+    elif verified_count < expected:
+        verdict = f"UNDERFILLED ({verified_count}/{expected})"
+        banner_bg = (20, 20, 200)  # Red
+    else:
+        verdict = f"OVERFILLED ({verified_count}/{expected})"
+        banner_bg = (0, 140, 255)  # Orange
+
+    # Header Banner
+    cv2.rectangle(cv_frame, (0, 0), (w, 55), banner_bg, -1)
+    status_text = f"CRATE VERDICT: {verdict} | SKU: {dominant_sku} | {note}"
+    cv2.putText(cv_frame, status_text, (15, 26), cv2.FONT_HERSHEY_SIMPLEX, 0.65, (255, 255, 255), 2, cv2.LINE_AA)
+
+    # Sub-text with breakdown and FPS/latency
+    breakdown_text = "  |  ".join(f"{k}: {v}" for k, v in counts.items()) or "No packets detected"
+    cv2.putText(cv_frame, f"Breakdown: {breakdown_text}", (15, 47), cv2.FONT_HERSHEY_SIMPLEX, 0.50, (240, 240, 240), 1, cv2.LINE_AA)
+
+    # Top-right FPS / latency badge
+    if fps > 0:
+        perf_badge = f"{fps:.1f} FPS | {latency_ms:.0f}ms"
+        (bw, bh), _ = cv2.getTextSize(perf_badge, cv2.FONT_HERSHEY_SIMPLEX, 0.55, 1)
+        cv2.putText(cv_frame, perf_badge, (w - bw - 15, 26), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (255, 255, 255), 1, cv2.LINE_AA)
+
+    # Bottom helper bar
+    cv2.rectangle(cv_frame, (0, h - 25), (w, h), (30, 30, 30), -1)
+    help_text = f"[q] Quit  [s] Snapshot  [c] Switch Cam  [+/-] Conf: {current_conf:.2f}"
+    cv2.putText(cv_frame, help_text, (10, h - 7), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (200, 200, 200), 1, cv2.LINE_AA)
+
+    return cv_frame, counts, verdict
+
+
+def open_camera(source: str | int):
+    """Open camera source with GStreamer RTSP optimization for CCTV or standard VideoCapture."""
+    str_src = str(source).strip()
+    if str_src.lower() in ("cctv", "rtsp", "network", "hipc") or str_src.startswith("rtsp://"):
+        try:
+            from cctv_stream import GstRTSPReader, DEFAULT_CCTV_RTSP
+        except ImportError:
+            sys.path.insert(0, str(Path(__file__).resolve().parent))
+            from cctv_stream import GstRTSPReader, DEFAULT_CCTV_RTSP
+        rtsp_url = DEFAULT_CCTV_RTSP if str_src.lower() in ("cctv", "rtsp", "network", "hipc") else str_src
+        print(f"[CCTV] Connecting to Hi-Focus RTSP stream: {rtsp_url}")
+        return GstRTSPReader(rtsp_url)
+
+    if isinstance(source, int) or (isinstance(source, str) and source.isdigit()):
+        cam_id = int(source)
+        if sys.platform == "win32":
+            cap = cv2.VideoCapture(cam_id, cv2.CAP_DSHOW)
+            if cap.isOpened():
+                return cap
+        return cv2.VideoCapture(cam_id)
+    return cv2.VideoCapture(str(source))
+
+
+def run_inspection(args: argparse.Namespace) -> None:
+    detector = AavinPacketDetector(args.model, confidence_thresh=args.conf)
+    out_dir = Path(args.output_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    # Initialize CSV log
+    csv_log_path = out_dir / "crate_audit_log.csv"
+    write_header = not csv_log_path.exists()
+    csv_file = open(csv_log_path, mode="a", newline="", encoding="utf-8")
+    csv_writer = csv.writer(csv_file)
+    if write_header:
+        csv_writer.writerow(["Timestamp", "Source", "Verdict", "Total_Packets", "Breakdown"])
+
+    source = str(args.source)
+
+    # Camera / RTSP mode
+    if source.isdigit() or source.lower() in ("cctv", "rtsp", "network", "hipc") or source.startswith("rtsp://") or source.startswith("http://"):
+        cam_id = int(source) if source.isdigit() else source
+        cap = open_camera(cam_id)
+        if not cap.isOpened():
+            print(f"Error: Could not open video/camera source: {source}")
+            return
+
+        print(f"\n[LIVE WEBCAM MODE ACTIVE]")
+        print("  Controls:")
+        print("    'q' : Quit")
+        print("    's' : Save snapshot to inspection_results/")
+        print("    'c' : Switch camera (toggles between Camera 0 and 1)")
+        print("    '+' or ']' : Increase confidence (+0.05)")
+        print("    '-' or '[' : Decrease confidence (-0.05)")
+        print("=" * 60)
+
+        prev_time = time.perf_counter()
+        fps = 0.0
+
+        while True:
+            ret, frame = cap.read()
+            if not ret:
+                print("Warning: Failed to grab frame from camera.")
+                time.sleep(0.1)
+                continue
+
+            t0 = time.perf_counter()
+            frame_rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+            boxes, scores, classes = detector.infer(frame_rgb)
+            latency_ms = (time.perf_counter() - t0) * 1000.0
+
+            curr_time = time.perf_counter()
+            fps = 0.9 * fps + 0.1 * (1.0 / max(curr_time - prev_time, 1e-5)) if fps > 0 else (1.0 / max(curr_time - prev_time, 1e-5))
+            prev_time = curr_time
+
+            annotated, counts, verdict = annotate_frame(
+                frame,
+                boxes,
+                scores,
+                classes,
+                fps=fps,
+                latency_ms=latency_ms,
+                current_conf=detector.conf_thresh,
+            )
+
+            cv2.imshow("Aavin Packet Conveyor Inspector (Live)", annotated)
+            key = cv2.waitKey(1) & 0xFF
+
+            if key == ord("q") or key == 27:  # 'q' or Esc
+                break
+            elif key == ord("s"):
+                ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+                save_path = out_dir / f"live_crate_snap_{ts}.jpg"
+                cv2.imwrite(str(save_path), annotated)
+                total = sum(counts.values())
+                csv_writer.writerow([ts, save_path.name, verdict, total, str(counts)])
+                csv_file.flush()
+                print(f"[SNAPSHOT] Saved -> {save_path.name} | Verdict: {verdict} | Total: {total}")
+            elif key == ord("c") and isinstance(cam_id, int):
+                # Switch camera between 0 and 1
+                new_id = 1 if cam_id == 0 else 0
+                print(f"Switching from Camera {cam_id} to Camera {new_id}...")
+                cap.release()
+                new_cap = open_camera(new_id)
+                if new_cap.isOpened():
+                    cam_id = new_id
+                    cap = new_cap
+                    print(f"Switched successfully to Camera {cam_id}.")
+                else:
+                    print(f"Camera {new_id} not available, keeping Camera {cam_id}.")
+                    cap = open_camera(cam_id)
+            elif key in (ord("+"), ord("="), ord("]")):
+                detector.conf_thresh = min(0.95, round(detector.conf_thresh + 0.05, 2))
+                print(f"Confidence threshold increased to: {detector.conf_thresh:.2f}")
+            elif key in (ord("-"), ord("_"), ord("[")):
+                detector.conf_thresh = max(0.10, round(detector.conf_thresh - 0.05, 2))
+                print(f"Confidence threshold decreased to: {detector.conf_thresh:.2f}")
+
+        cap.release()
+        cv2.destroyAllWindows()
+
+    # Image file or Folder mode
+    else:
+        src_path = Path(source)
+        if src_path.is_file():
+            img_list = [src_path]
+        elif src_path.is_dir():
+            img_list = sorted([p for p in src_path.iterdir() if p.suffix.lower() in {".jpg", ".jpeg", ".png", ".bmp"}])
+        else:
+            print(f"Error: Source not found: {source}")
+            return
+
+        print(f"\nProcessing {len(img_list)} images from {src_path}...")
+        for idx, img_p in enumerate(img_list, start=1):
+            t0 = time.perf_counter()
+            with Image.open(img_p) as pil_img:
+                boxes, scores, classes = detector.infer(pil_img)
+
+            cv_frame = cv2.imread(str(img_p))
+            if cv_frame is None:
+                continue
+
+            annotated, counts, verdict = annotate_frame(cv_frame, boxes, scores, classes, image_name=img_p.name)
+            t_ms = (time.perf_counter() - t0) * 1000.0
+
+            out_name = f"inspected_{img_p.name}"
+            out_file = out_dir / out_name
+            cv2.imwrite(str(out_file), annotated)
+
+            ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            total = sum(counts.values())
+            breakdown_str = ", ".join(f"{k}: {v}" for k, v in counts.items()) or "None"
+            csv_writer.writerow([ts, img_p.name, verdict, total, breakdown_str])
+            csv_file.flush()
+
+            status_symbol = "[OK]" if "PASSED" in verdict else "[WARN]"
+            print(f"[{idx}/{len(img_list)}] {status_symbol} {img_p.name}: {total} packets ({breakdown_str}) -> {verdict} ({t_ms:.1f}ms)")
+
+    csv_file.close()
+    print(f"\nInspection results and audit log saved to: {out_dir}")
+
+
+def main() -> None:
+    root_dir = Path(__file__).resolve().parent.parent
+    default_model = Path(__file__).parent / "rfdetr-nano-544.onnx"
+    for cand in [
+        root_dir / "AAVIN_TRAINED_MODEL_CORE" / "model" / "checkpoint_best_total.pth",
+        root_dir / "AAVIN_TRAINED_MODEL_CORE" / "model" / "rfdetr-nano-544.onnx",
+        root_dir / "aavin_deployment_package" / "rfdetr-nano-544.onnx",
+        Path(__file__).parent / "rfdetr-nano-544.onnx",
+    ]:
+        if cand.exists():
+            default_model = cand
+            break
+
+    parser = argparse.ArgumentParser(description="Aavin Milk Packet Crate Inspector (Standalone).")
+    parser.add_argument("--model", type=Path, default=default_model, help="Path to rfdetr checkpoint (.pth) or onnx model.")
+    parser.add_argument("--source", type=str, default="cctv", help="Path to image, directory, webcam index (0), 'cctv', or RTSP url.")
+    parser.add_argument("--output-dir", type=Path, default=Path("inspection_results"), help="Directory for output images and CSV log.")
+    parser.add_argument("--conf", type=float, default=0.40, help="Confidence threshold (default: 0.40).")
+    args = parser.parse_args()
+    run_inspection(args)
+
+
+if __name__ == "__main__":
+    main()

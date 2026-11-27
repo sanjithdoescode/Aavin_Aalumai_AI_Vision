@@ -1,0 +1,3527 @@
+"""Aavin Dairy Production & Crate Inspection System - Web Application Server.
+
+Industrial-grade vision AI dashboard for Aavin milk packet classification,
+crate capacity compliance (12L standard), defect alert monitoring,
+overhead shop-floor kiosk display, and vehicle booth dispatch tracking.
+"""
+
+from __future__ import annotations
+
+import logging
+import os
+import sys
+import warnings
+
+# Suppress third-party PyTorch JIT tracer, HuggingFace, and deprecation warnings
+warnings.filterwarnings("ignore")
+logging.getLogger("transformers").setLevel(logging.ERROR)
+logging.getLogger("rf-detr").setLevel(logging.ERROR)
+logging.getLogger("rfdetr").setLevel(logging.ERROR)
+try:
+    from rfdetr.utilities.logger import get_logger
+    get_logger().setLevel(logging.ERROR)
+except Exception:
+    pass
+try:
+    import transformers
+    transformers.logging.set_verbosity_error()
+    transformers.utils.logging.set_verbosity_error()
+except Exception:
+    pass
+
+# Hardware Performance Tuning (Optimized for Ryzen 5 5500 6C/12T & RTX 3050 8GB)
+_cpu_count = os.cpu_count() or 6
+_optimal_threads = str(max(2, min(4, _cpu_count // 2)))
+
+os.environ["OMP_WAIT_POLICY"] = "PASSIVE"
+os.environ["PYTORCH_CUDA_ALLOC_CONF"] = "expandable_segments:True"
+os.environ["OMP_NUM_THREADS"] = _optimal_threads
+os.environ["MKL_NUM_THREADS"] = _optimal_threads
+os.environ["OPENBLAS_NUM_THREADS"] = _optimal_threads
+os.environ["NUMEXPR_NUM_THREADS"] = _optimal_threads
+os.environ["TF_CPP_MIN_LOG_LEVEL"] = "3"
+
+from collections import Counter, deque
+import csv
+from dataclasses import dataclass, field
+from datetime import datetime
+import glob
+import gzip
+import io
+import json
+from pathlib import Path
+import queue
+import re
+import shutil
+import threading
+import time
+from typing import Any, Dict, List, Optional, Tuple
+
+import cv2
+cv2.setNumThreads(int(_optimal_threads))
+
+def _preload_nvidia_libs():
+    """Ensure bundled CUDA 13 / cuDNN / cuBLAS / TensorRT libraries in the venv are discoverable."""
+    try:
+        import ctypes
+        venv_site = Path(sys.prefix) / "lib" / f"python{sys.version_info.major}.{sys.version_info.minor}" / "site-packages"
+        for pattern in ("nvidia/*/lib", "tensorrt*", "tensorrt*/*"):
+            for nd in venv_site.glob(pattern):
+                if nd.is_dir():
+                    for so in sorted(nd.glob("*.so*")):
+                        try:
+                            ctypes.CDLL(str(so), mode=ctypes.RTLD_GLOBAL)
+                        except Exception:
+                            pass
+    except Exception:
+        pass
+
+_preload_nvidia_libs()
+
+try:
+    import torch
+    torch.set_num_threads(int(_optimal_threads))
+    torch.set_num_interop_threads(2)
+    if torch.cuda.is_available():
+        # Ampere (RTX 3050 sm_86) TensorFloat-32 & cuDNN Autotuner
+        torch.backends.cuda.matmul.allow_tf32 = True
+        torch.backends.cudnn.allow_tf32 = True
+        torch.backends.cudnn.benchmark = True
+except Exception:
+    pass
+
+from flask import Flask, Response, abort, jsonify, render_template, request, send_from_directory
+import numpy as np
+from PIL import Image
+from scipy.optimize import linear_sum_assignment
+
+# Initialize Flask App
+app = Flask(__name__, template_folder="templates", static_folder="static")
+app.config["SEND_FILE_MAX_AGE_DEFAULT"] = 3600
+app.config["MAX_CONTENT_LENGTH"] = 512 * 1024 * 1024
+
+APP_VERSION = os.environ.get("AAVIN_VERSION", "2.0.0-phase1")
+
+try:
+    from flask.json.provider import DefaultJSONProvider
+
+    class NumpyJSONProvider(DefaultJSONProvider):
+        def default(self, obj):
+            if isinstance(obj, (np.integer, np.int64, np.int32)):
+                return int(obj)
+            elif isinstance(obj, (np.floating, np.float64, np.float32)):
+                return float(obj)
+            elif isinstance(obj, np.ndarray):
+                return obj.tolist()
+            return super().default(obj)
+
+    app.json_provider_class = NumpyJSONProvider
+    app.json = NumpyJSONProvider(app)
+except Exception as e:
+    print(f"[JSON Provider Init Note]: {e}")
+
+# Base Directory Paths
+BASE_DIR = Path(__file__).resolve().parent
+ROOT_DIR = BASE_DIR.parent
+SNAPSHOT_DIR = BASE_DIR / "snapshots"
+SNAPSHOT_DIR.mkdir(parents=True, exist_ok=True)
+UPLOAD_DIR = BASE_DIR / "uploads"
+UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
+FRONTEND_DIST = BASE_DIR / "frontend" / "dist"
+AUDIT_LOG_CSV = BASE_DIR / "aavin_production_audit.csv"
+DB_PATH = BASE_DIR / "aavin_production.db"
+
+sys.path.insert(0, str(BASE_DIR))
+from db import ProductionDB
+db = ProductionDB(DB_PATH)
+
+
+class AsyncSnapshotWriter:
+    """Background disk writer & retention pruner so log_crate() never blocks on cv2.imwrite."""
+
+    def __init__(
+        self,
+        snapshot_dir: Path,
+        max_age_days: int = 7,
+        max_bytes: int = 5 * 1024 * 1024 * 1024,
+    ):
+        self.snapshot_dir = Path(snapshot_dir)
+        self.snapshot_dir.mkdir(parents=True, exist_ok=True)
+        self.max_age_s = max_age_days * 86400
+        self.max_bytes = max_bytes
+        self.queue: queue.Queue = queue.Queue(maxsize=32)
+        self.running = True
+        self._writes_since_prune = 0
+        self.thread = threading.Thread(target=self._worker, daemon=True, name="SnapshotWriter")
+        self.thread.start()
+
+    def enqueue(self, snap_path: Path, thumb_path: Path, frame: np.ndarray) -> None:
+        try:
+            self.queue.put_nowait((snap_path, thumb_path, frame.copy()))
+        except queue.Full:
+            pass
+
+    def _prune_old_files(self) -> None:
+        try:
+            now = time.time()
+            files = []
+            total_size = 0
+            for p in self.snapshot_dir.glob("*.jpg"):
+                try:
+                    st = p.stat()
+                except OSError:
+                    continue
+                if (now - st.st_mtime) > self.max_age_s:
+                    p.unlink(missing_ok=True)
+                    continue
+                files.append((st.st_mtime, st.st_size, p))
+                total_size += st.st_size
+            if total_size > self.max_bytes:
+                files.sort(key=lambda x: x[0])
+                for _mtime, sz, p in files:
+                    if total_size <= self.max_bytes * 0.85:
+                        break
+                    p.unlink(missing_ok=True)
+                    total_size -= sz
+        except Exception as e:
+            print(f"[Snapshot Prune Note]: {e}")
+
+    def _worker(self) -> None:
+        while self.running:
+            try:
+                snap_path, thumb_path, frame = self.queue.get(timeout=0.5)
+            except queue.Empty:
+                continue
+            try:
+                free_bytes = shutil.disk_usage(self.snapshot_dir).free
+                if free_bytes >= 500 * 1024 * 1024:
+                    cv2.imwrite(str(snap_path), frame)
+                    th_w = 160
+                    th_h = max(1, int(frame.shape[0] * (th_w / max(frame.shape[1], 1))))
+                    th_frame = cv2.resize(frame, (th_w, th_h), interpolation=cv2.INTER_AREA)
+                    cv2.imwrite(str(thumb_path), th_frame, [cv2.IMWRITE_JPEG_QUALITY, 80])
+                self._writes_since_prune += 1
+                if self._writes_since_prune >= 25:
+                    self._writes_since_prune = 0
+                    self._prune_old_files()
+            except Exception as e:
+                print(f"[Async Snapshot Error]: {e}")
+
+    def stop(self) -> None:
+        self.running = False
+        if self.thread.is_alive():
+            try:
+                self.thread.join(timeout=1.0)
+            except Exception:
+                pass
+
+
+snapshot_writer = AsyncSnapshotWriter(SNAPSHOT_DIR)
+
+try:
+    from flask_compress import Compress
+    Compress(app)
+except Exception as e:
+    print(f"[Compress Init Note]: {e}")
+
+# Import Conveyor Tracking & Motion Detector Engine
+sys.path.insert(0, str(ROOT_DIR / "scripts"))
+try:
+    from conveyor_crate_tracker import ConveyorMotionDetector, ConveyorState
+except Exception as e:
+    print(f"[Conveyor Tracker Import Note]: {e}")
+    ConveyorMotionDetector = None
+    ConveyorState = None
+
+# Import Hi-Focus CCTV RTSP Streaming Engine
+try:
+    from cctv_stream import GstRTSPReader, check_cctv_online, DEFAULT_CCTV_RTSP
+except Exception as e:
+    print(f"[CCTV Stream Import Note]: {e}")
+    GstRTSPReader = None
+    check_cctv_online = lambda *args, **kwargs: False
+    DEFAULT_CCTV_RTSP = "rtsp://admin:Aavinaalumai_12@192.168.1.2:554/live/ch0"
+
+# -----------------------------------------------------------------------------
+# Aavin Milk Variant & Crate Specifications (7-Class Final Model)
+# -----------------------------------------------------------------------------
+VARIANTS = {
+    0: {
+        "id": "blue_crater",
+        "name": "Blue Crate (Outer)",
+        "sku": "Blue_Crater",
+        "is_crate": True,
+        "color_bgr": (255, 120, 0),
+        "color_hex": "#0284c7",
+    },
+    1: {
+        "id": "orange_crater",
+        "name": "Orange Crate (Outer)",
+        "sku": "Orange_Crater",
+        "is_crate": True,
+        "color_bgr": (0, 140, 255),
+        "color_hex": "#f97316",
+    },
+    2: {
+        "id": "blue_500",
+        "name": "Blue (Standard Toned 500ml)",
+        "sku": "Purple_Packet",
+        "is_crate": False,
+        "volume_l": 0.5,
+        "price_rs": 22.0,
+        "color_bgr": (210, 80, 160),     # Aavin Royal Blue / Purple
+        "color_hex": "#2563eb",
+        "expected_crate_pkts": 24,       # 24 * 0.5L = 12L
+    },
+    3: {
+        "id": "blue_200",
+        "name": "Blue (Standard Toned 200ml)",
+        "sku": "Purple_Packet_200",
+        "is_crate": False,
+        "volume_l": 0.2,
+        "price_rs": 10.0,
+        "color_bgr": (255, 100, 200),    # Light Purple / Pink
+        "color_hex": "#c084fc",
+        "expected_crate_pkts": 60,       # 60 * 0.2L = 12L
+    },
+    4: {
+        "id": "red_1000",
+        "name": "Red (Full Cream 1L)",
+        "sku": "Red_Packet",
+        "is_crate": False,
+        "volume_l": 1.0,
+        "price_rs": 68.0,
+        "color_bgr": (40, 40, 220),       # Red
+        "color_hex": "#dc2626",
+        "expected_crate_pkts": 12,       # 12 * 1.0L = 12L
+    },
+    5: {
+        "id": "red_500",
+        "name": "Red (Full Cream 500ml)",
+        "sku": "Red_Packet_500",
+        "is_crate": False,
+        "volume_l": 0.5,
+        "price_rs": 34.0,
+        "color_bgr": (0, 140, 255),      # Orange / Coral
+        "color_hex": "#ea580c",
+        "expected_crate_pkts": 24,       # 24 * 0.5L = 12L
+    },
+    6: {
+        "id": "gold_500",
+        "name": "Gold (Rich Special 500ml)",
+        "sku": "Yellow_Packet",
+        "is_crate": False,
+        "volume_l": 0.5,
+        "price_rs": 28.0,
+        "color_bgr": (20, 210, 240),     # Gold / Yellow
+        "color_hex": "#eab308",
+        "expected_crate_pkts": 24,       # 24 * 0.5L = 12L
+    },
+}
+
+CLASS_NAME_MAP = {
+    "Blue_Crater": 0,
+    "Orange_Crater": 1,
+    "Purple_Packet": 2,
+    "Purple_Packet_200": 3,
+    "Red_Packet": 4,
+    "Red_Packet_500": 5,
+    "Yellow_Packet": 6,
+}
+
+# -----------------------------------------------------------------------------
+# Global State & Shift Statistics
+# -----------------------------------------------------------------------------
+class ProductionState:
+    def __init__(self):
+        self.lock = threading.RLock()
+        self.shift_start = datetime.now()
+        
+        # Overall KPIs
+        self.total_crates = 0
+        self.passed_crates = 0
+        self.defect_crates = 0
+        self.total_packets = 0
+        self.total_liters = 0.0
+        self.total_value_rs = 0.0
+        
+        # Crate Classification by Variant (Number of full crates inspected per variant)
+        self.crate_variant_counts = {
+            "red_1000": 0,    # Red 1000ml (1L) Crates (12 pkts/crate)
+            "red_500": 0,     # Red 500ml Crates (24 pkts/crate)
+            "gold_500": 0,    # Gold 500ml Crates (24 pkts/crate)
+            "blue_500": 0,    # Blue 500ml Crates (24 pkts/crate)
+            "blue_200": 0,    # Blue 200ml Crates (60 pkts/crate)
+        }
+
+        # Breakdown by Variant (Individual Packet totals)
+        self.variant_counts = {
+            "blue_500": 0,
+            "blue_200": 0,
+            "gold_500": 0,
+            "red_500": 0,
+            "red_1000": 0,
+        }
+        
+        # Current Real-Time Frame Status
+        self.current_frame_status = {
+            "has_crate": False,
+            "conveyor_state": "MOVING",
+            "conveyor_speed_px": 0.0,
+            "crates_in_view": 0,
+            "raw_optical_packets": 0,
+            "verified_packets": 0,
+            "total_packets": 0,
+            "total_liters": 0.0,
+            "total_value_rs": 0.0,
+            "is_compensated": False,
+            "overlap_note": "Normal",
+            "dominant_sku": "None",
+            "dominant_name": "None",
+            "dominant_id": "none",
+            "expected_packets": 24,
+            "verdict": "NO_CRATE",
+            "verdict_level": "normal", # normal, pass, warn, defect
+            "breakdown": {},
+            "fps": 0.0,
+            "latency_ms": 0.0,
+            "capture_fps": 0.0,
+            "inference_fps": 0.0,
+            "encode_fps": 0.0,
+            "stream_fps": 0.0,
+            "frame_age_ms": 0.0,
+            "pipeline_status": "INIT",
+            "decode_mode": "UNKNOWN",
+            "stream_subscribers": 0,
+        }
+        
+        # Audit Logs & Alerts
+        self.recent_crates: deque = deque(maxlen=50)
+        self.alerts: deque = deque(maxlen=40)
+        
+        # Auto-trigger state tracking
+        self.last_logged_time = 0.0
+        self.crate_in_view_start = 0.0
+        self.steady_count_history: deque = deque(maxlen=8)
+        
+        # Booth Vehicle Dispatch
+        self.active_booth = {
+            "booth_id": "BOOTH-104",
+            "name": "Anna Nagar Main Depot",
+            "vehicle_no": "TN 01 AB 4821",
+            "status": "In Progress",
+            "requirements": {
+                "blue_500": 48,   # 2 crates
+                "blue_200": 60,   # 1 crate (60 pkts)
+                "gold_500": 24,   # 1 crate
+                "red_1000": 24,   # 2 crates
+                "red_500": 0,
+            },
+            "loaded": {
+                "blue_500": 0,
+                "blue_200": 0,
+                "gold_500": 0,
+                "red_1000": 0,
+                "red_500": 0,
+            }
+        }
+        
+        # Configurable Settings (Prioritize live Hi-Focus CCTV if online, otherwise simulation)
+        env_cam = os.environ.get("AAVIN_CAMERA_SOURCE")
+        if env_cam:
+            self.camera_index = env_cam
+        elif check_cctv_online():
+            self.camera_index = "cctv"
+        else:
+            self.camera_index = -1
+        self.confidence_threshold = 0.40
+        self.model_mode = "GPU"  # GPU or ONNX
+        self.crate_target_liters = 12.0
+        self.auto_log_enabled = True
+        self.strict_counting = os.environ.get("AAVIN_STRICT_COUNTING", "0") == "1"
+        self.roi_margin = float(os.environ.get("AAVIN_ROI_MARGIN", "0.20"))
+
+        # Hydrate persisted shift, recent crates, alerts, and booth state from SQLite WAL
+        try:
+            saved_shift = db.get_or_create_active_shift(self.crate_variant_counts, self.variant_counts)
+            self.shift_id = int(saved_shift["shift_id"])
+            self.shift_start = datetime.fromisoformat(saved_shift["started_at"])
+            self.total_crates = saved_shift["total_crates"]
+            self.passed_crates = saved_shift["passed_crates"]
+            self.defect_crates = saved_shift["defect_crates"]
+            self.total_packets = saved_shift["total_packets"]
+            self.total_liters = saved_shift["total_liters"]
+            self.total_value_rs = saved_shift["total_value_rs"]
+            self.crate_variant_counts.update(saved_shift.get("crate_variant_counts", {}))
+            self.variant_counts.update(saved_shift.get("variant_counts", {}))
+            for cr in db.get_recent_crates(self.shift_id, limit=50):
+                self.recent_crates.append(cr)
+            for al in db.get_recent_alerts(self.shift_id, limit=40):
+                self.alerts.append(al)
+            saved_booth = db.get_or_init_booth(self.active_booth)
+            self.active_booth.update(saved_booth)
+        except Exception as e:
+            self.shift_id = 1
+            print(f"[DB Hydrate Note]: {e}")
+
+    def reset_shift(self):
+        with self.lock:
+            self.shift_start = datetime.now()
+            self.total_crates = 0
+            self.passed_crates = 0
+            self.defect_crates = 0
+            self.total_packets = 0
+            self.total_liters = 0.0
+            self.total_value_rs = 0.0
+            for k in self.variant_counts:
+                self.variant_counts[k] = 0
+            for k in self.crate_variant_counts:
+                self.crate_variant_counts[k] = 0
+            self.recent_crates.clear()
+            self.alerts.clear()
+            try:
+                new_shift = db.start_new_shift(self.crate_variant_counts, self.variant_counts)
+                self.shift_id = int(new_shift["shift_id"])
+            except Exception as e:
+                print(f"[DB Reset Shift Note]: {e}")
+            self.add_alert("Shift statistics have been reset.", "info")
+        try:
+            sse_broker.publish("reset", {"timestamp": datetime.now().strftime("%H:%M:%S")})
+        except Exception:
+            pass
+
+    def add_alert(self, message: str, level: str = "warning", crate_id: Optional[str] = None):
+        alert_item = {
+            "id": f"ALT-{int(time.time()*1000)}",
+            "timestamp": datetime.now().strftime("%H:%M:%S"),
+            "message": message,
+            "level": level,  # info, warning, defect
+            "crate_id": crate_id or "N/A",
+        }
+        with self.lock:
+            self.alerts.appendleft(alert_item)
+            sid = getattr(self, "shift_id", 1)
+        try:
+            db.insert_alert(sid, alert_item)
+        except Exception:
+            pass
+        try:
+            sse_broker.publish("alert", alert_item)
+        except Exception:
+            pass
+
+
+class SSEBroker:
+    """Thread-safe Server-Sent Events broker for real-time fan-out without polling."""
+    def __init__(self):
+        self.clients: List[queue.Queue] = []
+        self.lock = threading.Lock()
+
+    def subscribe(self) -> queue.Queue:
+        q = queue.Queue(maxsize=32)
+        with self.lock:
+            self.clients.append(q)
+        return q
+
+    def unsubscribe(self, q: queue.Queue) -> None:
+        with self.lock:
+            if q in self.clients:
+                self.clients.remove(q)
+
+    def publish(self, event_type: str, data: Any) -> None:
+        payload = f"event: {event_type}\ndata: {json.dumps(data)}\n\n"
+        with self.lock:
+            for q in list(self.clients):
+                try:
+                    q.put_nowait(payload)
+                except queue.Full:
+                    try:
+                        q.get_nowait()
+                        q.put_nowait(payload)
+                    except Exception:
+                        pass
+
+
+sse_broker = SSEBroker()
+state = ProductionState()
+
+# -----------------------------------------------------------------------------
+# Cached GPU telemetry (never call CUDA on the 4 Hz UI path)
+# -----------------------------------------------------------------------------
+_vram_cache = {"ts": 0.0, "mb": 0}
+_vram_lock = threading.Lock()
+
+
+def get_gpu_vram_mb(force: bool = False) -> int:
+    now = time.time()
+    with _vram_lock:
+        if not force and (now - _vram_cache["ts"]) < 2.0:
+            return int(_vram_cache["mb"])
+        mb = 0
+        try:
+            import torch
+
+            if torch.cuda.is_available():
+                mb = int(torch.cuda.memory_reserved(0) / (1024 * 1024))
+        except Exception:
+            mb = 0
+        _vram_cache["ts"] = now
+        _vram_cache["mb"] = mb
+        return mb
+
+
+def build_stats_payload() -> Dict[str, Any]:
+    """Build the single compact snapshot shared by REST, SSE, and the kiosk."""
+    vram_mb = get_gpu_vram_mb()
+    with state.lock:
+        pass_rate = (
+            round((state.passed_crates / max(state.total_crates, 1)) * 100.0, 1)
+            if state.total_crates > 0
+            else 100.0
+        )
+        frame = dict(state.current_frame_status)
+        payload = {
+            "shift_start": state.shift_start.strftime("%Y-%m-%d %H:%M:%S"),
+            "server_time": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            "total_crates": int(state.total_crates),
+            "passed_crates": int(state.passed_crates),
+            "defect_crates": int(state.defect_crates),
+            "pass_rate_pct": float(pass_rate),
+            "total_packets": int(state.total_packets),
+            "total_liters": round(float(state.total_liters), 1),
+            "total_value_rs": round(float(state.total_value_rs), 2),
+            "crate_variant_counts": {str(k): int(v) for k, v in state.crate_variant_counts.items()},
+            "variant_counts": {str(k): int(v) for k, v in state.variant_counts.items()},
+            "current_frame": frame,
+            "model_mode": str(state.model_mode),
+            "gpu_vram_mb": int(vram_mb),
+            "gpu_total_mb": 8192,
+            "gpu_name": "NVIDIA GeForce RTX 3050",
+            "camera_index": state.camera_index,
+            "confidence_threshold": float(state.confidence_threshold),
+            "auto_log_enabled": bool(state.auto_log_enabled),
+            "app_version": APP_VERSION,
+        }
+    return payload
+
+# -----------------------------------------------------------------------------
+# Bilinear Resize & AI Inference Engine
+# -----------------------------------------------------------------------------
+def bilinear_resize_half_pixel(src: np.ndarray, out_h: int, out_w: int) -> np.ndarray:
+    src_h, src_w = src.shape[-2], src.shape[-1]
+    src_y = (np.arange(out_h, dtype=np.float32) + 0.5) * (src_h / out_h) - 0.5
+    src_x = (np.arange(out_w, dtype=np.float32) + 0.5) * (src_w / out_w) - 0.5
+    src_y = np.clip(src_y, 0.0, src_h - 1)
+    src_x = np.clip(src_x, 0.0, src_w - 1)
+    y0 = np.floor(src_y).astype(np.int64)
+    x0 = np.floor(src_x).astype(np.int64)
+    y1 = np.minimum(y0 + 1, src_h - 1)
+    x1 = np.minimum(x0 + 1, src_w - 1)
+    dy = (src_y - y0)[:, None]
+    dx = (src_x - x0)[None, :]
+    if 3 * src_h < 4 * out_h:
+        left = np.take(src, x0, axis=-1)
+        right = np.take(src, x1, axis=-1)
+        horizontal = (1 - dx) * left + dx * right
+        out = (1 - dy) * horizontal[..., y0, :] + dy * horizontal[..., y1, :]
+    else:
+        a = src[..., y0[:, None], x0[None, :]]
+        b = src[..., y0[:, None], x1[None, :]]
+        c = src[..., y1[:, None], x0[None, :]]
+        d = src[..., y1[:, None], x1[None, :]]
+        out = (1 - dy) * ((1 - dx) * a + dx * b) + dy * ((1 - dx) * c + dx * d)
+    return np.asarray(out, dtype=np.float32)
+
+
+class AIModelEngine:
+    """Supports both high-speed PyTorch GPU FP16 mode and standalone ONNX mode."""
+    def __init__(self):
+        self.is_pytorch = False
+        self.pt_model = None
+        self.ort_session = None
+        self.input_name = None
+        self.in_h, self.in_w = 544, 544
+        self.latency_history: deque = deque(maxlen=120)
+        self.initialize()
+
+    def record_latency(self, latency_ms: float) -> None:
+        self.latency_history.append(float(latency_ms))
+
+    def get_latency_percentiles(self) -> Tuple[float, float]:
+        if not self.latency_history:
+            return 0.0, 0.0
+        arr = np.asarray(self.latency_history, dtype=np.float32)
+        return round(float(np.percentile(arr, 50)), 2), round(float(np.percentile(arr, 95)), 2)
+
+    def initialize(self):
+        # Checkpoint candidates in priority order
+        pth_candidates = [
+            ROOT_DIR / "model" / "checkpoint_best_total.pth",
+            BASE_DIR / "model" / "checkpoint_best_total.pth",
+            ROOT_DIR / "AAVIN_TRAINED_MODEL_CORE" / "model" / "checkpoint_best_total.pth",
+            ROOT_DIR / "AAVIN_TRAINED_MODEL_CORE" / "model" / "checkpoint_best_ema.pth",
+            ROOT_DIR / "runs" / "rfdetr_nano_v2" / "checkpoint_best_total.pth",
+            ROOT_DIR / "runs" / "rfdetr_nano_v2" / "checkpoint_best_ema.pth",
+            ROOT_DIR / "runs" / "rfdetr_nano_v1" / "checkpoint_best_total.pth",
+        ]
+        onnx_candidates = [
+            ROOT_DIR / "model" / "rfdetr-nano-544.onnx",
+            BASE_DIR / "model" / "rfdetr-nano-544.onnx",
+            ROOT_DIR / "AAVIN_TRAINED_MODEL_CORE" / "model" / "rfdetr-nano-544.onnx",
+            ROOT_DIR / "runs" / "rfdetr_nano_v2" / "exported_onnx" / "rfdetr-nano-544.onnx",
+            ROOT_DIR / "runs" / "rfdetr_nano_v2" / "rfdetr-nano-544.onnx",
+            ROOT_DIR / "aavin_deployment_package" / "rfdetr-nano-544.onnx",
+        ]
+
+        pth_path = next((p for p in pth_candidates if p.exists()), None)
+        onnx_path = next((p for p in onnx_candidates if p.exists()), None)
+        import torch
+
+        # 1. Try TensorRT FP16 Engine (cached in model/trt_cache) when libnvinfer is available
+        if onnx_path is not None and os.environ.get("AAVIN_DISABLE_TRT", "0") != "1":
+            try:
+                import ctypes
+                ctypes.CDLL("libnvinfer.so.10")
+                import onnxruntime as ort
+                if "TensorrtExecutionProvider" in ort.get_available_providers():
+                    trt_cache_dir = ROOT_DIR / "model" / "trt_cache"
+                    trt_cache_dir.mkdir(parents=True, exist_ok=True)
+                    print(f"[AI] Initializing TensorRT FP16 Engine with {onnx_path.name}...")
+                    sess_options = ort.SessionOptions()
+                    sess_options.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+                    sess_options.intra_op_num_threads = 1
+                    sess_options.inter_op_num_threads = 1
+                    sess_options.add_session_config_entry("session.intra_op.allow_spinning", "0")
+                    sess_options.add_session_config_entry("session.inter_op.allow_spinning", "0")
+                    trt_options = {
+                        "device_id": 0,
+                        "trt_fp16_enable": True,
+                        "trt_engine_cache_enable": True,
+                        "trt_engine_cache_path": str(trt_cache_dir),
+                        "trt_timing_cache_enable": True,
+                        "trt_timing_cache_path": str(trt_cache_dir),
+                    }
+                    cuda_options = {
+                        "device_id": 0,
+                        "arena_extend_strategy": "kNextPowerOfTwo",
+                        "gpu_mem_limit": 4 * 1024 * 1024 * 1024,
+                    }
+                    sess = ort.InferenceSession(
+                        str(onnx_path),
+                        sess_options=sess_options,
+                        providers=[("TensorrtExecutionProvider", trt_options), ("CUDAExecutionProvider", cuda_options)],
+                    )
+                    if "TensorrtExecutionProvider" in sess.get_providers():
+                        self.ort_session = sess
+                        self.input_name = sess.get_inputs()[0].name
+                        _, _, self.in_h, self.in_w = sess.get_inputs()[0].shape
+                        self.is_pytorch = False
+                        # Pre-warm TensorRT engine
+                        _dummy = np.zeros((1, 3, self.in_h, self.in_w), dtype=np.float32)
+                        _ = self.ort_session.run(None, {self.input_name: _dummy})
+                        gpu_name = torch.cuda.get_device_name(0) if ("torch" in sys.modules and torch.cuda.is_available()) else "RTX 3050"
+                        state.model_mode = f"🟢 TensorRT FP16 ({gpu_name})"
+                        print(f"[AI] TensorRT FP16 Engine Active on {gpu_name} ({trt_cache_dir})!")
+                        return
+            except Exception as e:
+                print(f"[AI] TensorRT FP16 initialization note: {e}")
+
+        # 2. Try PyTorch GPU FP16
+        try:
+            import torch
+            if torch.cuda.is_available() and pth_path is not None and pth_path.exists():
+                gpu_name = torch.cuda.get_device_name(0)
+                print(f"[AI] Initializing PyTorch GPU Engine on {gpu_name} with {pth_path.name}...")
+                from rfdetr import RFDETRNano
+                self.pt_model = RFDETRNano(num_classes=7, pretrain_weights=str(pth_path), device="cuda")
+                self.pt_model.inference(dtype=torch.float16)
+                self.is_pytorch = True
+                state.model_mode = f"🟢 GPU: {gpu_name} (FP16)"
+                # Pre-warm GPU kernels for zero frame stutter
+                try:
+                    with torch.inference_mode():
+                        _dummy = Image.new("RGB", (self.in_w, self.in_h))
+                        _ = self.pt_model.predict(_dummy, threshold=0.5, include_source_image=False)
+                except Exception:
+                    pass
+                print(f"[AI] PyTorch GPU FP16 Engine Active on {gpu_name} ({pth_path.parent.name})!")
+                return
+        except Exception as e:
+            print(f"[AI] PyTorch GPU initialization note: {e}")
+
+        # 3. Fallback to ONNX (CUDA / CPU)
+        try:
+            import onnxruntime as ort
+            if onnx_path is not None and onnx_path.exists():
+                print(f"[AI] Initializing ONNX Engine with {onnx_path.name}...")
+                sess_options = ort.SessionOptions()
+                sess_options.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+                sess_options.add_session_config_entry("session.intra_op.allow_spinning", "0")
+                sess_options.add_session_config_entry("session.inter_op.allow_spinning", "0")
+                cuda_options = {
+                    "device_id": 0,
+                    "arena_extend_strategy": "kNextPowerOfTwo",
+                    "gpu_mem_limit": 4 * 1024 * 1024 * 1024,
+                    "cudnn_conv_algo_search": "EXHAUSTIVE",
+                    "do_copy_in_default_stream": True,
+                }
+                providers = [("CUDAExecutionProvider", cuda_options), "CPUExecutionProvider"]
+                available = ort.get_available_providers()
+                selected = [p for p in providers if (p[0] if isinstance(p, tuple) else p) in available] or ["CPUExecutionProvider"]
+                self.ort_session = ort.InferenceSession(str(onnx_path), sess_options=sess_options, providers=selected)
+                self.input_name = self.ort_session.get_inputs()[0].name
+                _, _, self.in_h, self.in_w = self.ort_session.get_inputs()[0].shape
+                self.is_pytorch = False
+                prov_name = selected[0][0] if isinstance(selected[0], tuple) else selected[0]
+                state.model_mode = f"🟢 ONNX GPU ({prov_name})" if "CUDA" in prov_name else f"ONNX ({prov_name})"
+                print(f"[AI] ONNX Engine Ready via {prov_name} ({onnx_path.parent.name})!")
+                return
+        except Exception as e:
+            print(f"[AI] ONNX initialization note: {e}")
+
+        print("[AI WARNING] No model loaded. Simulation mode active.")
+
+    @staticmethod
+    def _nms_indices(boxes: np.ndarray, scores: np.ndarray, iou_thresh: float) -> np.ndarray:
+        """Fast class-agnostic NMS returning kept indices sorted by score descending."""
+        if len(boxes) <= 1:
+            return np.arange(len(boxes), dtype=np.int64)
+        x1 = boxes[:, 0]
+        y1 = boxes[:, 1]
+        x2 = boxes[:, 2]
+        y2 = boxes[:, 3]
+        areas = np.maximum(0.0, x2 - x1) * np.maximum(0.0, y2 - y1)
+        order = np.argsort(-scores, kind="mergesort")
+        keep = []
+        while order.size > 0:
+            i = int(order[0])
+            keep.append(i)
+            if order.size == 1:
+                break
+            rest = order[1:]
+            xx1 = np.maximum(x1[i], x1[rest])
+            yy1 = np.maximum(y1[i], y1[rest])
+            xx2 = np.minimum(x2[i], x2[rest])
+            yy2 = np.minimum(y2[i], y2[rest])
+            inter = np.maximum(0.0, xx2 - xx1) * np.maximum(0.0, yy2 - yy1)
+            union = areas[i] + areas[rest] - inter
+            iou = np.where(union > 0.0, inter / union, 0.0)
+            order = rest[iou <= iou_thresh]
+        return np.asarray(keep, dtype=np.int64)
+
+    def _postprocess_detections(
+        self,
+        boxes: np.ndarray,
+        scores: np.ndarray,
+        classes: np.ndarray,
+        img_w: int,
+        img_h: int,
+        conf_thresh: float,
+        crate_thresh: float,
+    ) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """Filter degenerate boxes, apply per-role thresholds, and run class-agnostic NMS."""
+        if len(boxes) == 0:
+            return np.empty((0, 4), dtype=np.float32), np.empty((0,), dtype=np.float32), np.empty((0,), dtype=int)
+
+        bw = boxes[:, 2] - boxes[:, 0]
+        bh = boxes[:, 3] - boxes[:, 1]
+        area = bw * bh
+        img_area = float(max(1, img_w * img_h))
+
+        is_crate = (classes == 0) | (classes == 1)
+        valid_geom = (bw >= 8.0) & (bh >= 8.0)
+        # Packets cannot span > 35% of the full frame; crates can span up to 99%
+        valid_area = is_crate | (area <= 0.35 * img_area)
+        valid_score = np.where(is_crate, scores >= crate_thresh, scores >= conf_thresh)
+        mask = valid_geom & valid_area & valid_score
+
+        if not np.any(mask):
+            return np.empty((0, 4), dtype=np.float32), np.empty((0,), dtype=np.float32), np.empty((0,), dtype=int)
+
+        boxes = boxes[mask]
+        scores = scores[mask]
+        classes = classes[mask]
+        is_crate = is_crate[mask]
+
+        kept_boxes, kept_scores, kept_classes = [], [], []
+        # Run NMS separately for outer crates vs inner packets so crates never suppress packets
+        for group_mask, iou_thr in ((is_crate, 0.55), (~is_crate, 0.45)):
+            if np.any(group_mask):
+                gb = boxes[group_mask]
+                gs = scores[group_mask]
+                gc = classes[group_mask]
+                idx = self._nms_indices(gb, gs, iou_thr)
+                kept_boxes.append(gb[idx])
+                kept_scores.append(gs[idx])
+                kept_classes.append(gc[idx])
+
+        out_boxes = np.concatenate(kept_boxes, axis=0).astype(np.float32)
+        out_scores = np.concatenate(kept_scores, axis=0).astype(np.float32)
+        out_classes = np.concatenate(kept_classes, axis=0).astype(int)
+        order = np.argsort(-out_scores, kind="mergesort")
+        return out_boxes[order], out_scores[order], out_classes[order]
+
+    def predict(self, image_input: Any, conf_thresh: float) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+        crate_thresh = min(float(conf_thresh), max(0.28, float(conf_thresh) * 0.72))
+        query_thresh = min(float(conf_thresh), crate_thresh)
+
+        if self.is_pytorch and self.pt_model is not None:
+            if isinstance(image_input, Image.Image):
+                orig_w, orig_h = image_input.size
+            else:
+                orig_h, orig_w = image_input.shape[:2]
+            with torch.inference_mode():
+                dets = self.pt_model.predict(image_input, threshold=query_thresh, include_source_image=False)
+            if len(dets) == 0:
+                return np.empty((0, 4), dtype=np.float32), np.empty((0,), dtype=np.float32), np.empty((0,), dtype=int)
+            return self._postprocess_detections(
+                np.asarray(dets.xyxy, dtype=np.float32),
+                np.asarray(dets.confidence, dtype=np.float32),
+                np.asarray(dets.class_id, dtype=int),
+                orig_w,
+                orig_h,
+                float(conf_thresh),
+                crate_thresh,
+            )
+
+        if self.ort_session is not None:
+            if isinstance(image_input, Image.Image):
+                orig_w, orig_h = image_input.size
+                rgb_u8 = np.asarray(image_input.convert("RGB"), dtype=np.uint8)
+            else:
+                orig_h, orig_w = image_input.shape[:2]
+                rgb_u8 = image_input
+
+            out_names = [o.name for o in self.ort_session.get_outputs()]
+            if "torch" in sys.modules and torch.cuda.is_available():
+                if not hasattr(self, "_gpu_mean"):
+                    self._gpu_mean = torch.tensor([0.485, 0.456, 0.406], device="cuda", dtype=torch.float32).view(1, 3, 1, 1)
+                    self._gpu_std = torch.tensor([0.229, 0.224, 0.225], device="cuda", dtype=torch.float32).view(1, 3, 1, 1)
+                t = torch.from_numpy(np.ascontiguousarray(rgb_u8)).to("cuda", non_blocking=True)
+                t = t.permute(2, 0, 1).unsqueeze(0).to(torch.float32) * (1.0 / 255.0)
+                t = torch.nn.functional.interpolate(t, size=(self.in_h, self.in_w), mode="bilinear", align_corners=False)
+                t = ((t - self._gpu_mean) / self._gpu_std).contiguous()
+
+                io_binding = self.ort_session.io_binding()
+                io_binding.bind_input(
+                    name=self.input_name,
+                    device_type="cuda",
+                    device_id=0,
+                    element_type=np.float32,
+                    shape=tuple(t.shape),
+                    buffer_ptr=t.data_ptr(),
+                )
+                for oname in out_names:
+                    io_binding.bind_output(oname, "cpu")
+                torch.cuda.synchronize()
+                self.ort_session.run_with_iobinding(io_binding)
+                raw_outputs = io_binding.copy_outputs_to_cpu()
+            else:
+                resized = cv2.resize(rgb_u8, (self.in_w, self.in_h), interpolation=cv2.INTER_LINEAR).astype(np.float32) * (1.0 / 255.0)
+                chw = resized.transpose(2, 0, 1)
+                mean = np.array([0.485, 0.456, 0.406], dtype=np.float32)[:, None, None]
+                std = np.array([0.229, 0.224, 0.225], dtype=np.float32)[:, None, None]
+                tensor = np.expand_dims((chw - mean) / std, axis=0).astype(np.float32)
+                raw_outputs = self.ort_session.run(None, {self.input_name: tensor})
+
+            boxes_idx = next((i for i, name in enumerate(out_names) if "dets" in name), 0)
+            logits_idx = next((i for i, name in enumerate(out_names) if "labels" in name), 1)
+
+            dets = raw_outputs[boxes_idx][0]
+            logits = raw_outputs[logits_idx][0]
+
+            scores = 1.0 / (1.0 + np.exp(-np.clip(logits, -88, 88)))
+            # Exclude last background class index dynamically (works for both 4 and 7 classes)
+            fg_scores = scores[:, :-1]
+
+            # Per-query argmax prevents one DETR query from emitting duplicate classes
+            best_classes = np.argmax(fg_scores, axis=1)
+            best_scores = fg_scores[np.arange(fg_scores.shape[0]), best_classes]
+            keep = best_scores > query_thresh
+
+            kept_scores = best_scores[keep]
+            kept_classes = best_classes[keep]
+            cwh = dets[keep]
+
+            if len(kept_scores) == 0:
+                return np.empty((0, 4), dtype=np.float32), np.empty((0,), dtype=np.float32), np.empty((0,), dtype=int)
+
+            cx, cy, bw, bh = cwh[:, 0], cwh[:, 1], cwh[:, 2], cwh[:, 3]
+            x1 = np.clip((cx - bw / 2.0) * orig_w, 0, orig_w)
+            y1 = np.clip((cy - bh / 2.0) * orig_h, 0, orig_h)
+            x2 = np.clip((cx + bw / 2.0) * orig_w, 0, orig_w)
+            y2 = np.clip((cy + bh / 2.0) * orig_h, 0, orig_h)
+            boxes_xyxy = np.stack([x1, y1, x2, y2], axis=1).astype(np.float32)
+            return self._postprocess_detections(
+                boxes_xyxy,
+                kept_scores.astype(np.float32),
+                kept_classes.astype(int),
+                orig_w,
+                orig_h,
+                float(conf_thresh),
+                crate_thresh,
+            )
+
+        return np.empty((0, 4), dtype=np.float32), np.empty((0,), dtype=np.float32), np.empty((0,), dtype=int)
+
+
+def resolve_crate_capacity(dominant_id: str, raw_count: int, strict_mode: bool = True) -> Tuple[int, int, bool, str]:
+    """
+    Direct optical crate capacity resolver without jitter filtration or approximation.
+    Always reports exact optical detections.
+    """
+    expected_map = {
+        "blue_200": 60,
+        "blue_500": 24,
+        "gold_500": 24,
+        "red_500": 24,
+        "red_1000": 12,
+    }
+    expected = expected_map.get(dominant_id, 24)
+
+    if raw_count == expected:
+        return raw_count, expected, False, f"Exact {expected} Packets (Direct Optical)"
+    elif raw_count > expected:
+        return raw_count, expected, False, f"Overfilled (+{raw_count - expected} extra pkts)"
+    else:
+        return raw_count, expected, False, f"Underfilled (-{expected - raw_count} missing pkts)"
+
+
+# -----------------------------------------------------------------------------
+# Crate Tracking & Temporal Accuracy Regulation Engine
+# -----------------------------------------------------------------------------
+class KalmanBoxTracker:
+    """Lightweight 6-state constant-velocity Kalman filter [cx, cy, w, h, vx, vy]."""
+
+    def __init__(self, bbox: List[int]):
+        cx = (bbox[0] + bbox[2]) / 2.0
+        cy = (bbox[1] + bbox[3]) / 2.0
+        w = max(10.0, float(bbox[2] - bbox[0]))
+        h = max(10.0, float(bbox[3] - bbox[1]))
+        self.x = np.array([cx, cy, w, h, 0.0, 0.0], dtype=np.float32)
+        self.F = np.eye(6, dtype=np.float32)
+        self.F[0, 4] = 1.0
+        self.F[1, 5] = 1.0
+        self.H = np.zeros((4, 6), dtype=np.float32)
+        self.H[:4, :4] = np.eye(4, dtype=np.float32)
+        self.P = np.diag([10.0, 10.0, 25.0, 25.0, 50.0, 50.0]).astype(np.float32)
+        self.Q = np.diag([1.0, 1.0, 2.0, 2.0, 0.5, 0.5]).astype(np.float32)
+        self.R = np.diag([4.0, 4.0, 9.0, 9.0]).astype(np.float32)
+
+    def predict(self) -> List[int]:
+        self.x = self.F @ self.x
+        self.x[2] = max(10.0, self.x[2])
+        self.x[3] = max(10.0, self.x[3])
+        self.P = self.F @ self.P @ self.F.T + self.Q
+        return self.get_bbox()
+
+    def update(self, bbox: List[int]) -> None:
+        z = np.array(
+            [
+                (bbox[0] + bbox[2]) / 2.0,
+                (bbox[1] + bbox[3]) / 2.0,
+                max(10.0, float(bbox[2] - bbox[0])),
+                max(10.0, float(bbox[3] - bbox[1])),
+            ],
+            dtype=np.float32,
+        )
+        y = z - (self.H @ self.x)
+        S = self.H @ self.P @ self.H.T + self.R
+        K = self.P @ self.H.T @ np.linalg.inv(S)
+        self.x = self.x + (K @ y)
+        self.P = (np.eye(6, dtype=np.float32) - K @ self.H) @ self.P
+
+    def get_bbox(self) -> List[int]:
+        cx, cy, w, h = float(self.x[0]), float(self.x[1]), float(self.x[2]), float(self.x[3])
+        return [int(cx - w / 2.0), int(cy - h / 2.0), int(cx + w / 2.0), int(cy + h / 2.0)]
+
+    @property
+    def center(self) -> Tuple[float, float]:
+        return (float(self.x[0]), float(self.x[1]))
+
+    @property
+    def velocity(self) -> Tuple[float, float]:
+        return (float(self.x[4]), float(self.x[5]))
+
+
+@dataclass
+class CrateTrackRecord:
+    track_id: int
+    bbox: List[int]
+    center: Tuple[float, float]
+    kf: Optional[KalmanBoxTracker] = None
+    velocity: Tuple[float, float] = (0.0, 0.0)  # smoothed px/frame velocity
+    raw_history: deque = field(default_factory=lambda: deque(maxlen=15))
+    variant_history: deque = field(default_factory=lambda: deque(maxlen=15))
+    roi_history: deque = field(default_factory=lambda: deque(maxlen=15))
+    roi_variant_history: deque = field(default_factory=lambda: deque(maxlen=15))
+    frames_seen: int = 0
+    frames_in_roi: int = 0
+    frames_since_seen: int = 0
+    in_roi: bool = False
+    is_edge_clipped: bool = False
+    is_logged: bool = False
+
+    # Error regulation states
+    raw_optical_packets: int = 0
+    temporal_smoothed_packets: int = 0
+    verified_packets: int = 0
+    expected_packets: int = 24
+    is_compensated: bool = False
+    compensation_type: str = "DIRECT"  # "DIRECT", "TEMPORAL_SMOOTHED", "OCCLUSION_RESOLVED", "DEFECT", "SCANNING", "LOCKED"
+    regulation_note: str = "Standard Inspection"
+    regulation_confidence: float = 1.0
+    locked_result: Optional[Dict[str, Any]] = None
+
+
+class CrateAccuracyRegulator:
+    """
+    High-Performance Industrial Multi-Frame Temporal Filter, Kalman+Hungarian Tracker & ROI Gate Engine.
+    """
+    def __init__(self, max_disappeared: int = 12, iou_thresh: float = 0.25):
+        self.next_id = 1
+        self.tracks: Dict[int, CrateTrackRecord] = {}
+        self.max_disappeared = max_disappeared
+        self.iou_thresh = iou_thresh
+        self.motion_axis = "auto"  # "horizontal", "vertical", or "auto"
+        self._axis_votes = deque(maxlen=20)
+
+    def reset(self) -> None:
+        self.next_id = 1
+        self.tracks.clear()
+        self.motion_axis = "auto"
+        self._axis_votes.clear()
+
+    def mark_logged(self, track_id: Optional[int]) -> None:
+        if track_id is not None and track_id in self.tracks:
+            self.tracks[track_id].is_logged = True
+
+    def _is_crate_in_roi(
+        self,
+        bbox: List[int],
+        img_w: int,
+        img_h: int,
+        is_explicit_box: bool = True,
+        roi_margin: float = 0.20,
+    ) -> Tuple[bool, bool]:
+        """Return (in_roi, is_edge_clipped) respecting detected conveyor travel axis."""
+        bx1, by1, bx2, by2 = bbox
+        cx = (bx1 + bx2) / 2.0
+        cy = (by1 + by2) / 2.0
+        bw = max(1, bx2 - bx1)
+        bh = max(1, by2 - by1)
+
+        roi_margin = max(0.08, min(0.35, float(roi_margin)))
+        mx = max(10, int(img_w * 0.015))
+        my = max(10, int(img_h * 0.015))
+
+        clipped_x = (bx1 <= mx) or (bx2 >= img_w - mx)
+        clipped_y = (by1 <= my) or (by2 >= img_h - my)
+
+        if self.motion_axis == "horizontal":
+            in_band = (roi_margin * img_w <= cx <= (1.0 - roi_margin) * img_w)
+            is_clipped = clipped_x and (bw < 0.85 * img_w)
+            min_span_ok = is_explicit_box or (bw >= 0.22 * img_w)
+            return (in_band and not is_clipped and min_span_ok), is_clipped
+
+        if self.motion_axis == "vertical":
+            in_band = (roi_margin * img_h <= cy <= (1.0 - roi_margin) * img_h)
+            is_clipped = clipped_y and (bh < 0.85 * img_h)
+            min_span_ok = is_explicit_box or (bh >= 0.22 * img_h)
+            return (in_band and not is_clipped and min_span_ok), is_clipped
+
+        # Axis unknown / static slideshow: accept centered crates (including full-frame photos)
+        is_full_frame = (bw >= 0.72 * img_w) or (bh >= 0.72 * img_h)
+        if is_full_frame:
+            in_band = (0.15 * img_w <= cx <= 0.85 * img_w) and (0.15 * img_h <= cy <= 0.85 * img_h)
+            return in_band, False
+
+        is_clipped = clipped_x or clipped_y
+        in_band = (0.15 * img_w <= cx <= 0.85 * img_w) and (0.15 * img_h <= cy <= 0.85 * img_h)
+        return (in_band and not is_clipped), is_clipped
+
+    def update_and_regulate(
+        self,
+        segmented_crates: List[Dict[str, Any]],
+        img_w: int,
+        img_h: int,
+        hud_height: int = 56,
+        axis_hint: str = "auto",
+        strict_mode: bool = False,
+        roi_margin: float = 0.20,
+    ) -> Tuple[List[Dict[str, Any]], List[float], List[Tuple[float, float]]]:
+        if axis_hint in ("horizontal", "vertical"):
+            self.motion_axis = axis_hint
+
+        # Step 1: Kalman predict all active tracks
+        track_ids = list(self.tracks.keys())
+        predicted_boxes: Dict[int, List[int]] = {}
+        for tid in track_ids:
+            tr = self.tracks[tid]
+            if tr.kf is not None:
+                predicted_boxes[tid] = tr.kf.predict()
+            else:
+                predicted_boxes[tid] = tr.bbox
+
+        # Step 2: Optimal Hungarian (linear_sum_assignment) matching
+        matched_crate_indices = set()
+        matched_track_ids = set()
+        crate_to_tid: Dict[int, int] = {}
+
+        if segmented_crates and track_ids:
+            n_crates = len(segmented_crates)
+            n_tracks = len(track_ids)
+            cost_mat = np.full((n_crates, n_tracks), 1e6, dtype=np.float32)
+
+            for c_idx, crate in enumerate(segmented_crates):
+                c_box = crate["bbox"]
+                cx, cy = crate["center"]
+                c_diag = max(40.0, float(np.hypot(c_box[2] - c_box[0], c_box[3] - c_box[1])))
+
+                for t_col, tid in enumerate(track_ids):
+                    track = self.tracks[tid]
+                    pred_box = predicted_boxes[tid]
+                    pred_cx = (pred_box[0] + pred_box[2]) / 2.0
+                    pred_cy = (pred_box[1] + pred_box[3]) / 2.0
+
+                    iou = max(self._compute_iou(c_box, pred_box), self._compute_iou(c_box, track.bbox))
+                    dist = float(np.hypot(cx - pred_cx, cy - pred_cy))
+                    norm_dist = dist / c_diag
+
+                    if iou >= self.iou_thresh or norm_dist <= 0.45:
+                        cost_mat[c_idx, t_col] = (1.0 - iou) + 0.5 * min(1.0, norm_dist)
+
+            row_ind, col_ind = linear_sum_assignment(cost_mat)
+            for r, c in zip(row_ind, col_ind):
+                if cost_mat[r, c] < 1e5:
+                    tid = track_ids[c]
+                    matched_crate_indices.add(int(r))
+                    matched_track_ids.add(tid)
+                    crate_to_tid[int(r)] = tid
+
+        displacements: List[float] = []
+        vectors: List[Tuple[float, float]] = []
+
+        for c_idx, crate in enumerate(segmented_crates):
+            c_box = crate["bbox"]
+            cx, cy = crate["center"]
+
+            if c_idx in crate_to_tid:
+                tid = crate_to_tid[c_idx]
+                track = self.tracks[tid]
+                gap = max(1, track.frames_since_seen + 1)
+                raw_dx = (cx - track.center[0]) / gap
+                raw_dy = (cy - track.center[1]) / gap
+                disp = float(np.hypot(raw_dx, raw_dy))
+                displacements.append(disp)
+                vectors.append((raw_dx, raw_dy))
+
+                if track.kf is not None:
+                    track.kf.update(c_box)
+                    track.velocity = track.kf.velocity
+                elif track.frames_seen >= 1:
+                    alpha = 0.45
+                    track.velocity = (
+                        alpha * raw_dx + (1.0 - alpha) * track.velocity[0],
+                        alpha * raw_dy + (1.0 - alpha) * track.velocity[1],
+                    )
+
+                if disp >= 1.5:
+                    self._axis_votes.append((abs(raw_dx), abs(raw_dy)))
+                    if len(self._axis_votes) >= 3:
+                        mean_vx = float(np.mean([v[0] for v in self._axis_votes]))
+                        mean_vy = float(np.mean([v[1] for v in self._axis_votes]))
+                        if max(mean_vx, mean_vy) >= 1.2:
+                            self.motion_axis = "horizontal" if mean_vx >= mean_vy * 1.15 else "vertical"
+
+                track.bbox = c_box
+                track.center = (cx, cy)
+                track.frames_seen += 1
+                track.frames_since_seen = 0
+            else:
+                tid = self.next_id
+                self.next_id += 1
+                track = CrateTrackRecord(
+                    track_id=tid,
+                    bbox=c_box,
+                    center=(cx, cy),
+                    kf=KalmanBoxTracker(c_box),
+                    frames_seen=1,
+                    frames_since_seen=0,
+                )
+                self.tracks[tid] = track
+                matched_track_ids.add(tid)
+
+            roi_box = crate.get("raw_bbox", c_box)
+            in_roi, is_clipped = self._is_crate_in_roi(
+                roi_box,
+                img_w,
+                img_h,
+                is_explicit_box=bool(crate.get("is_explicit_box", True)),
+                roi_margin=roi_margin,
+            )
+            track.in_roi = in_roi
+            track.is_edge_clipped = is_clipped
+
+            raw_pkt_count = int(crate["total_optical_packets"])
+            weighted_variants = crate.get("weighted_variants") or {
+                k: float(v) for k, v in crate["variant_counts"].items()
+            }
+
+            track.raw_history.append(raw_pkt_count)
+            track.variant_history.append(weighted_variants)
+            track.raw_optical_packets = raw_pkt_count
+
+            if in_roi:
+                track.frames_in_roi += 1
+                track.roi_history.append(raw_pkt_count)
+                track.roi_variant_history.append(weighted_variants)
+
+            # Use ROI-clean observations when available; otherwise fall back to locked ROI result or scanning state
+            if len(track.roi_history) > 0:
+                dom_id = crate.get("dominant_id")
+                if not dom_id or dom_id == "none":
+                    combined_variants = Counter()
+                    for v_dict in track.roi_variant_history:
+                        for k, v in v_dict.items():
+                            combined_variants[k] += float(v)
+                    dom_id = (
+                        max(combined_variants.items(), key=lambda x: x[1])[0]
+                        if combined_variants
+                        else "blue_500"
+                    )
+
+                # Direct optical count: exact count of packets currently detected
+                verif_pkts, exp_pkts, is_comp, overlap_note = resolve_crate_capacity(
+                    dom_id, raw_pkt_count, strict_mode=True
+                )
+                track.temporal_smoothed_packets = raw_pkt_count
+                track.verified_packets = verif_pkts
+                track.expected_packets = exp_pkts
+                track.is_compensated = False
+                track.regulation_note = overlap_note
+                track.regulation_confidence = 1.0
+
+                if verif_pkts == exp_pkts:
+                    track.compensation_type = "EXACT_OPTICAL"
+                elif verif_pkts < exp_pkts:
+                    track.compensation_type = "DEFECT"
+                else:
+                    track.compensation_type = "OVERFILLED"
+
+                if track.frames_in_roi >= 3:
+                    track.locked_result = {
+                        "dominant_id": dom_id,
+                        "temporal_smoothed_packets": raw_pkt_count,
+                        "verified_packets": verif_pkts,
+                        "expected_packets": exp_pkts,
+                        "is_compensated": False,
+                        "compensation_type": track.compensation_type,
+                        "regulation_note": track.regulation_note,
+                        "regulation_confidence": 1.0,
+                        "variant_counts": dict(crate["variant_counts"]),
+                    }
+
+                crate["is_scanning"] = False
+                crate["dominant_id"] = dom_id
+
+            elif track.locked_result is not None:
+                # Crate is exiting frame after full ROI inspection: preserve its locked verdict
+                lr = track.locked_result
+                track.temporal_smoothed_packets = lr["temporal_smoothed_packets"]
+                track.verified_packets = lr["verified_packets"]
+                track.expected_packets = lr["expected_packets"]
+                track.is_compensated = False
+                track.compensation_type = lr["compensation_type"]
+                track.regulation_note = lr["regulation_note"]
+                track.regulation_confidence = lr["regulation_confidence"]
+                crate["is_scanning"] = False
+                crate["dominant_id"] = lr["dominant_id"]
+                crate["variant_counts"] = lr["variant_counts"]
+
+            else:
+                # Crate is partially entering edge of frame: scan without defect alarm
+                combined_variants = Counter()
+                for v_dict in track.variant_history:
+                    for k, v in v_dict.items():
+                        combined_variants[k] += float(v)
+                dom_id = (
+                    max(combined_variants.items(), key=lambda x: x[1])[0]
+                    if combined_variants
+                    else crate.get("dominant_id", "blue_500")
+                )
+                track.temporal_smoothed_packets = raw_pkt_count
+                track.verified_packets = raw_pkt_count
+                track.expected_packets = next(
+                    (v.get("expected_crate_pkts", 24) for v in VARIANTS.values() if v["id"] == dom_id),
+                    24,
+                )
+                track.is_compensated = False
+                track.compensation_type = "SCANNING"
+                track.regulation_note = "Entering Inspection Zone"
+                track.regulation_confidence = 1.0
+                crate["is_scanning"] = True
+                crate["dominant_id"] = dom_id
+
+            crate["track_id"] = track.track_id
+            crate["raw_optical_packets"] = track.raw_optical_packets
+            crate["temporal_smoothed_packets"] = track.temporal_smoothed_packets
+            crate["verified_packets"] = track.verified_packets
+            crate["expected_packets"] = track.expected_packets
+            crate["is_compensated"] = track.is_compensated
+            crate["compensation_type"] = track.compensation_type
+            crate["regulation_note"] = track.regulation_note
+            crate["regulation_confidence"] = track.regulation_confidence
+            crate["frames_seen"] = track.frames_seen
+            crate["frames_in_roi"] = track.frames_in_roi
+            crate["in_roi"] = track.in_roi
+            crate["is_edge_clipped"] = track.is_edge_clipped
+            crate["is_logged"] = track.is_logged
+            crate["velocity"] = track.velocity
+
+            # Center-gate readiness: on moving belts wait until well centered or exiting after ROI lock
+            if self.motion_axis == "horizontal":
+                in_band = (0.26 * img_w <= cx <= 0.64 * img_w)
+                exiting_with_lock = (not track.in_roi) and (track.locked_result is not None)
+                crate["in_center_gate"] = bool((in_band and track.in_roi) or exiting_with_lock)
+            elif self.motion_axis == "vertical":
+                in_band = (0.26 * img_h <= cy <= 0.64 * img_h)
+                exiting_with_lock = (not track.in_roi) and (track.locked_result is not None)
+                crate["in_center_gate"] = bool((in_band and track.in_roi) or exiting_with_lock)
+            else:
+                crate["in_center_gate"] = bool(track.in_roi)
+
+        # Prune disappeared tracks
+        for tid in list(self.tracks.keys()):
+            if tid not in matched_track_ids:
+                self.tracks[tid].frames_since_seen += 1
+                if self.tracks[tid].frames_since_seen > self.max_disappeared:
+                    del self.tracks[tid]
+
+        return segmented_crates, displacements, vectors
+
+    @staticmethod
+    def _compute_iou(boxA: List[int], boxB: List[int]) -> float:
+        xA = max(boxA[0], boxB[0])
+        yA = max(boxA[1], boxB[1])
+        xB = min(boxA[2], boxB[2])
+        yB = min(boxA[3], boxB[3])
+        interArea = max(0, xB - xA) * max(0, yB - yA)
+        boxAArea = max(1, (boxA[2] - boxA[0]) * (boxA[3] - boxA[1]))
+        boxBArea = max(1, (boxB[2] - boxB[0]) * (boxB[3] - boxB[1]))
+        return interArea / float(boxAArea + boxBArea - interArea)
+
+
+def detect_hardware_cameras() -> List[Tuple[str, str]]:
+    """Dynamically scan for active physical video capture devices without blocking."""
+    detected = []
+    if sys.platform.startswith("linux"):
+        for dev in sorted(glob.glob("/dev/video*")):
+            try:
+                m = re.search(r"video(\d+)", dev)
+                if not m:
+                    continue
+                idx = int(m.group(1))
+                cap = cv2.VideoCapture(idx, cv2.CAP_V4L2)
+                if cap.isOpened():
+                    detected.append((str(idx), f"Hardware Camera {idx} ({dev})"))
+                    cap.release()
+            except Exception:
+                pass
+    elif sys.platform == "win32":
+        for idx in range(3):
+            try:
+                cap = cv2.VideoCapture(idx, cv2.CAP_DSHOW)
+                if cap.isOpened():
+                    detected.append((str(idx), f"Hardware Camera {idx}"))
+                    cap.release()
+            except Exception:
+                pass
+    return detected
+
+
+ai_engine = AIModelEngine()
+
+# -----------------------------------------------------------------------------
+# Video Stream & Crate Vision Worker (Non-Blocking Threaded Capture Engine)
+# -----------------------------------------------------------------------------
+class CameraThreadReader:
+    """Dedicated background worker for reading video/camera frames.
+    - Video files use GPU NVDEC+scale_cuda via ffmpeg when available (with OpenCV fallback)
+      and bounded queue backpressure + native FPS pacing (zero dropped frames).
+    - Live cameras keep latest-frame semantics so latency never accumulates.
+    - Oversized inputs (e.g. 4K) are downscaled to <=1280px wide once on decode."""
+    MAX_WORK_WIDTH = 1280
+
+    def __init__(self, cap, is_video: bool = False, video_path: Optional[str] = None):
+        self.cap = cap
+        self.is_video = is_video
+        self.video_path = video_path
+        self.lock = threading.RLock()
+        self.running = True
+        self.latest_frame: Optional[np.ndarray] = None
+        self.last_frame_time = time.time()
+        self.frame_id = 0
+        self.loop_epoch = 0
+        self.decode_mode = "VIDEO" if is_video else "CPU"
+        raw_fps = float(cap.get(cv2.CAP_PROP_FPS) or 0.0) if (is_video and cap) else 30.0
+        self.video_fps = max(10.0, min(60.0, raw_fps)) if raw_fps > 1.0 else 25.0
+        self._total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0) if (is_video and cap) else 0
+        self._orig_w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH) or 0) if (is_video and cap) else 0
+        self._orig_h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT) or 0) if (is_video and cap) else 0
+        self._ffmpeg_proc = None
+        self._video_queue: queue.Queue = queue.Queue(maxsize=4)
+        self._last_pop_time = time.perf_counter()
+        self.thread = threading.Thread(target=self._worker, daemon=True)
+        self.thread.start()
+
+    @classmethod
+    def _normalize_frame(cls, frame: np.ndarray) -> np.ndarray:
+        h, w = frame.shape[:2]
+        if w > cls.MAX_WORK_WIDTH:
+            new_h = max(1, int(round(h * (cls.MAX_WORK_WIDTH / float(w)))))
+            return cv2.resize(frame, (cls.MAX_WORK_WIDTH, new_h), interpolation=cv2.INTER_AREA)
+        return frame
+
+    def _worker(self):
+        if self.is_video:
+            if self.video_path and self._orig_w > 0 and self._orig_h > 0 and shutil.which("ffmpeg"):
+                if self._ffmpeg_cuda_video_worker():
+                    return
+            self._video_worker()
+            return
+        while self.running:
+            if not self.cap or not self.cap.isOpened():
+                time.sleep(0.02)
+                continue
+            try:
+                ret, frame = self.cap.read()
+                if ret and frame is not None:
+                    norm_f = self._normalize_frame(frame)
+                    with self.lock:
+                        self.latest_frame = norm_f
+                        self.last_frame_time = time.time()
+                        self.frame_id += 1
+                else:
+                    time.sleep(0.015)
+                time.sleep(0.005)
+            except Exception:
+                time.sleep(0.02)
+
+    def _ffmpeg_cuda_video_worker(self) -> bool:
+        """Decode and resize video files on GPU via NVDEC + scale_cuda. Returns True if it ran frames."""
+        import subprocess
+        out_w = min(self.MAX_WORK_WIDTH, self._orig_w)
+        out_h = max(2, int(round(self._orig_h * (out_w / float(max(1, self._orig_w))))))
+        if out_h % 2 != 0:
+            out_h -= 1
+        frame_bytes = out_w * out_h * 3
+        cmd = [
+            "ffmpeg", "-hide_banner", "-loglevel", "error",
+            "-stream_loop", "-1",
+            "-hwaccel", "cuda", "-hwaccel_output_format", "cuda",
+            "-i", str(self.video_path),
+            "-vf", f"scale_cuda={out_w}:{out_h},hwdownload,format=nv12",
+            "-f", "rawvideo", "-pix_fmt", "bgr24", "pipe:1",
+        ]
+        try:
+            proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=frame_bytes * 2)
+            self._ffmpeg_proc = proc
+        except Exception:
+            return False
+
+        frame_interval = 1.0 / max(1.0, self.video_fps)
+        next_emit = time.perf_counter()
+        produced = 0
+        try:
+            while self.running and proc.poll() is None:
+                chunks = []
+                left = frame_bytes
+                while left > 0 and self.running:
+                    chunk = proc.stdout.read(min(left, 65536))
+                    if not chunk:
+                        break
+                    chunks.append(chunk)
+                    left -= len(chunk)
+                if left != 0:
+                    break
+                raw = b"".join(chunks)
+                frame = np.frombuffer(raw, dtype=np.uint8).reshape((out_h, out_w, 3)).copy()
+                if produced == 0:
+                    self.decode_mode = "NVDEC"
+                produced += 1
+                looped = (self._total_frames > 0 and produced > 1 and (produced % self._total_frames) == 1)
+
+                now = time.perf_counter()
+                wait_s = next_emit - now
+                if wait_s > 0.001:
+                    time.sleep(min(wait_s, 0.05))
+                next_emit = max(time.perf_counter(), next_emit + frame_interval)
+
+                while self.running:
+                    try:
+                        if looped:
+                            self.loop_epoch += 1
+                        self.frame_id += 1
+                        self._video_queue.put((frame, time.time(), self.frame_id, self.loop_epoch), timeout=0.1)
+                        break
+                    except queue.Full:
+                        continue
+        except Exception:
+            pass
+        finally:
+            try:
+                proc.terminate()
+                proc.wait(timeout=0.5)
+            except Exception:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+            self._ffmpeg_proc = None
+        return produced > 0
+
+    def _video_worker(self):
+        self.decode_mode = "VIDEO"
+        frame_interval = 1.0 / max(1.0, self.video_fps)
+        next_emit = time.perf_counter()
+        while self.running:
+            if not self.cap or not self.cap.isOpened():
+                time.sleep(0.02)
+                continue
+            try:
+                ret, frame = self.cap.read()
+                looped = False
+                if not ret or frame is None:
+                    # Video file reached EOF: Rewind and signal loop_epoch increment
+                    self.cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
+                    ret, frame = self.cap.read()
+                    looped = True
+                if not ret or frame is None:
+                    time.sleep(0.02)
+                    continue
+
+                norm_f = self._normalize_frame(frame)
+                now = time.perf_counter()
+                wait_s = next_emit - now
+                if wait_s > 0.001:
+                    time.sleep(min(wait_s, 0.05))
+                next_emit = max(time.perf_counter(), next_emit + frame_interval)
+
+                while self.running:
+                    try:
+                        if looped:
+                            self.loop_epoch += 1
+                        self.frame_id += 1
+                        self._video_queue.put((norm_f, time.time(), self.frame_id, self.loop_epoch), timeout=0.1)
+                        break
+                    except queue.Full:
+                        continue
+            except Exception:
+                time.sleep(0.02)
+
+    def get_frame(self) -> Tuple[Optional[np.ndarray], float, int]:
+        if self.is_video:
+            try:
+                frame, ts, fid, _epoch = self._video_queue.get(timeout=0.05)
+                with self.lock:
+                    self.latest_frame = frame
+                    self.last_frame_time = ts
+                return frame, max(0.0, time.time() - ts), fid
+            except queue.Empty:
+                with self.lock:
+                    if self.latest_frame is None:
+                        return None, 999.0, self.frame_id
+                    return self.latest_frame.copy(), time.time() - self.last_frame_time, self.frame_id
+
+        with self.lock:
+            if self.latest_frame is None:
+                return None, 999.0, self.frame_id
+            return self.latest_frame.copy(), time.time() - self.last_frame_time, self.frame_id
+
+    def get_loop_epoch(self) -> int:
+        return self.loop_epoch
+
+    def stop(self):
+        self.running = False
+        if getattr(self, "_ffmpeg_proc", None) is not None:
+            try:
+                self._ffmpeg_proc.terminate()
+                self._ffmpeg_proc.wait(timeout=0.5)
+            except Exception:
+                try:
+                    self._ffmpeg_proc.kill()
+                except Exception:
+                    pass
+            self._ffmpeg_proc = None
+        if hasattr(self, "thread") and self.thread.is_alive():
+            try:
+                self.thread.join(timeout=0.6)
+            except Exception:
+                pass
+        with self.lock:
+            if self.cap:
+                try:
+                    self.cap.release()
+                except Exception:
+                    pass
+                self.cap = None
+
+
+class NVENCHLSStreamer:
+    """Hardware-accelerated H.264 NVENC HLS stream encoder (active when AAVIN_NVENC_HLS=1 or requested)."""
+
+    def __init__(self, hls_dir: Path, fps: int = 30):
+        self.hls_dir = Path(hls_dir)
+        self.hls_dir.mkdir(parents=True, exist_ok=True)
+        self.fps = fps
+        self.proc = None
+        self.size: Optional[Tuple[int, int]] = None
+        self.enabled = os.environ.get("AAVIN_NVENC_HLS", "0") == "1"
+        self.lock = threading.Lock()
+        self.queue: queue.Queue = queue.Queue(maxsize=4)
+        self.running = True
+        self.thread = threading.Thread(target=self._worker, daemon=True, name="NVENCHLS")
+        self.thread.start()
+
+    def activate(self) -> None:
+        self.enabled = True
+
+    def push(self, frame: np.ndarray) -> None:
+        if not self.enabled or not self.running:
+            return
+        try:
+            self.queue.put_nowait(frame)
+        except queue.Full:
+            try:
+                self.queue.get_nowait()
+                self.queue.put_nowait(frame)
+            except Exception:
+                pass
+
+    def _start_ffmpeg(self, w: int, h: int) -> None:
+        import subprocess
+        self._stop_ffmpeg()
+        if w % 2 != 0:
+            w -= 1
+        if h % 2 != 0:
+            h -= 1
+        playlist = self.hls_dir / "stream.m3u8"
+        cmd = [
+            "ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
+            "-f", "rawvideo", "-pix_fmt", "bgr24", "-s", f"{w}x{h}", "-r", str(self.fps),
+            "-i", "pipe:0",
+            "-c:v", "h264_nvenc", "-preset", "p1", "-tune", "ull", "-zerolatency", "1",
+            "-g", str(self.fps), "-b:v", "2500k",
+            "-f", "hls", "-hls_time", "1", "-hls_list_size", "4",
+            "-hls_flags", "delete_segments+append_list",
+            str(playlist),
+        ]
+        try:
+            self.proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            self.size = (w, h)
+        except Exception:
+            self.proc = None
+
+    def _stop_ffmpeg(self) -> None:
+        if self.proc is not None:
+            try:
+                if self.proc.stdin:
+                    self.proc.stdin.close()
+                self.proc.terminate()
+                self.proc.wait(timeout=0.5)
+            except Exception:
+                try:
+                    self.proc.kill()
+                except Exception:
+                    pass
+            self.proc = None
+            self.size = None
+
+    def _worker(self) -> None:
+        while self.running:
+            try:
+                frame = self.queue.get(timeout=0.3)
+            except queue.Empty:
+                continue
+            if not self.enabled:
+                continue
+            h, w = frame.shape[:2]
+            tw = w - (w % 2)
+            th = h - (h % 2)
+            with self.lock:
+                if self.proc is None or self.proc.poll() is not None or self.size != (tw, th):
+                    self._start_ffmpeg(tw, th)
+                proc = self.proc
+            if proc is None or proc.stdin is None:
+                continue
+            try:
+                sub = frame[:th, :tw]
+                proc.stdin.write(np.ascontiguousarray(sub).tobytes())
+            except Exception:
+                with self.lock:
+                    self._stop_ffmpeg()
+
+    def stop(self) -> None:
+        self.running = False
+        with self.lock:
+            self._stop_ffmpeg()
+        if self.thread.is_alive():
+            try:
+                self.thread.join(timeout=0.6)
+            except Exception:
+                pass
+
+
+nvenc_hls = NVENCHLSStreamer(BASE_DIR / "static" / "hls")
+
+
+class VideoCameraStream:
+    def __init__(self):
+        self.reader: Optional[CameraThreadReader] = None
+        self.is_running = True
+        self.current_raw_frame = None
+        self.current_annotated_frame = None
+        self.current_jpeg_bytes: Optional[bytes] = None
+        self.current_jpeg_seq = 0
+        self.frame_lock = threading.RLock()
+        self.frame_cond = threading.Condition(self.frame_lock)
+        self.switch_lock = threading.RLock()
+        self.stream_subscribers = 0
+        self.target_stream_fps = max(1, min(60, int(os.environ.get("AAVIN_STREAM_FPS", "30"))))
+        self.stream_quality = max(50, min(95, int(os.environ.get("AAVIN_STREAM_QUALITY", "82"))))
+        self._encode_lock = threading.Lock()
+        self._encode_event = threading.Event()
+        self._pending_encode_frame: Optional[np.ndarray] = None
+        self._async_encode_fps = 0.0
+        
+        # Dual-Stage Crate Counting Accuracy & Error Regulation Engine
+        self.accuracy_regulator = CrateAccuracyRegulator()
+        
+        # Source Management
+        self.source_type = "sim"  # "camera", "video", "sim"
+        self.current_video_path = None
+        self.active_source_label = "Conveyor Test Loop Simulation"
+        
+        # Conveyor Motion Detection
+        self.motion_detector = ConveyorMotionDetector() if ConveyorMotionDetector else None
+        self.conveyor_state = "MOVING"
+        self.conveyor_speed_px = 0.0
+        self.last_logged_crate_center = None
+
+        # Standby & Connection Management
+        self.standby_cam_id = 0
+        self._last_standby_probe = 0.0
+
+        # Initialize clean white placeholder frame
+        self._init_placeholder_frame()
+
+        self._encode_thread = threading.Thread(target=self._encode_worker, daemon=True)
+        self._encode_thread.start()
+        self.thread = threading.Thread(target=self._capture_loop, daemon=True)
+        self.thread.start()
+
+    def add_stream_subscriber(self) -> None:
+        with self.frame_lock:
+            self.stream_subscribers += 1
+
+    def remove_stream_subscriber(self) -> None:
+        with self.frame_lock:
+            self.stream_subscribers = max(0, self.stream_subscribers - 1)
+
+    def _encode_worker(self):
+        """Dedicated background JPEG encoder so inference never stalls on MJPEG compression."""
+        last_encode = 0.0
+        while self.is_running:
+            self._encode_event.wait(timeout=0.2)
+            self._encode_event.clear()
+            if not self.is_running or self.stream_subscribers <= 0:
+                continue
+            with self._encode_lock:
+                frame = self._pending_encode_frame
+                self._pending_encode_frame = None
+            if frame is None:
+                continue
+            now = time.perf_counter()
+            interval = 1.0 / max(1, self.target_stream_fps)
+            if (now - last_encode) < (interval * 0.72):
+                continue
+            try:
+                ok, buf = cv2.imencode(
+                    ".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, self.stream_quality]
+                )
+            except Exception:
+                continue
+            if not ok:
+                continue
+            done = time.perf_counter()
+            if last_encode > 0:
+                inst = 1.0 / max(done - last_encode, 1e-5)
+                self._async_encode_fps = 0.85 * self._async_encode_fps + 0.15 * inst if self._async_encode_fps > 0 else inst
+            last_encode = done
+            with self.frame_cond:
+                self.current_jpeg_bytes = buf.tobytes()
+                self.current_jpeg_seq += 1
+                self.frame_cond.notify_all()
+
+    def _encode_for_stream(self, frame: np.ndarray, now: float, last_encode_time: float):
+        """Hand off latest frame to async JPEG encoder thread without blocking inference."""
+        if self.stream_subscribers <= 0:
+            return last_encode_time, False
+        with self._encode_lock:
+            self._pending_encode_frame = frame
+        self._encode_event.set()
+        return now, False
+
+    def _init_placeholder_frame(self):
+        h, w = 480, 640
+        canvas = np.full((h, w, 3), 255, dtype=np.uint8)
+        cv2.rectangle(canvas, (0, 0), (w, 54), (30, 64, 175), -1)
+        cv2.putText(canvas, "TAMIL NADU GOVT — AAVIN VISION AI SYSTEM", (14, 34),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.55, (255, 255, 255), 2, cv2.LINE_AA)
+        cv2.putText(canvas, "Connecting to industrial video source...", (140, 240),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.65, (71, 85, 105), 2, cv2.LINE_AA)
+        self.current_annotated_frame = canvas
+        self.current_raw_frame = canvas
+
+    def _generate_standby_frame(self, cam_id: int) -> np.ndarray:
+        """Render a clean, high-precision industrial standby test pattern when a camera is selected but awaiting signal."""
+        h, w = 480, 640
+        canvas = np.full((h, w, 3), 248, dtype=np.uint8)
+
+        # Subtle industrial alignment grid
+        for y in range(0, h, 40):
+            cv2.line(canvas, (0, y), (w, y), (236, 240, 245), 1)
+        for x in range(0, w, 40):
+            cv2.line(canvas, (0, x), (w, x), (236, 240, 245), 1)
+
+        # Top Header Bar
+        cv2.rectangle(canvas, (0, 0), (w, 48), (255, 255, 255), -1)
+        cv2.line(canvas, (0, 48), (w, 48), (226, 232, 240), 1)
+        cv2.putText(canvas, "AAVIN CONVEYOR VISION SYSTEM", (16, 30),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.55, (30, 41, 59), 2, cv2.LINE_AA)
+        cv2.putText(canvas, f"INSPECTION GATE • CAM {cam_id}", (w - 230, 30),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.50, (71, 85, 105), 1, cv2.LINE_AA)
+
+        # Center Industrial Status Card
+        card_w, card_h = 500, 210
+        cx, cy = w // 2, h // 2
+        x1, y1 = cx - card_w // 2, cy - card_h // 2
+        x2, y2 = cx + card_w // 2, cy + card_h // 2
+        cv2.rectangle(canvas, (x1, y1), (x2, y2), (255, 255, 255), -1)
+        cv2.rectangle(canvas, (x1, y1), (x2, y2), (203, 213, 225), 1)
+
+        # Pulsing live indicator dot (demonstrates 100% active stream, not frozen)
+        dot_phase = int(time.time() * 2) % 2
+        dot_color = (37, 99, 235) if dot_phase == 0 else (148, 163, 184)
+        cv2.circle(canvas, (x1 + 32, y1 + 44), 8, dot_color, -1)
+
+        cam_label = "OBS Virtual Camera" if cam_id == 2 else ("Industrial External HD Camera" if cam_id == 1 else "Primary Integrated Camera")
+        cv2.putText(canvas, f"CAMERA {cam_id}: {cam_label.upper()}", (x1 + 52, y1 + 50),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.48, (15, 23, 42), 2, cv2.LINE_AA)
+
+        cv2.putText(canvas, "STANDBY — AWAITING HARDWARE VIDEO SIGNAL", (x1 + 32, y1 + 92),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.46, (71, 85, 105), 1, cv2.LINE_AA)
+        
+        cv2.putText(canvas, f"Target Device: /dev/video{cam_id} (V4L2 / USB / DirectShow)", (x1 + 32, y1 + 124),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.42, (100, 116, 139), 1, cv2.LINE_AA)
+
+        cv2.putText(canvas, "Connect camera or start OBS Virtual Camera stream to begin", (x1 + 32, y1 + 152),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.40, (148, 163, 184), 1, cv2.LINE_AA)
+
+        # Live timestamp footer
+        ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]
+        cv2.putText(canvas, f"STANDBY MONITOR LIVE • {ts}", (16, h - 16),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.42, (100, 116, 139), 1, cv2.LINE_AA)
+
+        return canvas
+
+    def switch_source(self, source) -> Tuple[bool, str]:
+        """Synchronously switch and verify camera or video source without desyncing state."""
+        str_source = str(source).strip()
+        print(f"[Camera] Source switch requested to: {str_source}")
+
+        # 1. Hi-Focus CCTV Network IP Camera (RTSP)
+        if str_source.lower() in ("cctv", "rtsp", "network", "hipc") or str_source.startswith("rtsp://"):
+            rtsp_url = DEFAULT_CCTV_RTSP if str_source.lower() in ("cctv", "rtsp", "network", "hipc") else str_source
+            print(f"[Camera] Connecting to Hi-Focus CCTV RTSP feed: {rtsp_url}")
+            with self.switch_lock:
+                if self.reader is not None:
+                    self.reader.stop()
+                    self.reader = None
+                if GstRTSPReader is not None:
+                    self.reader = GstRTSPReader(rtsp_url)
+                else:
+                    return False, "GStreamer RTSP reader is not available"
+                self.source_type = "cctv"
+                self.standby_cam_id = None
+                self.current_video_path = None
+                self.active_source_label = "Hi-Focus CCTV Camera (192.168.1.2)"
+                state.camera_index = "cctv" if str_source.lower() in ("cctv", "rtsp", "network", "hipc") else str_source
+                state.add_alert("Connected to Hi-Focus CCTV Camera (HIPC-T4515-ADLS-I2 @ 192.168.1.2) - Live feed active", "pass")
+                self._reset_motion_detector()
+            return True, "Connected to Hi-Focus CCTV Camera (192.168.1.2)"
+
+        # 2. Simulation Mode
+        if str_source.lower() in ("simulation", "-1", "sim"):
+            with self.switch_lock:
+                if self.reader is not None:
+                    self.reader.stop()
+                    self.reader = None
+                self.source_type = "sim"
+                self.current_video_path = None
+                self.active_source_label = "Conveyor Test Loop Simulation"
+                state.camera_index = -1
+                state.add_alert("Switched to Conveyor Test Loop Simulation", "info")
+                self._reset_motion_detector()
+            return True, "Switched to Continuous Conveyor Dataset Stream"
+
+        # 2. Video File (Uploaded or Prerecorded)
+        if str_source.startswith("file:") or str_source.lower().endswith((".mp4", ".avi", ".mov", ".mkv")):
+            file_name = str_source.replace("file:", "").strip()
+            video_path = UPLOAD_DIR / file_name if not Path(file_name).is_absolute() else Path(file_name)
+            if not video_path.exists():
+                alt_path = ROOT_DIR / file_name
+                if alt_path.exists():
+                    video_path = alt_path
+
+            if not video_path.exists():
+                return False, f"Video file not found: {file_name}"
+
+            new_cap = cv2.VideoCapture(str(video_path))
+            if not new_cap.isOpened():
+                return False, f"Could not decode video file: {file_name}"
+
+            with self.switch_lock:
+                if self.reader is not None:
+                    self.reader.stop()
+                    self.reader = None
+                self.reader = CameraThreadReader(new_cap, is_video=True, video_path=str(video_path))
+                self.source_type = "video"
+                self.current_video_path = str(video_path)
+                self.active_source_label = f"Video: {video_path.name}"
+                state.camera_index = str_source
+                state.add_alert(f"Loaded conveyor test video: {video_path.name}", "info")
+                self._reset_motion_detector()
+            return True, f"Loaded conveyor test video: {video_path.name}"
+
+        # 3. Hardware Camera Index (0, 1, 2, ...)
+        try:
+            cam_id = int(str_source)
+        except ValueError:
+            return False, f"Invalid camera selection: {str_source}"
+
+        new_cap = None
+        if sys.platform.startswith("linux"):
+            try:
+                cap_v4l = cv2.VideoCapture(cam_id, cv2.CAP_V4L2)
+                if cap_v4l.isOpened():
+                    cap_v4l.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+                    new_cap = cap_v4l
+            except Exception as e:
+                print(f"[Camera V4L2 Note]: {e}")
+        elif sys.platform == "win32":
+            try:
+                cap_dshow = cv2.VideoCapture(cam_id, cv2.CAP_DSHOW)
+                if cap_dshow.isOpened():
+                    cap_dshow.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+                    new_cap = cap_dshow
+            except Exception as e:
+                print(f"[Camera DirectShow Note]: {e}")
+
+        if new_cap is None or not new_cap.isOpened():
+            try:
+                cap_std = cv2.VideoCapture(cam_id)
+                if cap_std.isOpened():
+                    cap_std.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+                    new_cap = cap_std
+            except Exception as e:
+                print(f"[Camera Standard Note]: {e}")
+
+        if new_cap is not None and new_cap.isOpened():
+            with self.switch_lock:
+                if self.reader is not None:
+                    self.reader.stop()
+                    self.reader = None
+                self.reader = CameraThreadReader(new_cap, is_video=False)
+                self.source_type = "camera"
+                self.standby_cam_id = None
+                self.current_video_path = None
+                self.active_source_label = f"Camera {cam_id}"
+                state.camera_index = cam_id
+                state.add_alert(f"Camera {cam_id} successfully activated", "info")
+                self._reset_motion_detector()
+            return True, f"Hardware Camera {cam_id} successfully activated"
+        else:
+            with self.switch_lock:
+                if self.reader is not None:
+                    self.reader.stop()
+                    self.reader = None
+                self.source_type = "standby"
+                self.standby_cam_id = cam_id
+                self.current_video_path = None
+                self.active_source_label = f"Camera {cam_id} (Standby)"
+                state.camera_index = cam_id
+                state.add_alert(f"Camera {cam_id} selected — Standby mode active (awaiting video feed)", "info")
+                self._reset_motion_detector()
+            return True, f"Camera {cam_id} selected (Standby mode — ready for video input)"
+
+    def stop(self):
+        """Cleanly stop background reader and capture threads and release hardware handles."""
+        self.is_running = False
+        if hasattr(self, "_encode_event"):
+            self._encode_event.set()
+        with self.frame_cond:
+            self.frame_cond.notify_all()
+        with self.switch_lock:
+            if self.reader is not None:
+                try:
+                    self.reader.stop()
+                except Exception:
+                    pass
+                self.reader = None
+        if hasattr(self, "_encode_thread") and self._encode_thread.is_alive():
+            try:
+                self._encode_thread.join(timeout=0.6)
+            except Exception:
+                pass
+        if hasattr(self, "thread") and self.thread.is_alive():
+            try:
+                self.thread.join(timeout=1.0)
+            except Exception:
+                pass
+
+    def _reset_motion_detector(self):
+        if self.motion_detector is not None:
+            try:
+                self.motion_detector.prev_gray = None
+                self.motion_detector.history.clear()
+                if hasattr(self.motion_detector, "vx_history"):
+                    self.motion_detector.vx_history.clear()
+                if hasattr(self.motion_detector, "vy_history"):
+                    self.motion_detector.vy_history.clear()
+                if hasattr(self.motion_detector, "dominant_axis"):
+                    self.motion_detector.dominant_axis = "auto"
+            except Exception:
+                pass
+        if hasattr(self, "accuracy_regulator") and self.accuracy_regulator is not None:
+            self.accuracy_regulator.reset()
+        self.last_logged_crate_center = None
+
+    def _capture_loop(self):
+        print(f"[Camera] Initializing capture loop on camera {state.camera_index}...")
+        self.switch_source(state.camera_index)
+
+        test_images = list((ROOT_DIR / "aavin_deployment_package" / "test_samples").glob("*.jpg"))
+        if not test_images:
+            test_images = list((ROOT_DIR / "dataset" / "test" / "images").glob("*.jpg"))
+        sample_idx = 0
+        last_sample_switch = time.time()
+
+        prev_time = time.perf_counter()
+        fps = 0.0
+        capture_fps = 0.0
+        encode_fps = 0.0
+        last_capture_time = 0.0
+        last_encode_time = 0.0
+        frame_age_s = 0.0
+        last_processed_frame_id = -1
+        last_loop_epoch = 0
+        last_sse_tick = 0.0
+
+        while self.is_running:
+            frame = None
+            is_stalled = False
+            decode_mode = "SIM"
+
+            try:
+                # 2. Obtain frame non-blockingly from CameraThreadReader, Standby generator, or Simulation
+                if self.source_type in ("camera", "video", "cctv"):
+                    if self.reader is not None:
+                        raw_f, frame_age, fid = self.reader.get_frame()
+                        if raw_f is not None:
+                            if fid == last_processed_frame_id:
+                                time.sleep(0.005)
+                                continue
+                            last_processed_frame_id = fid
+                            if hasattr(self.reader, "get_loop_epoch"):
+                                cur_epoch = self.reader.get_loop_epoch()
+                                if cur_epoch != last_loop_epoch:
+                                    last_loop_epoch = cur_epoch
+                                    self._reset_motion_detector()
+                            frame = CameraThreadReader._normalize_frame(raw_f)
+                            frame_age_s = float(frame_age or 0.0)
+                            decode_mode = getattr(self.reader, "decode_mode", "CPU")
+                            if frame_age > 2.0 and self.source_type in ("camera", "cctv"):
+                                is_stalled = True
+                        else:
+                            time.sleep(0.015)
+                            continue
+                    else:
+                        time.sleep(0.02)
+                        continue
+
+                elif self.source_type == "standby":
+                    frame = self._generate_standby_frame(getattr(self, "standby_cam_id", 0))
+                    time.sleep(0.033)
+
+                    if time.time() - getattr(self, "_last_standby_probe", 0) > 2.5:
+                        self._last_standby_probe = time.time()
+                        try:
+                            probe_cam_id = getattr(self, "standby_cam_id", 0)
+                            probe_cap = cv2.VideoCapture(probe_cam_id, cv2.CAP_V4L2 if sys.platform.startswith("linux") else cv2.CAP_DSHOW)
+                            if probe_cap.isOpened():
+                                ret_test, test_f = probe_cap.read()
+                                if ret_test and test_f is not None:
+                                    print(f"[Camera] Auto-detected camera {probe_cam_id} now connected and live!")
+                                    with self.switch_lock:
+                                        self.reader = CameraThreadReader(probe_cap, is_video=False)
+                                        self.source_type = "camera"
+                                        self.active_source_label = f"Camera {probe_cam_id}"
+                                        state.add_alert(f"Camera {probe_cam_id} connected and streaming live!", "pass")
+                                else:
+                                    probe_cap.release()
+                            else:
+                                probe_cap.release()
+                        except Exception:
+                            pass
+
+                    now_cap = time.perf_counter()
+                    if last_capture_time > 0:
+                        inst = 1.0 / max(now_cap - last_capture_time, 1e-5)
+                        capture_fps = 0.9 * capture_fps + 0.1 * inst if capture_fps > 0 else inst
+                    last_capture_time = now_cap
+
+                    prev_enc = last_encode_time
+                    last_encode_time, did_encode = self._encode_for_stream(frame, now_cap, last_encode_time)
+                    if did_encode:
+                        inst = 1.0 / max(last_encode_time - prev_enc, 1e-5)
+                        encode_fps = 0.9 * encode_fps + 0.1 * inst if encode_fps > 0 else inst
+
+                    with self.frame_cond:
+                        self.current_raw_frame = frame
+                        self.current_annotated_frame = frame
+                    with state.lock:
+                        state.current_frame_status = {
+                            "has_crate": False,
+                            "verdict": "CAMERA STANDBY",
+                            "verdict_level": "warn",
+                            "dominant_name": "Awaiting Signal",
+                            "total_packets": 0,
+                            "raw_optical_packets": 0,
+                            "temporal_smoothed_packets": 0,
+                            "verified_packets": 0,
+                            "expected_packets": 24,
+                            "total_liters": 0.0,
+                            "fps": round(fps, 1),
+                            "latency_ms": 0.5,
+                            "capture_fps": round(capture_fps, 1),
+                            "inference_fps": 0.0,
+                            "encode_fps": round(encode_fps, 1),
+                            "stream_fps": round(encode_fps, 1) if self.stream_subscribers > 0 else 0.0,
+                            "frame_age_ms": 0.0,
+                            "pipeline_status": "STANDBY",
+                            "decode_mode": "STANDBY",
+                            "stream_subscribers": self.stream_subscribers,
+                            "conveyor_state": "STANDBY",
+                            "conveyor_speed_px": 0.0,
+                            "overlap_note": f"Camera {getattr(self, 'standby_cam_id', 0)} in Standby Mode",
+                            "regulation_note": "Awaiting physical camera or OBS virtual stream connection",
+                            "compensation_type": "DIRECT",
+                            "is_compensated": False,
+                        }
+                    now_tick = time.perf_counter()
+                    if (now_tick - last_sse_tick) >= 0.25:
+                        last_sse_tick = now_tick
+                        try:
+                            sse_broker.publish("tick", build_stats_payload())
+                        except Exception:
+                            pass
+                    continue
+
+                else:
+                    # Simulation mode (pre-cached normalized frames in RAM for true 30 FPS benchmark)
+                    if not hasattr(self, "_sim_cache"):
+                        self._sim_cache = []
+                        for img_p in test_images:
+                            im = cv2.imread(str(img_p))
+                            if im is not None:
+                                self._sim_cache.append(CameraThreadReader._normalize_frame(im))
+                    if self._sim_cache:
+                        if time.time() - last_sample_switch > 3.5:
+                            sample_idx = (sample_idx + 1) % len(self._sim_cache)
+                            last_sample_switch = time.time()
+                        frame = self._sim_cache[sample_idx]
+                    if frame is None:
+                        frame = np.full((480, 640, 3), 255, dtype=np.uint8)
+                        cv2.putText(frame, "Aavin Simulation Stream Active", (140, 240),
+                                    cv2.FONT_HERSHEY_SIMPLEX, 0.7, (50, 50, 50), 2, cv2.LINE_AA)
+                    time.sleep(0.018)
+
+                if frame is None:
+                    time.sleep(0.03)
+                    continue
+
+                now_cap = time.perf_counter()
+                frame_dt = (now_cap - last_capture_time) if last_capture_time > 0 else (1.0 / 30.0)
+                if last_capture_time > 0:
+                    inst = 1.0 / max(frame_dt, 1e-5)
+                    capture_fps = 0.9 * capture_fps + 0.1 * inst if capture_fps > 0 else inst
+                last_capture_time = now_cap
+                if self.source_type == "video":
+                    decode_mode = "VIDEO"
+                    # For video files, use native frame interval so speed estimation matches real belt velocity
+                    vid_fps = getattr(self.reader, "video_fps", 25.0) if self.reader else 25.0
+                    motion_dt = 1.0 / max(1.0, vid_fps)
+                elif self.source_type == "sim":
+                    decode_mode = "SIM"
+                    motion_dt = frame_dt
+                else:
+                    motion_dt = frame_dt
+
+                # 3. Run AI Model Inference directly on GPU (working resolution <= 1280px wide)
+                t0 = time.perf_counter()
+                frame_rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+                boxes, scores, classes = ai_engine.predict(frame_rgb, state.confidence_threshold)
+                latency_ms = (time.perf_counter() - t0) * 1000.0
+                ai_engine.record_latency(latency_ms)
+
+                curr_time = time.perf_counter()
+                fps = 0.9 * fps + 0.1 * (1.0 / max(curr_time - prev_time, 1e-5)) if fps > 0 else (1.0 / max(curr_time - prev_time, 1e-5))
+                prev_time = curr_time
+
+                # 4. Segment Crates, Update Motion-Predicted Tracker & Motion State
+                annotated_frame, frame_summary = self._process_detections(
+                    frame.copy(),
+                    boxes,
+                    scores,
+                    classes,
+                    fps,
+                    latency_ms,
+                    is_stalled=is_stalled,
+                    motion_dt=motion_dt,
+                    raw_frame_bgr=frame,
+                )
+
+                # Hand off to dedicated async JPEG encoder thread & optional NVENC HLS encoder
+                last_encode_time, _did_encode = self._encode_for_stream(
+                    annotated_frame, now_cap, last_encode_time
+                )
+                nvenc_hls.push(annotated_frame)
+                encode_fps = self._async_encode_fps
+
+                telemetry = {
+                    "fps": round(fps, 1),
+                    "latency_ms": round(latency_ms, 1),
+                    "capture_fps": round(capture_fps, 1),
+                    "inference_fps": round(fps, 1),
+                    "encode_fps": round(encode_fps, 1),
+                    "stream_fps": round(encode_fps, 1) if self.stream_subscribers > 0 else 0.0,
+                    "frame_age_ms": round(frame_age_s * 1000.0, 1),
+                    "pipeline_status": "STALE" if is_stalled else ("SIM" if self.source_type == "sim" else "LIVE"),
+                    "decode_mode": decode_mode,
+                    "stream_subscribers": self.stream_subscribers,
+                }
+                frame_summary.update(telemetry)
+
+                with self.frame_cond:
+                    self.current_raw_frame = frame
+                    self.current_annotated_frame = annotated_frame
+                with state.lock:
+                    state.current_frame_status = frame_summary
+
+                now_tick = time.perf_counter()
+                if (now_tick - last_sse_tick) >= 0.25:
+                    last_sse_tick = now_tick
+                    try:
+                        sse_broker.publish("tick", build_stats_payload())
+                    except Exception:
+                        pass
+
+                # 5. Auto-trigger Crate Lifecycle
+                if not is_stalled:
+                    self._handle_crate_lifecycle(frame_summary, annotated_frame)
+            except Exception as e:
+                print(f"[Capture Loop Exception]: {e}")
+                time.sleep(0.03)
+
+            if self.source_type == "sim":
+                time.sleep(0.004)
+
+    @staticmethod
+    def _cluster_packets(
+        packets: List[Tuple[np.ndarray, float, int]],
+        img_w: int,
+        img_h: int,
+        hud_height: int,
+        require_min_cluster: bool = True,
+    ) -> List[Dict[str, Any]]:
+        """Cluster unassigned packet detections into crate groups using tight spatial connectivity."""
+        if not packets:
+            return []
+        widths = [float(p[0][2] - p[0][0]) for p in packets]
+        heights = [float(p[0][3] - p[0][1]) for p in packets]
+        med_w = max(16.0, float(np.median(widths))) if widths else 60.0
+        med_h = max(16.0, float(np.median(heights))) if heights else 60.0
+
+        # Tight linkage prevents bridging across the gap between adjacent crates on a belt
+        max_dx = med_w * 1.65
+        max_dy = med_h * 1.65
+
+        centers = np.array([[(p[0][0] + p[0][2]) / 2.0, (p[0][1] + p[0][3]) / 2.0] for p in packets], dtype=np.float32)
+        n_pkts = len(packets)
+
+        dx_mat = np.abs(centers[:, 0:1] - centers[None, :, 0])
+        dy_mat = np.abs(centers[:, 1:2] - centers[None, :, 1])
+        adj = ((dx_mat / max_dx) ** 2 + (dy_mat / max_dy) ** 2) <= 1.0
+
+        visited = [False] * n_pkts
+        clusters: List[List[int]] = []
+        for i in range(n_pkts):
+            if not visited[i]:
+                comp = []
+                q = [i]
+                visited[i] = True
+                while q:
+                    curr = q.pop()
+                    comp.append(curr)
+                    neighbors = np.flatnonzero(adj[curr])
+                    for j in neighbors:
+                        if not visited[j]:
+                            visited[j] = True
+                            q.append(int(j))
+                clusters.append(comp)
+
+        if require_min_cluster and len(clusters) > 1:
+            filtered = [c for c in clusters if len(c) >= 3]
+            if filtered:
+                clusters = filtered
+
+        out_crates: List[Dict[str, Any]] = []
+        for comp in clusters:
+            comp_pkts = [packets[idx] for idx in comp]
+            c_boxes = [p[0] for p in comp_pkts]
+            pad_x = int(med_w * 0.16)
+            pad_y = int(med_h * 0.16)
+            bx1_raw = max(0, int(min(b[0] for b in c_boxes)) - pad_x)
+            by1_raw = max(0, int(min(b[1] for b in c_boxes)) - pad_y)
+            bx2_raw = min(img_w, int(max(b[2] for b in c_boxes)) + pad_x)
+            by2_raw = min(img_h, int(max(b[3] for b in c_boxes)) + pad_y)
+            by1_disp = max(hud_height + 2, by1_raw)
+
+            counts = Counter([VARIANTS[p[2]]["id"] for p in comp_pkts])
+            weighted: Dict[str, float] = {}
+            for _b, sc, cid in comp_pkts:
+                vid = VARIANTS[cid]["id"]
+                weighted[vid] = weighted.get(vid, 0.0) + float(sc)
+
+            out_crates.append({
+                "bbox": [int(bx1_raw), int(by1_disp), int(bx2_raw), int(by2_raw)],
+                "raw_bbox": [int(bx1_raw), int(by1_raw), int(bx2_raw), int(by2_raw)],
+                "center": (float((bx1_raw + bx2_raw) / 2.0), float((by1_raw + by2_raw) / 2.0)),
+                "packets": comp_pkts,
+                "variant_counts": {str(k): int(v) for k, v in counts.items()},
+                "weighted_variants": weighted,
+                "total_optical_packets": int(len(comp_pkts)),
+                "is_explicit_box": False,
+            })
+        return out_crates
+
+    def _segment_crates_and_packets(
+        self,
+        boxes: np.ndarray,
+        scores: np.ndarray,
+        classes: np.ndarray,
+        img_w: int,
+        img_h: int,
+        hud_height: int = 56,
+    ) -> List[Dict[str, Any]]:
+        raw_crates = []
+        raw_packets = []
+        for box, score, cid in zip(boxes, scores, classes):
+            if cid in (0, 1):
+                raw_crates.append((box, float(score), int(cid)))
+            elif cid in VARIANTS and not VARIANTS[cid].get("is_crate", False):
+                raw_packets.append((box, float(score), int(cid)))
+
+        if not raw_packets and not raw_crates:
+            return []
+
+        crates_data: List[Dict[str, Any]] = []
+
+        if raw_crates:
+            # Assign each packet to the closest enclosing explicit crate box (never duplicate-assign across crates)
+            crate_rects = []
+            for c_box, c_score, c_cid in raw_crates:
+                cx1, cy1_raw, cx2, cy2 = [int(v) for v in c_box]
+                cy1_disp = max(hud_height + 2, cy1_raw)
+                cw = max(1, cx2 - cx1)
+                ch = max(1, cy2 - cy1_raw)
+                crate_rects.append({
+                    "bbox": [cx1, cy1_disp, cx2, cy2],
+                    "raw_bbox": [cx1, cy1_raw, cx2, cy2],
+                    "center": ((cx1 + cx2) / 2.0, (cy1_raw + cy2) / 2.0),
+                    "margin_x": cw * 0.05,
+                    "margin_y": ch * 0.05,
+                    "packets": [],
+                })
+
+            unassigned_pkts = []
+            for p in raw_packets:
+                px = float((p[0][0] + p[0][2]) / 2.0)
+                py = float((p[0][1] + p[0][3]) / 2.0)
+                best_idx = None
+                best_dist = float("inf")
+                for idx, cr in enumerate(crate_rects):
+                    bx1, by1, bx2, by2 = cr["raw_bbox"]
+                    mx, my = cr["margin_x"], cr["margin_y"]
+                    if (bx1 - mx <= px <= bx2 + mx) and (by1 - my <= py <= by2 + my):
+                        d = float(np.hypot(px - cr["center"][0], py - cr["center"][1]))
+                        if d < best_dist:
+                            best_dist = d
+                            best_idx = idx
+                if best_idx is not None:
+                    crate_rects[best_idx]["packets"].append(p)
+                else:
+                    unassigned_pkts.append(p)
+
+            for cr in crate_rects:
+                c_pkts = cr["packets"]
+                counts = Counter([VARIANTS[p[2]]["id"] for p in c_pkts])
+                weighted: Dict[str, float] = {}
+                for _b, sc, cid in c_pkts:
+                    vid = VARIANTS[cid]["id"]
+                    weighted[vid] = weighted.get(vid, 0.0) + float(sc)
+                crates_data.append({
+                    "bbox": [int(v) for v in cr["bbox"]],
+                    "raw_bbox": [int(v) for v in cr["raw_bbox"]],
+                    "center": (float(cr["center"][0]), float(cr["center"][1])),
+                    "packets": c_pkts,
+                    "variant_counts": {str(k): int(v) for k, v in counts.items()},
+                    "weighted_variants": weighted,
+                    "total_optical_packets": int(len(c_pkts)),
+                    "is_explicit_box": True,
+                })
+
+            # Cluster any remaining unassigned packets properly (don't dump multiple missed crates into one blob)
+            if len(unassigned_pkts) >= 3:
+                crates_data.extend(
+                    self._cluster_packets(unassigned_pkts, img_w, img_h, hud_height, require_min_cluster=True)
+                )
+        else:
+            crates_data.extend(
+                self._cluster_packets(raw_packets, img_w, img_h, hud_height, require_min_cluster=True)
+            )
+
+        return crates_data
+
+    def _process_detections(
+        self,
+        cv_frame: np.ndarray,
+        boxes: np.ndarray,
+        scores: np.ndarray,
+        classes: np.ndarray,
+        fps: float,
+        latency_ms: float,
+        is_stalled: bool = False,
+        motion_dt: Optional[float] = None,
+        raw_frame_bgr: Optional[np.ndarray] = None,
+    ) -> Tuple[np.ndarray, Dict[str, Any]]:
+        h, w = cv_frame.shape[:2]
+        hud_height = 56
+
+        # 0. Hard Scene-Cut Detection (prevents slideshow/demo/camera-switch cuts from bleeding history)
+        thumb_src = raw_frame_bgr if raw_frame_bgr is not None else cv_frame
+        thumb = cv2.resize(thumb_src, (64, 36), interpolation=cv2.INTER_AREA)
+        prev_thumb = getattr(self, "_prev_scene_thumb", None)
+        if prev_thumb is not None and prev_thumb.shape == thumb.shape:
+            mad = float(np.mean(np.abs(thumb.astype(np.int16) - prev_thumb.astype(np.int16))))
+            if mad >= 24.0:
+                self._reset_motion_detector()
+        self._prev_scene_thumb = thumb
+
+        # 1. Segment crates and isolate packets crate-by-crate
+        crates_data = self._segment_crates_and_packets(boxes, scores, classes, w, h, hud_height)
+
+        # 2. Motion-Predicted Tracking, Axis Detection & 2D ROI Regulation Engine
+        axis_hint = getattr(self.motion_detector, "dominant_axis", "auto") if self.motion_detector else "auto"
+        crates_data, displacements, vectors = self.accuracy_regulator.update_and_regulate(
+            crates_data,
+            w,
+            h,
+            hud_height=hud_height,
+            axis_hint=axis_hint,
+            strict_mode=bool(getattr(state, "strict_counting", False)),
+            roi_margin=float(getattr(state, "roi_margin", 0.20)),
+        )
+
+        # 3. Update Conveyor Belt Motion State using real tracked displacements + dt normalization
+        if self.motion_detector is not None and not is_stalled:
+            motion_frame = raw_frame_bgr if raw_frame_bgr is not None else cv_frame
+            state_enum = self.motion_detector.update(
+                motion_frame,
+                displacements,
+                dt=motion_dt,
+                crate_vectors=vectors,
+            )
+            self.conveyor_state = state_enum.value if hasattr(state_enum, "value") else str(state_enum)
+            self.conveyor_speed_px = round(self.motion_detector.current_speed_px, 1)
+        elif is_stalled:
+            self.conveyor_state = "STOPPED"
+            self.conveyor_speed_px = 0.0
+
+        # 4. Evaluate each crate individually with ROI & error regulation metrics
+        for crate in crates_data:
+            v_counts = crate["variant_counts"]
+            verif_pkts = crate["verified_packets"]
+            exp_pkts = crate["expected_packets"]
+            is_comp = crate["is_compensated"]
+            comp_type = crate["compensation_type"]
+            overlap_note = crate["regulation_note"]
+            is_scanning = crate.get("is_scanning", False)
+
+            if is_scanning:
+                dom_id = crate.get("dominant_id", "blue_500")
+                dom_info = next((v for v in VARIANTS.values() if v["id"] == dom_id), VARIANTS[2])
+                vol_per_pkt = dom_info.get("volume_l", 0.5)
+                price_per_pkt = dom_info.get("price_rs", 24.0)
+                crate.update({
+                    "dominant_id": dom_id,
+                    "dominant_name": dom_info["name"],
+                    "dominant_sku": dom_info["sku"],
+                    "verified_packets": verif_pkts,
+                    "expected_packets": exp_pkts,
+                    "total_liters": round(verif_pkts * vol_per_pkt, 1),
+                    "total_value_rs": round(verif_pkts * price_per_pkt, 2),
+                    "is_compensated": False,
+                    "overlap_note": overlap_note,
+                    "verdict": f"SCANNING ENTRY ({verif_pkts} pkts visible)",
+                    "verdict_level": "normal",
+                    "color_bgr": (200, 130, 30),
+                })
+            elif verif_pkts > 0:
+                dom_id = crate.get("dominant_id") or (max(v_counts.items(), key=lambda x: x[1])[0] if v_counts else "blue_500")
+                dom_info = next((v for v in VARIANTS.values() if v["id"] == dom_id), VARIANTS[2])
+                vol_per_pkt = dom_info.get("volume_l", 0.5)
+                price_per_pkt = dom_info.get("price_rs", 24.0)
+                crate_liters = verif_pkts * vol_per_pkt
+                crate_val = verif_pkts * price_per_pkt
+
+                # Filter out single-packet stray noise from mixed-crate determination
+                significant_variants = {
+                    k: v for k, v in v_counts.items() if v >= 2 or k == dom_id
+                }
+                is_pure = (len(significant_variants) <= 1)
+
+                if verif_pkts == exp_pkts:
+                    if is_pure:
+                        crate_verdict = f"PASSED ({crate_liters:.1f}L / {verif_pkts} Pkts)"
+                        crate_level = "pass"
+                        crate_color = (16, 180, 20)
+                    else:
+                        mixed_desc = ", ".join(f"{v} {k.split('_')[0].upper()}" for k, v in significant_variants.items())
+                        crate_verdict = f"MIXED CRATE ({mixed_desc})"
+                        crate_level = "warn"
+                        crate_color = (0, 140, 255)
+                elif verif_pkts < exp_pkts:
+                    shortage = exp_pkts - verif_pkts
+                    crate_verdict = f"UNDERFILLED ({verif_pkts}/{exp_pkts}) - Missing {shortage} Pkts"
+                    crate_level = "defect"
+                    crate_color = (20, 20, 220)
+                else:
+                    excess = verif_pkts - exp_pkts
+                    crate_verdict = f"OVERFILLED ({verif_pkts}/{exp_pkts}) - Excess +{excess} Pkts"
+                    crate_level = "warn"
+                    crate_color = (0, 140, 255)
+
+                crate.update({
+                    "dominant_id": dom_id,
+                    "dominant_name": dom_info["name"],
+                    "dominant_sku": dom_info["sku"],
+                    "verified_packets": verif_pkts,
+                    "expected_packets": exp_pkts,
+                    "total_liters": round(crate_liters, 1),
+                    "total_value_rs": round(crate_val, 2),
+                    "is_compensated": is_comp,
+                    "overlap_note": overlap_note,
+                    "verdict": crate_verdict,
+                    "verdict_level": crate_level,
+                    "color_bgr": crate_color,
+                })
+            else:
+                crate.update({
+                    "dominant_id": "empty_crate",
+                    "dominant_name": "Empty Crate",
+                    "dominant_sku": "Crate_Empty",
+                    "verified_packets": 0,
+                    "expected_packets": 24,
+                    "total_liters": 0.0,
+                    "total_value_rs": 0.0,
+                    "is_compensated": False,
+                    "overlap_note": "Empty Container",
+                    "verdict": "EMPTY CRATE DETECTED (0 Packets)",
+                    "verdict_level": "warn",
+                    "color_bgr": (0, 140, 255),
+                })
+
+        # 5. Axis-Aware Conveyor Inspection Gate: Prioritize ROI crates closest to frame center
+        axis = self.accuracy_regulator.motion_axis
+        gate_x = w * 0.50
+        gate_y = h * 0.52
+        if crates_data:
+            def _gate_rank(c: Dict[str, Any]) -> Tuple[int, float]:
+                in_roi_rank = 0 if c.get("in_roi", False) else (1 if not c.get("is_scanning", False) else 2)
+                if axis == "horizontal":
+                    dist = abs(c["center"][0] - gate_x)
+                elif axis == "vertical":
+                    dist = abs(c["center"][1] - gate_y)
+                else:
+                    dist = float(np.hypot(c["center"][0] - gate_x, c["center"][1] - gate_y))
+                return (in_roi_rank, dist)
+
+            crates_data.sort(key=_gate_rank)
+            active_crate = crates_data[0]
+            active_crate["is_active"] = True
+            active_crate["gate_status"] = "INSPECTION GATE"
+
+            for c in crates_data[1:]:
+                c["is_active"] = False
+                if c.get("is_scanning", False):
+                    c["gate_status"] = "QUEUE [APPROACHING]"
+                elif c.get("frames_in_roi", 0) > 0 and not c.get("in_roi", False):
+                    c["gate_status"] = "QUEUE [EXITING]"
+                else:
+                    c["gate_status"] = "QUEUE [STANDBY]"
+        else:
+            active_crate = None
+
+        # 6. Draw Axis-Aware Conveyor Inspection Gate & ROI Zone Guide
+        if axis == "horizontal":
+            rx1, rx2 = int(w * 0.16), int(w * 0.84)
+            cv2.line(cv_frame, (int(gate_x), hud_height + 2), (int(gate_x), h - 4), (100, 116, 139), 1)
+            cv2.rectangle(cv_frame, (rx1, hud_height + 6), (rx2, h - 6), (71, 85, 105), 1)
+            cv2.putText(cv_frame, "INSPECTION ROI", (rx1 + 8, hud_height + 20),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.38, (148, 163, 184), 1, cv2.LINE_AA)
+        else:
+            gate_line_y = int(gate_y)
+            cv2.line(cv_frame, (10, gate_line_y), (w - 10, gate_line_y), (100, 116, 139), 1)
+            cv2.putText(cv_frame, "CONVEYOR INSPECTION GATE", (w - 195, gate_line_y - 6),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.35, (148, 163, 184), 1, cv2.LINE_AA)
+
+        # 7. Render Crates and Packets (Strict Crate-by-Crate Separation)
+        for c in crates_data:
+            bx1, by1, bx2, by2 = c["bbox"]
+            is_act = c.get("is_active", False)
+            color = c.get("color_bgr", (0, 140, 255)) if is_act else (148, 163, 184)
+            thickness = 3 if is_act else 1
+
+            cv2.rectangle(cv_frame, (bx1, by1), (bx2, by2), color, thickness)
+
+            if is_act:
+                blen = min(24, (bx2 - bx1) // 4, (by2 - by1) // 4)
+                cv2.line(cv_frame, (bx1, by1), (bx1 + blen, by1), (255, 255, 255), 4)
+                cv2.line(cv_frame, (bx1, by1), (bx1, by1 + blen), (255, 255, 255), 4)
+                cv2.line(cv_frame, (bx2, by1), (bx2 - blen, by1), (255, 255, 255), 4)
+                cv2.line(cv_frame, (bx2, by1), (bx2, by1 + blen), (255, 255, 255), 4)
+                cv2.line(cv_frame, (bx1, by2), (bx1 + blen, by2), (255, 255, 255), 4)
+                cv2.line(cv_frame, (bx1, by2), (bx1, by2 - blen), (255, 255, 255), 4)
+                cv2.line(cv_frame, (bx2, by2), (bx2 - blen, by2), (255, 255, 255), 4)
+                cv2.line(cv_frame, (bx2, by2), (bx2, by2 - blen), (255, 255, 255), 4)
+
+                dom_name = c.get("dominant_name", "Crate")
+                pkts_num = c.get("verified_packets", c["total_optical_packets"])
+                tid_str = f"#{c['track_id']} " if c.get("track_id") else ""
+                c_lbl = f"[ACTIVE {tid_str}] {dom_name}: {pkts_num} Pkts | {c.get('verdict', '')}"
+                (lw, lh), _ = cv2.getTextSize(c_lbl, cv2.FONT_HERSHEY_SIMPLEX, 0.44, 1)
+                lbl_y = max(hud_height + lh + 4, by1 - 6)
+                cv2.rectangle(cv_frame, (bx1, lbl_y - lh - 4), (bx1 + lw + 8, lbl_y + 4), color, -1)
+                cv2.putText(cv_frame, c_lbl, (bx1 + 4, lbl_y), cv2.FONT_HERSHEY_SIMPLEX, 0.44, (255, 255, 255), 1, cv2.LINE_AA)
+
+                for p_box, p_score, p_cid in c["packets"]:
+                    px1, py1, px2, py2 = [int(v) for v in p_box]
+                    py1 = max(hud_height + 2, py1)
+                    p_info = VARIANTS.get(p_cid, VARIANTS[2])
+                    p_col = p_info["color_bgr"]
+                    cv2.rectangle(cv_frame, (px1, py1), (px2, py2), p_col, 2)
+                    tag = p_info["name"].split()[0]
+                    p_txt = f"{tag} {p_score:.2f}"
+                    (tw, th), _ = cv2.getTextSize(p_txt, cv2.FONT_HERSHEY_SIMPLEX, 0.36, 1)
+                    cv2.rectangle(cv_frame, (px1, py1), (px1 + tw + 4, py1 + th + 4), p_col, -1)
+                    cv2.putText(cv_frame, p_txt, (px1 + 2, py1 + th + 1), cv2.FONT_HERSHEY_SIMPLEX, 0.36, (255, 255, 255), 1, cv2.LINE_AA)
+            else:
+                q_dom = c.get("dominant_name", "Crate")
+                q_lbl = f"[{c['gate_status']}] {q_dom}: {c.get('verified_packets', c['total_optical_packets'])} Pkts"
+                (lw, lh), _ = cv2.getTextSize(q_lbl, cv2.FONT_HERSHEY_SIMPLEX, 0.40, 1)
+                lbl_y = max(hud_height + lh + 4, by1 - 6)
+                cv2.rectangle(cv_frame, (bx1, lbl_y - lh - 4), (bx1 + lw + 6, lbl_y + 4), (51, 65, 85), -1)
+                cv2.putText(cv_frame, q_lbl, (bx1 + 3, lbl_y), cv2.FONT_HERSHEY_SIMPLEX, 0.40, (226, 232, 240), 1, cv2.LINE_AA)
+
+                for p_box, p_score, p_cid in c["packets"]:
+                    px1, py1, px2, py2 = [int(v) for v in p_box]
+                    cv2.rectangle(cv_frame, (px1, py1), (px2, py2), (100, 116, 139), 1)
+
+        # 8. Build Summary focused on Active Crate
+        if active_crate is not None:
+            has_crate = True
+            dominant_name = str(active_crate["dominant_name"])
+            dominant_sku = str(active_crate["dominant_sku"])
+            dominant_id = str(active_crate["dominant_id"])
+            verified_packets = int(active_crate["verified_packets"])
+            raw_optical_packets = int(active_crate.get("raw_optical_packets", active_crate["total_optical_packets"]))
+            temporal_smoothed_packets = int(active_crate.get("temporal_smoothed_packets", raw_optical_packets))
+            expected_pkts = int(active_crate["expected_packets"])
+            verified_liters = float(active_crate["total_liters"])
+            verified_value = float(active_crate["total_value_rs"])
+            is_compensated = bool(active_crate["is_compensated"])
+            compensation_type = str(active_crate.get("compensation_type", "DIRECT"))
+            regulation_note = str(active_crate.get("regulation_note", active_crate.get("overlap_note", "")))
+            regulation_confidence = float(active_crate.get("regulation_confidence", 1.0))
+            verdict = str(active_crate["verdict"])
+            verdict_level = str(active_crate["verdict_level"])
+            banner_color = tuple(int(c) for c in active_crate["color_bgr"])
+            breakdown = {str(k): int(v) for k, v in active_crate["variant_counts"].items()}
+            active_center = (float(active_crate["center"][0]), float(active_crate["center"][1]))
+            active_h = float(active_crate["bbox"][3] - active_crate["bbox"][1])
+            active_track_id = active_crate.get("track_id")
+            active_in_roi = bool(active_crate.get("in_roi", False))
+            active_frames_in_roi = int(active_crate.get("frames_in_roi", 0))
+            active_is_logged = bool(active_crate.get("is_logged", False))
+            active_is_scanning = bool(active_crate.get("is_scanning", False))
+        else:
+            has_crate = False
+            dominant_name = "None"
+            dominant_sku = "None"
+            dominant_id = "none"
+            verified_packets = 0
+            raw_optical_packets = 0
+            temporal_smoothed_packets = 0
+            expected_pkts = 24
+            verified_liters = 0.0
+            verified_value = 0.0
+            is_compensated = False
+            compensation_type = "DIRECT"
+            regulation_note = "No Crate Present"
+            regulation_confidence = 1.0
+            verdict = "WAITING FOR CRATE ON CONVEYOR"
+            verdict_level = "normal"
+            banner_color = (15, 23, 42)
+            breakdown = {}
+            active_center = None
+            active_h = 100.0
+            active_track_id = None
+            active_in_roi = False
+            active_frames_in_roi = 0
+            active_is_logged = False
+            active_is_scanning = False
+
+        # Top Banner (blend only the top hud_height strip instead of copying the whole frame)
+        banner_roi = cv_frame[:hud_height]
+        hud_overlay = np.empty_like(banner_roi)
+        hud_overlay[:] = banner_color
+        cv2.addWeighted(hud_overlay, 0.92, banner_roi, 0.08, 0, banner_roi)
+        cv2.line(cv_frame, (0, hud_height), (w, hud_height), (255, 255, 255), 1)
+
+        cv2.putText(cv_frame, f"AAVIN VISION: {verdict}", (12, 24), cv2.FONT_HERSHEY_SIMPLEX, 0.58, (255, 255, 255), 2, cv2.LINE_AA)
+
+        crate_count_str = f" | Total Crates in View: {len(crates_data)}" if len(crates_data) > 1 else ""
+        breakdown_txt = f"Crate: {verified_packets} pkts | Vol: {verified_liters:.1f}L | Val: Rs.{verified_value:.0f} | Latency: {latency_ms:.1f}ms{crate_count_str}"
+        cv2.putText(cv_frame, breakdown_txt, (12, 46), cv2.FONT_HERSHEY_SIMPLEX, 0.40, (226, 232, 240), 1, cv2.LINE_AA)
+
+        # Conveyor Motion State Overlay Badge
+        motion_bg = (16, 150, 20) if self.conveyor_state == "MOVING" else (200, 110, 0)
+        cv2.rectangle(cv_frame, (w - 180, 8), (w - 10, 46), motion_bg, -1)
+        cv2.putText(cv_frame, f"BELT: {self.conveyor_state}", (w - 172, 32), cv2.FONT_HERSHEY_SIMPLEX, 0.48, (255, 255, 255), 2, cv2.LINE_AA)
+
+        if is_stalled:
+            banner_y = h // 2
+            cv2.rectangle(cv_frame, (20, banner_y - 28), (w - 20, banner_y + 28), (15, 23, 42), -1)
+            cv2.rectangle(cv_frame, (20, banner_y - 28), (w - 20, banner_y + 28), (0, 140, 255), 2)
+            cv2.putText(cv_frame, "OBS VIDEO ENDED / FEED PAUSED", (40, banner_y - 2),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.65, (255, 255, 255), 2, cv2.LINE_AA)
+            cv2.putText(cv_frame, "Tip: Enable 'Loop' in OBS Media Source, or switch camera above.", (40, banner_y + 18),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.42, (200, 200, 200), 1, cv2.LINE_AA)
+
+        active_in_gate = bool(active_crate.get("in_center_gate", False)) if (active_crate is not None and not active_is_scanning) else False
+
+        summary = {
+            "has_crate": bool(has_crate),
+            "conveyor_state": str(self.conveyor_state),
+            "conveyor_speed_px": float(self.conveyor_speed_px),
+            "crates_in_view": int(len(crates_data)),
+            "raw_optical_packets": int(raw_optical_packets),
+            "temporal_smoothed_packets": int(temporal_smoothed_packets),
+            "verified_packets": int(verified_packets),
+            "total_packets": int(verified_packets),
+            "total_liters": round(float(verified_liters), 1),
+            "total_value_rs": round(float(verified_value), 2),
+            "is_compensated": bool(is_compensated),
+            "compensation_type": str(compensation_type),
+            "regulation_note": str(regulation_note),
+            "regulation_confidence": float(regulation_confidence),
+            "overlap_note": str(regulation_note),
+            "dominant_sku": str(dominant_sku),
+            "dominant_name": str(dominant_name),
+            "dominant_id": str(dominant_id),
+            "expected_packets": int(expected_pkts),
+            "verdict": str(verdict),
+            "verdict_level": str(verdict_level),
+            "breakdown": {str(k): int(v) for k, v in breakdown.items()},
+            "active_crate_center": [float(active_center[0]), float(active_center[1])] if active_center else None,
+            "active_crate_height": float(active_h),
+            "active_track_id": active_track_id,
+            "active_in_roi": active_in_roi,
+            "active_in_gate": active_in_gate,
+            "active_frames_in_roi": active_frames_in_roi,
+            "active_is_logged": active_is_logged,
+            "active_is_scanning": active_is_scanning,
+            "fps": round(float(fps), 1),
+            "latency_ms": round(float(latency_ms), 1),
+            "is_stalled": bool(is_stalled),
+        }
+
+        with state.lock:
+            state.current_frame_status = summary
+
+        return cv_frame, summary
+
+    def _handle_crate_lifecycle(self, summary: Dict[str, Any], frame_to_save: np.ndarray):
+        """Auto-logs each tracked crate exactly once after ROI stabilization inside the center gate."""
+        now = time.time()
+        if not summary.get("has_crate", False) or summary.get("active_is_scanning", False):
+            state.steady_count_history.clear()
+            return
+
+        track_id = summary.get("active_track_id")
+        if summary.get("active_is_logged", False):
+            return
+
+        if not summary.get("active_in_gate", False):
+            return
+
+        # Belt Stoppage Guard: Do not re-log stationary crates that were already sitting on a halted belt
+        if self.conveyor_state == "STOPPED" and summary.get("active_frames_in_roi", 0) > 10:
+            return
+
+        frames_in_roi = int(summary.get("active_frames_in_roi", 0))
+        reg_conf = float(summary.get("regulation_confidence", 0.0))
+        exiting_roi = not bool(summary.get("active_in_roi", True))
+        min_frames = (4 if exiting_roi else 10) if self.conveyor_state == "MOVING" else 3
+        if frames_in_roi >= min_frames and (reg_conf >= 0.55 or frames_in_roi >= min_frames + 3):
+            if state.auto_log_enabled and (now - state.last_logged_time > 0.4):
+                state.last_logged_time = now
+                if summary.get("active_crate_center") is not None:
+                    self.last_logged_crate_center = summary["active_crate_center"]
+                self.accuracy_regulator.mark_logged(track_id)
+                try:
+                    self.log_crate(summary, frame_to_save)
+                except Exception as e:
+                    print(f"[Log Crate Exception]: {e}")
+
+    def log_crate(self, summary: Dict[str, Any], frame_to_save: np.ndarray) -> Dict[str, Any]:
+        """Record inspected crate, persist snapshot, update shift totals, and generate alerts."""
+        now_dt = datetime.now()
+        tid = summary.get("active_track_id")
+        tid_suffix = f"-{int(tid) % 1000:03d}" if tid is not None else f"-{int(now_dt.microsecond // 1000):03d}"
+        crate_id = f"CR-{now_dt.strftime('%H%M%S')}{tid_suffix}"
+        snap_filename = f"crate_{crate_id}.jpg"
+        snap_path = SNAPSHOT_DIR / snap_filename
+        thumb_filename = f"thumb_{crate_id}.jpg"
+        thumb_path = SNAPSHOT_DIR / thumb_filename
+        snapshot_writer.enqueue(snap_path, thumb_path, frame_to_save)
+
+        crate_record = {
+            "crate_id": crate_id,
+            "timestamp": now_dt.strftime("%H:%M:%S"),
+            "dominant_name": summary.get("dominant_name", "Standard Crate"),
+            "dominant_id": summary.get("dominant_id", "none"),
+            "raw_optical_packets": summary.get("raw_optical_packets", summary.get("total_packets", 0)),
+            "verified_packets": summary.get("verified_packets", 0),
+            "total_packets": summary.get("total_packets", 0),
+            "is_compensated": summary.get("is_compensated", False),
+            "overlap_note": summary.get("overlap_note", ""),
+            "expected_packets": summary.get("expected_packets", 24),
+            "total_liters": summary.get("total_liters", 0.0),
+            "total_value_rs": summary.get("total_value_rs", 0.0),
+            "verdict": summary.get("verdict", "INSPECTING"),
+            "verdict_level": summary.get("verdict_level", "normal"),
+            "breakdown": summary.get("breakdown", {}),
+            "snapshot_url": f"/snapshots/{snap_filename}",
+            "thumbnail_url": f"/snapshots/{thumb_filename}",
+        }
+
+        with state.lock:
+            state.total_crates += 1
+            dom_id = summary.get("dominant_id", "")
+            if dom_id in state.crate_variant_counts:
+                state.crate_variant_counts[dom_id] += 1
+
+            state.total_packets += summary.get("total_packets", 0)
+            state.total_liters += summary.get("total_liters", 0.0)
+            state.total_value_rs += summary.get("total_value_rs", 0.0)
+
+            # Update packet variant breakdown
+            if dom_id in state.variant_counts:
+                state.variant_counts[dom_id] += summary.get("total_packets", 0)
+            else:
+                for k, v in summary.get("breakdown", {}).items():
+                    state.variant_counts[k] = state.variant_counts.get(k, 0) + v
+
+            # Update booth loading count
+            if dom_id in state.active_booth["loaded"]:
+                state.active_booth["loaded"][dom_id] += summary.get("total_packets", 0)
+
+            v_level = summary.get("verdict_level", "normal")
+            if v_level == "pass":
+                state.passed_crates += 1
+            else:
+                state.defect_crates += 1
+                state.add_alert(
+                    f"Defect on {crate_id}: {summary.get('verdict', 'Defective')}",
+                    level=v_level,
+                    crate_id=crate_id,
+                )
+
+            state.recent_crates.appendleft(crate_record)
+            shift_snapshot = {
+                "shift_id": getattr(state, "shift_id", 1),
+                "total_crates": state.total_crates,
+                "passed_crates": state.passed_crates,
+                "defect_crates": state.defect_crates,
+                "total_packets": state.total_packets,
+                "total_liters": state.total_liters,
+                "total_value_rs": state.total_value_rs,
+                "crate_variant_counts": dict(state.crate_variant_counts),
+                "variant_counts": dict(state.variant_counts),
+                "booth": dict(state.active_booth),
+            }
+
+        try:
+            db.insert_crate(shift_snapshot["shift_id"], crate_record)
+            db.update_shift_totals(
+                shift_snapshot["shift_id"],
+                shift_snapshot["total_crates"],
+                shift_snapshot["passed_crates"],
+                shift_snapshot["defect_crates"],
+                shift_snapshot["total_packets"],
+                shift_snapshot["total_liters"],
+                shift_snapshot["total_value_rs"],
+                shift_snapshot["crate_variant_counts"],
+                shift_snapshot["variant_counts"],
+            )
+            db.save_booth(shift_snapshot["booth"])
+        except Exception as e:
+            print(f"[DB Crate Persist Note]: {e}")
+
+        try:
+            sse_broker.publish("crate", crate_record)
+        except Exception:
+            pass
+
+        # Append to CSV outside lock
+        try:
+            write_header = not AUDIT_LOG_CSV.exists()
+            with open(AUDIT_LOG_CSV, "a", newline="", encoding="utf-8") as f:
+                writer = csv.writer(f)
+                if write_header:
+                    writer.writerow(["Timestamp", "Crate_ID", "Verdict", "Total_Packets", "Liters", "Value_Rs", "Breakdown"])
+                writer.writerow([
+                    now_dt.strftime("%Y-%m-%d %H:%M:%S"),
+                    crate_id,
+                    summary.get("verdict", ""),
+                    summary.get("total_packets", 0),
+                    summary.get("total_liters", 0.0),
+                    summary.get("total_value_rs", 0.0),
+                    str(summary.get("breakdown", {})),
+                ])
+        except Exception as e:
+            print(f"[Audit CSV Write Error]: {e}")
+
+        print(f"[LOGGED CRATE] {crate_id} -> {summary.get('verdict', '')} | Liters: {summary.get('total_liters', 0.0)}L")
+        return crate_record
+
+
+camera_stream = VideoCameraStream()
+
+import atexit
+import signal
+
+def _graceful_cleanup(*args):
+    try:
+        if hasattr(camera_stream, "stop"):
+            camera_stream.stop()
+        if hasattr(nvenc_hls, "stop"):
+            nvenc_hls.stop()
+        if hasattr(snapshot_writer, "stop"):
+            snapshot_writer.stop()
+    except Exception:
+        pass
+
+atexit.register(_graceful_cleanup)
+try:
+    signal.signal(signal.SIGTERM, _graceful_cleanup)
+except (ValueError, AttributeError):
+    pass
+
+# -----------------------------------------------------------------------------
+# Video Streaming Generator (MJPEG)
+# -----------------------------------------------------------------------------
+def generate_frames():
+    """MJPEG fan-out over pre-encoded frames with backpressure and frame dropping."""
+    camera_stream.add_stream_subscriber()
+    last_seq = -1
+    try:
+        while True:
+            with camera_stream.frame_cond:
+                if camera_stream.current_jpeg_seq == last_seq:
+                    camera_stream.frame_cond.wait(timeout=1.0)
+                seq = camera_stream.current_jpeg_seq
+                jpeg_bytes = camera_stream.current_jpeg_bytes
+            if jpeg_bytes is None or seq == last_seq:
+                # No new frame yet; loop and wait again. The outer server will
+                # close this generator when the client disconnects.
+                continue
+            last_seq = seq
+            yield (
+                b"--frame\r\n"
+                b"Content-Type: image/jpeg\r\n\r\n" + jpeg_bytes + b"\r\n"
+            )
+    except GeneratorExit:
+        raise
+    finally:
+        camera_stream.remove_stream_subscriber()
+
+
+# -----------------------------------------------------------------------------
+# Flask Web Routes
+# -----------------------------------------------------------------------------
+@app.route("/")
+def index():
+    """Main Plant Management Dashboard (React SPA or fallback template)."""
+    dist_index = FRONTEND_DIST / "index.html"
+    if dist_index.exists():
+        return send_from_directory(FRONTEND_DIST, "index.html")
+    return render_template("index.html")
+
+
+@app.route("/monitor")
+def monitor():
+    """Overhead Conveyor Kiosk Display for plant floor workers."""
+    dist_monitor = FRONTEND_DIST / "monitor.html"
+    if dist_monitor.exists():
+        return send_from_directory(FRONTEND_DIST, "monitor.html")
+    return render_template("monitor.html")
+
+
+@app.route("/assets/<path:filename>")
+def serve_frontend_assets(filename):
+    """Serve built frontend static assets (JS, CSS, icons, fonts)."""
+    assets_dir = FRONTEND_DIST / "assets"
+    if assets_dir.exists():
+        resp = send_from_directory(assets_dir, filename)
+        resp.headers["Cache-Control"] = "public, max-age=31536000, immutable"
+        return resp
+    abort(404)
+
+
+@app.route("/video_feed")
+def video_feed():
+    """MJPEG Video Feed Route for live browser display."""
+    resp = Response(generate_frames(), mimetype="multipart/x-mixed-replace; boundary=frame")
+    resp.headers["Cache-Control"] = "no-cache, no-store, must-revalidate"
+    resp.headers["Pragma"] = "no-cache"
+    resp.headers["Expires"] = "0"
+    return resp
+
+
+@app.route("/stream/hls/<path:filename>")
+def serve_hls_stream(filename):
+    """Serve hardware-encoded H.264 NVENC HLS playlist and segments."""
+    nvenc_hls.activate()
+    hls_file = nvenc_hls.hls_dir / filename
+    if not hls_file.exists():
+        abort(404)
+    resp = send_from_directory(nvenc_hls.hls_dir, filename)
+    resp.headers["Cache-Control"] = "no-cache, no-store, must-revalidate"
+    return resp
+
+
+@app.route("/snapshots/<filename>")
+def serve_snapshot(filename):
+    """Serve saved crate inspection snapshots with cache header."""
+    resp = send_from_directory(SNAPSHOT_DIR, filename)
+    resp.headers["Cache-Control"] = "public, max-age=86400"
+    return resp
+
+
+@app.route("/healthz")
+@app.route("/api/v1/health")
+def healthz():
+    """Production health check endpoint exposing decode mode, FPS, latency percentiles, and persistence."""
+    vram_mb = get_gpu_vram_mb()
+    status_summary = dict(state.current_frame_status)
+    pipeline_status = status_summary.get("pipeline_status", "STANDBY")
+    healthy = pipeline_status in ("LIVE", "SIM", "STANDBY")
+    p50_ms, p95_ms = ai_engine.get_latency_percentiles()
+    rtsp_reconnects = 0
+    if camera_stream.reader is not None and hasattr(camera_stream.reader, "reconnect_count"):
+        rtsp_reconnects = int(camera_stream.reader.reconnect_count)
+
+    return jsonify({
+        "status": "ok" if healthy else "degraded",
+        "pipeline_status": pipeline_status,
+        "decode_mode": status_summary.get("decode_mode", "UNKNOWN"),
+        "capture_fps": status_summary.get("capture_fps", 0.0),
+        "inference_fps": status_summary.get("inference_fps", 0.0),
+        "inference_p50_ms": p50_ms,
+        "inference_p95_ms": p95_ms,
+        "encode_fps": status_summary.get("encode_fps", 0.0),
+        "stream_fps": status_summary.get("stream_fps", 0.0),
+        "frame_age_ms": status_summary.get("frame_age_ms", 0.0),
+        "rtsp_reconnect_count": rtsp_reconnects,
+        "snapshot_queue_depth": snapshot_writer.queue.qsize(),
+        "db_write_ms": db.last_write_ms,
+        "strict_counting": bool(state.strict_counting),
+        "roi_margin": float(state.roi_margin),
+        "gpu_vram_mb": vram_mb,
+        "gpu_total_mb": 8192,
+        "gpu_name": "NVIDIA GeForce RTX 3050",
+        "model_mode": state.model_mode,
+        "subscribers": getattr(camera_stream, "stream_subscribers", 0),
+        "active_source": camera_stream.active_source_label,
+        "app_version": APP_VERSION,
+    }), (200 if healthy else 503)
+
+
+@app.route("/api/v1/diagnostics")
+def get_diagnostics():
+    """Detailed pipeline diagnostics including GStreamer ring buffer and GPU info."""
+    from cctv_stream import get_gst_diagnostics, check_gstreamer_capabilities
+    return jsonify({
+        "gstreamer_caps": check_gstreamer_capabilities(),
+        "gstreamer_logs": get_gst_diagnostics(),
+        "gpu_vram_mb": get_gpu_vram_mb(force=True),
+        "gpu_total_mb": 8192,
+        "gpu_name": "NVIDIA GeForce RTX 3050",
+        "model_mode": state.model_mode,
+        "camera_source": state.camera_index,
+        "active_source_label": camera_stream.active_source_label,
+        "pipeline_status": state.current_frame_status.get("pipeline_status", "UNKNOWN"),
+        "decode_mode": state.current_frame_status.get("decode_mode", "UNKNOWN"),
+        "stream_subscribers": getattr(camera_stream, "stream_subscribers", 0),
+        "app_version": APP_VERSION,
+    })
+
+
+@app.route("/api/v1/stream")
+def sse_stream():
+    """Server-Sent Events real-time telemetry stream (4 Hz tick + change events)."""
+    q = sse_broker.subscribe()
+
+    def stream_gen():
+        initial_data = build_stats_payload()
+        yield f"event: tick\ndata: {json.dumps(initial_data)}\n\n"
+        last_heartbeat = time.time()
+        try:
+            while True:
+                try:
+                    msg = q.get(timeout=1.0)
+                    yield msg
+                except queue.Empty:
+                    pass
+                now = time.time()
+                if (now - last_heartbeat) > 15.0:
+                    last_heartbeat = now
+                    yield ": ping\n\n"
+        except GeneratorExit:
+            pass
+        finally:
+            sse_broker.unsubscribe(q)
+
+    return Response(
+        stream_gen(),
+        mimetype="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "X-Accel-Buffering": "no",
+            "Connection": "keep-alive",
+            "Access-Control-Allow-Origin": "*",
+        },
+    )
+
+
+# -----------------------------------------------------------------------------
+# REST API Endpoints
+# -----------------------------------------------------------------------------
+@app.route("/api/stats")
+def get_stats():
+    """Returns shift totals, variant distribution, and real-time crate status."""
+    return jsonify(build_stats_payload())
+
+
+@app.route("/api/cameras")
+def get_cameras():
+    """Returns detected camera inputs, verified video loops, and continuous simulation."""
+    is_cctv_live = check_cctv_online() if callable(check_cctv_online) else False
+    is_cctv_active = str(state.camera_index).lower() in ("cctv", "rtsp", "network", "hipc") or str(state.camera_index).startswith("rtsp://")
+    cameras = [
+        {
+            "id": "cctv",
+            "name": f"Hi-Focus CCTV Camera (HIPC-T4515-ADLS-I2 @ 192.168.1.2) {'[ONLINE - 25 FPS]' if is_cctv_live else '[OFFLINE]'}",
+            "active": is_cctv_active,
+            "type": "cctv",
+            "online": is_cctv_live,
+        },
+        {
+            "id": "0",
+            "name": "Camera 0 (Default USB / Integrated Webcam)",
+            "active": (str(state.camera_index) == "0"),
+            "type": "hardware",
+        },
+        {
+            "id": "1",
+            "name": "Camera 1 (External HD Industrial Camera)",
+            "active": (str(state.camera_index) == "1"),
+            "type": "hardware",
+        },
+        {
+            "id": "2",
+            "name": "Camera 2 (OBS Virtual Camera)",
+            "active": (str(state.camera_index) == "2"),
+            "type": "hardware",
+        },
+        {
+            "id": "-1",
+            "name": "Simulation (Continuous Conveyor Dataset Stream)",
+            "active": (str(state.camera_index) in ("-1", "simulation", "sim")),
+            "type": "sim",
+        },
+    ]
+
+    # Pre-recorded and uploaded conveyor video files
+    if UPLOAD_DIR.exists():
+        for vid in sorted(UPLOAD_DIR.glob("*.*")):
+            if vid.suffix.lower() in (".mp4", ".avi", ".mov", ".mkv"):
+                val = f"file:{vid.name}"
+                cameras.append({
+                    "id": val,
+                    "name": f"Video Loop: {vid.stem.replace('_', ' ').title()} ({vid.name})",
+                    "active": (str(state.camera_index) == val),
+                    "type": "video",
+                })
+
+    # Dynamically probed active hardware cameras (if any beyond Camera 2)
+    hw_cams = detect_hardware_cameras()
+    existing_ids = {c["id"] for c in cameras}
+    for cam_id, cam_label in hw_cams:
+        if cam_id not in existing_ids:
+            cameras.append({
+                "id": cam_id,
+                "name": f"{cam_label}",
+                "active": (str(state.camera_index) == str(cam_id)),
+                "type": "hardware",
+            })
+
+    return jsonify(cameras)
+
+
+@app.route("/api/upload_video", methods=["POST"])
+def upload_video():
+    """Upload a factory conveyor video for instant inspection testing and looping."""
+    if "video" not in request.files:
+        return jsonify({"success": False, "message": "No video file provided"}), 400
+    file = request.files["video"]
+    if not file or file.filename == "":
+        return jsonify({"success": False, "message": "No file selected"}), 400
+
+    clean_name = "".join(c for c in file.filename if c.isalnum() or c in (".", "_", "-")).strip()
+    target_path = UPLOAD_DIR / clean_name
+    file.save(str(target_path))
+    print(f"[Upload] Saved conveyor video to: {target_path}")
+
+    val = f"file:{clean_name}"
+    success, msg = camera_stream.switch_source(val)
+    return jsonify({
+        "success": success,
+        "message": f"Conveyor video '{clean_name}' uploaded: {msg}",
+        "id": val,
+        "filename": clean_name,
+    })
+
+
+@app.route("/api/crates")
+@app.route("/api/audit-log")
+def get_recent_crates():
+    """Returns recent inspected crates."""
+    with state.lock:
+        return jsonify(list(state.recent_crates))
+
+
+@app.route("/api/telemetry")
+def get_telemetry():
+    """Backward compatibility alias for stats."""
+    return get_stats()
+
+
+@app.route("/api/alerts")
+def get_alerts():
+    """Returns recent defect notifications."""
+    with state.lock:
+        return jsonify(list(state.alerts))
+
+
+@app.route("/api/trigger_crate", methods=["POST"])
+def trigger_crate():
+    """Manual or hardware sensor trigger to log current crate."""
+    with camera_stream.frame_lock:
+        frame = camera_stream.current_annotated_frame
+    summary = state.current_frame_status
+    if frame is None or not summary.get("has_crate", False):
+        return jsonify({"success": False, "message": "No crate detected in camera view"}), 400
+
+    record = camera_stream.log_crate(summary, frame)
+    return jsonify({"success": True, "crate": record})
+
+
+@app.route("/api/reset_shift", methods=["POST"])
+def reset_shift():
+    """Reset shift production counts."""
+    state.reset_shift()
+    camera_stream._reset_motion_detector()
+    return jsonify({"success": True, "message": "Shift statistics reset successfully"})
+
+
+@app.route("/api/settings", methods=["POST"])
+def update_settings():
+    """Update confidence threshold, camera source, ROI margin, strict mode, or auto-log state."""
+    data = request.json or {}
+    with state.lock:
+        if "confidence_threshold" in data:
+            state.confidence_threshold = float(data["confidence_threshold"])
+        if "auto_log_enabled" in data:
+            state.auto_log_enabled = bool(data["auto_log_enabled"])
+        if "strict_counting" in data:
+            state.strict_counting = bool(data["strict_counting"])
+        if "roi_margin" in data:
+            state.roi_margin = max(0.08, min(0.35, float(data["roi_margin"])))
+
+    success = True
+    msg = "Settings updated successfully"
+    if "camera_index" in data:
+        success, msg = camera_stream.switch_source(data["camera_index"])
+
+    return jsonify({
+        "success": success,
+        "message": msg,
+        "settings": {
+            "confidence_threshold": state.confidence_threshold,
+            "auto_log_enabled": state.auto_log_enabled,
+            "strict_counting": state.strict_counting,
+            "roi_margin": state.roi_margin,
+            "camera_index": state.camera_index,
+        }
+    }), (200 if success else 400)
+
+
+@app.route("/api/booth", methods=["GET", "POST"])
+def manage_booth():
+    """Get or update active vehicle booth loading requirements."""
+    if request.method == "POST":
+        data = request.json or {}
+        with state.lock:
+            if "booth_id" in data:
+                state.active_booth["booth_id"] = data["booth_id"]
+            if "name" in data:
+                state.active_booth["name"] = data["name"]
+            if "vehicle_no" in data:
+                state.active_booth["vehicle_no"] = data["vehicle_no"]
+            if "requirements" in data:
+                state.active_booth["requirements"] = data["requirements"]
+            if "reset_loaded" in data and data["reset_loaded"]:
+                for k in state.active_booth["loaded"]:
+                    state.active_booth["loaded"][k] = 0
+            booth_copy = dict(state.active_booth)
+        try:
+            db.save_booth(booth_copy)
+        except Exception as e:
+            print(f"[DB Booth Save Note]: {e}")
+        try:
+            sse_broker.publish("booth", booth_copy)
+        except Exception:
+            pass
+        return jsonify({"success": True, "booth": booth_copy})
+
+    with state.lock:
+        return jsonify(state.active_booth)
+
+
+@app.route("/api/export_csv")
+def export_csv():
+    """Download shift audit CSV log (backed by SQLite WAL with flat CSV fallback)."""
+    try:
+        rows = db.iter_shift_crates_for_csv(getattr(state, "shift_id", None))
+        if rows:
+            buf = io.StringIO()
+            writer = csv.writer(buf)
+            writer.writerow(["Timestamp", "Crate_ID", "Verdict", "Total_Packets", "Liters", "Value_Rs", "Breakdown"])
+            for r in rows:
+                writer.writerow([
+                    r["created_at"],
+                    r["crate_id"],
+                    r["verdict"],
+                    r["verified_packets"],
+                    r["total_liters"],
+                    r["total_value_rs"],
+                    r["breakdown_json"],
+                ])
+            return Response(
+                buf.getvalue(),
+                mimetype="text/csv",
+                headers={"Content-disposition": f"attachment; filename=aavin_audit_{datetime.now().strftime('%Y%m%d')}.csv"},
+            )
+    except Exception as e:
+        print(f"[CSV DB Export Note]: {e}")
+    if not AUDIT_LOG_CSV.exists():
+        return "No audit logs available yet.", 404
+    with open(AUDIT_LOG_CSV, "r", encoding="utf-8") as f:
+        content = f.read()
+    return Response(
+        content,
+        mimetype="text/csv",
+        headers={"Content-disposition": f"attachment; filename=aavin_audit_{datetime.now().strftime('%Y%m%d')}.csv"},
+    )
+
+
+@app.after_request
+def add_cors_headers(response):
+    """Enable CORS for local frontend development and production assets."""
+    response.headers["Access-Control-Allow-Origin"] = "*"
+    response.headers["Access-Control-Allow-Methods"] = "GET, POST, OPTIONS"
+    response.headers["Access-Control-Allow-Headers"] = "Content-Type, Authorization"
+    return response
+
+
+@app.route("/<path:path>")
+def catch_all_spa(path):
+    """HTML5 pushState router fallback for client-side routing."""
+    if path.startswith("api/") or path.startswith("snapshots/") or path.startswith("assets/"):
+        abort(404)
+    file_in_dist = FRONTEND_DIST / path
+    if file_in_dist.is_file():
+        return send_from_directory(FRONTEND_DIST, path)
+    dist_index = FRONTEND_DIST / "index.html"
+    if dist_index.exists():
+        return send_from_directory(FRONTEND_DIST, "index.html")
+    abort(404)
+
+
+# -----------------------------------------------------------------------------
+# Main Application Entrypoint
+# -----------------------------------------------------------------------------
+if __name__ == "__main__":
+    port = 5000
+    print("\n" + "=" * 70)
+    print("   AAVIN DAIRY CONVEYOR PACKET INSPECTION & CRATE MONITOR")
+    print(f"   Localhost Dashboard:  http://localhost:{port}")
+    print(f"   Overhead Kiosk View:  http://localhost:{port}/monitor")
+    print("=" * 70 + "\n")
+    app.run(host="0.0.0.0", port=port, debug=False, threaded=True)

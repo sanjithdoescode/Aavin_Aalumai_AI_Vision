@@ -1,0 +1,11 @@
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=Aavin Vision AI Dashboard
+Comment=Aavin Milk Quality Control & Conveyor Crate Vision AI
+Exec=/home/aavin/Downloads/Aavin-RFDETR/launch_dashboard.sh
+Icon=/home/aavin/Downloads/Aavin-RFDETR/web_dashboard/static/images/aavin_logo.jpg
+Path=/home/aavin/Downloads/Aavin-RFDETR
+Terminal=true
+Categories=Development;Science;ArtificialIntelligence;
+StartupNotify=true

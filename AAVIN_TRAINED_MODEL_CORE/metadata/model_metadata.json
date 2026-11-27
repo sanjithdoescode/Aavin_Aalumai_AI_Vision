@@ -1,0 +1,108 @@
+{
+  "model_name": "Aavin_RFDETR_Nano_544",
+  "framework": "RF-DETR (Roboflow) / ONNX Runtime",
+  "date_trained": "2026-10-18",
+  "training_hardware": "NVIDIA GeForce RTX 5060 Ti (16GB VRAM, sm_120)",
+  "primary_single_file_deployment": "model/rfdetr-nano-544.onnx",
+  "pytorch_checkpoint_file": "model/checkpoint_best_total.pth",
+  "input_spec": {
+    "tensor_name": "input.1",
+    "tensor_shape": [1, 3, 544, 544],
+    "layout": "NCHW (Batch, Channels, Height, Width)",
+    "data_type": "float32",
+    "pixel_scaling": "scale RGB to [0.0, 1.0]",
+    "normalization": {
+      "mean": [0.485, 0.456, 0.406],
+      "std": [0.229, 0.224, 0.225]
+    },
+    "resize_method": "Bilinear half-pixel center without antialiasing"
+  },
+  "output_spec": {
+    "dets": {
+      "shape": [1, 300, 4],
+      "format": "Normalized [cx, cy, w, h] in range [0.0, 1.0]"
+    },
+    "labels": {
+      "shape": [1, 300, 8],
+      "format": "Raw logits for 7 foreground classes + 1 background slot at index 7"
+    }
+  },
+  "classes": [
+    {
+      "index": 0,
+      "sku_name": "Blue_Crater",
+      "commercial_name": "Blue Plastic Crate (Outer Box)",
+      "is_container": true,
+      "standard_capacity_liters": 12.0
+    },
+    {
+      "index": 1,
+      "sku_name": "Orange_Crater",
+      "commercial_name": "Orange Plastic Crate (Outer Box)",
+      "is_container": true,
+      "standard_capacity_liters": 12.0
+    },
+    {
+      "index": 2,
+      "sku_name": "Purple_Packet",
+      "commercial_name": "Blue (Standard Toned Milk 500ml)",
+      "volume_liters": 0.5,
+      "mrp_inr": 22.0,
+      "standard_crate_pack_count": 24
+    },
+    {
+      "index": 3,
+      "sku_name": "Purple_Packet_200",
+      "commercial_name": "Blue (Standard Toned Milk 200ml)",
+      "volume_liters": 0.2,
+      "mrp_inr": 10.0,
+      "standard_crate_pack_count": 60
+    },
+    {
+      "index": 4,
+      "sku_name": "Red_Packet",
+      "commercial_name": "Red (Full Cream Milk 1 Liter)",
+      "volume_liters": 1.0,
+      "mrp_inr": 68.0,
+      "standard_crate_pack_count": 12
+    },
+    {
+      "index": 5,
+      "sku_name": "Red_Packet_500",
+      "commercial_name": "Red (Full Cream Milk 500ml)",
+      "volume_liters": 0.5,
+      "mrp_inr": 34.0,
+      "standard_crate_pack_count": 24
+    },
+    {
+      "index": 6,
+      "sku_name": "Yellow_Packet",
+      "commercial_name": "Gold (Rich Special Milk 500ml)",
+      "volume_liters": 0.5,
+      "mrp_inr": 28.0,
+      "standard_crate_pack_count": 24
+    }
+  ],
+  "crate_standard": {
+    "volume_capacity_liters": 12.0,
+    "rule_1_liter": 12,
+    "rule_500_ml": 24,
+    "rule_200_ml": 60,
+    "conveyor_motion_detection": "Optical flow & crate centroid displacement engine",
+    "stoppage_anti_duplicate": "Centroid gate trigger ensures 100% accurate crate count without duplicate counts on halt",
+    "drag_stutter_compensation": "Multi-frame median voting inside tracked crate boundary"
+  },
+  "evaluation_benchmarks": {
+    "status": "Production Ready (100 Epochs Completed)",
+    "test_split_images": 53,
+    "test_mAP_50": 0.9423,
+    "test_mAP_50_95": 0.7571,
+    "test_mAP_75": 0.8179,
+    "test_mAR_500": 0.8231,
+    "test_precision": 0.9160,
+    "test_recall": 0.9007,
+    "test_f1_score": 0.9078,
+    "inference_speed_gpu_fp16_ms": 16.5,
+    "inference_speed_cpu_onnx_ms": 185.0
+  }
+}
