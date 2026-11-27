@@ -1,0 +1,36 @@
+# Virtual environments & dependencies
+venv/
+.venv_linux/
+node_modules/
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Large model weights, TensorRT caches & datasets
+*.pth
+*.pt
+*.onnx
+*.engine
+*.timing
+model/
+runs/
+dataset/
+AAVIN_TRAINED_MODEL_CORE/model/
+Aavin_Vision_Portable/model/
+aavin_deployment_package/*.onnx
+
+# Runtime databases, logs, snapshots & uploads
+*.db
+*.db-shm
+*.db-wal
+*.csv
+web_dashboard/snapshots/
+web_dashboard/uploads/
+Aavin_Vision_Portable/web_dashboard/snapshots/
+Aavin_Vision_Portable/web_dashboard/uploads/
+onnxruntime_profile__*.json
+
+# Build / media outputs
+*.mp4
+aavin_launch_video/out/
+.DS_Store

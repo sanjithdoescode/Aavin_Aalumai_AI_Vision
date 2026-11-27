@@ -1,0 +1,837 @@
+/* ==========================================================================
+   GOVERNMENT OF TAMIL NADU — DEPARTMENT OF DAIRY DEVELOPMENT (AAVIN)
+   AAVIN MILK VISION AI QUALITY ASSURANCE & CONVEYOR CRATE MONITOR
+   Production Enterprise White Theme — Industrial SCADA / MES Grade
+   ========================================================================== */
+
+@import url('https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600;700&display=swap');
+
+:root {
+  /* Surface & Base Colors (Pure Crisp Enterprise White) */
+  --bg-app: #f8fafc;
+  --bg-surface: #ffffff;
+  --bg-surface-subtle: #f1f5f9;
+  --bg-surface-hover: #f8fafc;
+
+  /* Borders & Dividers */
+  --border-subtle: #e2e8f0;
+  --border-medium: #cbd5e1;
+  --border-focus: #0284c7;
+
+  /* Institutional Government & Aavin Dairy Brand Palette */
+  --aavin-navy: #003366;          /* Official Aavin Heritage Navy */
+  --aavin-blue: #0284c7;          /* Primary Operations Blue */
+  --aavin-blue-hover: #0369a1;
+  --aavin-blue-light: #f0f9ff;
+  --aavin-blue-border: #bae6fd;
+
+  /* Typography */
+  --text-primary: #0f172a;        /* Deep Slate Headings */
+  --text-secondary: #475569;      /* Body & Explanations */
+  --text-muted: #64748b;          /* Metadata & Captions */
+  --text-dim: #94a3b8;            /* Minor Indicators */
+
+  /* Operational Status Accents (Restrained, High-Contrast) */
+  --status-pass: #059669;         /* Pass / Compliant */
+  --status-pass-bg: #ecfdf5;
+  --status-pass-border: #a7f3d0;
+
+  --status-defect: #dc2626;       /* Reject / Underfilled */
+  --status-defect-bg: #fef2f2;
+  --status-defect-border: #fecaca;
+
+  --status-warn: #d97706;         /* Warning / Overfilled */
+  --status-warn-bg: #fffbeb;
+  --status-warn-border: #fde68a;
+
+  /* Aavin Milk SKU Colors (Authentic Factory Packets) */
+  --sku-blue500: #2563eb;         /* Toned 500ml (₹22) */
+  --sku-blue500-bg: #eff6ff;
+  --sku-blue500-border: #bfdbfe;
+
+  --sku-blue200: #7c3aed;         /* Toned 200ml (₹10) */
+  --sku-blue200-bg: #f5f3ff;
+  --sku-blue200-border: #ddd6fe;
+
+  --sku-red1000: #dc2626;         /* Full Cream 1L (₹68) */
+  --sku-red1000-bg: #fef2f2;
+  --sku-red1000-border: #fecaca;
+
+  --sku-red500: #ea580c;          /* Full Cream 500ml (₹34) */
+  --sku-red500-bg: #fff7ed;
+  --sku-red500-border: #fed7aa;
+
+  --sku-gold500: #d97706;         /* Rich Special 500ml (₹28) */
+  --sku-gold500-bg: #fffbeb;
+  --sku-gold500-border: #fde68a;
+
+  /* Elevation Shadows */
+  --shadow-card: 0 1px 3px 0 rgba(15, 23, 42, 0.05), 0 1px 2px -1px rgba(15, 23, 42, 0.03);
+  --shadow-card-hover: 0 4px 6px -1px rgba(15, 23, 42, 0.07), 0 2px 4px -2px rgba(15, 23, 42, 0.04);
+  --shadow-popover: 0 10px 15px -3px rgba(15, 23, 42, 0.08), 0 4px 6px -4px rgba(15, 23, 42, 0.04);
+
+  --radius-sm: 6px;
+  --radius-md: 8px;
+  --radius-lg: 12px;
+}
+
+/* Base Styles */
+*, *::before, *::after {
+  margin: 0;
+  padding: 0;
+  box-sizing: border-box;
+}
+
+body {
+  font-family: 'Plus Jakarta Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+  background-color: var(--bg-app);
+  color: var(--text-secondary);
+  line-height: 1.5;
+  -webkit-font-smoothing: antialiased;
+  min-height: 100vh;
+}
+
+/* ==========================================================================
+   OFFICIAL INSTITUTIONAL HEADER
+   ========================================================================== */
+header.app-header {
+  background: var(--bg-surface);
+  border-bottom: 1px solid var(--border-subtle);
+  padding: 0.75rem 1.5rem;
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  position: sticky;
+  top: 0;
+  z-index: 50;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.03);
+}
+
+.brand-section {
+  display: flex;
+  align-items: center;
+  gap: 1rem;
+}
+
+.brand-logo-img {
+  width: 46px;
+  height: 46px;
+  object-fit: contain;
+  border-radius: var(--radius-sm);
+  background: #ffffff;
+  padding: 2px;
+  border: 1px solid var(--border-subtle);
+}
+
+.brand-titles {
+  display: flex;
+  flex-direction: column;
+}
+
+.govt-heading {
+  font-size: 0.68rem;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--aavin-navy);
+}
+
+.project-title {
+  font-size: 1.05rem;
+  font-weight: 800;
+  color: var(--text-primary);
+  letter-spacing: -0.01em;
+  line-height: 1.25;
+}
+
+.project-subtitle {
+  font-size: 0.72rem;
+  font-weight: 500;
+  color: var(--text-muted);
+}
+
+.header-status-group {
+  display: flex;
+  align-items: center;
+  gap: 0.75rem;
+}
+
+/* Status Pill Badges */
+.badge-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4rem;
+  padding: 0.35rem 0.65rem;
+  font-size: 0.72rem;
+  font-weight: 600;
+  border-radius: 9999px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-surface);
+  color: var(--text-secondary);
+}
+
+.status-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background-color: var(--status-pass);
+}
+
+.status-dot.active-conveyor {
+  animation: pulse-dot 2s infinite ease-in-out;
+}
+
+@keyframes pulse-dot {
+  0%, 100% { opacity: 1; transform: scale(1); }
+  50% { opacity: 0.4; transform: scale(0.85); }
+}
+
+/* Header Action Toolbar */
+.nav-buttons {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+}
+
+.btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4rem;
+  padding: 0.45rem 0.85rem;
+  font-size: 0.78rem;
+  font-weight: 600;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-surface);
+  color: var(--text-primary);
+  cursor: pointer;
+  text-decoration: none;
+  transition: all 0.15s ease-in-out;
+}
+
+.btn:hover {
+  background: var(--bg-surface-subtle);
+  border-color: var(--border-medium);
+}
+
+.btn-primary {
+  background: var(--aavin-blue);
+  color: #ffffff;
+  border-color: var(--aavin-blue);
+}
+
+.btn-primary:hover {
+  background: var(--aavin-blue-hover);
+  border-color: var(--aavin-blue-hover);
+}
+
+.btn-danger {
+  background: var(--bg-surface);
+  color: var(--status-defect);
+  border-color: var(--status-defect-border);
+}
+
+.btn-danger:hover {
+  background: var(--status-defect-bg);
+}
+
+/* ==========================================================================
+   MAIN DASHBOARD GRID LAYOUT
+   ========================================================================== */
+main.dashboard-container {
+  max-width: 1720px;
+  margin: 0 auto;
+  padding: 1.25rem 1.5rem;
+  display: flex;
+  flex-direction: column;
+  gap: 1.25rem;
+}
+
+/* Reusable Clean Card Container */
+.card {
+  background: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+  box-shadow: var(--shadow-card);
+  padding: 1.15rem 1.25rem;
+  transition: box-shadow 0.2s ease;
+}
+
+.card:hover {
+  box-shadow: var(--shadow-card-hover);
+}
+
+/* ==========================================================================
+   TOP ROW: PRODUCTION KPI TILES
+   ========================================================================== */
+.kpi-grid {
+  display: grid;
+  grid-template-columns: repeat(5, 1fr);
+  gap: 1rem;
+}
+
+.kpi-card {
+  background: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+  padding: 1rem 1.15rem;
+  box-shadow: var(--shadow-card);
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  border-left: 3px solid var(--border-medium);
+}
+
+.kpi-card.kpi-blue { border-left-color: var(--aavin-blue); }
+.kpi-card.kpi-emerald { border-left-color: var(--status-pass); }
+.kpi-card.kpi-purple { border-left-color: var(--sku-blue200); }
+.kpi-card.kpi-amber { border-left-color: var(--status-warn); }
+.kpi-card.kpi-ruby { border-left-color: var(--status-defect); }
+
+.kpi-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  margin-bottom: 0.35rem;
+}
+
+.kpi-title {
+  font-size: 0.72rem;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: var(--text-muted);
+}
+
+.kpi-icon {
+  width: 16px;
+  height: 16px;
+  color: var(--text-muted);
+}
+
+.kpi-value {
+  font-size: 1.65rem;
+  font-weight: 800;
+  color: var(--text-primary);
+  line-height: 1.15;
+  font-variant-numeric: tabular-nums;
+  margin-bottom: 0.35rem;
+}
+
+.kpi-sub {
+  font-size: 0.72rem;
+  color: var(--text-secondary);
+  font-weight: 500;
+  display: flex;
+  align-items: center;
+  gap: 0.35rem;
+}
+
+/* ==========================================================================
+   5-VARIANT CRATE CLASSIFICATION SCOREBOARD
+   ========================================================================== */
+.section-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  margin-bottom: 0.85rem;
+  padding-bottom: 0.65rem;
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.section-title-wrap {
+  display: flex;
+  align-items: center;
+  gap: 0.65rem;
+}
+
+.section-title-wrap h2 {
+  font-size: 0.85rem;
+  font-weight: 800;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--text-primary);
+}
+
+.crate-classification-grid {
+  display: grid;
+  grid-template-columns: repeat(5, 1fr);
+  gap: 0.85rem;
+}
+
+.crate-tile {
+  background: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm);
+  padding: 0.85rem 0.95rem;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  transition: all 0.15s ease;
+}
+
+.crate-tile:hover {
+  border-color: var(--border-medium);
+  background: var(--bg-surface-subtle);
+}
+
+.crate-tile-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  margin-bottom: 0.4rem;
+}
+
+.sku-swatch-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+  font-size: 0.72rem;
+  font-weight: 700;
+  color: var(--text-primary);
+}
+
+.sku-indicator {
+  width: 8px;
+  height: 8px;
+  border-radius: 2px;
+}
+
+.sku-mrp-tag {
+  font-size: 0.65rem;
+  font-weight: 700;
+  padding: 0.15rem 0.4rem;
+  border-radius: var(--radius-sm);
+  background: var(--bg-surface-subtle);
+  color: var(--text-muted);
+}
+
+.crate-tile-spec {
+  font-size: 0.68rem;
+  color: var(--text-muted);
+  margin-bottom: 0.65rem;
+}
+
+.crate-count-hero {
+  display: flex;
+  align-items: baseline;
+  gap: 0.35rem;
+  margin-bottom: 0.65rem;
+}
+
+.crate-count-num {
+  font-size: 1.45rem;
+  font-weight: 800;
+  color: var(--text-primary);
+  font-variant-numeric: tabular-nums;
+  line-height: 1;
+}
+
+.crate-count-unit {
+  font-size: 0.68rem;
+  font-weight: 700;
+  color: var(--text-muted);
+  text-transform: uppercase;
+}
+
+.crate-data-rows {
+  display: flex;
+  flex-direction: column;
+  gap: 0.25rem;
+  padding-top: 0.5rem;
+  border-top: 1px dashed var(--border-subtle);
+  font-size: 0.7rem;
+}
+
+.crate-data-row {
+  display: flex;
+  justify-content: space-between;
+  color: var(--text-muted);
+}
+
+.crate-data-row strong {
+  color: var(--text-primary);
+  font-variant-numeric: tabular-nums;
+}
+
+/* ==========================================================================
+   PRODUCTION HUB: VIDEO VIEWPORT & ACTIVE CRATE TELEMETRY
+   ========================================================================== */
+.production-hub {
+  display: grid;
+  grid-template-columns: 1.6fr 1fr;
+  gap: 1.25rem;
+}
+
+/* Left: Industrial Camera Feed */
+.video-card {
+  padding: 0;
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+}
+
+.video-header {
+  padding: 0.85rem 1.15rem;
+  background: var(--bg-surface);
+  border-bottom: 1px solid var(--border-subtle);
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+}
+
+.video-header-left {
+  display: flex;
+  align-items: center;
+  gap: 0.65rem;
+}
+
+.video-header-left h2 {
+  font-size: 0.88rem;
+  font-weight: 800;
+  color: var(--text-primary);
+  text-transform: uppercase;
+  letter-spacing: 0.03em;
+}
+
+.video-frame-container {
+  background: #0f172a;
+  position: relative;
+  width: 100%;
+  aspect-ratio: 16 / 9;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+}
+
+.video-stream-img {
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+}
+
+/* Industrial Camera On-Screen Display (OSD) */
+.camera-osd-top {
+  position: absolute;
+  top: 10px;
+  left: 12px;
+  right: 12px;
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  pointer-events: none;
+}
+
+.osd-chip {
+  background: rgba(15, 23, 42, 0.78);
+  backdrop-filter: blur(4px);
+  color: #f8fafc;
+  font-family: 'JetBrains Mono', monospace;
+  font-size: 0.68rem;
+  font-weight: 600;
+  padding: 0.25rem 0.55rem;
+  border-radius: var(--radius-sm);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  display: flex;
+  align-items: center;
+  gap: 0.4rem;
+}
+
+.osd-chip-rec {
+  color: #ef4444;
+}
+
+.osd-chip-rec::before {
+  content: '';
+  display: inline-block;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background-color: #ef4444;
+  animation: pulse-dot 1.5s infinite;
+}
+
+/* Big Status Verdict Banner Directly Under Camera */
+.verdict-banner {
+  padding: 0.85rem 1.15rem;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  border-bottom: 1px solid var(--border-subtle);
+  background: var(--bg-surface-subtle);
+  transition: all 0.25s ease;
+}
+
+.verdict-banner.verdict-pass {
+  background: var(--status-pass-bg);
+  border-color: var(--status-pass-border);
+}
+
+.verdict-banner.verdict-defect {
+  background: var(--status-defect-bg);
+  border-color: var(--status-defect-border);
+}
+
+.verdict-banner.verdict-warn {
+  background: var(--status-warn-bg);
+  border-color: var(--status-warn-border);
+}
+
+.verdict-main-title {
+  font-size: 1.05rem;
+  font-weight: 800;
+  letter-spacing: -0.01em;
+  color: var(--text-primary);
+}
+
+.verdict-banner.verdict-pass .verdict-main-title { color: var(--status-pass); }
+.verdict-banner.verdict-defect .verdict-main-title { color: var(--status-defect); }
+.verdict-banner.verdict-warn .verdict-main-title { color: var(--status-warn); }
+
+.verdict-sub-text {
+  font-size: 0.75rem;
+  color: var(--text-muted);
+  font-weight: 500;
+}
+
+.video-controls-strip {
+  padding: 0.75rem 1.15rem;
+  background: var(--bg-surface);
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 1rem;
+  font-size: 0.75rem;
+}
+
+.slider-group {
+  display: flex;
+  align-items: center;
+  gap: 0.65rem;
+}
+
+.slider-group input[type="range"] {
+  accent-color: var(--aavin-blue);
+  cursor: pointer;
+}
+
+/* Right: Active Crate Inspection & Occlusion Resolver */
+.crate-status-panel {
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  gap: 1rem;
+}
+
+.card-title {
+  font-size: 0.85rem;
+  font-weight: 800;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--text-primary);
+  margin-bottom: 0.65rem;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+
+/* Multi-Stage Count Verification Block */
+.occlusion-grid {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 0.5rem;
+  margin-bottom: 0.85rem;
+}
+
+.occlusion-box {
+  background: var(--bg-surface-subtle);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm);
+  padding: 0.75rem;
+  display: flex;
+  flex-direction: column;
+}
+
+.occlusion-label {
+  font-size: 0.68rem;
+  font-weight: 700;
+  text-transform: uppercase;
+  color: var(--text-muted);
+  margin-bottom: 0.25rem;
+}
+
+.occlusion-val {
+  font-size: 1.4rem;
+  font-weight: 800;
+  color: var(--text-primary);
+  font-variant-numeric: tabular-nums;
+  line-height: 1.2;
+}
+
+.occlusion-note {
+  font-size: 0.7rem;
+  color: var(--aavin-blue);
+  font-weight: 600;
+  background: var(--aavin-blue-light);
+  border: 1px solid var(--aavin-blue-border);
+  padding: 0.45rem 0.65rem;
+  border-radius: var(--radius-sm);
+}
+
+/* Shift Variant Distribution Bars */
+.variant-distribution {
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+}
+
+.variant-row {
+  display: flex;
+  align-items: center;
+  gap: 0.65rem;
+  font-size: 0.72rem;
+}
+
+.variant-name-label {
+  width: 140px;
+  font-weight: 600;
+  color: var(--text-secondary);
+  display: flex;
+  align-items: center;
+  gap: 0.4rem;
+  flex-shrink: 0;
+}
+
+.variant-color-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 2px;
+}
+
+.bar-track {
+  flex: 1;
+  height: 8px;
+  background: var(--bg-surface-subtle);
+  border-radius: 9999px;
+  overflow: hidden;
+  border: 1px solid var(--border-subtle);
+}
+
+.bar-fill {
+  height: 100%;
+  border-radius: 9999px;
+  transition: width 0.3s ease;
+}
+
+.variant-count-val {
+  width: 70px;
+  text-align: right;
+  font-family: 'JetBrains Mono', monospace;
+  font-weight: 600;
+  color: var(--text-primary);
+  flex-shrink: 0;
+}
+
+/* ==========================================================================
+   BOTTOM OPERATIONS GRID: BOOTH TRACKER & AUDIT LOGS
+   ========================================================================== */
+.bottom-grid {
+  display: grid;
+  grid-template-columns: 1.25fr 1fr;
+  gap: 1.25rem;
+}
+
+/* Tables */
+.data-table-wrap {
+  overflow-x: auto;
+}
+
+table.data-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 0.74rem;
+  text-align: left;
+}
+
+table.data-table th {
+  background: var(--bg-surface-subtle);
+  padding: 0.55rem 0.75rem;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--text-muted);
+  border-bottom: 1px solid var(--border-subtle);
+  border-top: 1px solid var(--border-subtle);
+}
+
+table.data-table td {
+  padding: 0.55rem 0.75rem;
+  border-bottom: 1px solid var(--border-subtle);
+  color: var(--text-secondary);
+  font-variant-numeric: tabular-nums;
+}
+
+table.data-table tr:hover {
+  background: var(--bg-surface-subtle);
+}
+
+/* Alert Event Stream */
+.alert-feed {
+  display: flex;
+  flex-direction: column;
+  gap: 0.45rem;
+  max-height: 220px;
+  overflow-y: auto;
+}
+
+.alert-item {
+  padding: 0.45rem 0.65rem;
+  border-radius: var(--radius-sm);
+  font-size: 0.72rem;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-surface);
+}
+
+.alert-item.alert-info { border-left: 3px solid var(--aavin-blue); }
+.alert-item.alert-warn { border-left: 3px solid var(--status-warn); background: var(--status-warn-bg); }
+.alert-item.alert-defect { border-left: 3px solid var(--status-defect); background: var(--status-defect-bg); }
+
+/* Modal Preview */
+.modal-overlay {
+  display: none;
+  position: fixed;
+  inset: 0;
+  background: rgba(15, 23, 42, 0.6);
+  backdrop-filter: blur(4px);
+  z-index: 1000;
+  align-items: center;
+  justify-content: center;
+}
+
+.modal-content {
+  background: #ffffff;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-subtle);
+  box-shadow: var(--shadow-popover);
+  width: 90%;
+  max-width: 680px;
+  padding: 1.25rem;
+}
+
+/* Responsive adjustments */
+@media (max-width: 1280px) {
+  .kpi-grid { grid-template-columns: repeat(3, 1fr); }
+  .crate-classification-grid { grid-template-columns: repeat(3, 1fr); }
+  .production-hub { grid-template-columns: 1fr; }
+  .bottom-grid { grid-template-columns: 1fr; }
+}
+
+@media (max-width: 768px) {
+  .kpi-grid { grid-template-columns: 1fr; }
+  .crate-classification-grid { grid-template-columns: 1fr; }
+  header.app-header { flex-direction: column; gap: 0.75rem; align-items: flex-start; }
+}

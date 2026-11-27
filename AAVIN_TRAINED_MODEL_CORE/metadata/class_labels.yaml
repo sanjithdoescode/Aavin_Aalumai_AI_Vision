@@ -1,0 +1,20 @@
+# Aavin Milk Packet & Crate Vision AI - Class Label Definition (Final Production Model)
+names:
+  0: Blue_Crater       # Outer plastic milk crate (Blue container)
+  1: Orange_Crater     # Outer plastic milk crate (Orange container)
+  2: Purple_Packet     # Commercial: Blue (Standard Toned Milk 500ml) - Rs. 22
+  3: Purple_Packet_200 # Commercial: Blue (Standard Toned Milk 200ml) - Rs. 10
+  4: Red_Packet        # Commercial: Red (Full Cream Milk 1000ml / 1L) - Rs. 68
+  5: Red_Packet_500    # Commercial: Red (Full Cream Milk 500ml) - Rs. 34
+  6: Yellow_Packet     # Commercial: Gold (Rich Special Milk 500ml) - Rs. 28
+
+nc: 7
+
+crate_capacity_12L:
+  Purple_Packet: 24        # 24 * 0.5L = 12L
+  Purple_Packet_200: 60    # 60 * 0.2L = 12L
+  Red_Packet: 12           # 12 * 1.0L = 12L
+  Red_Packet_500: 24       # 24 * 0.5L = 12L
+  Yellow_Packet: 24        # 24 * 0.5L = 12L
+  Blue_Crater: 1           # 1 Outer Crate Unit
+  Orange_Crater: 1         # 1 Outer Crate Unit

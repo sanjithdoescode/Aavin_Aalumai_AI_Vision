@@ -1,0 +1,145 @@
+"""Aavin Milk Packet Detection & Crate Counting Deployment Script.
+
+Runs standalone on CPU or GPU using either ONNX Runtime or RF-DETR PyTorch checkpoint.
+Inspects conveyor camera frames, counts milk packets per SKU, verifies crate quantities,
+and annotates images with bounding boxes and counts.
+"""
+
+from __future__ import annotations
+
+import argparse
+from collections import Counter
+from pathlib import Path
+import sys
+from typing import Any
+
+from PIL import Image
+import supervision as sv
+
+
+CLASS_NAMES = [
+    "Purple_Packet",
+    "Red_Packet",
+    "Red_Packet_500",
+    "Yellow_Packet",
+]
+
+# Standard crate expected counts
+CRATE_RULES = {
+    "Red_Packet": 12,       # 1 Liter packets (12 per crate)
+    "Red_Packet_500": 24,   # 500 ml packets (24 per crate)
+    "Purple_Packet": 40,    # standard crate
+    "Yellow_Packet": 24,
+}
+
+
+PROJECT_DIR = Path(__file__).resolve().parent.parent
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="Aavin Milk Packet Inspection & Counting.")
+    parser.add_argument(
+        "--model",
+        type=Path,
+        default=PROJECT_DIR / "runs" / "rfdetr_nano_v2" / "checkpoint_best_total.pth",
+        help="Path to .pth PyTorch checkpoint or .onnx model file.",
+    )
+    parser.add_argument(
+        "--source",
+        type=str,
+        default=str(PROJECT_DIR / "dataset" / "test" / "images"),
+        help="Path to image file or directory of images.",
+    )
+    parser.add_argument(
+        "--output-dir",
+        type=Path,
+        default=PROJECT_DIR / "runs" / "inspection_results",
+        help="Directory to save annotated inspection images.",
+    )
+    parser.add_argument(
+        "--conf",
+        type=float,
+        default=0.40,
+        help="Detection confidence threshold (default: 0.40).",
+    )
+    return parser.parse_args()
+
+
+class PacketInspector:
+    def __init__(self, model_path: Path, confidence: float = 0.40):
+        self.model_path = model_path.resolve()
+        self.confidence = confidence
+        self.is_onnx = self.model_path.suffix.lower() == ".onnx"
+
+        print(f"Initializing PacketInspector with model: {self.model_path.name}")
+        if self.is_onnx:
+            from rfdetr.export._onnx.inference import _create_onnx_session
+            self.session = _create_onnx_session(str(self.model_path))
+            print("Running in ONNX Runtime mode.")
+        else:
+            from rfdetr import RFDETRNano
+            self.model = RFDETRNano(pretrain_weights=str(self.model_path))
+            print("Running in PyTorch RF-DETR mode.")
+
+        # Supervision annotators for professional visualization
+        self.box_annotator = sv.BoxAnnotator(thickness=2)
+        self.label_annotator = sv.LabelAnnotator(text_scale=0.5, text_thickness=1)
+
+    def inspect_image(self, image_path: Path) -> dict[str, Any]:
+        """Detect and count packets in a single image."""
+        if self.is_onnx:
+            from rfdetr.export._onnx.inference import _run_inference
+            detections, pil_img = _run_inference(self.session, str(image_path), threshold=self.confidence)
+            # Add class name labels
+            class_names = [CLASS_NAMES[cid] if 0 <= cid < len(CLASS_NAMES) else f"class_{cid}" for cid in detections.class_id]
+            detections.data["class_name"] = class_names
+        else:
+            pil_img = Image.open(image_path).convert("RGB")
+            detections = self.model.predict(pil_img, threshold=self.confidence)
+
+        # Count packets per SKU
+        sku_counts = Counter(detections.data["class_name"])
+        total_packets = len(detections)
+
+        # Annotate image
+        annotated_image = pil_img.copy()
+        labels = [f"{name} {conf:.2f}" for name, conf in zip(detections.data["class_name"], detections.confidence)]
+        annotated_image = self.box_annotator.annotate(annotated_image, detections=detections)
+        annotated_image = self.label_annotator.annotate(annotated_image, detections=detections, labels=labels)
+
+        return {
+            "image_path": image_path,
+            "total_count": total_packets,
+            "sku_counts": dict(sku_counts),
+            "annotated_image": annotated_image,
+        }
+
+
+def main() -> None:
+    args = parse_args()
+    args.output_dir.mkdir(parents=True, exist_ok=True)
+
+    inspector = PacketInspector(args.model, confidence=args.conf)
+
+    source_path = Path(args.source)
+    if source_path.is_file():
+        image_paths = [source_path]
+    elif source_path.is_dir():
+        image_paths = sorted([p for p in source_path.glob("*") if p.suffix.lower() in {".jpg", ".jpeg", ".png", ".bmp", ".webp"}])
+    else:
+        raise FileNotFoundError(f"Source not found: {source_path}")
+
+    print(f"\nProcessing {len(image_paths)} images from {source_path}...")
+    for idx, img_path in enumerate(image_paths[:10], start=1):  # Inspect first 10 for demonstration
+        result = inspector.inspect_image(img_path)
+        out_file = args.output_dir / f"inspected_{img_path.name}"
+        result["annotated_image"].save(out_file)
+
+        counts_str = ", ".join(f"{k}: {v}" for k, v in result["sku_counts"].items()) or "None"
+        print(f"[{idx}/{min(len(image_paths), 10)}] {img_path.name}: Total={result['total_count']} ({counts_str}) -> Saved: {out_file.name}")
+
+    print(f"\nInspection complete! Annotated results saved to: {args.output_dir}")
+
+
+if __name__ == "__main__":
+    main()

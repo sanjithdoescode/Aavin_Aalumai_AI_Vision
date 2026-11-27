@@ -1,0 +1,450 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Govt of Tamil Nadu — Aavin Vision AI Overhead Conveyor Kiosk</title>
+  <link rel="stylesheet" href="/static/css/style.css">
+  <link rel="icon" href="/static/images/aavin_logo.jpg" type="image/jpeg">
+  <style>
+    body.kiosk-body {
+      background: #f8fafc;
+      color: #0f172a;
+      padding: 0;
+      margin: 0;
+      overflow: hidden;
+      height: 100vh;
+      display: flex;
+      flex-direction: column;
+      font-family: 'Plus Jakarta Sans', -apple-system, BlinkMacSystemFont, sans-serif;
+    }
+
+    .kiosk-header {
+      background: #ffffff;
+      border-bottom: 1px solid #e2e8f0;
+      padding: 0.75rem 2rem;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      box-shadow: 0 1px 3px rgba(15, 23, 42, 0.04);
+    }
+
+    .kiosk-logo-img {
+      width: 48px;
+      height: 48px;
+      border-radius: 6px;
+      border: 1px solid #cbd5e1;
+      background: #fff;
+      padding: 2px;
+    }
+
+    .kiosk-main-layout {
+      flex: 1;
+      display: grid;
+      grid-template-columns: 1.55fr 1fr;
+      gap: 1.25rem;
+      padding: 1.15rem 1.75rem;
+      height: calc(100vh - 120px);
+    }
+
+    .kiosk-video-frame {
+      background: #0f172a;
+      border-radius: 10px;
+      overflow: hidden;
+      border: 1px solid #cbd5e1;
+      position: relative;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      box-shadow: 0 4px 12px rgba(15, 23, 42, 0.06);
+    }
+
+    .kiosk-video-frame img {
+      width: 100%;
+      height: 100%;
+      object-fit: contain;
+    }
+
+    .kiosk-side-panel {
+      display: flex;
+      flex-direction: column;
+      gap: 0.95rem;
+      justify-content: space-between;
+    }
+
+    /* Big Crate Status Box (Pure High-Contrast White Theme) */
+    .kiosk-verdict-box {
+      border-radius: 10px;
+      padding: 1.25rem;
+      text-align: center;
+      border: 2px solid #e2e8f0;
+      background: #ffffff;
+      box-shadow: 0 2px 8px rgba(15, 23, 42, 0.04);
+      transition: all 0.25s ease;
+    }
+
+    .kiosk-verdict-box.verdict-pass {
+      background: #ecfdf5;
+      border-color: #059669;
+    }
+
+    .kiosk-verdict-box.verdict-defect {
+      background: #fef2f2;
+      border-color: #dc2626;
+      animation: kioskDefectFlash 1s infinite alternate;
+    }
+
+    @keyframes kioskDefectFlash {
+      from { border-color: #dc2626; }
+      to { border-color: #f87171; }
+    }
+
+    .kiosk-verdict-title {
+      font-size: 0.72rem;
+      font-weight: 700;
+      letter-spacing: 0.08em;
+      text-transform: uppercase;
+      color: #64748b;
+    }
+
+    .kiosk-verdict-text {
+      font-size: 1.85rem;
+      font-weight: 800;
+      letter-spacing: -0.02em;
+      margin: 0.35rem 0;
+      line-height: 1.15;
+      color: #0f172a;
+    }
+
+    .kiosk-verdict-box.verdict-pass .kiosk-verdict-text { color: #059669; }
+    .kiosk-verdict-box.verdict-defect .kiosk-verdict-text { color: #dc2626; }
+
+    .kiosk-verdict-sub {
+      font-size: 0.82rem;
+      font-weight: 600;
+      color: #475569;
+    }
+
+    /* 5 Crate Classification Scorecard Tiles */
+    .kiosk-crate-grid {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 0.75rem;
+      flex: 1;
+    }
+
+    .kiosk-crate-card {
+      background: #ffffff;
+      border: 1px solid #e2e8f0;
+      border-radius: 8px;
+      padding: 0.85rem 1rem;
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+      box-shadow: 0 1px 3px rgba(15, 23, 42, 0.03);
+    }
+
+    .kiosk-crate-name {
+      font-size: 0.75rem;
+      font-weight: 700;
+      display: flex;
+      align-items: center;
+      gap: 0.4rem;
+      color: #0f172a;
+    }
+
+    .kiosk-crate-num {
+      font-size: 2.1rem;
+      font-weight: 800;
+      font-family: 'JetBrains Mono', monospace;
+      line-height: 1;
+      margin: 0.25rem 0;
+    }
+
+    .kiosk-crate-sub {
+      font-size: 0.7rem;
+      color: #64748b;
+      font-weight: 600;
+      display: flex;
+      justify-content: space-between;
+    }
+
+    /* Bottom Kiosk Shift Footer Bar */
+    .kiosk-footer-bar {
+      background: #ffffff;
+      border-top: 1px solid #e2e8f0;
+      padding: 0.65rem 2rem;
+      display: flex;
+      justify-content: space-around;
+      align-items: center;
+      font-family: 'JetBrains Mono', monospace;
+      box-shadow: 0 -1px 3px rgba(15, 23, 42, 0.02);
+    }
+
+    .kiosk-stat-item {
+      display: flex;
+      align-items: center;
+      gap: 0.5rem;
+      font-size: 0.82rem;
+      color: #475569;
+      font-weight: 600;
+    }
+
+    .kiosk-stat-item strong {
+      font-size: 1.25rem;
+      font-weight: 800;
+      color: #0f172a;
+    }
+  </style>
+</head>
+<body class="kiosk-body">
+
+  <!-- Header -->
+  <header class="kiosk-header">
+    <div style="display: flex; align-items: center; gap: 1rem;">
+      <img src="/static/images/aavin_logo.jpg" alt="Aavin Emblem" class="kiosk-logo-img" />
+      <div>
+        <div style="font-size: 0.68rem; color: #003366; font-weight: 700; letter-spacing: 0.06em; text-transform: uppercase;">
+          Government of Tamil Nadu • Department of Dairy Development (TCMPF)
+        </div>
+        <h1 style="font-size: 1.25rem; font-weight: 800; letter-spacing: -0.01em; margin: 0; color: #0f172a;">
+          Aavin Conveyor Quality Control — Overhead Shop-Floor Monitor
+        </h1>
+        <div style="font-size: 0.7rem; color: #64748b; font-weight: 500;">
+          Processing Line 1 • 12.0L Crate Compliance Verification
+        </div>
+      </div>
+    </div>
+
+    <div style="display: flex; align-items: center; gap: 0.75rem;">
+      <span id="kiosk-model-mode" class="badge-status" style="font-family: 'JetBrains Mono', monospace; font-size: 0.74rem; font-weight: 700; background: #f0fdf4; color: #059669; border-color: #bbf7d0;">
+        GPU: FP16 Active
+      </span>
+      <div id="kiosk-belt-badge" class="badge-status" style="background: #f0fdf4; color: #059669; border-color: #bbf7d0;">
+        <span class="status-dot active-conveyor" style="background: #059669;"></span>
+        <span id="kiosk-belt-text">CONVEYOR: MOVING</span>
+      </div>
+      <button class="btn" onclick="toggleFullscreen()" style="font-size: 0.76rem;">
+        <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M8 3H5a2 2 0 0 0-2 2v3m18 0V5a2 2 0 0 0-2-2h-3m0 18h3a2 2 0 0 0 2-2v-3M3 16v3a2 2 0 0 0 2 2h3"/></svg>
+        Fullscreen
+      </button>
+      <a href="/" class="btn btn-primary" style="font-size: 0.76rem;">
+        Dashboard
+      </a>
+    </div>
+  </header>
+
+  <!-- Main Grid -->
+  <main class="kiosk-main-layout">
+
+    <!-- Big Overhead Camera View -->
+    <div class="kiosk-video-frame">
+      <img id="kiosk-video" src="/video_feed" alt="Aavin Conveyor Camera Live" />
+      <div class="camera-osd-top">
+        <span class="osd-chip osd-chip-rec">LINE 1 • CAM 0 (OPTICAL)</span>
+        <span id="kiosk-fps" class="osd-chip">60 FPS | 8.2ms</span>
+      </div>
+    </div>
+
+    <!-- Right Side Information -->
+    <div class="kiosk-side-panel">
+
+      <!-- Real-time Crate Status Verdict -->
+      <div id="kiosk-verdict-box" class="kiosk-verdict-box">
+        <div class="kiosk-verdict-title">Current Crate Under Inspection Gate</div>
+        <div id="kiosk-verdict-text" class="kiosk-verdict-text">WAITING FOR CRATE</div>
+        <div id="kiosk-verdict-sub" class="kiosk-verdict-sub">Standard Capacity: 12.0 Liters (12 × 1L | 24 × 500ml | 60 × 200ml)</div>
+      </div>
+
+      <!-- 5 Crate Classification Scorecard Tiles -->
+      <div class="kiosk-crate-grid">
+
+        <!-- Red 1000ml Crates -->
+        <div class="kiosk-crate-card" style="border-top: 3px solid #dc2626;">
+          <div class="kiosk-crate-name">
+            <span class="status-dot" style="background: #dc2626;"></span>
+            <span>Red 1.0L Crates</span>
+          </div>
+          <div id="kiosk-crate-red_1000" class="kiosk-crate-num" style="color: #dc2626;">0</div>
+          <div class="kiosk-crate-sub">
+            <span>12 pkts/crate (₹68)</span>
+            <strong id="kiosk-pkts-red_1000" style="color: #0f172a;">0 pkts</strong>
+          </div>
+        </div>
+
+        <!-- Red 500ml Crates -->
+        <div class="kiosk-crate-card" style="border-top: 3px solid #ea580c;">
+          <div class="kiosk-crate-name">
+            <span class="status-dot" style="background: #ea580c;"></span>
+            <span>Red 500ml Crates</span>
+          </div>
+          <div id="kiosk-crate-red_500" class="kiosk-crate-num" style="color: #ea580c;">0</div>
+          <div class="kiosk-crate-sub">
+            <span>24 pkts/crate (₹34)</span>
+            <strong id="kiosk-pkts-red_500" style="color: #0f172a;">0 pkts</strong>
+          </div>
+        </div>
+
+        <!-- Gold 500ml Crates -->
+        <div class="kiosk-crate-card" style="border-top: 3px solid #d97706;">
+          <div class="kiosk-crate-name">
+            <span class="status-dot" style="background: #d97706;"></span>
+            <span>Gold 500ml Crates</span>
+          </div>
+          <div id="kiosk-crate-gold_500" class="kiosk-crate-num" style="color: #d97706;">0</div>
+          <div class="kiosk-crate-sub">
+            <span>24 pkts/crate (₹28)</span>
+            <strong id="kiosk-pkts-gold_500" style="color: #0f172a;">0 pkts</strong>
+          </div>
+        </div>
+
+        <!-- Blue 500ml Crates -->
+        <div class="kiosk-crate-card" style="border-top: 3px solid #2563eb;">
+          <div class="kiosk-crate-name">
+            <span class="status-dot" style="background: #2563eb;"></span>
+            <span>Blue 500ml Crates</span>
+          </div>
+          <div id="kiosk-crate-blue_500" class="kiosk-crate-num" style="color: #2563eb;">0</div>
+          <div class="kiosk-crate-sub">
+            <span>24 pkts/crate (₹22)</span>
+            <strong id="kiosk-pkts-blue_500" style="color: #0f172a;">0 pkts</strong>
+          </div>
+        </div>
+
+        <!-- Blue 200ml Crates -->
+        <div class="kiosk-crate-card" style="border-top: 3px solid #7c3aed; grid-column: span 2;">
+          <div class="kiosk-crate-name">
+            <span class="status-dot" style="background: #7c3aed;"></span>
+            <span>Blue 200ml Crates</span>
+          </div>
+          <div id="kiosk-crate-blue_200" class="kiosk-crate-num" style="color: #7c3aed;">0</div>
+          <div class="kiosk-crate-sub">
+            <span>60 pkts/crate (₹10)</span>
+            <strong id="kiosk-pkts-blue_200" style="color: #0f172a;">0 pkts</strong>
+          </div>
+        </div>
+
+      </div>
+
+    </div>
+
+  </main>
+
+  <!-- Bottom Shift Statistics Bar -->
+  <footer class="kiosk-footer-bar">
+    <div class="kiosk-stat-item">
+      <span>TOTAL CRATES:</span>
+      <strong id="kiosk-total-crates" style="color: #0284c7;">0</strong>
+    </div>
+
+    <div class="kiosk-stat-item">
+      <span>TOTAL POUCHES:</span>
+      <strong id="kiosk-total-packets" style="color: #7c3aed;">0</strong>
+    </div>
+
+    <div class="kiosk-stat-item">
+      <span>TOTAL VOLUME:</span>
+      <strong id="kiosk-total-liters" style="color: #d97706;">0.0 L</strong>
+    </div>
+
+    <div class="kiosk-stat-item">
+      <span>QUALITY PASS RATE:</span>
+      <strong id="kiosk-pass-rate" style="color: #059669;">100.0%</strong>
+    </div>
+  </footer>
+
+  <script src="/static/js/dashboard.js"></script>
+  <script>
+    function toggleFullscreen() {
+      if (!document.fullscreenElement) {
+        document.documentElement.requestFullscreen().catch(err => {
+          console.warn("Fullscreen error:", err);
+        });
+      } else if (document.exitFullscreen) {
+        document.exitFullscreen();
+      }
+    }
+
+    async function updateKioskUI() {
+      try {
+        const res = await fetch("/api/stats");
+        if (!res.ok) return;
+        const data = await res.json();
+
+        // Footer Shift Stats
+        document.getElementById("kiosk-total-crates").textContent = data.total_crates.toLocaleString();
+        document.getElementById("kiosk-total-packets").textContent = data.total_packets.toLocaleString();
+        document.getElementById("kiosk-total-liters").textContent = data.total_liters.toFixed(1) + " L";
+        document.getElementById("kiosk-pass-rate").textContent = data.pass_rate_pct + "%";
+
+        // Crate Counts by Variant
+        const cv = data.crate_variant_counts || {};
+        document.getElementById("kiosk-crate-red_1000").textContent = (cv.red_1000 || 0).toLocaleString();
+        document.getElementById("kiosk-crate-red_500").textContent = (cv.red_500 || 0).toLocaleString();
+        document.getElementById("kiosk-crate-gold_500").textContent = (cv.gold_500 || 0).toLocaleString();
+        document.getElementById("kiosk-crate-blue_500").textContent = (cv.blue_500 || 0).toLocaleString();
+        document.getElementById("kiosk-crate-blue_200").textContent = (cv.blue_200 || 0).toLocaleString();
+
+        // Packets Counts by Variant
+        const v = data.variant_counts || {};
+        document.getElementById("kiosk-pkts-red_1000").textContent = (v.red_1000 || 0).toLocaleString() + " pkts";
+        document.getElementById("kiosk-pkts-red_500").textContent = (v.red_500 || 0).toLocaleString() + " pkts";
+        document.getElementById("kiosk-pkts-gold_500").textContent = (v.gold_500 || 0).toLocaleString() + " pkts";
+        document.getElementById("kiosk-pkts-blue_500").textContent = (v.blue_500 || 0).toLocaleString() + " pkts";
+        document.getElementById("kiosk-pkts-blue_200").textContent = (v.blue_200 || 0).toLocaleString() + " pkts";
+
+        // Crate Verdict Box
+        const frame = data.current_frame || {};
+        const vBox = document.getElementById("kiosk-verdict-box");
+        const vText = document.getElementById("kiosk-verdict-text");
+        const vSub = document.getElementById("kiosk-verdict-sub");
+
+        vBox.className = "kiosk-verdict-box";
+        if (frame.verdict_level === "pass") {
+          vBox.classList.add("verdict-pass");
+        } else if (frame.verdict_level === "defect") {
+          vBox.classList.add("verdict-defect");
+        }
+
+        vText.textContent = frame.verdict || "WAITING FOR CRATE AT INSPECTION GATE";
+        if (frame.has_crate) {
+          const compTag = frame.is_compensated ? ` | [${frame.overlap_note}]` : "";
+          vSub.textContent = `Dominant SKU: ${frame.dominant_name} | ${frame.total_liters}L | Standard: ${frame.expected_packets} pkts${compTag}`;
+        } else {
+          vSub.textContent = "Standard Capacity: 12.0 Liters (12 × 1L | 24 × 500ml | 60 × 200ml)";
+        }
+
+        // Conveyor State
+        const convState = frame.conveyor_state || "MOVING";
+        const bText = document.getElementById("kiosk-belt-text");
+        const bBadge = document.getElementById("kiosk-belt-badge");
+        if (bText && bBadge) {
+          if (convState === "MOVING") {
+            bBadge.style.background = "#f0fdf4";
+            bBadge.style.color = "#059669";
+            bBadge.style.borderColor = "#bbf7d0";
+            bText.textContent = `CONVEYOR: MOVING (${frame.conveyor_speed_px || 0} px/f)`;
+          } else {
+            bBadge.style.background = "#fffbeb";
+            bBadge.style.color = "#d97706";
+            bBadge.style.borderColor = "#fde68a";
+            bText.textContent = "CONVEYOR: STOPPED (HOLDING)";
+          }
+        }
+
+        document.getElementById("kiosk-fps").textContent = `${frame.fps || 0} FPS | ${frame.latency_ms || 0}ms`;
+
+        const vramText = data.gpu_vram_mb ? ` (${data.gpu_vram_mb} MB VRAM)` : "";
+        const mBadge = document.getElementById("kiosk-model-mode");
+        if (mBadge) mBadge.textContent = (data.model_mode || "GPU") + vramText;
+
+      } catch (e) {
+        console.error("Kiosk update error:", e);
+      }
+    }
+
+    setInterval(updateKioskUI, 600);
+    updateKioskUI();
+  </script>
+</body>
+</html>

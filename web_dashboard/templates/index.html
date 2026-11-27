@@ -1,0 +1,522 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Govt of Tamil Nadu — Aavin Aalumai Vision AI Crate Intelligence System</title>
+  <link rel="stylesheet" href="/static/css/style.css">
+  <link rel="icon" href="/static/images/aavin_aalumai_logo.jpg" type="image/jpeg">
+</head>
+<body>
+
+  <!-- Official Institutional Header -->
+  <header class="app-header">
+    <div class="brand-section">
+      <img src="/static/images/aavin_aalumai_logo.jpg" alt="Aavin Aalumai Logo" class="brand-logo-img" />
+      <div class="brand-titles">
+        <span class="govt-heading">Government of Tamil Nadu • Department of Dairy Development (TCMPF)</span>
+        <h1 class="project-title">Aavin Aalumai — Vision AI Quality Assurance System</h1>
+        <span class="project-subtitle">Automated Conveyor Unit #1 • 12.0L Standard Crate Capacity & Defect Verification</span>
+      </div>
+    </div>
+
+    <div class="header-status-group">
+      <!-- Conveyor State Indicator -->
+      <div id="badge-conveyor-state" class="badge-status">
+        <span id="dot-conveyor-state" class="status-dot active-conveyor"></span>
+        <span id="text-conveyor-state">CONVEYOR: MOVING</span>
+      </div>
+
+      <!-- Acceleration Hardware Badge -->
+      <div id="badge-model-mode" class="badge-status" style="font-family: 'JetBrains Mono', monospace; font-size: 0.7rem; color: var(--aavin-navy); font-weight: 700; background: var(--aavin-blue-light); border-color: var(--aavin-blue-border);">
+        NVIDIA RTX (FP16 Active)
+      </div>
+
+      <!-- Quick Action Buttons -->
+      <div class="nav-buttons">
+        <button id="btn-toggle-audio" class="btn" onclick="toggleAudio()" title="Toggle audible defect alarms">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"></polygon><path d="M19.07 4.93a10 10 0 0 1 0 14.14M15.54 8.46a5 5 0 0 1 0 7.07"></path></svg>
+          <span id="lbl-audio-text">Audio: ON</span>
+        </button>
+
+        <a id="btn-open-kiosk" href="/monitor" target="_blank" class="btn" title="Open full-screen overhead kiosk for shop-floor displays">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="7" width="20" height="15" rx="2" ry="2"></rect><polyline points="17 2 12 7 7 2"></polyline></svg>
+          Overhead Kiosk
+        </a>
+
+        <a id="btn-export-csv" href="/api/export_csv" class="btn" title="Download timestamped shift audit records in CSV format">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path><polyline points="7 10 12 15 17 10"></polyline><line x1="12" y1="15" x2="12" y2="3"></line></svg>
+          Export CSV
+        </a>
+
+        <button id="btn-reset-shift" class="btn btn-danger" onclick="resetShiftConfirm()" title="Reset shift production counters">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21.5 2v6h-6M21.34 15.57a10 10 0 1 1-.57-8.38l5.67-5.67"/></svg>
+          Reset Shift
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <!-- Main Dashboard Container -->
+  <main class="dashboard-container">
+
+    <!-- Top KPI Metrics Strip -->
+    <section class="kpi-grid">
+      <!-- 1. Crates Inspected -->
+      <div class="kpi-card kpi-blue">
+        <div class="kpi-header">
+          <span class="kpi-title">Total Crates Inspected</span>
+          <svg class="kpi-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z"></path><polyline points="3.27 6.96 12 12.01 20.73 6.96"></polyline><line x1="12" y1="22.08" x2="12" y2="12"></line></svg>
+        </div>
+        <div id="kpi-total-crates" class="kpi-value">0</div>
+        <div class="kpi-sub">
+          <span>Standard:</span>
+          <strong>12.0 Liters / Crate</strong>
+        </div>
+      </div>
+
+      <!-- 2. Quality Compliance Rate -->
+      <div class="kpi-card kpi-emerald">
+        <div class="kpi-header">
+          <span class="kpi-title">Quality Pass Rate</span>
+          <svg class="kpi-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M22 11.08V12a10 10 0 1 1-5.93-9.14"></path><polyline points="22 4 12 14.01 9 11.01"></polyline></svg>
+        </div>
+        <div id="kpi-pass-rate" class="kpi-value">100.0%</div>
+        <div class="kpi-sub">
+          <span id="kpi-defects-count" style="color: var(--status-defect); font-weight: 700;">0 Defects Detected</span>
+        </div>
+      </div>
+
+      <!-- 3. Packets Counted -->
+      <div class="kpi-card kpi-purple">
+        <div class="kpi-header">
+          <span class="kpi-title">Total Pouches Counted</span>
+          <svg class="kpi-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="18" height="18" rx="2" ry="2"></rect><line x1="3" y1="9" x2="21" y2="9"></line><line x1="9" y1="21" x2="9" y2="9"></line></svg>
+        </div>
+        <div id="kpi-total-packets" class="kpi-value">0</div>
+        <div class="kpi-sub">All 5 Aavin Variants (1L, 500ml, 200ml)</div>
+      </div>
+
+      <!-- 4. Milk Volume -->
+      <div class="kpi-card kpi-amber">
+        <div class="kpi-header">
+          <span class="kpi-title">Production Volume</span>
+          <svg class="kpi-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 2.69l5.66 5.66a8 8 0 1 1-11.31 0z"></path></svg>
+        </div>
+        <div id="kpi-total-liters" class="kpi-value">0.0 L</div>
+        <div class="kpi-sub">Certified Plant Floor Volume</div>
+      </div>
+
+      <!-- 5. Commercial Value -->
+      <div class="kpi-card kpi-ruby">
+        <div class="kpi-header">
+          <span class="kpi-title">Shift Commercial Turnover</span>
+          <svg class="kpi-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="12" y1="1" x2="12" y2="23"></line><path d="M17 5H9.5a3.5 3.5 0 0 0 0 7h5a3.5 3.5 0 0 1 0 7H6"></path></svg>
+        </div>
+        <div id="kpi-total-value" class="kpi-value">₹0</div>
+        <div class="kpi-sub">TN Govt Authorized Dairy MRP</div>
+      </div>
+    </section>
+
+    <!-- 5-Variant Crate Classification Scoreboard -->
+    <section class="card">
+      <div class="section-header">
+        <div class="section-title-wrap">
+          <h2>Crate Classification & 12L Compliance Scoreboard</h2>
+          <span class="badge-status" style="background: var(--aavin-blue-light); color: var(--aavin-navy); border-color: var(--aavin-blue-border); font-size: 0.68rem;">12.0L CRATE SPECIFICATIONS</span>
+        </div>
+        <span style="font-size: 0.72rem; color: var(--text-muted); font-weight: 500;">
+          Standard Capacities: 12 × 1.0L | 24 × 500ml | 60 × 200ml
+        </span>
+      </div>
+
+      <div class="crate-classification-grid">
+        <!-- 1. Red 1000ml (1L) -->
+        <div class="crate-tile">
+          <div>
+            <div class="crate-tile-header">
+              <span class="sku-swatch-badge">
+                <span class="sku-indicator" style="background: var(--sku-red1000);"></span>
+                Red 1.0L Full Cream
+              </span>
+              <span class="sku-mrp-tag">₹68 / pkt</span>
+            </div>
+            <div class="crate-tile-spec">Standard: 12 Packets / Crate (12.0L)</div>
+          </div>
+          <div class="crate-count-hero">
+            <span id="crate-red_1000" class="crate-count-num">0</span>
+            <span class="crate-count-unit">Crates</span>
+          </div>
+          <div class="crate-data-rows">
+            <div class="crate-data-row"><span>Pouches:</span><strong id="pkts-red_1000">0 pkts</strong></div>
+            <div class="crate-data-row"><span>Volume:</span><strong id="liters-red_1000">0.0 L</strong></div>
+            <div class="crate-data-row"><span>Turnover:</span><strong id="val-red_1000">₹0</strong></div>
+          </div>
+        </div>
+
+        <!-- 2. Red 500ml -->
+        <div class="crate-tile">
+          <div>
+            <div class="crate-tile-header">
+              <span class="sku-swatch-badge">
+                <span class="sku-indicator" style="background: var(--sku-red500);"></span>
+                Red 500ml Full Cream
+              </span>
+              <span class="sku-mrp-tag">₹34 / pkt</span>
+            </div>
+            <div class="crate-tile-spec">Standard: 24 Packets / Crate (12.0L)</div>
+          </div>
+          <div class="crate-count-hero">
+            <span id="crate-red_500" class="crate-count-num">0</span>
+            <span class="crate-count-unit">Crates</span>
+          </div>
+          <div class="crate-data-rows">
+            <div class="crate-data-row"><span>Pouches:</span><strong id="pkts-red_500">0 pkts</strong></div>
+            <div class="crate-data-row"><span>Volume:</span><strong id="liters-red_500">0.0 L</strong></div>
+            <div class="crate-data-row"><span>Turnover:</span><strong id="val-red_500">₹0</strong></div>
+          </div>
+        </div>
+
+        <!-- 3. Gold 500ml -->
+        <div class="crate-tile">
+          <div>
+            <div class="crate-tile-header">
+              <span class="sku-swatch-badge">
+                <span class="sku-indicator" style="background: var(--sku-gold500);"></span>
+                Gold 500ml Rich Special
+              </span>
+              <span class="sku-mrp-tag">₹28 / pkt</span>
+            </div>
+            <div class="crate-tile-spec">Standard: 24 Packets / Crate (12.0L)</div>
+          </div>
+          <div class="crate-count-hero">
+            <span id="crate-gold_500" class="crate-count-num">0</span>
+            <span class="crate-count-unit">Crates</span>
+          </div>
+          <div class="crate-data-rows">
+            <div class="crate-data-row"><span>Pouches:</span><strong id="pkts-gold_500">0 pkts</strong></div>
+            <div class="crate-data-row"><span>Volume:</span><strong id="liters-gold_500">0.0 L</strong></div>
+            <div class="crate-data-row"><span>Turnover:</span><strong id="val-gold_500">₹0</strong></div>
+          </div>
+        </div>
+
+        <!-- 4. Blue 500ml -->
+        <div class="crate-tile">
+          <div>
+            <div class="crate-tile-header">
+              <span class="sku-swatch-badge">
+                <span class="sku-indicator" style="background: var(--sku-blue500);"></span>
+                Blue 500ml Standard Toned
+              </span>
+              <span class="sku-mrp-tag">₹22 / pkt</span>
+            </div>
+            <div class="crate-tile-spec">Standard: 24 Packets / Crate (12.0L)</div>
+          </div>
+          <div class="crate-count-hero">
+            <span id="crate-blue_500" class="crate-count-num">0</span>
+            <span class="crate-count-unit">Crates</span>
+          </div>
+          <div class="crate-data-rows">
+            <div class="crate-data-row"><span>Pouches:</span><strong id="pkts-blue_500">0 pkts</strong></div>
+            <div class="crate-data-row"><span>Volume:</span><strong id="liters-blue_500">0.0 L</strong></div>
+            <div class="crate-data-row"><span>Turnover:</span><strong id="val-blue_500">₹0</strong></div>
+          </div>
+        </div>
+
+        <!-- 5. Blue 200ml -->
+        <div class="crate-tile">
+          <div>
+            <div class="crate-tile-header">
+              <span class="sku-swatch-badge">
+                <span class="sku-indicator" style="background: var(--sku-blue200);"></span>
+                Blue 200ml Toned
+              </span>
+              <span class="sku-mrp-tag">₹10 / pkt</span>
+            </div>
+            <div class="crate-tile-spec">Standard: 60 Packets / Crate (12.0L)</div>
+          </div>
+          <div class="crate-count-hero">
+            <span id="crate-blue_200" class="crate-count-num">0</span>
+            <span class="crate-count-unit">Crates</span>
+          </div>
+          <div class="crate-data-rows">
+            <div class="crate-data-row"><span>Pouches:</span><strong id="pkts-blue_200">0 pkts</strong></div>
+            <div class="crate-data-row"><span>Volume:</span><strong id="liters-blue_200">0.0 L</strong></div>
+            <div class="crate-data-row"><span>Turnover:</span><strong id="val-blue_200">₹0</strong></div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Main Production Hub: Video Feed & Real-time Inspection -->
+    <section class="production-hub">
+
+      <!-- Left Column: Industrial Camera Viewport -->
+      <div class="card video-card">
+        <div class="video-header">
+          <div class="video-header-left">
+            <h2>Inspection Camera Feed</h2>
+            <span class="badge-status" style="background: var(--status-pass-bg); color: var(--status-pass); border-color: var(--status-pass-border);">LIVE 60 FPS</span>
+          </div>
+
+          <div style="display: flex; gap: 0.5rem; align-items: center; flex-wrap: wrap;">
+            <select id="select-camera" class="btn" style="padding: 0.35rem 0.65rem; font-size: 0.74rem;" onchange="updateCameraIndex(this.value)">
+              <option value="cctv" selected>Hi-Focus CCTV Camera (192.168.1.2 - Live Feed)</option>
+              <option value="0">Camera 0 (Default USB / Integrated)</option>
+              <option value="1">Camera 1 (External HD Industrial Cam)</option>
+              <option value="2">Camera 2 (OBS Virtual Camera)</option>
+              <option value="-1">Simulation (Conveyor Test Loop)</option>
+              <option value="file:conveyor_inspection_demo.mp4">Video Loop: Conveyor Inspection Demo</option>
+            </select>
+
+            <input type="file" id="input-conveyor-video" accept="video/mp4,video/avi,video/quicktime,video/x-matroska,.mp4,.avi,.mov,.mkv" style="display: none;" onchange="uploadConveyorVideo(this)" />
+            <button id="btn-upload-video" class="btn" onclick="document.getElementById('input-conveyor-video').click()" title="Upload test conveyor video">
+              Upload Video
+            </button>
+
+            <button id="btn-manual-trigger" class="btn btn-primary" onclick="triggerCrateLog()">
+              Log Crate Proof
+            </button>
+          </div>
+        </div>
+
+        <!-- Video Viewport with Industrial OSD -->
+        <div class="video-frame-container">
+          <img id="live-stream" class="video-stream-img" src="/video_feed" alt="Industrial Conveyor Stream" />
+          <div class="camera-osd-top">
+            <span class="osd-chip osd-chip-rec">LINE 1 • CAM 0 (OPTICAL)</span>
+            <span id="live-fps-badge" class="osd-chip">60.0 FPS | 8.2ms</span>
+          </div>
+        </div>
+
+        <!-- High-Visibility Instant Crate Verdict Banner -->
+        <div id="verdict-box" class="verdict-banner">
+          <div>
+            <div id="verdict-text" class="verdict-main-title">WAITING FOR CRATE AT INSPECTION GATE</div>
+            <div id="verdict-desc" class="verdict-sub-text">Position crate on conveyor directly under the vision camera.</div>
+          </div>
+          <span id="badge-overlap-status" class="badge-status" style="font-size: 0.72rem; text-transform: uppercase;">
+            DIRECT OPTICAL
+          </span>
+        </div>
+
+        <!-- Video Tuning Controls -->
+        <div class="video-controls-strip">
+          <div class="slider-group">
+            <span style="font-weight: 600; color: var(--text-muted);">Confidence:</span>
+            <input id="slider-conf" type="range" min="0.20" max="0.80" step="0.05" value="0.40" oninput="updateConfidence(this.value)" />
+            <strong id="conf-display" style="font-family: 'JetBrains Mono', monospace; font-size: 0.85rem; color: var(--text-primary);">0.40</strong>
+            <button class="btn" style="padding: 0.15rem 0.45rem; font-size: 0.7rem;" onclick="setConfPreset(0.30)">0.30</button>
+            <button class="btn" style="padding: 0.15rem 0.45rem; font-size: 0.7rem;" onclick="setConfPreset(0.40)">0.40</button>
+            <button class="btn" style="padding: 0.15rem 0.45rem; font-size: 0.7rem;" onclick="setConfPreset(0.50)">0.50</button>
+          </div>
+
+          <span style="font-size: 0.72rem; color: var(--text-muted); font-weight: 500;">
+            Architecture: RF-DETR Nano FP16 (544×544 · 7 Classes)
+          </span>
+        </div>
+      </div>
+
+      <!-- Right Column: Active Crate Analysis & Error Regulation Engine -->
+      <div class="card crate-status-panel">
+        <div>
+          <div class="card-title">
+            <span>Accuracy & Error Regulation Engine</span>
+            <span class="badge-status" style="font-size: 0.68rem;">DUAL-STAGE ACTIVE</span>
+          </div>
+
+          <!-- Direct Optical Count Verification Grid -->
+          <div class="occlusion-grid">
+            <div class="occlusion-box">
+              <span class="occlusion-label">1. Optical</span>
+              <span id="lbl-optical-pkts" class="occlusion-val">0</span>
+              <span style="font-size: 0.65rem; color: var(--text-muted); margin-top: 0.2rem;">Direct Camera</span>
+            </div>
+
+            <div class="occlusion-box">
+              <span class="occlusion-label">2. Detected</span>
+              <span id="lbl-temporal-pkts" class="occlusion-val" style="color: var(--aavin-blue);">0</span>
+              <span style="font-size: 0.65rem; color: var(--text-muted); margin-top: 0.2rem;">Direct Optical</span>
+            </div>
+
+            <div class="occlusion-box">
+              <span class="occlusion-label">3. Verified</span>
+              <div class="occlusion-val">
+                <span id="lbl-verified-pkts">0</span><span style="font-size: 0.82rem; color: var(--text-muted);"> / <span id="lbl-expected-pkts">24</span></span>
+              </div>
+              <span style="font-size: 0.65rem; color: var(--text-muted); margin-top: 0.2rem;">Standard Crate</span>
+            </div>
+          </div>
+
+          <div class="occlusion-note">
+            <span style="display: block; font-weight: 700; margin-bottom: 0.15rem;" id="lbl-overlap-note">Direct Optical Inspection</span>
+            <span style="font-weight: 400; font-size: 0.68rem; color: var(--text-secondary); line-height: 1.35; display: block;">
+              <strong>Direct Optical Inspection:</strong> Exact optical pouch count without jitter filtration or approximation.
+            </span>
+          </div>
+        </div>
+
+        <!-- Shift SKU Volume Share Progress -->
+        <div>
+          <div class="card-title" style="margin-top: 0.5rem;">
+            <span>Shift Variant Distribution</span>
+            <span style="font-size: 0.7rem; color: var(--text-muted); font-weight: 500;">Volume Share</span>
+          </div>
+
+          <div class="variant-distribution">
+            <div class="variant-row">
+              <span class="variant-name-label">
+                <span class="variant-color-dot" style="background: var(--sku-blue500);"></span>
+                Blue 500ml (₹22)
+              </span>
+              <div class="bar-track"><div id="bar-blue_500" class="bar-fill" style="width: 0%; background: var(--sku-blue500);"></div></div>
+              <span id="val-blue_500" class="variant-count-val">0 (0%)</span>
+            </div>
+
+            <div class="variant-row">
+              <span class="variant-name-label">
+                <span class="variant-color-dot" style="background: var(--sku-gold500);"></span>
+                Gold 500ml (₹28)
+              </span>
+              <div class="bar-track"><div id="bar-gold_500" class="bar-fill" style="width: 0%; background: var(--sku-gold500);"></div></div>
+              <span id="val-gold_500" class="variant-count-val">0 (0%)</span>
+            </div>
+
+            <div class="variant-row">
+              <span class="variant-name-label">
+                <span class="variant-color-dot" style="background: var(--sku-blue200);"></span>
+                Blue 200ml (₹10)
+              </span>
+              <div class="bar-track"><div id="bar-blue_200" class="bar-fill" style="width: 0%; background: var(--sku-blue200);"></div></div>
+              <span id="val-blue_200" class="variant-count-val">0 (0%)</span>
+            </div>
+
+            <div class="variant-row">
+              <span class="variant-name-label">
+                <span class="variant-color-dot" style="background: var(--sku-red500);"></span>
+                Red 500ml (₹34)
+              </span>
+              <div class="bar-track"><div id="bar-red_500" class="bar-fill" style="width: 0%; background: var(--sku-red500);"></div></div>
+              <span id="val-red_500" class="variant-count-val">0 (0%)</span>
+            </div>
+
+            <div class="variant-row">
+              <span class="variant-name-label">
+                <span class="variant-color-dot" style="background: var(--sku-red1000);"></span>
+                Red 1.0L (₹68)
+              </span>
+              <div class="bar-track"><div id="bar-red_1000" class="bar-fill" style="width: 0%; background: var(--sku-red1000);"></div></div>
+              <span id="val-red_1000" class="variant-count-val">0 (0%)</span>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Bottom Section: Booth Dispatch & Alert Center -->
+    <section class="bottom-grid">
+
+      <!-- Vehicle Booth Dispatch Card -->
+      <div class="card">
+        <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 0.75rem;">
+          <div>
+            <h2 class="card-title" style="margin-bottom: 0.15rem;">Cold-Room Vehicle Dispatch Tracker</h2>
+            <span style="font-size: 0.72rem; color: var(--text-muted); font-weight: 500;">
+              Route: <strong id="booth-name" style="color: var(--text-primary);">Anna Nagar Main Depot (BOOTH-104)</strong>
+            </span>
+          </div>
+          <span id="booth-vehicle" class="badge-status" style="font-family: 'JetBrains Mono', monospace; font-size: 0.72rem; font-weight: 700; color: var(--aavin-navy); background: var(--aavin-blue-light); border-color: var(--aavin-blue-border);">
+            TN 01 AB 4821
+          </span>
+        </div>
+
+        <div style="margin-bottom: 0.85rem;">
+          <div style="display: flex; justify-content: space-between; font-size: 0.72rem; margin-bottom: 0.35rem;">
+            <span style="color: var(--text-muted);">Vehicle Loading Progress:</span>
+            <strong id="booth-progress-text" style="color: var(--text-primary); font-family: 'JetBrains Mono', monospace;">0 / 96 Packets (0%)</strong>
+          </div>
+          <div class="bar-track" style="height: 10px;">
+            <div id="booth-progress-fill" class="bar-fill" style="width: 0%; background: var(--aavin-blue);"></div>
+          </div>
+        </div>
+
+        <div class="data-table-wrap">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>Variant Requirement</th>
+                <th>Required</th>
+                <th>Loaded</th>
+                <th>Progress</th>
+                <th>Status</th>
+              </tr>
+            </thead>
+            <tbody id="booth-skus-tbody">
+              <!-- Rendered dynamically -->
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      <!-- Real-Time Alert Event Stream -->
+      <div class="card">
+        <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 0.75rem;">
+          <h2 class="card-title" style="margin-bottom: 0;">Quality & Machine Vision Events</h2>
+          <span class="badge-status" style="font-size: 0.68rem; color: var(--status-pass); background: var(--status-pass-bg); border-color: var(--status-pass-border);">REAL-TIME</span>
+        </div>
+
+        <div id="alert-feed" class="alert-feed">
+          <!-- Rendered dynamically -->
+        </div>
+      </div>
+
+    </section>
+
+    <!-- Shift Inspected Crates Log Table -->
+    <section class="card">
+      <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 0.75rem;">
+        <div>
+          <h2 class="card-title" style="margin-bottom: 0.15rem;">Shift Inspected Crates Audit Log</h2>
+          <span style="font-size: 0.72rem; color: var(--text-muted); font-weight: 500;">Timestamped quality inspection records with snapshot evidence</span>
+        </div>
+        <a href="/api/export_csv" class="btn" style="font-size: 0.74rem;">
+          Download Full Audit (.CSV)
+        </a>
+      </div>
+
+      <div class="data-table-wrap">
+        <table class="data-table">
+          <thead>
+            <tr>
+              <th>Timestamp</th>
+              <th>Crate ID</th>
+              <th>Evidence</th>
+              <th>Dominant Variant</th>
+              <th>Optical / Verified Count</th>
+              <th>Volume (L)</th>
+              <th>Quality Verdict</th>
+            </tr>
+          </thead>
+          <tbody id="crates-tbody">
+            <!-- Rendered dynamically -->
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+  </main>
+
+  <!-- Evidence Snapshot Modal -->
+  <div id="image-modal" class="modal-overlay" onclick="closeImageModal()">
+    <div class="modal-content" onclick="event.stopPropagation()">
+      <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 0.85rem;">
+        <h3 style="font-size: 0.95rem; font-weight: 700; color: var(--text-primary);">Inspection Snapshot Evidence</h3>
+        <button class="btn" onclick="closeImageModal()" style="padding: 0.25rem 0.65rem;">✕ Close</button>
+      </div>
+      <img id="modal-img" src="" alt="Crate Evidence Snapshot" style="width: 100%; height: auto; border-radius: var(--radius-sm); border: 1px solid var(--border-subtle);" />
+    </div>
+  </div>
+
+  <script src="/static/js/dashboard.js"></script>
+</body>
+</html>
