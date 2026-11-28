@@ -965,10 +965,11 @@ class AIModelEngine:
         return np.empty((0, 4), dtype=np.float32), np.empty((0,), dtype=np.float32), np.empty((0,), dtype=int)
 
 
-def resolve_crate_capacity(dominant_id: str, raw_count: int, strict_mode: bool = True) -> Tuple[int, int, bool, str]:
+def resolve_crate_capacity(dominant_id: str, raw_count: int, strict_mode: bool = False) -> Tuple[int, int, bool, str]:
     """
-    Direct optical crate capacity resolver without jitter filtration or approximation.
-    Always reports exact optical detections.
+    Crate capacity resolver.
+    For 200ml packets (blue_200), once detected (>0), automatically counts as 60 packets (standard multi-layer crate).
+    For all other SKUs, reports exact optical detections without approximation.
     """
     expected_map = {
         "blue_200": 60,
@@ -978,6 +979,15 @@ def resolve_crate_capacity(dominant_id: str, raw_count: int, strict_mode: bool =
         "red_1000": 12,
     }
     expected = expected_map.get(dominant_id, 24)
+
+    # 200ml multi-layer stacking: automatically count as 60 packets once detected
+    if dominant_id in ("blue_200", "Purple_Packet_200"):
+        if raw_count > 0:
+            is_comp = (raw_count != 60)
+            note = f"Layer Stack: {raw_count} visible -> 60 Packets (Full Crate)" if is_comp else "Exact 60 Packets (Full Crate)"
+            return 60, expected, is_comp, note
+        else:
+            return 0, expected, False, "Empty 200ml Crate (0 Packets)"
 
     if raw_count == expected:
         return raw_count, expected, False, f"Exact {expected} Packets (Direct Optical)"
@@ -1328,7 +1338,9 @@ class CrateAccuracyRegulator:
             # Use ROI-clean observations when available; otherwise fall back to locked ROI result or scanning state
             if len(track.roi_history) > 0 and (in_roi or track.locked_result is None):
                 dom_id = crate.get("dominant_id")
-                if not dom_id or dom_id == "none":
+                if crate.get("variant_counts", {}).get("blue_200", 0) > 0:
+                    dom_id = "blue_200"
+                elif not dom_id or dom_id == "none":
                     combined_variants = Counter()
                     for v_dict in track.roi_variant_history:
                         for k, v in v_dict.items():
@@ -1344,16 +1356,18 @@ class CrateAccuracyRegulator:
                 stabilized_pkts = max(hist_counts.items(), key=lambda kv: (kv[1], kv[0]))[0]
 
                 verif_pkts, exp_pkts, is_comp, overlap_note = resolve_crate_capacity(
-                    dom_id, stabilized_pkts, strict_mode=True
+                    dom_id, stabilized_pkts
                 )
-                track.temporal_smoothed_packets = stabilized_pkts
+                track.temporal_smoothed_packets = verif_pkts if dom_id == "blue_200" else stabilized_pkts
                 track.verified_packets = verif_pkts
                 track.expected_packets = exp_pkts
-                track.is_compensated = False
+                track.is_compensated = is_comp
                 track.regulation_note = overlap_note
                 track.regulation_confidence = min(1.0, len(track.roi_history) / 6.0)
 
-                if verif_pkts == exp_pkts:
+                if is_comp:
+                    track.compensation_type = "OCCLUSION_RESOLVED"
+                elif verif_pkts == exp_pkts:
                     track.compensation_type = "EXACT_OPTICAL"
                 elif verif_pkts < exp_pkts:
                     track.compensation_type = "DEFECT"
@@ -1361,20 +1375,25 @@ class CrateAccuracyRegulator:
                     track.compensation_type = "OVERFILLED"
 
                 if track.consecutive_roi_frames >= 6:
+                    v_counts_locked = dict(crate["variant_counts"])
+                    if dom_id == "blue_200" and verif_pkts == 60:
+                        v_counts_locked["blue_200"] = 60
                     track.locked_result = {
                         "dominant_id": dom_id,
-                        "temporal_smoothed_packets": stabilized_pkts,
+                        "temporal_smoothed_packets": track.temporal_smoothed_packets,
                         "verified_packets": verif_pkts,
                         "expected_packets": exp_pkts,
-                        "is_compensated": False,
+                        "is_compensated": is_comp,
                         "compensation_type": track.compensation_type,
                         "regulation_note": track.regulation_note,
                         "regulation_confidence": track.regulation_confidence,
-                        "variant_counts": dict(crate["variant_counts"]),
+                        "variant_counts": v_counts_locked,
                     }
 
                 crate["is_scanning"] = False
                 crate["dominant_id"] = dom_id
+                if dom_id == "blue_200" and verif_pkts == 60:
+                    crate["variant_counts"]["blue_200"] = 60
 
             elif track.locked_result is not None and track.entered_center_gate:
                 # Crate is exiting frame after full ROI & center-gate inspection: preserve its locked verdict
@@ -1382,7 +1401,7 @@ class CrateAccuracyRegulator:
                 track.temporal_smoothed_packets = lr["temporal_smoothed_packets"]
                 track.verified_packets = lr["verified_packets"]
                 track.expected_packets = lr["expected_packets"]
-                track.is_compensated = False
+                track.is_compensated = lr.get("is_compensated", False)
                 track.compensation_type = lr["compensation_type"]
                 track.regulation_note = lr["regulation_note"]
                 track.regulation_confidence = lr["regulation_confidence"]
@@ -1397,22 +1416,27 @@ class CrateAccuracyRegulator:
                     for k, v in v_dict.items():
                         combined_variants[k] += float(v)
                 dom_id = (
-                    max(combined_variants.items(), key=lambda x: x[1])[0]
-                    if combined_variants
-                    else crate.get("dominant_id", "blue_500")
+                    "blue_200" if crate.get("variant_counts", {}).get("blue_200", 0) > 0
+                    else (
+                        max(combined_variants.items(), key=lambda x: x[1])[0]
+                        if combined_variants
+                        else crate.get("dominant_id", "blue_500")
+                    )
                 )
-                track.temporal_smoothed_packets = raw_pkt_count
-                track.verified_packets = raw_pkt_count
-                track.expected_packets = next(
-                    (v.get("expected_crate_pkts", 24) for v in VARIANTS.values() if v["id"] == dom_id),
-                    24,
+                verif_pkts, exp_pkts, is_comp, overlap_note = resolve_crate_capacity(
+                    dom_id, raw_pkt_count
                 )
-                track.is_compensated = False
+                track.temporal_smoothed_packets = verif_pkts if dom_id == "blue_200" else raw_pkt_count
+                track.verified_packets = verif_pkts
+                track.expected_packets = exp_pkts
+                track.is_compensated = is_comp
                 track.compensation_type = "SCANNING"
                 track.regulation_note = "Entering Inspection Zone"
                 track.regulation_confidence = 1.0
                 crate["is_scanning"] = True
                 crate["dominant_id"] = dom_id
+                if dom_id == "blue_200" and verif_pkts == 60:
+                    crate["variant_counts"]["blue_200"] = 60
 
             crate["track_id"] = track.track_id
             crate["raw_optical_packets"] = track.raw_optical_packets
