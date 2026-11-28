@@ -542,8 +542,9 @@ class AIModelEngine:
 
 def resolve_crate_capacity(dominant_id: str, raw_count: int) -> Tuple[int, int, bool, str]:
     """
-    Direct optical crate capacity resolver without jitter filtration or approximation.
-    Reports exact optical detections directly.
+    Crate capacity resolver.
+    For 200ml packets (blue_200), once detected (>0), automatically counts as 60 packets (standard multi-layer crate).
+    For all other SKUs, reports exact optical detections.
     """
     expected_map = {
         "blue_200": 60,
@@ -553,6 +554,15 @@ def resolve_crate_capacity(dominant_id: str, raw_count: int) -> Tuple[int, int, 
         "red_1000": 12,
     }
     expected = expected_map.get(dominant_id, 24)
+
+    # 200ml multi-layer stacking: automatically count as 60 packets once detected
+    if dominant_id in ("blue_200", "Purple_Packet_200"):
+        if raw_count > 0:
+            is_comp = (raw_count != 60)
+            note = f"Layer Stack: {raw_count} visible -> 60 Packets (Full Crate)" if is_comp else "Exact 60 Packets (Full Crate)"
+            return 60, expected, is_comp, note
+        else:
+            return 0, expected, False, "Empty 200ml Crate (0 Packets)"
 
     if raw_count == expected:
         return raw_count, expected, False, f"Exact {expected} Packets (Direct Optical)"
@@ -663,23 +673,28 @@ class CrateAccuracyRegulator:
             track.variant_history.append(crate["variant_counts"])
             track.raw_optical_packets = raw_pkt_count
 
-            # Direct optical count: exact count of packets currently detected
-            dom_id = crate.get("dominant_id", "blue_500")
+            # Direct optical count, with 200ml automatically counting as 60 packets
+            dom_id = "blue_200" if crate.get("variant_counts", {}).get("blue_200", 0) > 0 else crate.get("dominant_id", "blue_500")
             verif_pkts, exp_pkts, is_comp, overlap_note = resolve_crate_capacity(
                 dom_id, raw_pkt_count
             )
 
-            track.temporal_smoothed_packets = raw_pkt_count
+            track.temporal_smoothed_packets = verif_pkts if dom_id == "blue_200" else raw_pkt_count
             track.verified_packets = verif_pkts
             track.expected_packets = exp_pkts
-            track.is_compensated = False
+            track.is_compensated = is_comp
             track.regulation_note = overlap_note
             track.regulation_confidence = 1.0
 
-            if verif_pkts == exp_pkts:
+            if is_comp:
+                track.compensation_type = "OCCLUSION_RESOLVED"
+            elif verif_pkts == exp_pkts:
                 track.compensation_type = "EXACT_OPTICAL"
             else:
                 track.compensation_type = "DEFECT"
+
+            if dom_id == "blue_200" and verif_pkts == 60:
+                crate["variant_counts"]["blue_200"] = 60
 
             # Inject error regulation telemetry directly into the crate dict
             crate["track_id"] = track.track_id

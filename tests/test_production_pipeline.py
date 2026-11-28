@@ -138,6 +138,19 @@ def test_direct_optical_capacity_mode():
     verif_full, exp_full, comp_full, _ = app.resolve_crate_capacity("blue_500", 24)
     assert (verif_full, exp_full, comp_full) == (24, 24, False)
 
+    # 200ml automatically resolves to 60 packets once detected
+    verif_200, exp_200, comp_200, _ = app.resolve_crate_capacity("blue_200", 25)
+    assert (verif_200, exp_200, comp_200) == (60, 60, True)
+
+    verif_200_low, exp_200_low, comp_200_low, _ = app.resolve_crate_capacity("blue_200", 12)
+    assert (verif_200_low, exp_200_low, comp_200_low) == (60, 60, True)
+
+    verif_200_exact, exp_200_exact, comp_200_exact, _ = app.resolve_crate_capacity("blue_200", 60)
+    assert (verif_200_exact, exp_200_exact, comp_200_exact) == (60, 60, False)
+
+    verif_200_empty, exp_200_empty, comp_200_empty, _ = app.resolve_crate_capacity("blue_200", 0)
+    assert (verif_200_empty, exp_200_empty, comp_200_empty) == (0, 60, False)
+
 
 def test_nms_and_async_snapshot_retention(tmp_path: Path):
     import app

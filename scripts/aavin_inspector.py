@@ -73,10 +73,22 @@ CLASS_COLORS = {
 
 def resolve_crate_capacity(dominant_sku: str, raw_count: int) -> Tuple[int, int, bool, str]:
     """
-    Direct optical crate capacity resolver without jitter filtration or approximation.
-    Reports exact optical detections directly.
+    Crate capacity resolver.
+    For 200ml packets (Purple_Packet_200), once detected (>0), automatically counts as 60 packets (standard multi-layer crate).
+    For all other SKUs, reports exact optical detections.
     """
     expected = CRATE_RULES.get(dominant_sku, 24)
+
+    # 200ml multi-layer stacking: automatically count as 60 packets once detected
+    if dominant_sku == "Purple_Packet_200":
+        expected = 60
+        if raw_count > 0:
+            is_comp = (raw_count != 60)
+            note = f"Layer Stack: {raw_count} visible -> 60 Packets (Full Crate)" if is_comp else "Exact 60 Packets (Full Crate)"
+            return 60, expected, is_comp, note
+        else:
+            return 0, expected, False, "Empty 200ml Crate (0 Packets)"
+
     if raw_count == expected:
         return raw_count, expected, False, f"Exact {expected} Packets"
     elif raw_count > expected:
