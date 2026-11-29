@@ -1,211 +1,200 @@
-import React from 'react';
+import { useEffect, useState } from 'react';
+import {
+  AlertOctagon, AlertTriangle, Camera, CameraOff, CheckCircle2, Droplets,
+  Gauge, Maximize, Minimize, Package, ScanLine, Wifi, WifiOff,
+} from 'lucide-react';
+import logo from '../assets/aavin_aalumai_logo.jpg';
 import { useSSE } from '../hooks/useSSE';
-import { CheckCircle2, AlertOctagon, AlertTriangle, Wifi, WifiOff } from 'lucide-react';
+import { useCameraFeed } from '../hooks/useCameraFeed';
+import { count, passRate, volume } from '../lib/format';
 
-export const KioskApp: React.FC = () => {
-  const { stats, connected, lastTickTs } = useSSE();
+const verdictStyles = {
+  normal: { icon: ScanLine, classes: 'border-sky-200 bg-sky-50 text-sky-950' },
+  pass: { icon: CheckCircle2, classes: 'border-emerald-300 bg-emerald-50 text-emerald-950' },
+  warn: { icon: AlertTriangle, classes: 'border-amber-300 bg-amber-50 text-amber-950' },
+  defect: { icon: AlertOctagon, classes: 'border-rose-300 bg-rose-50 text-rose-950' },
+};
 
-  const isStale = Date.now() - lastTickTs > 3500;
-  const frame = stats?.current_frame;
-  const hasCrate = frame?.has_crate ?? false;
-  const verdict = frame?.verdict || 'AWAITING CRATE';
-  const verdictLevel = frame?.verdict_level || 'normal';
-  const dominantName = frame?.dominant_name || 'Standard Crate';
-  const totalPkts = frame?.total_packets ?? 0;
-  const expectedPkts = frame?.expected_packets ?? 24;
-  const liters = frame?.total_liters ?? 0.0;
-  const overlapNote = frame?.overlap_note || '';
+export function KioskApp() {
+  const { stats, live, connectionLabel } = useSSE({ monitor: true });
+  const { unavailable: cameraUnavailable, imageProps } = useCameraFeed();
+  const [fullscreen, setFullscreen] = useState(false);
 
-  const totalCrates = stats?.total_crates || 0;
-  const passedCrates = stats?.passed_crates || 0;
-  const defectCrates = stats?.defect_crates || 0;
-  const passRate = stats?.pass_rate_pct ?? 100.0;
+  useEffect(() => {
+    const syncFullscreen = () => setFullscreen(Boolean(document.fullscreenElement));
+    document.addEventListener('fullscreenchange', syncFullscreen);
+    return () => document.removeEventListener('fullscreenchange', syncFullscreen);
+  }, []);
 
-  // Huge high-contrast colors for shop-floor visibility at 3-5 meters
-  const getBannerStyle = () => {
-    if (!hasCrate) {
-      return {
-        bg: 'bg-slate-900 border-slate-700 text-slate-300',
-        badge: 'bg-slate-800 text-slate-400',
-        icon: null,
-      };
+  const toggleFullscreen = async () => {
+    try {
+      if (document.fullscreenElement) {
+        await document.exitFullscreen();
+      } else {
+        await document.documentElement.requestFullscreen();
+      }
+    } catch (error) {
+      console.warn('Unable to change kiosk fullscreen mode', error);
     }
-    if (verdictLevel === 'pass') {
-      return {
-        bg: 'bg-emerald-600 border-emerald-400 text-white shadow-2xl shadow-emerald-500/30',
-        badge: 'bg-white/20 text-white',
-        icon: CheckCircle2,
-      };
-    }
-    if (verdictLevel === 'warn') {
-      return {
-        bg: 'bg-amber-500 border-amber-300 text-black shadow-2xl shadow-amber-500/30',
-        badge: 'bg-black/20 text-black',
-        icon: AlertTriangle,
-      };
-    }
-    return {
-      bg: 'bg-rose-600 border-rose-400 text-white shadow-2xl shadow-rose-500/30',
-      badge: 'bg-white/20 text-white',
-      icon: AlertOctagon,
-    };
   };
 
-  const style = getBannerStyle();
-  const Icon = style.icon;
+  const frame = live ? stats?.current_frame : undefined;
+  const inferenceFps = frame?.inference_fps ?? frame?.fps;
+  const cameraPaused = frame?.pipeline_status === 'STALE' || frame?.is_stalled;
+  const cameraStandby = frame?.pipeline_status === 'STANDBY';
+  const cameraStarting = frame?.pipeline_status === 'INIT';
+  const hasCrate = Boolean(frame?.has_crate && !cameraUnavailable && !cameraPaused && !cameraStandby && !cameraStarting);
+  const verdictLevel = !live || cameraUnavailable || cameraPaused || cameraStandby
+    ? 'warn'
+    : hasCrate ? frame?.verdict_level ?? 'normal' : 'normal';
+  const verdictStyle = verdictStyles[verdictLevel];
+  const VerdictIcon = verdictStyle.icon;
+  const ConnectionIcon = live ? Wifi : WifiOff;
+  const conveyorState = cameraUnavailable || cameraPaused || cameraStandby || cameraStarting
+    ? undefined
+    : frame?.conveyor_state;
+
+  let verdict = 'Awaiting crate';
+  if (!live) verdict = 'Waiting for live data';
+  else if (cameraUnavailable) verdict = 'Camera feed unavailable';
+  else if (cameraPaused) verdict = 'Camera feed paused';
+  else if (cameraStandby) verdict = 'Camera standby';
+  else if (cameraStarting) verdict = 'Starting camera';
+  else if (hasCrate) verdict = frame?.verdict || 'Inspecting crate';
+
+  const shiftMetrics = [
+    { label: 'Shift crates', value: count(stats?.total_crates), icon: Package, color: 'bg-sky-50 text-sky-700' },
+    { label: 'Passed', value: count(stats?.passed_crates), icon: CheckCircle2, color: 'bg-emerald-50 text-emerald-700' },
+    { label: 'Defects', value: count(stats?.defect_crates), icon: AlertOctagon, color: 'bg-rose-50 text-rose-700' },
+    { label: 'Pass rate', value: passRate(stats), icon: Gauge, color: 'bg-sky-50 text-sky-700' },
+  ];
 
   return (
-    <div className="h-screen w-screen bg-black text-white flex flex-col justify-between p-4 sm:p-6 overflow-hidden select-none">
-      {/* 1. Header Bar: Plant Logo, Status & Real-time Clock */}
-      <header className="flex items-center justify-between border-b border-slate-800 pb-3">
-        <div className="flex items-center gap-3">
-          <img
-            src="/static/images/aavin_aalumai_logo.jpg"
-            alt="Aavin Aalumai Logo"
-            className="w-12 h-12 rounded-xl object-contain bg-white border border-sky-300 p-0.5 shadow-md"
-          />
-          <div>
-            <h1 className="text-xl sm:text-2xl font-black tracking-tight text-white flex items-center gap-2">
-              <span>AAVIN AALUMAI CONVEYOR KIOSK</span>
-              <span className="text-xs px-2 py-0.5 rounded-full font-mono font-semibold bg-sky-950 text-sky-300 border border-sky-500/50">
-                AI v2.0
-              </span>
-            </h1>
-            <p className="text-xs text-sky-300 font-medium">
-              Overhead Line Inspection & Volumetric Compliance Monitor
-            </p>
-          </div>
-        </div>
-
-        {/* Live Indicator & Shift Total Pills */}
-        <div className="flex items-center gap-4">
-          <div className="hidden sm:flex items-center gap-4 text-right">
+    <div className="flex min-h-dvh flex-col bg-slate-50 text-slate-900">
+      <header className="border-b border-sky-100 bg-white">
+        <div className="mx-auto flex max-w-[120rem] flex-wrap items-center justify-between gap-3 px-4 py-3 sm:px-6 lg:px-8 lg:py-4">
+          <div className="flex min-w-0 items-center gap-3 sm:gap-4">
+            <img src={logo} alt="Aavin Aalumai" className="size-12 shrink-0 rounded-xl border border-sky-200 bg-white object-contain sm:size-14" />
             <div>
-              <div className="text-[11px] text-slate-400 uppercase tracking-wider font-semibold">
-                Shift Crates
-              </div>
-              <div className="text-xl font-bold font-mono text-white">
-                {totalCrates}{' '}
-                <span className="text-xs text-emerald-400">({passRate.toFixed(1)}%)</span>
-              </div>
-            </div>
-            <div>
-              <div className="text-[11px] text-slate-400 uppercase tracking-wider font-semibold">
-                Passed / Defects
-              </div>
-              <div className="text-xl font-bold font-mono text-slate-200">
-                <span className="text-emerald-400">{passedCrates}</span> /{' '}
-                <span className="text-rose-400">{defectCrates}</span>
-              </div>
+              <p className="text-sm font-bold text-blue-800 sm:text-base">Aavin Madurai</p>
+              <h1 className="text-xl leading-tight font-bold tracking-tight sm:text-2xl xl:text-3xl">Overhead Conveyor Kiosk</h1>
             </div>
           </div>
-
-          <div
-            className={`flex items-center gap-1.5 px-3 py-1.5 rounded-full text-xs font-mono font-bold border ${
-              connected && !isStale
-                ? 'bg-emerald-950/80 text-emerald-400 border-emerald-500/50'
-                : 'bg-rose-950/80 text-rose-400 border-rose-500/50'
-            }`}
-          >
-            {connected && !isStale ? (
-              <>
-                <span className="w-2.5 h-2.5 rounded-full bg-emerald-400 animate-pulse" />
-                <span>ONLINE</span>
-                <Wifi className="w-3.5 h-3.5" />
-              </>
-            ) : (
-              <>
-                <span className="w-2.5 h-2.5 rounded-full bg-rose-400" />
-                <span>CONNECTING</span>
-                <WifiOff className="w-3.5 h-3.5" />
-              </>
+          <div className="flex items-center gap-2 sm:gap-3">
+            <span role="status" className={`inline-flex items-center gap-2 rounded-full border px-3 py-1.5 text-sm font-bold sm:text-base ${live ? 'border-emerald-200 bg-emerald-50 text-emerald-800' : 'border-amber-200 bg-amber-50 text-amber-900'}`}>
+              <ConnectionIcon aria-hidden="true" className="size-4" />
+              {connectionLabel}
+            </span>
+            {document.fullscreenEnabled && (
+              <button
+                type="button"
+                onClick={toggleFullscreen}
+                className="inline-flex items-center gap-2 rounded-lg border border-sky-200 bg-sky-50 px-3 py-1.5 text-sm font-semibold text-sky-900 hover:bg-sky-100 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-sky-600 sm:text-base"
+              >
+                {fullscreen ? <Minimize aria-hidden="true" className="size-4" /> : <Maximize aria-hidden="true" className="size-4" />}
+                {fullscreen ? 'Exit fullscreen' : 'Fullscreen'}
+              </button>
             )}
           </div>
         </div>
       </header>
 
-      {/* 2. Main Middle Display: Video on Left, Giant Numbers on Right */}
-      <main className="flex-1 grid grid-cols-1 lg:grid-cols-12 gap-5 my-4 items-center min-h-0">
-        {/* Left: Video Feed */}
-        <div className="lg:col-span-6 h-full flex items-center justify-center bg-slate-950 rounded-2xl border-2 border-slate-800 overflow-hidden relative shadow-2xl">
-          <img
-            src="/video_feed"
-            alt="Live Stream"
-            className="w-full h-full object-contain"
-          />
-          <div className="absolute top-3 left-3 bg-black/80 px-3 py-1 rounded-md text-xs font-mono font-bold border border-slate-700">
-            {frame?.conveyor_state || 'MOVING'}
-          </div>
+      <main className="mx-auto grid w-full max-w-[120rem] flex-1 grid-rows-[1fr_auto] gap-4 px-4 py-4 sm:px-6 lg:gap-5 lg:px-8 lg:py-5 lg:[@media(max-height:680px)]:gap-3 lg:[@media(max-height:680px)]:py-3">
+        <div className="grid gap-4 lg:grid-cols-[minmax(0,3fr)_minmax(0,2fr)] lg:gap-5">
+          <section aria-labelledby="camera-title" className="flex min-w-0 flex-col overflow-hidden rounded-xl border border-sky-100 bg-white shadow-xs">
+            <div className="flex flex-wrap items-center justify-between gap-2 px-4 py-3 sm:px-5">
+              <h2 id="camera-title" className="flex items-center gap-2 text-base font-bold sm:text-lg xl:text-xl">
+                <Camera aria-hidden="true" className="size-5 text-sky-700" />
+                Conveyor camera
+              </h2>
+              <span className={`rounded-full border px-3 py-1 text-sm font-bold ${conveyorState === 'MOVING' ? 'border-emerald-200 bg-emerald-50 text-emerald-800' : 'border-slate-200 bg-slate-50 text-slate-700'}`}>
+                {(frame?.decode_mode === 'SIM' || frame?.pipeline_status === 'SIM') && 'Simulation · '}{conveyorState ? `Belt ${conveyorState.toLowerCase()}` : 'Belt status unavailable'}
+              </span>
+            </div>
+            <div className="relative aspect-video min-w-0 flex-1 bg-slate-950 lg:aspect-auto lg:min-h-[clamp(12rem,35dvh,20rem)]">
+              <img
+                {...imageProps}
+                alt="Overhead view of the conveyor inspection line"
+                className={`absolute inset-0 h-full w-full object-contain ${cameraUnavailable ? 'invisible' : ''}`}
+              />
+              {cameraUnavailable && (
+                <div role="status" className="absolute inset-0 flex flex-col items-center justify-center gap-3 px-4 text-center text-white">
+                  <CameraOff aria-hidden="true" className="size-8 text-sky-300 sm:size-10" />
+                  <p className="text-lg font-semibold sm:text-xl">Reconnecting to camera</p>
+                </div>
+              )}
+            </div>
+          </section>
+
+          <section aria-labelledby="inspection-title" className="grid min-w-0 gap-4 lg:grid-rows-[1fr_auto] lg:gap-5">
+            <div className={`flex min-w-0 flex-col justify-center rounded-xl border p-5 shadow-xs sm:p-6 xl:p-8 ${verdictStyle.classes}`}>
+              <h2 id="inspection-title" className="flex items-center gap-2 text-sm font-bold tracking-wide uppercase xl:text-lg">
+                <VerdictIcon aria-hidden="true" className="size-6 xl:size-8" />
+                Crate inspection
+              </h2>
+              <p role="status" className="mt-3 text-[clamp(1.75rem,3vw,4.5rem)] leading-[1.08] font-black tracking-tight wrap-break-word">{verdict}</p>
+              {hasCrate && frame?.overlap_note && (
+                <p className="mt-3 text-base leading-snug font-medium wrap-break-word xl:text-xl">{frame.overlap_note}</p>
+              )}
+            </div>
+
+            <dl className="grid grid-cols-2 gap-3 sm:gap-4">
+              <div className="min-w-0 rounded-xl border border-sky-100 bg-white p-3 shadow-xs sm:p-5">
+                <dt className="flex items-start gap-2 text-sm font-semibold text-slate-700 xl:text-lg">
+                  <Package aria-hidden="true" className="mt-0.5 size-4 shrink-0 text-sky-700 xl:size-5" />
+                  Milk pouches
+                </dt>
+                <dd className="mt-2 font-mono text-[clamp(1.75rem,3.2vw,4rem)] leading-none font-bold tracking-tight">
+                  {hasCrate ? count(frame?.verified_packets ?? frame?.total_packets) : '—'}
+                  {hasCrate && frame?.expected_packets != null && (
+                    <span className="ml-1 inline-block text-[clamp(0.9rem,1.5vw,1.75rem)] font-medium text-slate-600">/ {count(frame.expected_packets)}</span>
+                  )}
+                </dd>
+                {hasCrate && frame?.dominant_name && <dd className="mt-2 text-sm font-medium wrap-break-word text-slate-600 xl:text-base">{frame.dominant_name}</dd>}
+              </div>
+              <div className="min-w-0 rounded-xl border border-sky-100 bg-white p-3 shadow-xs sm:p-5">
+                <dt className="flex items-start gap-2 text-sm font-semibold text-slate-700 xl:text-lg">
+                  <Droplets aria-hidden="true" className="mt-0.5 size-4 shrink-0 text-sky-700 xl:size-5" />
+                  Crate volume
+                </dt>
+                <dd className="mt-2 font-mono text-[clamp(1.75rem,3.2vw,4rem)] leading-none font-bold tracking-tight text-sky-800">
+                  {hasCrate ? volume(frame?.total_liters) : '—'}
+                  <span className="ml-1 text-[clamp(0.9rem,1.5vw,1.75rem)] font-medium text-slate-600">L</span>
+                </dd>
+                <dd className="mt-2 text-sm font-medium text-slate-600 xl:text-base">12.0 L target</dd>
+              </div>
+            </dl>
+          </section>
         </div>
 
-        {/* Right: Giant Inspection HUD */}
-        <div className="lg:col-span-6 h-full flex flex-col justify-between gap-4">
-          {/* Giant Machine Verdict Banner */}
-          <div
-            className={`flex-1 rounded-2xl border-4 p-6 sm:p-8 flex flex-col justify-center transition-all duration-200 ${style.bg}`}
-          >
-            <div className="flex items-center gap-2 mb-2">
-              {Icon && <Icon className="w-8 h-8" />}
-              <span className={`text-sm sm:text-base font-bold uppercase tracking-wider px-3 py-1 rounded-lg ${style.badge}`}>
-                {hasCrate ? 'INSPECTION VERDICT' : 'AWAITING CRATE'}
-              </span>
-            </div>
-
-            <div className="text-3xl sm:text-5xl lg:text-6xl font-black tracking-tight leading-none mt-2">
-              {verdict}
-            </div>
-
-            {overlapNote && (
-              <div className="text-base sm:text-xl font-bold mt-3 opacity-90">
-                {overlapNote}
+        <section className="min-w-0">
+          {!live && stats && <p className="mb-2 text-sm font-semibold text-slate-700">Last reported shift totals</p>}
+          <dl aria-label={live ? 'Shift totals' : 'Last reported shift totals'} className="grid grid-cols-2 gap-3 lg:grid-cols-4 lg:gap-5">
+            {shiftMetrics.map(({ label, value, icon: Icon, color }) => (
+              <div key={label} className="relative min-w-0 rounded-xl border border-sky-100 bg-white py-3 pr-3 pl-13 shadow-xs sm:pr-5 sm:pl-20 xl:pl-23">
+                <dt className="text-sm font-semibold text-slate-600 xl:text-lg">
+                  <span className={`absolute top-1/2 left-3 grid size-8 -translate-y-1/2 place-items-center rounded-lg sm:left-5 sm:size-11 xl:size-14 ${color}`}>
+                    <Icon aria-hidden="true" className="size-4 sm:size-5 xl:size-6" />
+                  </span>
+                  {label}
+                </dt>
+                <dd className="font-mono text-lg leading-tight font-bold tracking-tight wrap-break-word sm:text-2xl xl:text-4xl">{value ?? '—'}</dd>
               </div>
-            )}
-          </div>
-
-          {/* Huge Number Readouts */}
-          <div className="grid grid-cols-2 gap-4">
-            {/* Packet Count */}
-            <div className="bg-slate-900 border-2 border-slate-800 rounded-2xl p-5 flex flex-col justify-center">
-              <span className="text-xs sm:text-sm text-slate-400 uppercase tracking-wider font-semibold">
-                Milk Pouch Count
-              </span>
-              <div className="text-4xl sm:text-6xl font-black font-mono text-white mt-1">
-                {totalPkts}{' '}
-                <span className="text-xl sm:text-2xl text-slate-500 font-normal">
-                  / {expectedPkts}
-                </span>
-              </div>
-              <span className="text-xs sm:text-sm text-slate-400 mt-1 font-medium">
-                {dominantName}
-              </span>
-            </div>
-
-            {/* Liters Readout */}
-            <div className="bg-slate-900 border-2 border-slate-800 rounded-2xl p-5 flex flex-col justify-center">
-              <span className="text-xs sm:text-sm text-slate-400 uppercase tracking-wider font-semibold">
-                Crate Total Volume
-              </span>
-              <div className="text-4xl sm:text-6xl font-black font-mono text-cyan-400 mt-1">
-                {liters.toFixed(1)}
-                <span className="text-xl sm:text-2xl text-slate-500 font-normal ml-1">L</span>
-              </div>
-              <span className="text-xs sm:text-sm text-emerald-400 mt-1 font-medium">
-                Target: 12.0 Liters
-              </span>
-            </div>
-          </div>
-        </div>
+            ))}
+          </dl>
+        </section>
       </main>
 
-      {/* 3. Footer Bar: Industrial Telemetry */}
-      <footer className="border-t border-slate-800 pt-2 flex items-center justify-between text-xs font-mono text-slate-500">
-        <div>
-          DECODE: <span className="text-slate-300 font-bold">{frame?.decode_mode || 'SIM'}</span> | INFERENCE: <span className="text-cyan-400 font-bold">{frame?.fps || 0} FPS</span> (~{frame?.latency_ms || 0} ms)
-        </div>
-        <div>
-          TAMIL NADU CO-OPERATIVE MILK PRODUCERS' FEDERATION LTD.
+      <footer className="border-t border-sky-100 bg-white">
+        <div className="mx-auto flex max-w-[120rem] flex-wrap items-center justify-between gap-x-6 gap-y-2 px-4 py-3 text-sm text-slate-600 sm:px-6 lg:px-8">
+          <dl className="flex flex-wrap gap-x-5 gap-y-1">
+            <div className="flex gap-2"><dt>Decode</dt><dd className="font-mono font-semibold text-slate-900">{frame?.decode_mode ?? '—'}</dd></div>
+            <div className="flex gap-2"><dt>Inference</dt><dd className="font-mono font-semibold text-slate-900">{inferenceFps == null ? '—' : `${volume(inferenceFps)} fps`}</dd></div>
+            <div className="flex gap-2"><dt>Latency</dt><dd className="font-mono font-semibold text-slate-900">{frame?.latency_ms == null ? '—' : `${volume(frame.latency_ms)} ms`}</dd></div>
+          </dl>
+          <p>Aavin Madurai · Aavin Aalumai</p>
         </div>
       </footer>
     </div>
   );
-};
+}

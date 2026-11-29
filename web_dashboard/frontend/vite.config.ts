@@ -6,11 +6,12 @@ import { resolve } from 'path';
 export default defineConfig({
   plugins: [react(), tailwindcss()],
   base: '/',
+  resolve: { alias: { '@': resolve(import.meta.dirname, 'src') } },
   build: {
     rollupOptions: {
       input: {
-        main: resolve(__dirname, 'index.html'),
-        monitor: resolve(__dirname, 'monitor.html'),
+        main: resolve(import.meta.dirname, 'index.html'),
+        monitor: resolve(import.meta.dirname, 'monitor.html'),
       },
     },
     outDir: 'dist',

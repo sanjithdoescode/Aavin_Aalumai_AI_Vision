@@ -122,6 +122,12 @@ Starts the background vision pipeline, conveyor tracking engine, and the Flask R
 - **Vehicle Dispatch Tracking**: Assign inspected crates to specific delivery vehicle numbers and milk booth routes.
 - **Shift Audit Log**: Real-time table of inspected crates with pass/fail badges, timestamped snapshot previews, and 1-click CSV export.
 
+#### Build and pilot the Aavin Madurai frontend
+
+From `web_dashboard/frontend`, run `npm ci` and `npm run build`. Flask serves the two built entry points at `/` and `/monitor`. Both use locally served assets. Use `npm run dev` alongside Flask on port 5000 when developing the frontend.
+
+Before a plant rollout, save the previous `dist` directory for rollback. Pilot the new bundle on one operator station and one overhead screen for a shift. Check camera and telemetry recovery, crate verdicts, dispatch saves, and audit export. Check the overhead verdict from its intended viewing distance. Deploy both HTML files with their matching assets and keep the previous hashed assets available through the pilot so open operator sessions can still load them.
+
 ---
 
 ### 2. Live Webcam & CCTV RTSP Tester
@@ -270,6 +276,24 @@ Aavin-RFDETR/
 
 - **Default Input Resolution**: `544 x 544` pixels (normalized with ImageNet mean and std).
 - **Network CCTV Camera**: Tested with Hi-Focus `HIPC-T4515-ADLS-I2` over RTSP (`rtsp://192.168.1.2:554`).
+
+### GPU and preview benchmarking
+
+`/healthz` reports the active inference provider, TensorRT pipeline, source and processed FPS, skipped live frames, and rolling stage timings. Capture timing starts when a decoded frame reaches the reader. The preview timing ends when the server has encoded the frame for delivery.
+
+Replay the same frames with each TensorRT variant on the target GPU. Add `--paced` to replay at the recorded frame times. Each run reports detection and result latency, FPS, and checksums for inspection summaries and accepted crate records.
+
+```bash
+for pipeline in legacy bound graph; do
+  .venv_linux/bin/python scripts/benchmark_gpu_replay.py \
+    web_dashboard/uploads/conveyor_inspection_demo.mp4 --pipeline "$pipeline"
+done
+```
+
+- `AAVIN_GPU_PIPELINE` selects `legacy` (default), `bound` (reusable GPU buffers and I/O bindings), or `graph` (the bound path with CUDA Graph replay).
+- `AAVIN_STREAM_WIDTH=960 AAVIN_STREAM_FPS=15 AAVIN_STREAM_QUALITY=75` enables a smaller MJPEG preview. The defaults are the source working width, 30 FPS, and JPEG quality 82. These settings apply to the browser preview.
+- The kiosk uses MJPEG. The optional NVENC H.264 stream is available at `/stream/hls/stream.m3u8`.
+- Build the React frontend with `npm run build` from `web_dashboard/frontend` before deployment. For isolated validation, set `AAVIN_DATA_DIR` and `AAVIN_FRONTEND_DIST` to the test database directory and test frontend build.
 
 ---
 

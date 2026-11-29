@@ -1,0 +1,150 @@
+"""Frame handoff and bounded timing samples for the inspection pipeline."""
+
+from collections import defaultdict, deque
+from dataclasses import dataclass
+from threading import Condition, Lock
+import time
+
+import cv2
+import numpy as np
+
+
+@dataclass(frozen=True)
+class CapturedFrame:
+    # The producer publishes a new array for each frame. Consumers treat it as read-only.
+    image: np.ndarray
+    captured_at: float
+    sequence: int
+    epoch: int = 0
+
+
+def read_bgr_frame(stream, width, height):
+    """Read straight into the owned array that is published to the consumer."""
+    image = np.empty((height, width, 3), dtype=np.uint8)
+    view = memoryview(image).cast("B")
+    offset = 0
+    while offset < len(view):
+        length = stream.readinto(view[offset:])
+        if not length:
+            return None
+        offset += length
+    return image
+
+
+class LatestFrame:
+    """Publish one live frame and wake a consumer only when it changes."""
+
+    def __init__(self):
+        self._condition = Condition()
+        self._frame = None
+        self._sequence = 0
+        self._epoch = 0
+        self._closed = False
+
+    def publish(self, image, captured_at):
+        with self._condition:
+            if self._closed:
+                return
+            self._sequence += 1
+            self._frame = CapturedFrame(image, captured_at, self._sequence, self._epoch)
+            self._condition.notify_all()
+
+    def reconnect(self):
+        with self._condition:
+            self._epoch += 1
+            self._frame = None
+
+    def wait(self, after, timeout=0.25):
+        with self._condition:
+            self._condition.wait_for(
+                lambda: self._closed or (self._frame is not None and self._frame.sequence > after),
+                timeout=timeout,
+            )
+            if not self._closed and self._frame is not None and self._frame.sequence > after:
+                return self._frame
+            return None
+
+    def close(self):
+        with self._condition:
+            self._closed = True
+            self._condition.notify_all()
+
+
+class PipelineTimings:
+    def __init__(self):
+        self._lock = Lock()
+        self._samples = defaultdict(lambda: deque(maxlen=240))
+
+    def record(self, stage, started_at, ended_at=None):
+        end = time.perf_counter() if ended_at is None else ended_at
+        with self._lock:
+            self._samples[stage].append((end - started_at) * 1000)
+
+    def snapshot(self):
+        with self._lock:
+            samples = {stage: list(values) for stage, values in self._samples.items()}
+        result = {}
+        for stage, values in samples.items():
+            p50, p95 = np.percentile(values, [50, 95])
+            result[stage] = {"p50": round(float(p50), 2), "p95": round(float(p95), 2), "samples": len(values)}
+        return result
+
+
+class BoundGpuInference:
+    """Single-frame TensorRT I/O on the same CUDA stream as preprocessing."""
+
+    def __init__(self, torch, session, stream, input_name, height, width, run_options):
+        self.torch = torch
+        self.session = session
+        self.stream = stream
+        self.run_options = run_options
+        self.height = height
+        self.width = width
+        with torch.cuda.stream(stream):
+            self.mean = torch.tensor([0.485, 0.456, 0.406], device="cuda").view(1, 3, 1, 1)
+            self.std = torch.tensor([0.229, 0.224, 0.225], device="cuda").view(1, 3, 1, 1)
+            self.input = torch.empty((1, 3, height, width), device="cuda", dtype=torch.float32)
+            self.resized = torch.empty_like(self.input, memory_format=torch.channels_last)
+            self.binding = session.io_binding()
+            self._bind(self.binding.bind_input, input_name, self.input)
+            self.outputs = []
+            self.host_outputs = []
+            for output in session.get_outputs():
+                if output.type != "tensor(float)" or any(not isinstance(size, int) for size in output.shape):
+                    raise ValueError(f"GPU binding needs fixed float32 output arrays: {output.name}")
+                device = torch.empty(tuple(output.shape), device="cuda", dtype=torch.float32)
+                self._bind(self.binding.bind_output, output.name, device)
+                self.outputs.append(device)
+                self.host_outputs.append(torch.empty_like(device, device="cpu", pin_memory=True))
+        self.host_frame = None
+        self.device_frame = None
+
+    @staticmethod
+    def _bind(bind, name, tensor):
+        bind(name, "cuda", tensor.device.index, np.float32, tuple(tensor.shape), tensor.data_ptr())
+
+    def run(self, image, *, bgr=False):
+        torch = self.torch
+        with torch.cuda.stream(self.stream):
+            if self.host_frame is None or tuple(self.host_frame.shape) != image.shape:
+                self.host_frame = torch.empty(image.shape, dtype=torch.uint8, pin_memory=True)
+                self.device_frame = torch.empty_like(self.host_frame, device="cuda")
+                self.float_frame = torch.empty_like(self.device_frame, dtype=torch.float32)
+            host = self.host_frame.numpy()
+            if bgr:
+                cv2.cvtColor(image, cv2.COLOR_BGR2RGB, dst=host)
+            else:
+                np.copyto(host, image)
+            self.device_frame.copy_(self.host_frame, non_blocking=True)
+            self.float_frame.copy_(self.device_frame).mul_(1.0 / 255.0)
+            pixels = self.float_frame.permute(2, 0, 1).unsqueeze(0)
+            torch.ops.aten.upsample_bilinear2d.out(
+                pixels, [self.height, self.width], False, out=self.resized,
+            )
+            self.input.copy_(self.resized)
+            self.input.sub_(self.mean).div_(self.std)
+            self.session.run_with_iobinding(self.binding, self.run_options)
+            for host, device in zip(self.host_outputs, self.outputs):
+                host.copy_(device, non_blocking=True)
+        self.stream.synchronize()
+        return [output.numpy() for output in self.host_outputs]

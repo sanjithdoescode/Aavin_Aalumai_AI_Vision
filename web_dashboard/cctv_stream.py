@@ -21,6 +21,11 @@ import urllib.parse
 
 import numpy as np
 
+if __package__:
+    from .performance import LatestFrame, read_bgr_frame
+else:
+    from performance import LatestFrame, read_bgr_frame
+
 logger = logging.getLogger("cctv_stream")
 
 # Configurable credentials and endpoint for the Hi-Focus HIPC-T4515-ADLS-I2
@@ -154,6 +159,7 @@ class GstRTSPReader:
         self.reconnect_delay = reconnect_delay
 
         self.lock = threading.RLock()
+        self.frames = LatestFrame()
         self.running = True
         self.latest_frame: Optional[np.ndarray] = None
         self.last_frame_time = 0.0
@@ -245,12 +251,14 @@ class GstRTSPReader:
                 err_th.start()
 
                 # Active Frame Watchdog: forces reconnect if frame stream stalls > 4 seconds
+                connected_at = time.monotonic()
+
                 def _watchdog(proc_target):
                     while self.running and proc_target.poll() is None:
                         time.sleep(1.0)
                         with self.lock:
                             last_t = self.last_frame_time
-                        if last_t > 0 and (time.time() - last_t) > 4.0:
+                        if (time.monotonic() - max(last_t, connected_at)) > 4.0:
                             record_gst_diagnostic("RTSP frame age stall (>4s) - watchdog initiating reconnect")
                             try:
                                 proc_target.terminate()
@@ -263,15 +271,16 @@ class GstRTSPReader:
 
                 frame_count_session = 0
                 while self.running and self.proc.poll() is None:
-                    raw_data = self._read_exact(self.proc.stdout, self.frame_bytes)
-                    if not raw_data or len(raw_data) != self.frame_bytes:
+                    frame = read_bgr_frame(self.proc.stdout, self.width, self.height)
+                    if frame is None:
                         break
 
-                    frame = np.frombuffer(raw_data, dtype=np.uint8).reshape((self.height, self.width, 3))
+                    captured_at = time.perf_counter()
                     with self.lock:
                         self.latest_frame = frame
-                        self.last_frame_time = time.time()
+                        self.last_frame_time = time.monotonic()
                         self.frame_id += 1
+                    self.frames.publish(frame, captured_at)
                     frame_count_session += 1
 
                 # If NVDEC failed or exited with 0 frames, mark failure and fallback
@@ -293,25 +302,14 @@ class GstRTSPReader:
                     self._can_use_nvdec = False
             finally:
                 self._cleanup_process()
+                with self.lock:
+                    self.latest_frame = None
+                    self.last_frame_time = 0.0
+                self.frames.reconnect()
                 self.reconnect_count += 1
 
             if self.running:
                 time.sleep(self.reconnect_delay)
-
-    def _read_exact(self, stream, n_bytes: int) -> Optional[bytes]:
-        """Read exactly n_bytes from pipe stream."""
-        chunks = []
-        bytes_left = n_bytes
-        try:
-            while bytes_left > 0 and self.running:
-                chunk = stream.read(min(bytes_left, 65536))
-                if not chunk:
-                    return None
-                chunks.append(chunk)
-                bytes_left -= len(chunk)
-            return b"".join(chunks)
-        except Exception:
-            return None
 
     def _cleanup_process(self):
         """Terminate and clean up child process cleanly without zombies."""
@@ -352,12 +350,15 @@ class GstRTSPReader:
         with self.lock:
             if self.latest_frame is None:
                 return None, 999.0, self.frame_id
-            return self.latest_frame.copy(), time.time() - self.last_frame_time, self.frame_id
+            return self.latest_frame.copy(), time.monotonic() - self.last_frame_time, self.frame_id
+
+    def wait_for_frame(self, after):
+        return self.frames.wait(after)
 
     def get_telemetry(self) -> Dict[str, Any]:
         """Return structured reader diagnostics and telemetry."""
         with self.lock:
-            age = (time.time() - self.last_frame_time) if self.last_frame_time > 0 else 999.0
+            age = (time.monotonic() - self.last_frame_time) if self.last_frame_time > 0 else 999.0
             return {
                 "connected": self._connected and age < 2.5,
                 "decode_mode": self.decode_mode,
@@ -375,6 +376,7 @@ class GstRTSPReader:
     def stop(self):
         """Clean shutdown of capture thread and pipeline."""
         self.running = False
+        self.frames.close()
         self._cleanup_process()
         if hasattr(self, "thread") and self.thread.is_alive():
             try:

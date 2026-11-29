@@ -1,175 +1,128 @@
-import React from 'react';
+import { useEffect, useState, type ComponentProps, type ReactNode } from 'react';
+import { Activity, BarChart3, ClipboardCheck, FileSpreadsheet, Settings, Tv } from 'lucide-react';
 import {
-  Activity,
-  CheckCircle2,
-  Truck,
-  FileSpreadsheet,
-  BarChart3,
-  Settings,
-  Tv,
-  Cpu,
-  Wifi,
-  WifiOff,
-} from 'lucide-react';
-import type { ProductionStats } from '../types';
+  DashboardPopover, DashboardPopoverContent, DashboardPopoverTrigger, DashboardShell,
+} from '@/components/block/dashboard-shell';
+import { NotificationBell } from '@/components/ui/notification-bell';
+import { alertKey } from '../lib/format';
+import logo from '../assets/aavin_aalumai_logo.jpg';
+import type { AlertItem } from '../types';
 
-interface NavbarProps {
-  currentTab: string;
-  setCurrentTab: (tab: string) => void;
-  stats: ProductionStats | null;
-  connected: boolean;
-  lastTickTs: number;
+const operationItems = [
+  { id: '/', label: 'Live Operations', icon: Activity },
+  { id: '/quality', label: 'Quality & 12 L Compliance', icon: ClipboardCheck },
+];
+const reviewItems = [
+  { id: '/audit', label: 'Audit Log', icon: FileSpreadsheet },
+  { id: '/analytics', label: 'Shift Analytics', icon: BarChart3 },
+  { id: '/settings', label: 'Settings & Diagnostics', icon: Settings },
+];
+const navigation = [
+  { id: 'operations', title: 'Operations', items: operationItems.map((item) => ({ ...item, href: item.id })) },
+  { id: 'review', title: 'Review & setup', items: reviewItems.map((item) => ({ ...item, href: item.id })) },
+];
+const pages = [...operationItems, ...reviewItems];
+
+export function useDashboardPath() {
+  const [path, setPath] = useState(window.location.pathname);
+  useEffect(() => {
+    const syncPath = () => setPath(window.location.pathname);
+    window.addEventListener('popstate', syncPath);
+    return () => window.removeEventListener('popstate', syncPath);
+  }, []);
+  return pages.some((item) => item.id === path) ? path : '/';
 }
 
-export const Navbar: React.FC<NavbarProps> = ({
-  currentTab,
-  setCurrentTab,
-  stats,
-  connected,
-  lastTickTs,
-}) => {
-  const isStale = Date.now() - lastTickTs > 3000;
-  const frame = stats?.current_frame;
-  const decodeMode = frame?.decode_mode || 'SIM';
-  const isNvdec = decodeMode === 'NVDEC';
+function DashboardLink({ href, onClick, ...props }: ComponentProps<'a'> & { href: string }) {
+  return <a {...props} href={href} onClick={(event) => {
+    onClick?.(event);
+    if (event.defaultPrevented || event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+    event.preventDefault();
+    if (window.location.pathname !== href) {
+      window.history.pushState(null, '', href);
+      window.dispatchEvent(new PopStateEvent('popstate'));
+    }
+  }} />;
+}
 
-  const navItems = [
-    { id: 'live', label: 'Live Operations', icon: Activity },
-    { id: 'quality', label: 'Quality & 12L Compliance', icon: CheckCircle2 },
-    { id: 'dispatch', label: 'Dispatch Booth', icon: Truck },
-    { id: 'audit', label: 'Audit Log', icon: FileSpreadsheet },
-    { id: 'analytics', label: 'Analytics', icon: BarChart3 },
-    { id: 'settings', label: 'Settings & Diagnostics', icon: Settings },
-  ];
+function RecentAlerts({ alerts, unavailable }: { alerts: AlertItem[]; unavailable: boolean }) {
+  const [seen, setSeen] = useState(new Set<string>());
+  const [open, setOpen] = useState(false);
+
+  useEffect(() => {
+    if (open) setSeen(new Set(alerts.map(alertKey)));
+  }, [alerts, open]);
+
+  const unread = alerts.filter((item) => !seen.has(alertKey(item))).length;
 
   return (
-    <header className="sticky top-0 z-40 bg-white/95 backdrop-blur-md border-b border-sky-100 shadow-xs">
-      <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
-        <div className="flex items-center justify-between h-16">
-          {/* Brand Identity */}
-          <div className="flex items-center gap-3">
-            <img
-              src="/static/images/aavin_aalumai_logo.jpg"
-              alt="Aavin Aalumai Logo"
-              className="w-10 h-10 rounded-lg object-contain bg-white border border-sky-200 p-0.5 shadow-xs"
-            />
-            <div>
-              <div className="flex items-center gap-2">
-                <span className="text-base font-extrabold tracking-tight text-slate-900">
-                  AAVIN AALUMAI
-                </span>
-                <span className="text-xs px-2 py-0.5 rounded-full font-mono font-semibold bg-sky-50 text-sky-700 border border-sky-200">
-                  AI v2.0
-                </span>
-              </div>
-              <p className="text-[11px] text-slate-500 font-medium">
-                Tamil Nadu Co-operative Milk Producers' Federation
-              </p>
-            </div>
-          </div>
+    <DashboardPopover open={open} onOpenChange={setOpen}>
+      <DashboardPopoverTrigger asChild>
+        <NotificationBell count={unread} size={40} aria-label={`Recent alerts, ${unread} unread`} />
+      </DashboardPopoverTrigger>
+      <DashboardPopoverContent align="end" className="w-[min(22rem,calc(100vw-2rem))] p-4">
+        <h2 className="text-base font-bold">Recent alerts</h2>
+        {unavailable && <p className="mt-2 text-sm text-amber-900">Alert history could not be refreshed.</p>}
+        {alerts.length ? (
+          <ul className="mt-2 max-h-72 divide-y divide-slate-200 overflow-y-auto">
+            {alerts.map((alert) => (
+              <li key={alertKey(alert)} className="py-2 text-sm">
+                <span className="block break-words font-medium">{alert.message}</span>
+                <span className="text-slate-600">{alert.timestamp}</span>
+              </li>
+            ))}
+          </ul>
+        ) : !unavailable && <p className="mt-2 text-sm text-slate-600">No alerts to show.</p>}
+      </DashboardPopoverContent>
+    </DashboardPopover>
+  );
+}
 
-          {/* Navigation Links */}
-          <nav className="hidden md:flex items-center space-x-1">
-            {navItems.map((item) => {
-              const Icon = item.icon;
-              const isActive = currentTab === item.id;
-              return (
-                <button
-                  key={item.id}
-                  onClick={() => setCurrentTab(item.id)}
-                  className={`flex items-center gap-2 px-3 py-2 rounded-md text-xs font-semibold transition-all ${
-                    isActive
-                      ? 'bg-sky-500 text-white shadow-xs'
-                      : 'text-slate-600 hover:text-sky-700 hover:bg-sky-50'
-                  }`}
-                >
-                  <Icon className="w-3.5 h-3.5" />
-                  <span>{item.label}</span>
-                </button>
-              );
-            })}
-          </nav>
-
-          {/* Real-time Hardware & Stream Status Indicators */}
-          <div className="flex items-center gap-2.5">
-            {/* Decode Mode Pill */}
-            <div
-              className={`hidden sm:flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-mono font-semibold border ${
-                isNvdec
-                  ? 'bg-emerald-50 text-emerald-700 border-emerald-300'
-                  : decodeMode === 'CPU'
-                  ? 'bg-amber-50 text-amber-700 border-amber-300'
-                  : 'bg-sky-50 text-sky-700 border-sky-200'
-              }`}
-              title={
-                isNvdec
-                  ? 'Hardware Accelerated via NVIDIA NVDEC (nvh265dec)'
-                  : `Active Decoder: ${decodeMode}`
-              }
-            >
-              <Cpu className="w-3.5 h-3.5" />
-              <span>{isNvdec ? 'NVDEC' : decodeMode}</span>
-            </div>
-
-            {/* Connection Status Indicator */}
-            <div
-              className={`flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-mono font-semibold border ${
-                connected && !isStale
-                  ? 'bg-emerald-50 text-emerald-700 border-emerald-300'
-                  : 'bg-rose-50 text-rose-700 border-rose-300'
-              }`}
-            >
-              {connected && !isStale ? (
-                <>
-                  <span className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse" />
-                  <span className="hidden sm:inline">LIVE</span>
-                  <Wifi className="w-3 h-3 text-emerald-600" />
-                </>
-              ) : (
-                <>
-                  <span className="w-2 h-2 rounded-full bg-rose-500" />
-                  <span>RECONNECTING</span>
-                  <WifiOff className="w-3 h-3 text-rose-600" />
-                </>
-              )}
-            </div>
-
-            {/* Link to Dedicated Overhead Kiosk Display */}
-            <a
-              href="/monitor"
-              target="_blank"
-              rel="noopener noreferrer"
-              className="flex items-center gap-1.5 px-3 py-1.5 rounded-md text-xs font-semibold bg-sky-50 text-sky-700 hover:bg-sky-100 hover:text-sky-800 transition border border-sky-200 shadow-xs"
-              title="Launch dedicated 10-foot overhead plant kiosk in new window"
-            >
-              <Tv className="w-3.5 h-3.5 text-sky-500" />
-              <span className="hidden sm:inline">Overhead Kiosk</span>
+export function Navbar({ path, live, connectionLabel, alerts, alertsUnavailable, children }: {
+  path: string;
+  live: boolean;
+  connectionLabel: string;
+  alerts: AlertItem[];
+  alertsUnavailable: boolean;
+  children: ReactNode;
+}) {
+  return (
+    <div className="dashboard-frame h-dvh">
+      <a className="sr-only focus:not-sr-only focus:absolute focus:z-50 focus:bg-white focus:p-3" href="#dashboard-content">Skip to content</a>
+      <DashboardShell
+        brand={{
+          name: 'Aavin Aalumai',
+          description: 'Aavin Madurai',
+          logo: <img src={logo} alt="" className="size-10 rounded-lg object-contain" />,
+        }}
+        navigation={navigation}
+        activeItemId={path}
+        linkComponent={DashboardLink}
+        title={<>
+          <span className="mobile-site-label">Aavin Madurai</span>
+          {pages.find((item) => item.id === path)?.label}
+        </>}
+        defaultSidebarWidth={252}
+        minSidebarWidth={236}
+        maxSidebarWidth={320}
+        headerActions={
+          <div className="flex shrink-0 items-center gap-2 sm:gap-3">
+            <span role="status" className={`connection-badge ${live ? 'connection-live' : 'connection-waiting'}`}>
+              <span aria-hidden="true" />
+              {connectionLabel}
+            </span>
+            <RecentAlerts alerts={alerts} unavailable={alertsUnavailable} />
+            <a href="/monitor" target="_blank" rel="noreferrer" className="console-button" aria-label="Open overhead kiosk in a new tab">
+              <Tv aria-hidden="true" className="size-4" />
+              <span className="hidden lg:inline">Overhead kiosk</span>
             </a>
           </div>
-        </div>
-
-        {/* Mobile Navigation Row */}
-        <div className="flex md:hidden overflow-x-auto py-2 border-t border-sky-100 gap-1 scrollbar-none">
-          {navItems.map((item) => {
-            const Icon = item.icon;
-            const isActive = currentTab === item.id;
-            return (
-              <button
-                key={item.id}
-                onClick={() => setCurrentTab(item.id)}
-                className={`flex items-center gap-1.5 px-3 py-1.5 rounded text-xs font-medium whitespace-nowrap ${
-                  isActive
-                    ? 'bg-sky-500 text-white font-semibold'
-                    : 'text-slate-600 hover:bg-sky-50'
-                }`}
-              >
-                <Icon className="w-3.5 h-3.5" />
-                <span>{item.label}</span>
-              </button>
-            );
-          })}
-        </div>
-      </div>
-    </header>
+        }
+      >
+        <main id="dashboard-content" tabIndex={-1} className="mx-auto w-full max-w-[100rem] space-y-5 px-4 py-4 sm:px-6 sm:py-6">
+          {children}
+        </main>
+      </DashboardShell>
+    </div>
   );
-};
+}
