@@ -24,6 +24,7 @@ aavin_deployment_package/*.onnx
 *.db-shm
 *.db-wal
 *.csv
+*.csv.*
 web_dashboard/snapshots/
 web_dashboard/uploads/
 Aavin_Vision_Portable/web_dashboard/snapshots/
