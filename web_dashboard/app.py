@@ -1904,6 +1904,20 @@ class VideoCameraStream:
         self._encode_event = threading.Event()
         self._pending_encode_frame: Optional[Tuple[np.ndarray, float]] = None
         self._async_encode_fps = 0.0
+        self._encode_cuda_stream = None
+        self._encode_host_frame = None
+        self._encode_device_frame = None
+        self._encode_torch = None
+        self._encode_tv = None
+        try:
+            import torch as _torch
+            import torchvision as _tv
+            if _torch.cuda.is_available() and hasattr(_tv.io, "encode_jpeg"):
+                self._encode_torch = _torch
+                self._encode_tv = _tv
+                self._encode_cuda_stream = _torch.cuda.Stream(device=0)
+        except Exception:
+            pass
         
         # Dual-Stage Crate Counting Accuracy & Error Regulation Engine
         self.accuracy_regulator = CrateAccuracyRegulator()
@@ -1940,6 +1954,41 @@ class VideoCameraStream:
         with self.frame_lock:
             self.stream_subscribers = max(0, self.stream_subscribers - 1)
 
+    def _encode_jpeg_bytes(self, frame: np.ndarray) -> Optional[np.ndarray]:
+        """Encode a BGR frame to JPEG bytes, using CUDA nvJPEG when available."""
+        h, w = frame.shape[:2]
+        target_w = self.stream_width if (0 < self.stream_width < w) else 0
+        target_h = max(1, round(h * target_w / w)) if target_w else 0
+
+        if self._encode_cuda_stream is not None:
+            torch = self._encode_torch
+            tv = self._encode_tv
+            with torch.cuda.stream(self._encode_cuda_stream):
+                if self._encode_host_frame is None or tuple(self._encode_host_frame.shape) != frame.shape:
+                    self._encode_host_frame = torch.empty(frame.shape, dtype=torch.uint8, pin_memory=True)
+                    self._encode_device_frame = torch.empty_like(self._encode_host_frame, device="cuda")
+                np.copyto(self._encode_host_frame.numpy(), frame)
+                self._encode_device_frame.copy_(self._encode_host_frame, non_blocking=True)
+                chw = self._encode_device_frame.flip(2).permute(2, 0, 1)
+                if target_w:
+                    chw = torch.nn.functional.interpolate(
+                        chw.unsqueeze(0).float(),
+                        size=(target_h, target_w),
+                        mode="bilinear",
+                        align_corners=False,
+                    ).squeeze(0).clamp(0, 255).to(torch.uint8)
+                else:
+                    chw = chw.contiguous()
+                jpg_tensor = tv.io.encode_jpeg(chw, quality=self.stream_quality)
+                buf = jpg_tensor.cpu().numpy()
+            self._encode_cuda_stream.synchronize()
+            return buf
+
+        if target_w:
+            frame = cv2.resize(frame, (target_w, target_h), interpolation=cv2.INTER_AREA)
+        ok, buf = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, self.stream_quality])
+        return buf if ok else None
+
     def _encode_worker(self):
         """Dedicated background JPEG encoder so inference never stalls on MJPEG compression."""
         next_encode = last_ready = 0.0
@@ -1957,16 +2006,10 @@ class VideoCameraStream:
             frame, captured_at = pending
             next_encode = time.perf_counter() + 1.0 / self.target_stream_fps
             try:
-                h, w = frame.shape[:2]
-                if 0 < self.stream_width < w:
-                    height = max(1, round(h * self.stream_width / w))
-                    frame = cv2.resize(frame, (self.stream_width, height), interpolation=cv2.INTER_AREA)
-                ok, buf = cv2.imencode(
-                    ".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, self.stream_quality]
-                )
+                buf = self._encode_jpeg_bytes(frame)
             except Exception:
                 continue
-            if not ok:
+            if buf is None:
                 continue
             header = f"--frame\r\nContent-Type: image/jpeg\r\nContent-Length: {buf.nbytes}\r\n\r\n".encode("ascii")
             part = b"".join((header, memoryview(buf), b"\r\n"))

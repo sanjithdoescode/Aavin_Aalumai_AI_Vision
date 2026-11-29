@@ -131,12 +131,10 @@ class BoundGpuInference:
                 self.device_frame = torch.empty_like(self.host_frame, device="cuda")
                 self.float_frame = torch.empty_like(self.device_frame, dtype=torch.float32)
             host = self.host_frame.numpy()
-            if bgr:
-                cv2.cvtColor(image, cv2.COLOR_BGR2RGB, dst=host)
-            else:
-                np.copyto(host, image)
+            np.copyto(host, image)
             self.device_frame.copy_(self.host_frame, non_blocking=True)
-            self.float_frame.copy_(self.device_frame).mul_(1.0 / 255.0)
+            src = self.device_frame.flip(2) if bgr else self.device_frame
+            self.float_frame.copy_(src).mul_(1.0 / 255.0)
             pixels = self.float_frame.permute(2, 0, 1).unsqueeze(0)
             torch.ops.aten.upsample_bilinear2d.out(
                 pixels, [self.height, self.width], False, out=self.resized,

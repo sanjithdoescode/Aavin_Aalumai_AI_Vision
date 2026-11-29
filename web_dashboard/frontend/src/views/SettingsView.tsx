@@ -122,7 +122,6 @@ export function SettingsView({ stats, live, onUpdateSettings }: {
     ['Pipeline', diagnostics?.pipeline_status],
     ['Decoder', diagnostics?.decode_mode],
     ['NVDEC H.265', diagnostics && (diagnostics.gstreamer_caps.nvh265dec ? 'Available' : 'Unavailable')],
-    ['CPU H.265 fallback', diagnostics && (diagnostics.gstreamer_caps.avdec_h265 ? 'Available' : 'Unavailable')],
     ['Model mode', diagnostics?.model_mode ?? stats?.model_mode],
     ['GPU', diagnostics?.gpu_name],
     ['GPU memory', diagnostics && `${count(diagnostics.gpu_vram_mb)} / ${count(diagnostics.gpu_total_mb)} MB`],
