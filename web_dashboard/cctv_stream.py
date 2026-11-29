@@ -3,7 +3,7 @@
 Provides high-performance, low-latency video streaming for industrial IP cameras,
 specifically the Hi-Focus HIPC-T4515-ADLS-I2 network camera connected via Ethernet,
 which requires SHA-256 Digest Authentication and H.265 / HEVC decoding.
-Hardware acceleration via NVIDIA NVDEC (nvh265dec) with seamless CPU fallback (avdec_h265).
+Hardware acceleration via NVIDIA NVDEC (nvh265dec).
 """
 
 from __future__ import annotations
@@ -70,7 +70,6 @@ def check_gstreamer_capabilities(force_refresh: bool = False) -> Dict[str, bool]
 
     caps = {
         "nvh265dec": False,
-        "avdec_h265": False,
         "gst_available": False,
     }
 
@@ -87,14 +86,8 @@ def check_gstreamer_capabilities(force_refresh: bool = False) -> Dict[str, bool]
         except Exception:
             caps["nvh265dec"] = False
 
-        try:
-            r = subprocess.run(["gst-inspect-1.0", "avdec_h265"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            caps["avdec_h265"] = (r.returncode == 0)
-        except Exception:
-            caps["avdec_h265"] = False
-
     _GST_CAPABILITIES = caps
-    record_gst_diagnostic(f"Hardware capability probe: NVDEC={caps['nvh265dec']}, CPU avdec={caps['avdec_h265']}")
+    record_gst_diagnostic(f"Hardware capability probe: NVDEC={caps['nvh265dec']}")
     return dict(_GST_CAPABILITIES)
 
 
@@ -139,7 +132,7 @@ class GstRTSPReader:
     Compatible with both OpenCV VideoCapture interface (read, isOpened, release)
     and high-performance threaded capture (get_frame, stop).
     Features:
-    - NVDEC hardware decode with auto-fallback to avdec_h265 on consecutive failures
+    - NVIDIA NVDEC hardware decode (nvh265dec)
     - Bounded stderr capture into diagnostic ring buffer
     - Active frame-age watchdog
     - Clean process lifecycle management with no zombie subprocesses
@@ -168,12 +161,9 @@ class GstRTSPReader:
         self._connected = False
         self.decode_mode = "PROBING"
         self.reconnect_count = 0
-        self.consecutive_nvdec_failures = 0
-        self.last_nvdec_failure_time = 0.0
 
         # Run capability check
-        caps = check_gstreamer_capabilities()
-        self._can_use_nvdec = caps.get("nvh265dec", False)
+        check_gstreamer_capabilities()
 
         self.thread = threading.Thread(target=self._worker, daemon=True, name="GstRTSPReader")
         self.thread.start()
@@ -201,25 +191,16 @@ class GstRTSPReader:
     def _worker(self):
         """Worker thread executing gst-launch-1.0 and reading raw BGR frames."""
         while self.running:
-            # Check if NVDEC cooldown (60s) has elapsed to re-attempt NVDEC
-            now = time.time()
             caps = check_gstreamer_capabilities()
-            if caps.get("nvh265dec", False):
-                if self.consecutive_nvdec_failures >= 3:
-                    if (now - self.last_nvdec_failure_time) > 60.0:
-                        logger.info("[GstRTSPReader] Attempting NVDEC recovery after 60s cooldown")
-                        record_gst_diagnostic("Attempting NVDEC recovery after 60s cooldown")
-                        self._can_use_nvdec = True
-                        self.consecutive_nvdec_failures = 0
-                    else:
-                        self._can_use_nvdec = False
-                else:
-                    self._can_use_nvdec = True
-            else:
-                self._can_use_nvdec = False
+            if not caps.get("nvh265dec", False):
+                self.decode_mode = "UNAVAILABLE"
+                record_gst_diagnostic("NVDEC (nvh265dec) plugin is unavailable; cannot start RTSP pipeline")
+                logger.warning("[GstRTSPReader] NVDEC (nvh265dec) plugin is unavailable")
+                time.sleep(self.reconnect_delay)
+                continue
 
-            decoder_elem = "nvh265dec" if self._can_use_nvdec else "avdec_h265"
-            self.decode_mode = "NVDEC" if self._can_use_nvdec else "CPU"
+            decoder_elem = "nvh265dec"
+            self.decode_mode = "NVDEC"
 
             cmd = [
                 "gst-launch-1.0", "-q",
@@ -283,23 +264,13 @@ class GstRTSPReader:
                     self.frames.publish(frame, captured_at)
                     frame_count_session += 1
 
-                # If NVDEC failed or exited with 0 frames, mark failure and fallback
-                if self._can_use_nvdec and frame_count_session == 0:
-                    self.consecutive_nvdec_failures += 1
-                    self.last_nvdec_failure_time = time.time()
-                    logger.warning(
-                        f"[GstRTSPReader] NVDEC pipeline produced 0 frames (failure #{self.consecutive_nvdec_failures}); fallback to CPU"
-                    )
-                    record_gst_diagnostic(f"NVDEC produced 0 frames; consecutive failures: {self.consecutive_nvdec_failures}")
-                    self._can_use_nvdec = False
+                if frame_count_session == 0:
+                    logger.warning("[GstRTSPReader] NVDEC pipeline produced 0 frames")
+                    record_gst_diagnostic("NVDEC pipeline produced 0 frames")
 
             except Exception as e:
                 logger.warning(f"[GstRTSPReader] Worker exception: {e}")
                 record_gst_diagnostic(f"Worker exception: {e}")
-                if self._can_use_nvdec:
-                    self.consecutive_nvdec_failures += 1
-                    self.last_nvdec_failure_time = time.time()
-                    self._can_use_nvdec = False
             finally:
                 self._cleanup_process()
                 with self.lock:

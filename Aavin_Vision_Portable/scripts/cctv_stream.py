@@ -111,34 +111,24 @@ class GstRTSPReader:
 
     def _worker(self):
         """Worker thread executing gst-launch-1.0 with hardware acceleration and reading raw BGR frames."""
-        can_use_nvdec = self._has_nvdec()
-
         while self.running:
-            if can_use_nvdec:
-                # 1. Pure GPU hardware decoding via NVIDIA NVDEC (zero CPU decoding load)
-                cmd = [
-                    "gst-launch-1.0", "-q",
-                    "rtspsrc", f"location={self.rtsp_url}", "protocols=tcp", "latency=50", "drop-on-latency=true",
-                    "!", "rtph265depay",
-                    "!", "h265parse",
-                    "!", "nvh265dec",
-                    "!", "videoscale",
-                    "!", "videoconvert",
-                    "!", f"video/x-raw,format=BGR,width={self.width},height={self.height}",
-                    "!", "fdsink", "fd=1", "sync=false"
-                ]
-            else:
-                # 2. CPU fallback via libav / FFmpeg
-                cmd = [
-                    "gst-launch-1.0", "-q",
-                    "rtspsrc", f"location={self.rtsp_url}", "protocols=tcp", "latency=50", "drop-on-latency=true",
-                    "!", "rtph265depay",
-                    "!", "avdec_h265",
-                    "!", "videoscale",
-                    "!", "videoconvert",
-                    "!", f"video/x-raw,format=BGR,width={self.width},height={self.height}",
-                    "!", "fdsink", "fd=1", "sync=false"
-                ]
+            if not self._has_nvdec():
+                logger.warning("[GstRTSPReader] NVDEC (nvh265dec) plugin is unavailable")
+                time.sleep(self.reconnect_delay)
+                continue
+
+            # Pure GPU hardware decoding via NVIDIA NVDEC (zero CPU decoding load)
+            cmd = [
+                "gst-launch-1.0", "-q",
+                "rtspsrc", f"location={self.rtsp_url}", "protocols=tcp", "latency=50", "drop-on-latency=true",
+                "!", "rtph265depay",
+                "!", "h265parse",
+                "!", "nvh265dec",
+                "!", "videoscale",
+                "!", "videoconvert",
+                "!", f"video/x-raw,format=BGR,width={self.width},height={self.height}",
+                "!", "fdsink", "fd=1", "sync=false"
+            ]
 
             try:
                 self.proc = subprocess.Popen(
@@ -163,15 +153,11 @@ class GstRTSPReader:
                         self.frame_id += 1
                     frame_count_session += 1
 
-                # If NVDEC failed to produce any frames, switch to CPU decoder for next retry
-                if can_use_nvdec and frame_count_session == 0:
-                    logger.warning("[GstRTSPReader] NVDEC pipeline produced 0 frames; falling back to CPU decoder")
-                    can_use_nvdec = False
+                if frame_count_session == 0:
+                    logger.warning("[GstRTSPReader] NVDEC pipeline produced 0 frames")
 
             except Exception as e:
                 logger.warning(f"[GstRTSPReader] Worker exception: {e}")
-                if can_use_nvdec:
-                    can_use_nvdec = False
             finally:
                 self._cleanup_process()
 
