@@ -78,19 +78,11 @@ export interface CrateRecord {
 }
 
 export interface AlertItem {
-  id: string;
+  id?: string;
   timestamp: string;
   message: string;
   level: string;
-  crate_id: string;
-}
-
-export interface BoothData {
-  booth_id: string;
-  name: string;
-  vehicle_no: string;
-  requirements: Record<string, number>;
-  loaded: Record<string, number>;
+  crate_id: string | null;
 }
 
 export interface CameraOption {

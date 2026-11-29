@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import closing
 from datetime import datetime
 import json
 from pathlib import Path
@@ -162,69 +163,81 @@ class ProductionDB:
         crate_variant_counts: Dict[str, int],
         variant_counts: Dict[str, int],
     ) -> None:
-        t0 = time.perf_counter()
-        with self._lock:
-            with self._connect() as conn:
-                conn.execute(
-                    """
-                    UPDATE shifts
-                    SET total_crates = ?, passed_crates = ?, defect_crates = ?,
-                        total_packets = ?, total_liters = ?, total_value_rs = ?,
-                        crate_variant_counts = ?, variant_counts = ?
-                    WHERE id = ?
-                    """,
-                    (
-                        int(total_crates),
-                        int(passed_crates),
-                        int(defect_crates),
-                        int(total_packets),
-                        float(total_liters),
-                        float(total_value_rs),
-                        json.dumps(crate_variant_counts),
-                        json.dumps(variant_counts),
-                        int(shift_id),
-                    ),
-                )
-        self.last_write_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+        started_at = time.perf_counter()
+        with self._lock, closing(self._connect()) as conn, conn:
+            self._update_shift_totals(
+                conn, shift_id, total_crates, passed_crates, defect_crates, total_packets,
+                total_liters, total_value_rs, crate_variant_counts, variant_counts,
+            )
+        self.last_write_ms = round((time.perf_counter() - started_at) * 1000, 2)
+
+    @staticmethod
+    def _update_shift_totals(
+        conn, shift_id, total_crates, passed_crates, defect_crates, total_packets,
+        total_liters, total_value_rs, crate_variant_counts, variant_counts,
+    ):
+        return conn.execute(
+            """
+            UPDATE shifts
+            SET total_crates = ?, passed_crates = ?, defect_crates = ?,
+                total_packets = ?, total_liters = ?, total_value_rs = ?,
+                crate_variant_counts = ?, variant_counts = ?
+            WHERE id = ?
+            """,
+            (
+                int(total_crates),
+                int(passed_crates),
+                int(defect_crates),
+                int(total_packets),
+                float(total_liters),
+                float(total_value_rs),
+                json.dumps(crate_variant_counts),
+                json.dumps(variant_counts),
+                int(shift_id),
+            ),
+        ).rowcount
 
     def insert_crate(self, shift_id: int, crate_record: Dict[str, Any]) -> None:
-        t0 = time.perf_counter()
+        started_at = time.perf_counter()
+        with self._lock, closing(self._connect()) as conn, conn:
+            self._insert_crate(conn, shift_id, crate_record)
+        self.last_write_ms = round((time.perf_counter() - started_at) * 1000, 2)
+
+    @staticmethod
+    def _insert_crate(conn, shift_id, crate_record):
         now_iso = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-        with self._lock:
-            with self._connect() as conn:
-                conn.execute(
-                    """
-                    INSERT INTO crates (
-                        shift_id, crate_id, created_at, timestamp_str,
-                        dominant_id, dominant_name, raw_optical_packets,
-                        verified_packets, expected_packets, total_liters,
-                        total_value_rs, is_compensated, overlap_note,
-                        verdict, verdict_level, breakdown_json,
-                        snapshot_url, thumbnail_url
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    """,
-                    (
-                        int(shift_id),
-                        str(crate_record["crate_id"]),
-                        now_iso,
-                        str(crate_record["timestamp"]),
-                        str(crate_record["dominant_id"]),
-                        str(crate_record["dominant_name"]),
-                        int(crate_record.get("raw_optical_packets", 0)),
-                        int(crate_record.get("verified_packets", 0)),
-                        int(crate_record.get("expected_packets", 24)),
-                        float(crate_record.get("total_liters", 0.0)),
-                        float(crate_record.get("total_value_rs", 0.0)),
-                        1 if crate_record.get("is_compensated") else 0,
-                        str(crate_record.get("overlap_note", "")),
-                        str(crate_record.get("verdict", "")),
-                        str(crate_record.get("verdict_level", "normal")),
-                        json.dumps(crate_record.get("breakdown", {})),
-                        str(crate_record.get("snapshot_url", "")),
-                        str(crate_record.get("thumbnail_url", "")),
-                    ),
-                )
-        self.last_write_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+        conn.execute(
+            """
+            INSERT INTO crates (
+                shift_id, crate_id, created_at, timestamp_str,
+                dominant_id, dominant_name, raw_optical_packets,
+                verified_packets, expected_packets, total_liters,
+                total_value_rs, is_compensated, overlap_note,
+                verdict, verdict_level, breakdown_json,
+                snapshot_url, thumbnail_url
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                int(shift_id),
+                str(crate_record["crate_id"]),
+                now_iso,
+                str(crate_record["timestamp"]),
+                str(crate_record["dominant_id"]),
+                str(crate_record["dominant_name"]),
+                int(crate_record.get("raw_optical_packets", 0)),
+                int(crate_record.get("verified_packets", 0)),
+                int(crate_record.get("expected_packets", 24)),
+                float(crate_record.get("total_liters", 0.0)),
+                float(crate_record.get("total_value_rs", 0.0)),
+                1 if crate_record.get("is_compensated") else 0,
+                str(crate_record.get("overlap_note", "")),
+                str(crate_record.get("verdict", "")),
+                str(crate_record.get("verdict_level", "normal")),
+                json.dumps(crate_record.get("breakdown", {})),
+                str(crate_record.get("snapshot_url", "")),
+                str(crate_record.get("thumbnail_url", "")),
+            ),
+        )
 
     def get_recent_crates(self, shift_id: int, limit: int = 50) -> List[Dict[str, Any]]:
         with self._lock:
@@ -257,22 +270,25 @@ class ProductionDB:
                 ]
 
     def insert_alert(self, shift_id: int, alert: Dict[str, Any]) -> None:
-        with self._lock:
-            with self._connect() as conn:
-                conn.execute(
-                    """
-                    INSERT INTO alerts (shift_id, created_at, timestamp_str, message, level, crate_id)
-                    VALUES (?, ?, ?, ?, ?, ?)
-                    """,
-                    (
-                        int(shift_id),
-                        datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-                        str(alert["timestamp"]),
-                        str(alert["message"]),
-                        str(alert["level"]),
-                        alert.get("crate_id"),
-                    ),
-                )
+        with self._lock, closing(self._connect()) as conn, conn:
+            self._insert_alert(conn, shift_id, alert)
+
+    @staticmethod
+    def _insert_alert(conn, shift_id, alert):
+        conn.execute(
+            """
+            INSERT INTO alerts (shift_id, created_at, timestamp_str, message, level, crate_id)
+            VALUES (?, ?, ?, ?, ?, ?)
+            """,
+            (
+                int(shift_id),
+                datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                str(alert["timestamp"]),
+                str(alert["message"]),
+                str(alert["level"]),
+                alert.get("crate_id"),
+            ),
+        )
 
     def get_recent_alerts(self, shift_id: int, limit: int = 30) -> List[Dict[str, Any]]:
         with self._lock:
@@ -307,30 +323,45 @@ class ProductionDB:
                 return dict(default_booth)
 
     def save_booth(self, booth: Dict[str, Any]) -> None:
-        with self._lock:
-            with self._connect() as conn:
-                conn.execute(
-                    """
-                    INSERT INTO booth_state (
-                        id, booth_id, name, vehicle_no, requirements_json, loaded_json, updated_at
-                    ) VALUES (1, ?, ?, ?, ?, ?, ?)
-                    ON CONFLICT(id) DO UPDATE SET
-                        booth_id = excluded.booth_id,
-                        name = excluded.name,
-                        vehicle_no = excluded.vehicle_no,
-                        requirements_json = excluded.requirements_json,
-                        loaded_json = excluded.loaded_json,
-                        updated_at = excluded.updated_at
-                    """,
-                    (
-                        str(booth["booth_id"]),
-                        str(booth["name"]),
-                        str(booth["vehicle_no"]),
-                        json.dumps(booth["requirements"]),
-                        json.dumps(booth["loaded"]),
-                        datetime.now().isoformat(),
-                    ),
-                )
+        with self._lock, closing(self._connect()) as conn, conn:
+            self._save_booth(conn, booth)
+
+    @staticmethod
+    def _save_booth(conn, booth):
+        conn.execute(
+            """
+            INSERT INTO booth_state (
+                id, booth_id, name, vehicle_no, requirements_json, loaded_json, updated_at
+            ) VALUES (1, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(id) DO UPDATE SET
+                booth_id = excluded.booth_id,
+                name = excluded.name,
+                vehicle_no = excluded.vehicle_no,
+                requirements_json = excluded.requirements_json,
+                loaded_json = excluded.loaded_json,
+                updated_at = excluded.updated_at
+            """,
+            (
+                str(booth["booth_id"]),
+                str(booth["name"]),
+                str(booth["vehicle_no"]),
+                json.dumps(booth["requirements"]),
+                json.dumps(booth["loaded"]),
+                datetime.now().isoformat(),
+            ),
+        )
+
+    def persist_inspection(self, shift_id, crate, totals, booth, alert=None):
+        """Commit all database records for an accepted crate as one unit."""
+        started_at = time.perf_counter()
+        with self._lock, closing(self._connect()) as conn, conn:
+            self._insert_crate(conn, shift_id, crate)
+            if self._update_shift_totals(conn, shift_id, **totals) != 1:
+                raise sqlite3.IntegrityError(f"Shift {shift_id} no longer exists")
+            self._save_booth(conn, booth)
+            if alert is not None:
+                self._insert_alert(conn, shift_id, alert)
+        self.last_write_ms = round((time.perf_counter() - started_at) * 1000, 2)
 
     def iter_shift_crates_for_csv(self, shift_id: Optional[int] = None) -> List[Dict[str, Any]]:
         with self._lock:

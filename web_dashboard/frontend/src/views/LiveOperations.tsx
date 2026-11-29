@@ -1,388 +1,144 @@
-import React, { useState } from 'react';
-import {
-  Camera,
-  AlertOctagon,
-  CheckCircle,
-  AlertTriangle,
-  PlayCircle,
-  RotateCcw,
-  Cpu,
-  Layers,
-  Flame,
-  Zap,
-} from 'lucide-react';
+import { useRef, useState } from 'react';
+import { AlertOctagon, AlertTriangle, Camera, CameraOff, CheckCircle2, PlayCircle, RotateCcw, ScanLine } from 'lucide-react';
+import { DashboardConfirmDialog } from '@/components/block/dashboard-shell';
+import { useCameraFeed } from '../hooks/useCameraFeed';
+import { alertKey, count, volume } from '../lib/format';
+import { milkVariantName } from '../lib/variants';
 import type { ProductionStats, AlertItem } from '../types';
 
-interface LiveOperationsProps {
+const verdictStyles = {
+  pass: { icon: CheckCircle2, style: 'border-emerald-200 bg-emerald-50 text-emerald-950', label: 'Inspection passed' },
+  warn: { icon: AlertTriangle, style: 'border-amber-200 bg-amber-50 text-amber-950', label: 'Inspection warning' },
+  defect: { icon: AlertOctagon, style: 'border-rose-200 bg-rose-50 text-rose-950', label: 'Quality defect' },
+  normal: { icon: ScanLine, style: 'border-slate-200 bg-white text-slate-900', label: 'Crate inspection' },
+};
+
+export function LiveOperations({ stats, live, alerts, onTriggerInspection, onResetShift }: {
   stats: ProductionStats | null;
+  live: boolean;
   alerts: AlertItem[];
   onTriggerInspection: () => Promise<void>;
   onResetShift: () => Promise<void>;
-}
-
-export const LiveOperations: React.FC<LiveOperationsProps> = ({
-  stats,
-  alerts,
-  onTriggerInspection,
-  onResetShift,
-}) => {
+}) {
   const [triggering, setTriggering] = useState(false);
   const [resetting, setResetting] = useState(false);
+  const [confirmReset, setConfirmReset] = useState(false);
+  const resetButton = useRef<HTMLButtonElement>(null);
+  const camera = useCameraFeed();
+  const frame = live ? stats?.current_frame : undefined;
+  const cameraStatus = camera.unavailable ? 'Camera unavailable'
+    : frame?.pipeline_status === 'STALE' || frame?.is_stalled ? 'Camera feed paused'
+    : frame?.pipeline_status === 'STANDBY' ? 'Camera standby'
+    : frame?.pipeline_status === 'INIT' ? 'Starting camera' : null;
+  const inspection = live && !cameraStatus && frame?.has_crate ? frame : undefined;
+  const verdict = verdictStyles[inspection?.verdict_level ?? (cameraStatus || !live ? 'warn' : 'normal')] ?? verdictStyles.normal;
+  const verdictText = !live ? 'Waiting for live data' : cameraStatus ?? inspection?.verdict ?? 'Awaiting crate';
+  const exceptions = alerts.filter((alert) => alert.level !== 'info');
+  const isSimulation = frame?.pipeline_status === 'SIM' || frame?.decode_mode === 'SIM';
 
-  const frame = stats?.current_frame;
-  const hasCrate = frame?.has_crate ?? false;
-  const verdict = frame?.verdict || 'AWAITING CRATE';
-  const verdictLevel = frame?.verdict_level || 'normal';
-  const dominantName = frame?.dominant_name || 'Standard Crate';
-  const dominantId = frame?.dominant_id || '';
-  const totalPkts = frame?.total_packets ?? 0;
-  const expectedPkts = frame?.expected_packets ?? 24;
-  const liters = frame?.total_liters ?? 0.0;
-  const compensationType = frame?.compensation_type || 'DIRECT';
-  const overlapNote = frame?.overlap_note || '';
+  async function inspect() {
+    setTriggering(true);
+    try { await onTriggerInspection(); }
+    finally { setTriggering(false); }
+  }
 
-  // Telemetry metrics
-  const captureFps = frame?.capture_fps ?? 0.0;
-  const inferenceFps = frame?.inference_fps ?? (frame?.fps ?? 0.0);
-  const streamFps = frame?.stream_fps ?? 0.0;
-  const latencyMs = frame?.latency_ms ?? 0.0;
-  const frameAgeMs = frame?.frame_age_ms ?? 0.0;
-  const decodeMode = frame?.decode_mode || 'SIM';
-  const vramMb = stats?.gpu_vram_mb ?? 0;
-  const isNvdec = decodeMode === 'NVDEC';
-
-  const handleTrigger = async () => {
-    try {
-      setTriggering(true);
-      await onTriggerInspection();
-    } finally {
-      setTriggering(false);
-    }
-  };
-
-  const handleReset = async () => {
-    if (window.confirm('Are you sure you want to reset current shift statistics?')) {
-      try {
-        setResetting(true);
-        await onResetShift();
-      } finally {
-        setResetting(false);
-      }
-    }
-  };
-
-  // Verdict style mapping (High-contrast enterprise white theme with light blue accents)
-  const getVerdictStyle = () => {
-    if (verdictLevel === 'pass') {
-      return {
-        bg: 'bg-emerald-50 border-emerald-300 text-emerald-950 shadow-xs',
-        badge: 'bg-emerald-600 text-white',
-        title: 'text-emerald-950',
-        subtext: 'text-emerald-800',
-        cardBg: 'bg-white/80 border-emerald-200',
-        icon: CheckCircle,
-      };
-    }
-    if (verdictLevel === 'warn') {
-      return {
-        bg: 'bg-amber-50 border-amber-300 text-amber-950 shadow-xs',
-        badge: 'bg-amber-500 text-slate-950 font-bold',
-        title: 'text-amber-950',
-        subtext: 'text-amber-800',
-        cardBg: 'bg-white/80 border-amber-200',
-        icon: AlertTriangle,
-      };
-    }
-    if (verdictLevel === 'defect') {
-      return {
-        bg: 'bg-rose-50 border-rose-300 text-rose-950 shadow-xs',
-        badge: 'bg-rose-600 text-white',
-        title: 'text-rose-950',
-        subtext: 'text-rose-800',
-        cardBg: 'bg-white/80 border-rose-200',
-        icon: AlertOctagon,
-      };
-    }
-    return {
-      bg: 'bg-white border-sky-200 text-slate-700 shadow-xs',
-      badge: 'bg-sky-500 text-white',
-      title: 'text-slate-900',
-      subtext: 'text-slate-600',
-      cardBg: 'bg-slate-50 border-sky-100',
-      icon: Camera,
-    };
-  };
-
-  const verdictStyle = getVerdictStyle();
-  const VerdictIcon = verdictStyle.icon;
+  async function resetShift() {
+    setResetting(true);
+    try { await onResetShift(); }
+    finally { setResetting(false); }
+  }
 
   return (
     <div className="space-y-4">
-      {/* Real-time Hardware Telemetry Strip */}
-      <div className="bg-white border border-sky-100 rounded-xl p-3 shadow-xs flex flex-wrap items-center justify-between gap-3 text-xs font-mono">
-        <div className="flex flex-wrap items-center gap-4">
-          {/* Hardware Decode */}
-          <div className="flex items-center gap-1.5">
-            <span className="text-slate-500">DECODE:</span>
-            <span
-              className={`px-2 py-0.5 rounded font-bold ${
-                isNvdec
-                  ? 'bg-emerald-50 text-emerald-700 border border-emerald-300'
-                  : 'bg-amber-50 text-amber-700 border border-amber-300'
-              }`}
-            >
-              {isNvdec ? 'NVDEC (nvh265dec)' : decodeMode}
+      <div className="grid gap-4 lg:grid-cols-[minmax(0,3fr)_minmax(0,2fr)]">
+        <section aria-labelledby="live-camera" className="console-panel flex min-w-0 flex-col overflow-hidden">
+          <header className="flex flex-wrap items-center justify-between gap-2 px-4 py-3 sm:px-5">
+            <h2 id="live-camera" className="flex items-center gap-2 text-base font-bold">
+              <Camera aria-hidden="true" className="size-5 text-blue-700" />Conveyor camera
+            </h2>
+            <span className="rounded-md bg-slate-100 px-2.5 py-1 text-sm font-semibold text-slate-700">
+              {isSimulation ? 'Simulation · ' : ''}{!cameraStatus && frame?.conveyor_state ? `Belt ${frame.conveyor_state.toLowerCase()}` : 'Belt status unavailable'}
             </span>
-          </div>
-
-          {/* Model Backend */}
-          <div className="flex items-center gap-1.5">
-            <span className="text-slate-500">INFERENCE:</span>
-            <span className="text-slate-800 font-semibold flex items-center gap-1">
-              <Zap className="w-3.5 h-3.5 text-amber-500" />
-              <span>RTX 3050 (FP16 Tensor Core)</span>
-            </span>
-          </div>
-
-          {/* Measured FPS breakdown */}
-          <div className="flex items-center gap-3 text-slate-600">
-            <div>
-              <span className="text-slate-400">CAPTURE:</span>{' '}
-              <span className="font-bold text-slate-900">{captureFps}</span> fps
-            </div>
-            <div>
-              <span className="text-slate-400">INFERENCE:</span>{' '}
-              <span className="font-bold text-sky-600">{inferenceFps}</span> fps
-            </div>
-            <div>
-              <span className="text-slate-400">STREAM:</span>{' '}
-              <span className="font-bold text-emerald-600">{streamFps}</span> fps
-            </div>
-          </div>
-        </div>
-
-        <div className="flex flex-wrap items-center gap-4 text-slate-500">
-          <div>
-            <span className="text-slate-400">FRAME AGE:</span>{' '}
-            <span
-              className={`font-bold ${
-                frameAgeMs < 100 ? 'text-emerald-600' : 'text-amber-600'
-              }`}
-            >
-              {frameAgeMs.toFixed(0)} ms
-            </span>
-          </div>
-          <div>
-            <span className="text-slate-400">LATENCY:</span>{' '}
-            <span className="font-bold text-sky-700">{latencyMs.toFixed(1)} ms</span>
-          </div>
-          <div>
-            <span className="text-slate-400">VRAM:</span>{' '}
-            <span className="font-bold text-slate-800">{vramMb} / 8192 MB</span>
-          </div>
-        </div>
-      </div>
-
-      {/* Main Grid: Video Stream on Left, Machine Verdict HUD on Right */}
-      <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
-        {/* Left Column: Live Video Feed (7 Cols) */}
-        <div className="lg:col-span-7 space-y-3">
-          <div className="relative bg-black rounded-xl overflow-hidden border border-sky-100 shadow-md aspect-video flex items-center justify-center">
-            {/* Direct MJPEG Stream */}
-            <img
-              src="/video_feed"
-              alt="Live Conveyor Stream"
-              className="w-full h-full object-contain"
-              loading="eager"
-            />
-
-            {/* Live Feed Overlay Badge */}
-            <div className="absolute top-3 left-3 flex items-center gap-2">
-              <span className="flex items-center gap-1.5 px-2.5 py-1 rounded-md text-xs font-mono font-bold bg-white/95 text-slate-900 backdrop-blur border border-sky-200 shadow-sm">
-                <span className="w-2 h-2 rounded-full bg-rose-500 animate-pulse" />
-                <span>LIVE FEED</span>
-              </span>
-              <span className="px-2 py-1 rounded-md text-xs font-mono bg-white/95 text-slate-700 backdrop-blur border border-sky-200 shadow-sm font-semibold">
-                {frame?.conveyor_state || 'MOVING'}
-              </span>
-            </div>
-
-            {/* Action Bar on Video Bottom */}
-            <div className="absolute bottom-3 right-3 flex items-center gap-2">
-              <button
-                onClick={handleTrigger}
-                disabled={triggering || !hasCrate}
-                className="flex items-center gap-1.5 px-3 py-1.5 rounded-md text-xs font-semibold bg-sky-500 hover:bg-sky-600 disabled:opacity-50 text-white shadow-sm transition"
-              >
-                <PlayCircle className="w-3.5 h-3.5" />
-                <span>{triggering ? 'Logging...' : 'Manual Inspect'}</span>
-              </button>
-            </div>
-          </div>
-
-          {/* Quick Actions Bar */}
-          <div className="flex items-center justify-between p-3.5 bg-white border border-sky-100 rounded-xl shadow-xs">
-            <div className="flex items-center gap-2 text-xs text-slate-500">
-              <span className="w-2 h-2 rounded-full bg-sky-400"></span>
-              <span>Auto-inspection active on conveyor tracking boundary.</span>
-            </div>
-            <div className="flex items-center gap-2">
-              <button
-                onClick={handleReset}
-                disabled={resetting}
-                className="flex items-center gap-1.5 px-3 py-1.5 rounded-md text-xs font-semibold bg-white text-slate-600 hover:text-rose-600 hover:bg-rose-50 border border-slate-200 transition"
-              >
-                <RotateCcw className="w-3.5 h-3.5" />
-                <span>Reset Shift Counts</span>
-              </button>
-            </div>
-          </div>
-        </div>
-
-        {/* Right Column: Active Machine Vision Verdict & Breakdown (5 Cols) */}
-        <div className="lg:col-span-5 space-y-4">
-          {/* Machine Vision Verdict Banner */}
-          <div
-            className={`border rounded-xl p-5 transition-all duration-300 ${verdictStyle.bg}`}
-          >
-            <div className="flex items-start justify-between">
-              <div>
-                <span
-                  className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded text-xs tracking-wider uppercase font-bold mb-2 ${verdictStyle.badge}`}
-                >
-                  <VerdictIcon className="w-3.5 h-3.5" />
-                  <span>
-                    {hasCrate ? (verdictLevel === 'pass' ? 'INSPECTION PASSED' : 'QUALITY DEFECT') : 'INSPECTION IDLE'}
-                  </span>
-                </span>
-                <h2 className={`text-2xl font-black tracking-tight ${verdictStyle.title}`}>
-                  {verdict}
-                </h2>
-              </div>
-            </div>
-
-            {/* Overlap & Regulation Notice */}
-            {overlapNote && (
-              <div className="mt-3 p-2.5 rounded-lg bg-white/70 border border-current/20 text-xs font-medium text-slate-800">
-                {overlapNote}
-              </div>
-            )}
-
-            {/* Crate Metric Summary Cards */}
-            <div className="grid grid-cols-2 gap-3 mt-4 pt-4 border-t border-current/20">
-              <div className={`p-2.5 rounded-lg ${verdictStyle.cardBg} border`}>
-                <div className="text-[11px] uppercase tracking-wide font-semibold text-slate-500">
-                  Identified SKU
-                </div>
-                <div className="text-base font-bold text-slate-900 mt-0.5">
-                  {dominantName}
-                </div>
-                <div className="text-xs font-mono text-slate-500">
-                  {dominantId || 'standard'}
-                </div>
-              </div>
-
-              <div className={`p-2.5 rounded-lg ${verdictStyle.cardBg} border`}>
-                <div className="text-[11px] uppercase tracking-wide font-semibold text-slate-500">
-                  Count vs Capacity
-                </div>
-                <div className="text-xl font-bold font-mono text-slate-900 mt-0.5">
-                  {totalPkts}{' '}
-                  <span className="text-xs text-slate-500 font-normal">
-                    / {expectedPkts} pkts
-                  </span>
-                </div>
-                <div className="text-xs text-sky-700 font-medium">
-                  {liters.toFixed(1)} Liters (12L standard)
-                </div>
-              </div>
-            </div>
-          </div>
-
-          {/* Current Crate Packet Breakdown */}
-          <div className="bg-white border border-sky-100 rounded-xl p-4 shadow-xs">
-            <div className="flex items-center justify-between text-xs font-bold text-slate-800 mb-3">
-              <span className="flex items-center gap-1.5">
-                <Layers className="w-4 h-4 text-sky-500" />
-                <span>Detected Packet Breakdown</span>
-              </span>
-              <span className="text-slate-400 font-mono text-[11px]">
-                {compensationType}
-              </span>
-            </div>
-
-            {frame?.breakdown && Object.keys(frame.breakdown).length > 0 ? (
-              <div className="space-y-2">
-                {Object.entries(frame.breakdown).map(([sku, count]) => {
-                  const pct = Math.round((count / Math.max(1, totalPkts)) * 100);
-                  return (
-                    <div key={sku} className="space-y-1">
-                      <div className="flex items-center justify-between text-xs">
-                        <span className="text-slate-700 font-semibold capitalize">
-                          {sku.replace('_', ' ')}
-                        </span>
-                        <span className="font-mono text-slate-900 font-bold">
-                          {count} pkts ({pct}%)
-                        </span>
-                      </div>
-                      <div className="w-full bg-sky-50 h-2 rounded-full overflow-hidden border border-sky-100">
-                        <div
-                          className="bg-sky-500 h-full rounded-full transition-all duration-300"
-                          style={{ width: `${pct}%` }}
-                        />
-                      </div>
-                    </div>
-                  );
-                })}
-              </div>
-            ) : (
-              <div className="text-center py-6 text-xs text-slate-400">
-                Awaiting crate in camera vision inspection zone...
+          </header>
+          <div className="relative aspect-video min-h-52 flex-1 bg-slate-950 lg:max-h-[60dvh]">
+            <img {...camera.imageProps} alt="Live view of the conveyor inspection zone" className={`absolute inset-0 h-full w-full object-contain ${camera.unavailable ? 'invisible' : ''}`} />
+            {camera.unavailable && (
+              <div role="status" className="absolute inset-0 grid content-center justify-items-center gap-2 px-4 text-center text-white">
+                <CameraOff aria-hidden="true" className="size-7" />
+                <p>Reconnecting to camera…</p>
               </div>
             )}
           </div>
-
-          {/* Recent Quality Defect Alerts */}
-          <div className="bg-white border border-sky-100 rounded-xl p-4 shadow-xs">
-            <div className="flex items-center justify-between text-xs font-bold text-slate-800 mb-2">
-              <span className="flex items-center gap-1.5">
-                <Flame className="w-4 h-4 text-rose-500" />
-                <span>Recent Exception Alarms</span>
-              </span>
-              <span className="text-slate-500 font-mono text-[11px] bg-slate-100 px-2 py-0.5 rounded-full">
-                {alerts.length} active
-              </span>
-            </div>
-
-            <div className="max-h-48 overflow-y-auto space-y-2 pr-1">
-              {alerts.length > 0 ? (
-                alerts.slice(0, 5).map((alt) => (
-                  <div
-                    key={alt.id}
-                    className="p-2.5 rounded-lg bg-rose-50/50 border border-rose-200 text-xs flex items-start gap-2.5"
-                  >
-                    <span className="text-slate-400 font-mono text-[10px] mt-0.5">
-                      {alt.timestamp}
-                    </span>
-                    <div className="flex-1">
-                      <p className="text-rose-900 font-semibold">{alt.message}</p>
-                      {alt.crate_id !== 'N/A' && (
-                        <span className="text-[10px] text-sky-700 font-mono font-medium">
-                          ID: {alt.crate_id}
-                        </span>
-                      )}
-                    </div>
-                  </div>
-                ))
-              ) : (
-                <div className="text-center py-4 text-xs text-slate-400">
-                  Zero defect alerts recorded this shift.
-                </div>
-              )}
-            </div>
+          <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-3 sm:px-5">
+            <span className="text-sm font-medium text-slate-700">{stats ? (stats.auto_log_enabled ? 'Automatic inspection enabled' : 'Automatic inspection disabled') : 'Inspection settings unavailable'}</span>
+            <button type="button" onClick={inspect} disabled={triggering || !inspection} className="console-button console-primary">
+              <PlayCircle aria-hidden="true" className="size-4" />{triggering ? 'Inspecting…' : 'Inspect crate'}
+            </button>
           </div>
-        </div>
+        </section>
+        <section aria-labelledby="live-verdict" className={`console-panel min-w-0 p-5 sm:p-6 ${verdict.style}`}>
+          <h2 id="live-verdict" className="flex items-center gap-2 text-sm font-bold">
+            <verdict.icon aria-hidden="true" className="size-5 shrink-0" />{inspection ? verdict.label : 'Crate inspection'}
+          </h2>
+          <p role="status" className="mt-3 wrap-break-word text-2xl font-bold leading-tight tracking-tight xl:text-3xl">{verdictText}</p>
+          <dl className="mt-5 grid grid-cols-2 gap-3">
+            <div className="min-w-0 rounded-lg border border-current/15 bg-white/70 p-3">
+              <dt className="text-sm font-semibold">Verified pouches</dt>
+              <dd className="mt-1 text-2xl font-bold">{count(inspection?.verified_packets ?? inspection?.total_packets)}{inspection && <span className="text-sm font-medium"> / {count(inspection.expected_packets)}</span>}</dd>
+            </div>
+            <div className="min-w-0 rounded-lg border border-current/15 bg-white/70 p-3">
+              <dt className="text-sm font-semibold">Crate volume</dt>
+              <dd className="mt-1 text-2xl font-bold">{volume(inspection?.total_liters)} <span className="text-sm font-medium">L</span></dd>
+              <dd className="text-sm">12.0 L target</dd>
+            </div>
+          </dl>
+          {inspection && <>
+            <p className="mt-4 text-sm font-bold">{inspection.dominant_name}</p>
+            {inspection.overlap_note && <p className="mt-1 text-sm">{inspection.overlap_note}</p>}
+            {!!Object.keys(inspection.breakdown ?? {}).length && (
+              <dl aria-label="Detected pouch breakdown" className="mt-3 divide-y divide-current/15 border-t border-current/15 text-sm">
+                {Object.entries(inspection.breakdown).map(([sku, total]) => (
+                  <div key={sku} className="flex justify-between gap-3 py-1.5"><dt>{milkVariantName(sku)}</dt><dd className="font-semibold">{count(total)}</dd></div>
+                ))}
+              </dl>
+            )}
+          </>}
+        </section>
       </div>
+
+      <section aria-labelledby="live-exceptions" className="console-panel p-4 sm:p-5">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <h2 id="live-exceptions" className="text-base font-bold">Recent exceptions</h2>
+          <button ref={resetButton} type="button" onClick={() => setConfirmReset(true)} disabled={resetting || !stats} className="console-button">
+            <RotateCcw aria-hidden="true" className="size-4" />{resetting ? 'Resetting…' : 'Reset shift counters'}
+          </button>
+        </div>
+        {exceptions.length ? (
+          <ul className="mt-2 divide-y divide-slate-200">
+            {exceptions.slice(0, 5).map((alert) => (
+              <li key={alertKey(alert)} className="flex flex-wrap gap-x-4 gap-y-1 py-2 text-sm">
+                <span className="font-medium text-slate-600">{alert.timestamp}</span>
+                <span className="min-w-0 flex-1 wrap-break-word">{alert.message}</span>
+                {alert.crate_id && alert.crate_id !== 'N/A' && <span className="text-slate-600">{alert.crate_id}</span>}
+              </li>
+            ))}
+          </ul>
+        ) : <p className="mt-2 text-sm text-slate-600">No exceptions to show.</p>}
+      </section>
+      <DashboardConfirmDialog
+        open={confirmReset}
+        onOpenChange={setConfirmReset}
+        onCloseAutoFocus={(event) => {
+          event.preventDefault();
+          if (resetButton.current?.disabled) document.getElementById('dashboard-content')?.focus();
+          else resetButton.current?.focus();
+        }}
+        tone="danger"
+        title="Reset shift counters?"
+        description="This starts a new shift and clears the current production counters. Export the current shift audit first if you need a copy."
+        confirmLabel="Reset shift"
+        onConfirm={resetShift}
+      />
     </div>
   );
-};
+}

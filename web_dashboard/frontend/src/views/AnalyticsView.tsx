@@ -1,142 +1,71 @@
-import React from 'react';
-import { BarChart3, TrendingUp, Clock, PackageCheck, Droplets, IndianRupee } from 'lucide-react';
+import { Clock, Droplets, Gauge } from 'lucide-react';
+import { KpiStrip } from '../components/KpiStrip';
+import { count, volume } from '../lib/format';
+import { milkVariantName } from '../lib/variants';
 import type { ProductionStats } from '../types';
 
-interface AnalyticsViewProps {
-  stats: ProductionStats | null;
+function parsePlantTime(value: string) {
+  return Date.parse(value.replace(' ', 'T') + '+05:30');
 }
 
-export const AnalyticsView: React.FC<AnalyticsViewProps> = ({ stats }) => {
-  const totalCrates = stats?.total_crates || 0;
-  const passedCrates = stats?.passed_crates || 0;
-  const defectCrates = stats?.defect_crates || 0;
-  const passRate = stats?.pass_rate_pct ?? 100.0;
-  const totalPkts = stats?.total_packets || 0;
-  const totalLiters = stats?.total_liters || 0.0;
-  const totalValue = stats?.total_value_rs || 0.0;
-  const shiftStart = stats?.shift_start || 'N/A';
-  const variants = stats?.variant_counts || {};
+export function AnalyticsView({ stats, live }: { stats: ProductionStats | null; live: boolean }) {
+  if (!stats) return <p role="status" className="console-panel p-5">Shift metrics are unavailable.</p>;
 
-  // Estimate crates per hour based on shift duration
-  let hoursElapsed = 0.5;
-  try {
-    if (shiftStart && shiftStart !== 'N/A') {
-      const startMs = new Date(shiftStart.replace(' ', 'T')).getTime();
-      const nowMs = Date.now();
-      hoursElapsed = Math.max(0.1, (nowMs - startMs) / (1000 * 3600));
-    }
-  } catch (e) {
-    hoursElapsed = 1.0;
-  }
-
-  const cratesPerHour = Math.round(totalCrates / hoursElapsed);
-  const litersPerHour = (totalLiters / hoursElapsed).toFixed(1);
+  const started = parsePlantTime(stats.shift_start);
+  const observed = parsePlantTime(stats.server_time);
+  const elapsedHours = (observed - started) / 3_600_000;
+  const hasDuration = Number.isFinite(elapsedHours) && elapsedHours > 0;
+  const variants = Object.entries(stats.variant_counts).filter(([, packets]) => packets > 0).sort((a, b) => b[1] - a[1]);
+  const variantTotal = variants.reduce((total, [, packets]) => total + packets, 0);
 
   return (
-    <div className="space-y-6">
-      {/* Header Banner */}
-      <div className="bg-white border border-sky-100 rounded-xl p-5 flex flex-col md:flex-row md:items-center justify-between gap-4 shadow-xs">
-        <div>
-          <h2 className="text-xl font-bold text-slate-900 flex items-center gap-2">
-            <BarChart3 className="w-5 h-5 text-sky-500" />
-            <span>Plant Production Throughput & Shift Analytics</span>
-          </h2>
-          <p className="text-xs text-slate-500 mt-1">
-            Real-time telemetry, pouch packaging velocity, and quality control metrics.
+    <div className="space-y-5">
+      <section aria-labelledby="analytics-summary">
+        <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+          <h2 id="analytics-summary" className="text-lg font-bold">{live ? 'Current shift summary' : 'Last reported shift summary'}</h2>
+          <p className="flex items-center gap-2 text-sm text-slate-700">
+            <Clock aria-hidden="true" className="size-4 text-blue-700" />Shift started {Number.isFinite(started) ? stats.shift_start : 'at an unavailable time'}
           </p>
         </div>
-        <div className="flex items-center gap-4 text-xs font-mono text-slate-500">
-          <div className="flex items-center gap-1.5 bg-sky-50 px-3 py-1.5 rounded-lg border border-sky-200">
-            <Clock className="w-4 h-4 text-sky-600" />
-            <span className="font-semibold text-slate-700">Shift Started: {shiftStart}</span>
-          </div>
-        </div>
-      </div>
-
-      {/* Throughput Metrics Cards */}
-      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
-        <div className="p-4 rounded-xl bg-white border border-sky-100 shadow-xs hover:border-sky-300 transition">
-          <div className="flex items-center justify-between text-xs text-slate-500 font-semibold mb-1">
-            <span>Throughput Velocity</span>
-            <TrendingUp className="w-4 h-4 text-emerald-500" />
-          </div>
-          <div className="text-2xl font-bold font-mono text-slate-900">
-            {cratesPerHour} <span className="text-xs text-slate-400 font-normal">crates/hr</span>
-          </div>
-          <div className="text-[11px] text-slate-500 mt-1">
-            Based on active conveyor uptime
-          </div>
-        </div>
-
-        <div className="p-4 rounded-xl bg-white border border-sky-100 shadow-xs hover:border-sky-300 transition">
-          <div className="flex items-center justify-between text-xs text-slate-500 font-semibold mb-1">
-            <span>Milk Volume Pace</span>
-            <Droplets className="w-4 h-4 text-sky-500" />
-          </div>
-          <div className="text-2xl font-bold font-mono text-sky-600">
-            {litersPerHour} <span className="text-xs text-slate-400 font-normal">L/hr</span>
-          </div>
-          <div className="text-[11px] text-slate-500 mt-1">
-            Standardized pouch packing speed
-          </div>
-        </div>
-
-        <div className="p-4 rounded-xl bg-white border border-sky-100 shadow-xs hover:border-sky-300 transition">
-          <div className="flex items-center justify-between text-xs text-slate-500 font-semibold mb-1">
-            <span>Quality Compliance</span>
-            <PackageCheck className="w-4 h-4 text-sky-600" />
-          </div>
-          <div className="text-2xl font-bold font-mono text-emerald-600">
-            {passRate.toFixed(1)}%
-          </div>
-          <div className="text-[11px] text-slate-500 mt-1">
-            {passedCrates} passed vs {defectCrates} rejected
-          </div>
-        </div>
-
-        <div className="p-4 rounded-xl bg-white border border-sky-100 shadow-xs hover:border-sky-300 transition">
-          <div className="flex items-center justify-between text-xs text-slate-500 font-semibold mb-1">
-            <span>Cumulative Value</span>
-            <IndianRupee className="w-4 h-4 text-amber-500" />
-          </div>
-          <div className="text-2xl font-bold font-mono text-amber-600">
-            ₹{Math.round(totalValue).toLocaleString()}
-          </div>
-          <div className="text-[11px] text-slate-500 mt-1">
-            Shift gross retail valuation
-          </div>
-        </div>
-      </div>
-
-      {/* Variant Distribution Visual Bars */}
-      <div className="bg-white border border-sky-100 rounded-xl p-5 shadow-xs">
-        <h3 className="text-sm font-bold text-slate-900 mb-4">
-          Production Share by Milk Variant (Pouch Counts)
-        </h3>
-        <div className="space-y-4">
-          {Object.entries(variants).map(([sku, count]) => {
-            const pct = totalPkts > 0 ? ((count / totalPkts) * 100).toFixed(1) : '0.0';
-            return (
-              <div key={sku} className="space-y-1.5">
-                <div className="flex items-center justify-between text-xs">
-                  <span className="text-slate-700 font-semibold capitalize">
-                    {sku.replace('_', ' ')}
-                  </span>
-                  <span className="font-mono text-slate-900 font-bold">
-                    {count.toLocaleString()} pouches ({pct}%)
-                  </span>
-                </div>
-                <div className="w-full bg-sky-50 h-2.5 rounded-full overflow-hidden border border-sky-100">
-                  <div
-                    className="bg-sky-500 h-full rounded-full transition-all duration-500"
-                    style={{ width: `${pct}%` }}
-                  />
-                </div>
-              </div>
-            );
-          })}
-        </div>
+        <KpiStrip stats={stats} />
+      </section>
+      <div className="grid gap-4 lg:grid-cols-[minmax(0,2fr)_minmax(0,3fr)]">
+        <section aria-labelledby="throughput" className="console-panel p-4 sm:p-5">
+          <h2 id="throughput" className="text-lg font-bold">Average shift throughput</h2>
+          <p className="mt-1 text-sm text-slate-600">Based on elapsed shift time.</p>
+          <dl className="mt-4 grid grid-cols-2 gap-3">
+            <div className="rounded-lg border border-slate-200 bg-slate-50 p-3">
+              <dt className="flex items-center gap-2 text-sm font-semibold"><Gauge aria-hidden="true" className="size-4 text-blue-700" />Crates per hour</dt>
+              <dd className="mt-2 text-2xl font-bold">{hasDuration ? count(Math.round(stats.total_crates / elapsedHours)) : '—'}</dd>
+            </div>
+            <div className="rounded-lg border border-slate-200 bg-slate-50 p-3">
+              <dt className="flex items-center gap-2 text-sm font-semibold"><Droplets aria-hidden="true" className="size-4 text-blue-700" />Litres per hour</dt>
+              <dd className="mt-2 text-2xl font-bold">{hasDuration ? volume(stats.total_liters / elapsedHours) : '—'}</dd>
+            </div>
+          </dl>
+        </section>
+        <section aria-labelledby="sku-mix" className="console-panel p-4 sm:p-5">
+          <h2 id="sku-mix" className="text-lg font-bold">Pouches by milk variant</h2>
+          {variants.length ? (
+            <ul className="mt-4 space-y-4">
+              {variants.map(([sku, packets]) => {
+                const share = 100 * packets / variantTotal;
+                return (
+                  <li key={sku}>
+                    <div className="flex flex-wrap justify-between gap-2 text-sm">
+                      <span className="font-semibold">{milkVariantName(sku)}</span>
+                      <span>{count(packets)} pouches · {volume(share)}%</span>
+                    </div>
+                    <div aria-hidden="true" className="mt-1.5 h-2 overflow-hidden rounded-full bg-blue-100">
+                      <div className="h-full rounded-full bg-blue-700" style={{ width: `${share}%` }} />
+                    </div>
+                  </li>
+                );
+              })}
+            </ul>
+          ) : <p className="mt-3 text-sm text-slate-600">No pouches recorded this shift.</p>}
+        </section>
       </div>
     </div>
   );
-};
+}

@@ -53,6 +53,7 @@ from pathlib import Path
 import queue
 import re
 import shutil
+import sqlite3
 import threading
 import time
 from typing import Any, Dict, List, Optional, Tuple
@@ -123,17 +124,21 @@ except Exception as e:
 # Base Directory Paths
 BASE_DIR = Path(__file__).resolve().parent
 ROOT_DIR = BASE_DIR.parent
-SNAPSHOT_DIR = BASE_DIR / "snapshots"
+DATA_DIR = Path(os.environ.get("AAVIN_DATA_DIR", BASE_DIR))
+SNAPSHOT_DIR = DATA_DIR / "snapshots"
 SNAPSHOT_DIR.mkdir(parents=True, exist_ok=True)
 UPLOAD_DIR = BASE_DIR / "uploads"
 UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
-FRONTEND_DIST = BASE_DIR / "frontend" / "dist"
-AUDIT_LOG_CSV = BASE_DIR / "aavin_production_audit.csv"
-DB_PATH = BASE_DIR / "aavin_production.db"
+FRONTEND_DIST = Path(os.environ.get("AAVIN_FRONTEND_DIST", BASE_DIR / "frontend" / "dist"))
+AUDIT_LOG_CSV = DATA_DIR / "aavin_production_audit.csv"
+DB_PATH = DATA_DIR / "aavin_production.db"
 
 sys.path.insert(0, str(BASE_DIR))
 from db import ProductionDB
+from performance import BoundGpuInference, CapturedFrame, LatestFrame, PipelineTimings, read_bgr_frame
 db = ProductionDB(DB_PATH)
+pipeline_timings = PipelineTimings()
+audit_csv_lock = threading.Lock()
 
 
 class AsyncSnapshotWriter:
@@ -491,13 +496,7 @@ class ProductionState:
             pass
 
     def add_alert(self, message: str, level: str = "warning", crate_id: Optional[str] = None):
-        alert_item = {
-            "id": f"ALT-{int(time.time()*1000)}",
-            "timestamp": datetime.now().strftime("%H:%M:%S"),
-            "message": message,
-            "level": level,  # info, warning, defect
-            "crate_id": crate_id or "N/A",
-        }
+        alert_item = self.make_alert(message, level, crate_id)
         with self.lock:
             self.alerts.appendleft(alert_item)
             sid = getattr(self, "shift_id", 1)
@@ -509,6 +508,17 @@ class ProductionState:
             sse_broker.publish("alert", alert_item)
         except Exception:
             pass
+
+
+    @staticmethod
+    def make_alert(message, level, crate_id):
+        return {
+            "id": f"ALT-{time.time_ns()}",
+            "timestamp": datetime.now().strftime("%H:%M:%S"),
+            "message": message,
+            "level": level,
+            "crate_id": crate_id or "N/A",
+        }
 
 
 class SSEBroker:
@@ -642,6 +652,9 @@ class AIModelEngine:
         self.input_name = None
         self.in_h, self.in_w = 544, 544
         self.latency_history: deque = deque(maxlen=120)
+        self.provider = "unavailable"
+        self.gpu_pipeline = "legacy"
+        self.bound_inference = None
         self.initialize()
 
     def record_latency(self, latency_ms: float) -> None:
@@ -650,8 +663,18 @@ class AIModelEngine:
     def get_latency_percentiles(self) -> Tuple[float, float]:
         if not self.latency_history:
             return 0.0, 0.0
-        arr = np.asarray(self.latency_history, dtype=np.float32)
+        arr = np.asarray(self.latency_history.copy(), dtype=np.float32)
         return round(float(np.percentile(arr, 50)), 2), round(float(np.percentile(arr, 95)), 2)
+
+    def _set_ort_session(self, session):
+        self.ort_session = session
+        self.provider = session.get_providers()[0]
+        input_spec = session.get_inputs()[0]
+        self.input_name = input_spec.name
+        _, _, self.in_h, self.in_w = input_spec.shape
+        self.output_names = [output.name for output in session.get_outputs()]
+        self.boxes_index = next((i for i, name in enumerate(self.output_names) if "dets" in name), 0)
+        self.logits_index = next((i for i, name in enumerate(self.output_names) if "labels" in name), 1)
 
     def initialize(self):
         # Checkpoint candidates in priority order
@@ -683,46 +706,18 @@ class AIModelEngine:
                 import ctypes
                 ctypes.CDLL("libnvinfer.so.10")
                 import onnxruntime as ort
-                if "TensorrtExecutionProvider" in ort.get_available_providers():
-                    trt_cache_dir = ROOT_DIR / "model" / "trt_cache"
-                    trt_cache_dir.mkdir(parents=True, exist_ok=True)
-                    print(f"[AI] Initializing TensorRT FP16 Engine with {onnx_path.name}...")
-                    sess_options = ort.SessionOptions()
-                    sess_options.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
-                    sess_options.intra_op_num_threads = 1
-                    sess_options.inter_op_num_threads = 1
-                    sess_options.add_session_config_entry("session.intra_op.allow_spinning", "0")
-                    sess_options.add_session_config_entry("session.inter_op.allow_spinning", "0")
-                    trt_options = {
-                        "device_id": 0,
-                        "trt_fp16_enable": True,
-                        "trt_engine_cache_enable": True,
-                        "trt_engine_cache_path": str(trt_cache_dir),
-                        "trt_timing_cache_enable": True,
-                        "trt_timing_cache_path": str(trt_cache_dir),
-                    }
-                    cuda_options = {
-                        "device_id": 0,
-                        "arena_extend_strategy": "kNextPowerOfTwo",
-                        "gpu_mem_limit": 4 * 1024 * 1024 * 1024,
-                    }
-                    sess = ort.InferenceSession(
-                        str(onnx_path),
-                        sess_options=sess_options,
-                        providers=[("TensorrtExecutionProvider", trt_options), ("CUDAExecutionProvider", cuda_options)],
-                    )
-                    if "TensorrtExecutionProvider" in sess.get_providers():
-                        self.ort_session = sess
-                        self.input_name = sess.get_inputs()[0].name
-                        _, _, self.in_h, self.in_w = sess.get_inputs()[0].shape
-                        self.is_pytorch = False
-                        # Pre-warm TensorRT engine
-                        _dummy = np.zeros((1, 3, self.in_h, self.in_w), dtype=np.float32)
-                        _ = self.ort_session.run(None, {self.input_name: _dummy})
-                        gpu_name = torch.cuda.get_device_name(0) if ("torch" in sys.modules and torch.cuda.is_available()) else "RTX 3050"
-                        state.model_mode = f"🟢 TensorRT FP16 ({gpu_name})"
-                        print(f"[AI] TensorRT FP16 Engine Active on {gpu_name} ({trt_cache_dir})!")
-                        return
+                if "TensorrtExecutionProvider" in ort.get_available_providers() and torch.cuda.is_available():
+                    requested = os.environ.get("AAVIN_GPU_PIPELINE", "legacy").lower()
+                    modes = (requested, "legacy") if requested in ("bound", "graph") else ("legacy",)
+                    for mode in modes:
+                        try:
+                            self._initialize_tensorrt(ort, torch, onnx_path, mode)
+                            return
+                        except Exception as e:
+                            print(f"[AI] TensorRT {mode} initialization note: {e}")
+                            self.bound_inference = None
+                            self.ort_session = None
+                            self.provider = "unavailable"
             except Exception as e:
                 print(f"[AI] TensorRT FP16 initialization note: {e}")
 
@@ -736,8 +731,8 @@ class AIModelEngine:
                 self.pt_model = RFDETRNano(num_classes=7, pretrain_weights=str(pth_path), device="cuda")
                 self.pt_model.inference(dtype=torch.float16)
                 self.is_pytorch = True
+                self.provider = "PyTorch CUDA"
                 state.model_mode = f"🟢 GPU: {gpu_name} (FP16)"
-                # Pre-warm GPU kernels for zero frame stutter
                 try:
                     with torch.inference_mode():
                         _dummy = Image.new("RGB", (self.in_w, self.in_h))
@@ -768,46 +763,85 @@ class AIModelEngine:
                 providers = [("CUDAExecutionProvider", cuda_options), "CPUExecutionProvider"]
                 available = ort.get_available_providers()
                 selected = [p for p in providers if (p[0] if isinstance(p, tuple) else p) in available] or ["CPUExecutionProvider"]
-                self.ort_session = ort.InferenceSession(str(onnx_path), sess_options=sess_options, providers=selected)
-                self.input_name = self.ort_session.get_inputs()[0].name
-                _, _, self.in_h, self.in_w = self.ort_session.get_inputs()[0].shape
+                self._set_ort_session(ort.InferenceSession(str(onnx_path), sess_options=sess_options, providers=selected))
                 self.is_pytorch = False
-                prov_name = selected[0][0] if isinstance(selected[0], tuple) else selected[0]
-                state.model_mode = f"🟢 ONNX GPU ({prov_name})" if "CUDA" in prov_name else f"ONNX ({prov_name})"
-                print(f"[AI] ONNX Engine Ready via {prov_name} ({onnx_path.parent.name})!")
+                state.model_mode = f"🟢 ONNX GPU ({self.provider})" if "CUDA" in self.provider else f"ONNX ({self.provider})"
+                print(f"[AI] ONNX Engine Ready via {self.provider} ({onnx_path.parent.name})!")
                 return
         except Exception as e:
             print(f"[AI] ONNX initialization note: {e}")
 
         print("[AI WARNING] No model loaded. Simulation mode active.")
 
+    def _initialize_tensorrt(self, ort, torch, onnx_path, mode):
+        cache_dir = Path(os.environ.get("AAVIN_TRT_CACHE_DIR", ROOT_DIR / "model" / "trt_cache"))
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        options = ort.SessionOptions()
+        options.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+        options.intra_op_num_threads = 1
+        options.inter_op_num_threads = 1
+        options.add_session_config_entry("session.intra_op.allow_spinning", "0")
+        options.add_session_config_entry("session.inter_op.allow_spinning", "0")
+        trt_options = {
+            "device_id": 0,
+            "trt_fp16_enable": True,
+            "trt_engine_cache_enable": True,
+            "trt_engine_cache_path": str(cache_dir),
+            "trt_timing_cache_enable": True,
+            "trt_timing_cache_path": str(cache_dir),
+        }
+        cuda_options = {
+            "device_id": 0,
+            "arena_extend_strategy": "kNextPowerOfTwo",
+            "gpu_mem_limit": 4 * 1024 * 1024 * 1024,
+        }
+        stream = None
+        if mode != "legacy":
+            stream = torch.cuda.Stream(device=0)
+            trt_options["user_compute_stream"] = str(stream.cuda_stream)
+            cuda_options["user_compute_stream"] = str(stream.cuda_stream)
+            trt_options["trt_cuda_graph_enable"] = mode == "graph"
+        sess = ort.InferenceSession(
+            str(onnx_path), sess_options=options,
+            providers=[("TensorrtExecutionProvider", trt_options), ("CUDAExecutionProvider", cuda_options)],
+        )
+        if sess.get_providers()[0] != "TensorrtExecutionProvider":
+            raise RuntimeError(f"TensorRT unavailable, initialized {sess.get_providers()}")
+        self._set_ort_session(sess)
+        if stream is not None:
+            run_options = ort.RunOptions()
+            run_options.add_run_config_entry("disable_synchronize_execution_providers", "1")
+            self.bound_inference = BoundGpuInference(
+                torch, sess, stream, self.input_name, self.in_h, self.in_w, run_options,
+            )
+            self.bound_inference.run(np.zeros((720, 1280, 3), dtype=np.uint8))
+        else:
+            dummy = np.zeros((1, 3, self.in_h, self.in_w), dtype=np.float32)
+            sess.run(None, {self.input_name: dummy})
+        self.gpu_pipeline = mode
+        gpu_name = torch.cuda.get_device_name(0)
+        state.model_mode = f"🟢 TensorRT FP16 ({gpu_name})"
+        print(f"[AI] TensorRT FP16 active on {gpu_name}, pipeline={mode}")
+
     @staticmethod
     def _nms_indices(boxes: np.ndarray, scores: np.ndarray, iou_thresh: float) -> np.ndarray:
         """Fast class-agnostic NMS returning kept indices sorted by score descending."""
         if len(boxes) <= 1:
             return np.arange(len(boxes), dtype=np.int64)
-        x1 = boxes[:, 0]
-        y1 = boxes[:, 1]
-        x2 = boxes[:, 2]
-        y2 = boxes[:, 3]
-        areas = np.maximum(0.0, x2 - x1) * np.maximum(0.0, y2 - y1)
         order = np.argsort(-scores, kind="mergesort")
-        keep = []
-        while order.size > 0:
-            i = int(order[0])
-            keep.append(i)
-            if order.size == 1:
-                break
-            rest = order[1:]
-            xx1 = np.maximum(x1[i], x1[rest])
-            yy1 = np.maximum(y1[i], y1[rest])
-            xx2 = np.minimum(x2[i], x2[rest])
-            yy2 = np.minimum(y2[i], y2[rest])
-            inter = np.maximum(0.0, xx2 - xx1) * np.maximum(0.0, yy2 - yy1)
-            union = areas[i] + areas[rest] - inter
-            iou = np.where(union > 0.0, inter / union, 0.0)
-            order = rest[iou <= iou_thresh]
-        return np.asarray(keep, dtype=np.int64)
+        x1, y1, x2, y2 = boxes[order].T
+        areas = np.maximum(0.0, x2 - x1) * np.maximum(0.0, y2 - y1)
+        overlap_w = np.maximum(0.0, np.minimum(x2[:, None], x2) - np.maximum(x1[:, None], x1))
+        overlap_h = np.maximum(0.0, np.minimum(y2[:, None], y2) - np.maximum(y1[:, None], y1))
+        intersection = overlap_w * overlap_h
+        union = areas[:, None] + areas - intersection
+        iou = np.divide(intersection, union, out=np.zeros_like(intersection), where=union > 0)
+        suppress = iou > iou_thresh
+        keep = np.ones(len(order), dtype=bool)
+        for i in range(len(order)):
+            if keep[i]:
+                keep[i + 1:] &= ~suppress[i, i + 1:]
+        return order[keep]
 
     def _postprocess_detections(
         self,
@@ -861,7 +895,12 @@ class AIModelEngine:
         order = np.argsort(-out_scores, kind="mergesort")
         return out_boxes[order], out_scores[order], out_classes[order]
 
-    def predict(self, image_input: Any, conf_thresh: float) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    def predict_bgr(self, frame: np.ndarray, conf_thresh: float):
+        if self.bound_inference is not None:
+            return self.predict(frame, conf_thresh, bgr=True)
+        return self.predict(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB), conf_thresh)
+
+    def predict(self, image_input: Any, conf_thresh: float, *, bgr=False) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
         crate_thresh = min(float(conf_thresh), max(0.28, float(conf_thresh) * 0.72))
         query_thresh = min(float(conf_thresh), crate_thresh)
 
@@ -892,8 +931,9 @@ class AIModelEngine:
                 orig_h, orig_w = image_input.shape[:2]
                 rgb_u8 = image_input
 
-            out_names = [o.name for o in self.ort_session.get_outputs()]
-            if "torch" in sys.modules and torch.cuda.is_available():
+            if self.bound_inference is not None:
+                raw_outputs = self.bound_inference.run(rgb_u8, bgr=bgr)
+            elif self.provider in ("CUDAExecutionProvider", "TensorrtExecutionProvider") and torch.cuda.is_available():
                 if not hasattr(self, "_gpu_mean"):
                     self._gpu_mean = torch.tensor([0.485, 0.456, 0.406], device="cuda", dtype=torch.float32).view(1, 3, 1, 1)
                     self._gpu_std = torch.tensor([0.229, 0.224, 0.225], device="cuda", dtype=torch.float32).view(1, 3, 1, 1)
@@ -911,7 +951,7 @@ class AIModelEngine:
                     shape=tuple(t.shape),
                     buffer_ptr=t.data_ptr(),
                 )
-                for oname in out_names:
+                for oname in self.output_names:
                     io_binding.bind_output(oname, "cpu")
                 torch.cuda.synchronize()
                 self.ort_session.run_with_iobinding(io_binding)
@@ -924,11 +964,8 @@ class AIModelEngine:
                 tensor = np.expand_dims((chw - mean) / std, axis=0).astype(np.float32)
                 raw_outputs = self.ort_session.run(None, {self.input_name: tensor})
 
-            boxes_idx = next((i for i, name in enumerate(out_names) if "dets" in name), 0)
-            logits_idx = next((i for i, name in enumerate(out_names) if "labels" in name), 1)
-
-            dets = raw_outputs[boxes_idx][0]
-            logits = raw_outputs[logits_idx][0]
+            dets = raw_outputs[self.boxes_index][0]
+            logits = raw_outputs[self.logits_index][0]
 
             scores = 1.0 / (1.0 + np.exp(-np.clip(logits, -88, 88)))
             # Exclude last background class index dynamically (works for both 4 and 7 classes)
@@ -1540,8 +1577,7 @@ class CameraThreadReader:
         self.video_path = video_path
         self.lock = threading.RLock()
         self.running = True
-        self.latest_frame: Optional[np.ndarray] = None
-        self.last_frame_time = time.time()
+        self.frames = LatestFrame()
         self.frame_id = 0
         self.loop_epoch = 0
         self.decode_mode = "VIDEO" if is_video else "CPU"
@@ -1552,7 +1588,6 @@ class CameraThreadReader:
         self._orig_h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT) or 0) if (is_video and cap) else 0
         self._ffmpeg_proc = None
         self._video_queue: queue.Queue = queue.Queue(maxsize=4)
-        self._last_pop_time = time.perf_counter()
         self.thread = threading.Thread(target=self._worker, daemon=True)
         self.thread.start()
 
@@ -1578,14 +1613,10 @@ class CameraThreadReader:
             try:
                 ret, frame = self.cap.read()
                 if ret and frame is not None:
-                    norm_f = self._normalize_frame(frame)
-                    with self.lock:
-                        self.latest_frame = norm_f
-                        self.last_frame_time = time.time()
-                        self.frame_id += 1
+                    captured_at = time.perf_counter()
+                    self.frames.publish(self._normalize_frame(frame), captured_at)
                 else:
                     time.sleep(0.015)
-                time.sleep(0.005)
             except Exception:
                 time.sleep(0.02)
 
@@ -1616,20 +1647,10 @@ class CameraThreadReader:
         produced = 0
         try:
             while self.running and proc.poll() is None:
-                chunks = []
-                left = frame_bytes
-                while left > 0 and self.running:
-                    chunk = proc.stdout.read(min(left, 65536))
-                    if not chunk:
-                        break
-                    chunks.append(chunk)
-                    left -= len(chunk)
-                if left != 0:
+                frame = read_bgr_frame(proc.stdout, out_w, out_h)
+                if frame is None:
                     break
-                raw = b"".join(chunks)
-                frame = np.frombuffer(raw, dtype=np.uint8).reshape((out_h, out_w, 3)).copy()
-                if produced == 0:
-                    self.decode_mode = "NVDEC"
+                self.decode_mode = "NVDEC"
                 produced += 1
                 looped = (self._total_frames > 0 and produced > 1 and (produced % self._total_frames) == 1)
 
@@ -1639,15 +1660,7 @@ class CameraThreadReader:
                     time.sleep(min(wait_s, 0.05))
                 next_emit = max(time.perf_counter(), next_emit + frame_interval)
 
-                while self.running:
-                    try:
-                        if looped:
-                            self.loop_epoch += 1
-                        self.frame_id += 1
-                        self._video_queue.put((frame, time.time(), self.frame_id, self.loop_epoch), timeout=0.1)
-                        break
-                    except queue.Full:
-                        continue
+                self._queue_video_frame(frame, looped)
         except Exception:
             pass
         finally:
@@ -1660,7 +1673,9 @@ class CameraThreadReader:
                 except Exception:
                     pass
             self._ffmpeg_proc = None
-        return produced > 0
+        if self.running and produced:
+            self.loop_epoch += 1
+        return not self.running
 
     def _video_worker(self):
         self.decode_mode = "VIDEO"
@@ -1689,42 +1704,33 @@ class CameraThreadReader:
                     time.sleep(min(wait_s, 0.05))
                 next_emit = max(time.perf_counter(), next_emit + frame_interval)
 
-                while self.running:
-                    try:
-                        if looped:
-                            self.loop_epoch += 1
-                        self.frame_id += 1
-                        self._video_queue.put((norm_f, time.time(), self.frame_id, self.loop_epoch), timeout=0.1)
-                        break
-                    except queue.Full:
-                        continue
+                self._queue_video_frame(norm_f, looped)
             except Exception:
                 time.sleep(0.02)
 
-    def get_frame(self) -> Tuple[Optional[np.ndarray], float, int]:
-        if self.is_video:
+    def _queue_video_frame(self, image, looped):
+        if looped:
+            self.loop_epoch += 1
+        self.frame_id += 1
+        frame = CapturedFrame(image, time.perf_counter(), self.frame_id, self.loop_epoch)
+        while self.running:
             try:
-                frame, ts, fid, _epoch = self._video_queue.get(timeout=0.05)
-                with self.lock:
-                    self.latest_frame = frame
-                    self.last_frame_time = ts
-                return frame, max(0.0, time.time() - ts), fid
-            except queue.Empty:
-                with self.lock:
-                    if self.latest_frame is None:
-                        return None, 999.0, self.frame_id
-                    return self.latest_frame.copy(), time.time() - self.last_frame_time, self.frame_id
+                self._video_queue.put(frame, timeout=0.1)
+                return
+            except queue.Full:
+                continue
 
-        with self.lock:
-            if self.latest_frame is None:
-                return None, 999.0, self.frame_id
-            return self.latest_frame.copy(), time.time() - self.last_frame_time, self.frame_id
-
-    def get_loop_epoch(self) -> int:
-        return self.loop_epoch
+    def wait_for_frame(self, after):
+        if not self.is_video:
+            return self.frames.wait(after)
+        try:
+            return self._video_queue.get(timeout=0.25)
+        except queue.Empty:
+            return None
 
     def stop(self):
         self.running = False
+        self.frames.close()
         if getattr(self, "_ffmpeg_proc", None) is not None:
             try:
                 self._ffmpeg_proc.terminate()
@@ -1762,6 +1768,7 @@ class NVENCHLSStreamer:
         self.lock = threading.Lock()
         self.queue: queue.Queue = queue.Queue(maxsize=4)
         self.running = True
+        self.stopped = threading.Event()
         self.thread = threading.Thread(target=self._worker, daemon=True, name="NVENCHLS")
         self.thread.start()
 
@@ -1772,12 +1779,12 @@ class NVENCHLSStreamer:
         if not self.enabled or not self.running:
             return
         try:
-            self.queue.put_nowait(frame)
+            self.queue.put_nowait((frame, time.perf_counter()))
         except queue.Full:
             try:
                 self.queue.get_nowait()
-                self.queue.put_nowait(frame)
-            except Exception:
+                self.queue.put_nowait((frame, time.perf_counter()))
+            except (queue.Empty, queue.Full):
                 pass
 
     def _start_ffmpeg(self, w: int, h: int) -> None:
@@ -1793,9 +1800,10 @@ class NVENCHLSStreamer:
             "-f", "rawvideo", "-pix_fmt", "bgr24", "-s", f"{w}x{h}", "-r", str(self.fps),
             "-i", "pipe:0",
             "-c:v", "h264_nvenc", "-preset", "p1", "-tune", "ull", "-zerolatency", "1",
-            "-g", str(self.fps), "-b:v", "2500k",
+            "-pix_fmt", "yuv420p", "-g", str(self.fps), "-rc", "cbr",
+            "-b:v", "2500k", "-maxrate", "2500k", "-bufsize", "2500k",
             "-f", "hls", "-hls_time", "1", "-hls_list_size", "4",
-            "-hls_flags", "delete_segments+append_list",
+            "-hls_flags", "delete_segments+program_date_time+independent_segments",
             str(playlist),
         ]
         try:
@@ -1807,44 +1815,62 @@ class NVENCHLSStreamer:
     def _stop_ffmpeg(self) -> None:
         if self.proc is not None:
             try:
-                if self.proc.stdin:
-                    self.proc.stdin.close()
                 self.proc.terminate()
                 self.proc.wait(timeout=0.5)
             except Exception:
                 try:
                     self.proc.kill()
+                    self.proc.wait(timeout=0.3)
                 except Exception:
                     pass
             self.proc = None
             self.size = None
 
     def _worker(self) -> None:
+        latest = None
+        next_frame = next_retry = 0.0
         while self.running:
-            try:
-                frame = self.queue.get(timeout=0.3)
-            except queue.Empty:
+            if latest is None:
+                try:
+                    latest = self.queue.get(timeout=0.3)
+                except queue.Empty:
+                    continue
+                next_frame = time.perf_counter()
+            if self.stopped.wait(max(0, next_frame - time.perf_counter())):
+                return
+            for _ in range(self.queue.maxsize):
+                try:
+                    latest = self.queue.get_nowait()
+                except queue.Empty:
+                    break
+            frame, ingested = latest
+            now = time.perf_counter()
+            if now - ingested > 0.5:
+                latest = None
                 continue
-            if not self.enabled:
-                continue
+            next_frame = max(next_frame + 1 / self.fps, now)
             h, w = frame.shape[:2]
             tw = w - (w % 2)
             th = h - (h % 2)
             with self.lock:
                 if self.proc is None or self.proc.poll() is not None or self.size != (tw, th):
+                    if now < next_retry:
+                        continue
+                    next_retry = now + 1
                     self._start_ffmpeg(tw, th)
                 proc = self.proc
             if proc is None or proc.stdin is None:
                 continue
             try:
                 sub = frame[:th, :tw]
-                proc.stdin.write(np.ascontiguousarray(sub).tobytes())
+                proc.stdin.write(memoryview(np.ascontiguousarray(sub)).cast("B"))
             except Exception:
                 with self.lock:
                     self._stop_ffmpeg()
 
     def stop(self) -> None:
         self.running = False
+        self.stopped.set()
         with self.lock:
             self._stop_ffmpeg()
         if self.thread.is_alive():
@@ -1854,26 +1880,29 @@ class NVENCHLSStreamer:
                 pass
 
 
-nvenc_hls = NVENCHLSStreamer(BASE_DIR / "static" / "hls")
+nvenc_hls = NVENCHLSStreamer(DATA_DIR / "static" / "hls")
 
 
 class VideoCameraStream:
-    def __init__(self):
+    def __init__(self, start_capture=True):
         self.reader: Optional[CameraThreadReader] = None
         self.is_running = True
         self.current_raw_frame = None
         self.current_annotated_frame = None
-        self.current_jpeg_bytes: Optional[bytes] = None
+        self.current_mjpeg_part: Optional[bytes] = None
         self.current_jpeg_seq = 0
+        self.capture_errors = 0
+        self.audit_errors = 0
         self.frame_lock = threading.RLock()
         self.frame_cond = threading.Condition(self.frame_lock)
         self.switch_lock = threading.RLock()
         self.stream_subscribers = 0
         self.target_stream_fps = max(1, min(60, int(os.environ.get("AAVIN_STREAM_FPS", "30"))))
         self.stream_quality = max(50, min(95, int(os.environ.get("AAVIN_STREAM_QUALITY", "82"))))
+        self.stream_width = max(0, int(os.environ.get("AAVIN_STREAM_WIDTH", "0")))
         self._encode_lock = threading.Lock()
         self._encode_event = threading.Event()
-        self._pending_encode_frame: Optional[np.ndarray] = None
+        self._pending_encode_frame: Optional[Tuple[np.ndarray, float]] = None
         self._async_encode_fps = 0.0
         
         # Dual-Stage Crate Counting Accuracy & Error Regulation Engine
@@ -1897,10 +1926,11 @@ class VideoCameraStream:
         # Initialize clean white placeholder frame
         self._init_placeholder_frame()
 
-        self._encode_thread = threading.Thread(target=self._encode_worker, daemon=True)
-        self._encode_thread.start()
-        self.thread = threading.Thread(target=self._capture_loop, daemon=True)
-        self.thread.start()
+        if start_capture:
+            self._encode_thread = threading.Thread(target=self._encode_worker, daemon=True)
+            self._encode_thread.start()
+            self.thread = threading.Thread(target=self._capture_loop, daemon=True)
+            self.thread.start()
 
     def add_stream_subscriber(self) -> None:
         with self.frame_lock:
@@ -1912,22 +1942,25 @@ class VideoCameraStream:
 
     def _encode_worker(self):
         """Dedicated background JPEG encoder so inference never stalls on MJPEG compression."""
-        last_encode = 0.0
+        next_encode = last_ready = 0.0
         while self.is_running:
             self._encode_event.wait(timeout=0.2)
-            self._encode_event.clear()
-            if not self.is_running or self.stream_subscribers <= 0:
-                continue
+            delay = next_encode - time.perf_counter()
+            if delay > 0 and self.is_running:
+                time.sleep(delay)
             with self._encode_lock:
-                frame = self._pending_encode_frame
+                self._encode_event.clear()
+                pending = self._pending_encode_frame
                 self._pending_encode_frame = None
-            if frame is None:
+            if pending is None or not self.is_running or self.stream_subscribers <= 0:
                 continue
-            now = time.perf_counter()
-            interval = 1.0 / max(1, self.target_stream_fps)
-            if (now - last_encode) < (interval * 0.72):
-                continue
+            frame, captured_at = pending
+            next_encode = time.perf_counter() + 1.0 / self.target_stream_fps
             try:
+                h, w = frame.shape[:2]
+                if 0 < self.stream_width < w:
+                    height = max(1, round(h * self.stream_width / w))
+                    frame = cv2.resize(frame, (self.stream_width, height), interpolation=cv2.INTER_AREA)
                 ok, buf = cv2.imencode(
                     ".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, self.stream_quality]
                 )
@@ -1935,24 +1968,26 @@ class VideoCameraStream:
                 continue
             if not ok:
                 continue
+            header = f"--frame\r\nContent-Type: image/jpeg\r\nContent-Length: {buf.nbytes}\r\n\r\n".encode("ascii")
+            part = b"".join((header, memoryview(buf), b"\r\n"))
             done = time.perf_counter()
-            if last_encode > 0:
-                inst = 1.0 / max(done - last_encode, 1e-5)
+            pipeline_timings.record("capture_to_preview_ready", captured_at, done)
+            if last_ready > 0:
+                inst = 1.0 / max(done - last_ready, 1e-5)
                 self._async_encode_fps = 0.85 * self._async_encode_fps + 0.15 * inst if self._async_encode_fps > 0 else inst
-            last_encode = done
+            last_ready = done
             with self.frame_cond:
-                self.current_jpeg_bytes = buf.tobytes()
+                self.current_mjpeg_part = part
                 self.current_jpeg_seq += 1
                 self.frame_cond.notify_all()
 
-    def _encode_for_stream(self, frame: np.ndarray, now: float, last_encode_time: float):
+    def _encode_for_stream(self, frame: np.ndarray, captured_at: float):
         """Hand off latest frame to async JPEG encoder thread without blocking inference."""
         if self.stream_subscribers <= 0:
-            return last_encode_time, False
+            return
         with self._encode_lock:
-            self._pending_encode_frame = frame
-        self._encode_event.set()
-        return now, False
+            self._pending_encode_frame = (frame, captured_at)
+            self._encode_event.set()
 
     def _init_placeholder_frame(self):
         h, w = 480, 640
@@ -2040,7 +2075,7 @@ class VideoCameraStream:
                 self.active_source_label = "Hi-Focus CCTV Camera (192.168.1.2)"
                 state.camera_index = "cctv" if str_source.lower() in ("cctv", "rtsp", "network", "hipc") else str_source
                 state.add_alert("Connected to Hi-Focus CCTV Camera (HIPC-T4515-ADLS-I2 @ 192.168.1.2) - Live feed active", "pass")
-                self._reset_motion_detector()
+                self._reset_source_frame()
             return True, "Connected to Hi-Focus CCTV Camera (192.168.1.2)"
 
         # 2. Simulation Mode
@@ -2054,7 +2089,7 @@ class VideoCameraStream:
                 self.active_source_label = "Conveyor Test Loop Simulation"
                 state.camera_index = -1
                 state.add_alert("Switched to Conveyor Test Loop Simulation", "info")
-                self._reset_motion_detector()
+                self._reset_source_frame()
             return True, "Switched to Continuous Conveyor Dataset Stream"
 
         # 2. Video File (Uploaded or Prerecorded)
@@ -2083,7 +2118,7 @@ class VideoCameraStream:
                 self.active_source_label = f"Video: {video_path.name}"
                 state.camera_index = str_source
                 state.add_alert(f"Loaded conveyor test video: {video_path.name}", "info")
-                self._reset_motion_detector()
+                self._reset_source_frame()
             return True, f"Loaded conveyor test video: {video_path.name}"
 
         # 3. Hardware Camera Index (0, 1, 2, ...)
@@ -2131,7 +2166,7 @@ class VideoCameraStream:
                 self.active_source_label = f"Camera {cam_id}"
                 state.camera_index = cam_id
                 state.add_alert(f"Camera {cam_id} successfully activated", "info")
-                self._reset_motion_detector()
+                self._reset_source_frame()
             return True, f"Hardware Camera {cam_id} successfully activated"
         else:
             with self.switch_lock:
@@ -2144,8 +2179,17 @@ class VideoCameraStream:
                 self.active_source_label = f"Camera {cam_id} (Standby)"
                 state.camera_index = cam_id
                 state.add_alert(f"Camera {cam_id} selected — Standby mode active (awaiting video feed)", "info")
-                self._reset_motion_detector()
+                self._reset_source_frame()
             return True, f"Camera {cam_id} selected (Standby mode — ready for video input)"
+
+    def _reset_source_frame(self):
+        self._reset_motion_detector()
+        with state.lock:
+            state.current_frame_status = {
+                **state.current_frame_status, "has_crate": False, "pipeline_status": "STANDBY",
+                "capture_fps": 0.0, "inference_fps": 0.0, "skipped_live_frames": 0,
+                "source_frame_id": None,
+            }
 
     def stop(self):
         """Cleanly stop background reader and capture threads and release hardware handles."""
@@ -2173,6 +2217,7 @@ class VideoCameraStream:
                 pass
 
     def _reset_motion_detector(self):
+        self._prev_scene_thumb = None
         if self.motion_detector is not None:
             try:
                 self.motion_detector.prev_gray = None
@@ -2204,45 +2249,74 @@ class VideoCameraStream:
         capture_fps = 0.0
         encode_fps = 0.0
         last_capture_time = 0.0
-        last_encode_time = 0.0
-        frame_age_s = 0.0
+        last_source_timestamp = None
         last_processed_frame_id = -1
         last_loop_epoch = 0
         last_sse_tick = 0.0
+        last_reader = None
+        last_source_type = None
+        skipped_frames = 0
+        last_frame_received = time.perf_counter()
 
         while self.is_running:
             frame = None
             is_stalled = False
             decode_mode = "SIM"
+            captured_at = time.perf_counter()
+            reader = None
+            motion_dt = 1.0 / 30.0
 
             try:
-                # 2. Obtain frame non-blockingly from CameraThreadReader, Standby generator, or Simulation
-                if self.source_type in ("camera", "video", "cctv"):
-                    if self.reader is not None:
-                        raw_f, frame_age, fid = self.reader.get_frame()
-                        if raw_f is not None:
-                            if fid == last_processed_frame_id:
-                                time.sleep(0.005)
-                                continue
-                            last_processed_frame_id = fid
-                            if hasattr(self.reader, "get_loop_epoch"):
-                                cur_epoch = self.reader.get_loop_epoch()
-                                if cur_epoch != last_loop_epoch:
-                                    last_loop_epoch = cur_epoch
-                                    self._reset_motion_detector()
-                            frame = CameraThreadReader._normalize_frame(raw_f)
-                            frame_age_s = float(frame_age or 0.0)
-                            decode_mode = getattr(self.reader, "decode_mode", "CPU")
-                            if frame_age > 2.0 and self.source_type in ("camera", "cctv"):
-                                is_stalled = True
-                        else:
-                            time.sleep(0.015)
-                            continue
-                    else:
+                with self.switch_lock:
+                    reader, source_type = self.reader, self.source_type
+                if reader is not last_reader or source_type != last_source_type:
+                    last_reader = reader
+                    last_source_type = source_type
+                    last_processed_frame_id = -1
+                    last_source_timestamp = None
+                    last_capture_time = 0.0
+                    last_loop_epoch = 0
+                    last_frame_received = time.perf_counter()
+                    capture_fps = fps = 0.0
+                    prev_time = last_frame_received
+                    skipped_frames = 0
+                if source_type in ("camera", "video", "cctv"):
+                    if reader is None:
                         time.sleep(0.02)
                         continue
+                    t_wait = time.perf_counter()
+                    sample = reader.wait_for_frame(last_processed_frame_id)
+                    if sample is None:
+                        now = time.perf_counter()
+                        if now - last_frame_received >= 2.0 and now - last_sse_tick >= 0.25:
+                            with self.switch_lock:
+                                if reader is self.reader and self.is_running:
+                                    self._publish_stalled(reader, now - last_frame_received)
+                                    last_sse_tick = now
+                        continue
+                    pipeline_timings.record("frame_wait", t_wait)
+                    if not self.is_running or reader is not self.reader:
+                        continue
+                    last_frame_received = time.perf_counter()
+                    new_epoch = sample.epoch != last_loop_epoch
+                    captured_at = sample.captured_at
+                    if not new_epoch and last_source_timestamp is not None:
+                        step = max(1, sample.sequence - last_processed_frame_id)
+                        interval = captured_at - last_source_timestamp
+                        if interval > 0:
+                            instant_rate = step / interval
+                            capture_fps = 0.9 * capture_fps + 0.1 * instant_rate if capture_fps else instant_rate
+                            motion_dt = interval
+                        if source_type != "video":
+                            skipped_frames += max(0, step - 1)
+                    last_processed_frame_id = sample.sequence
+                    last_source_timestamp = captured_at
+                    frame = sample.image
+                    decode_mode = reader.decode_mode
+                    if source_type == "video":
+                        motion_dt = 1.0 / reader.video_fps
 
-                elif self.source_type == "standby":
+                elif source_type == "standby":
                     frame = self._generate_standby_frame(getattr(self, "standby_cam_id", 0))
                     time.sleep(0.033)
 
@@ -2256,10 +2330,14 @@ class VideoCameraStream:
                                 if ret_test and test_f is not None:
                                     print(f"[Camera] Auto-detected camera {probe_cam_id} now connected and live!")
                                     with self.switch_lock:
-                                        self.reader = CameraThreadReader(probe_cap, is_video=False)
-                                        self.source_type = "camera"
-                                        self.active_source_label = f"Camera {probe_cam_id}"
-                                        state.add_alert(f"Camera {probe_cam_id} connected and streaming live!", "pass")
+                                        if self.source_type == "standby" and self.standby_cam_id == probe_cam_id:
+                                            self.reader = CameraThreadReader(probe_cap, is_video=False)
+                                            self.source_type = "camera"
+                                            self.active_source_label = f"Camera {probe_cam_id}"
+                                            self._reset_source_frame()
+                                            state.add_alert(f"Camera {probe_cam_id} connected and streaming live!", "pass")
+                                        else:
+                                            probe_cap.release()
                                 else:
                                     probe_cap.release()
                             else:
@@ -2267,57 +2345,57 @@ class VideoCameraStream:
                         except Exception:
                             pass
 
-                    now_cap = time.perf_counter()
-                    if last_capture_time > 0:
-                        inst = 1.0 / max(now_cap - last_capture_time, 1e-5)
-                        capture_fps = 0.9 * capture_fps + 0.1 * inst if capture_fps > 0 else inst
-                    last_capture_time = now_cap
+                    with self.switch_lock:
+                        if self.source_type != "standby" or not self.is_running:
+                            continue
+                        now_cap = time.perf_counter()
+                        if last_capture_time > 0:
+                            inst = 1.0 / max(now_cap - last_capture_time, 1e-5)
+                            capture_fps = 0.9 * capture_fps + 0.1 * inst if capture_fps > 0 else inst
+                        last_capture_time = now_cap
 
-                    prev_enc = last_encode_time
-                    last_encode_time, did_encode = self._encode_for_stream(frame, now_cap, last_encode_time)
-                    if did_encode:
-                        inst = 1.0 / max(last_encode_time - prev_enc, 1e-5)
-                        encode_fps = 0.9 * encode_fps + 0.1 * inst if encode_fps > 0 else inst
+                        self._encode_for_stream(frame, now_cap)
+                        encode_fps = self._async_encode_fps
 
-                    with self.frame_cond:
-                        self.current_raw_frame = frame
-                        self.current_annotated_frame = frame
-                    with state.lock:
-                        state.current_frame_status = {
-                            "has_crate": False,
-                            "verdict": "CAMERA STANDBY",
-                            "verdict_level": "warn",
-                            "dominant_name": "Awaiting Signal",
-                            "total_packets": 0,
-                            "raw_optical_packets": 0,
-                            "temporal_smoothed_packets": 0,
-                            "verified_packets": 0,
-                            "expected_packets": 24,
-                            "total_liters": 0.0,
-                            "fps": round(fps, 1),
-                            "latency_ms": 0.5,
-                            "capture_fps": round(capture_fps, 1),
-                            "inference_fps": 0.0,
-                            "encode_fps": round(encode_fps, 1),
-                            "stream_fps": round(encode_fps, 1) if self.stream_subscribers > 0 else 0.0,
-                            "frame_age_ms": 0.0,
-                            "pipeline_status": "STANDBY",
-                            "decode_mode": "STANDBY",
-                            "stream_subscribers": self.stream_subscribers,
-                            "conveyor_state": "STANDBY",
-                            "conveyor_speed_px": 0.0,
-                            "overlap_note": f"Camera {getattr(self, 'standby_cam_id', 0)} in Standby Mode",
-                            "regulation_note": "Awaiting physical camera or OBS virtual stream connection",
-                            "compensation_type": "DIRECT",
-                            "is_compensated": False,
-                        }
-                    now_tick = time.perf_counter()
-                    if (now_tick - last_sse_tick) >= 0.25:
-                        last_sse_tick = now_tick
-                        try:
-                            sse_broker.publish("tick", build_stats_payload())
-                        except Exception:
-                            pass
+                        with self.frame_cond:
+                            self.current_raw_frame = frame
+                            self.current_annotated_frame = frame
+                        with state.lock:
+                            state.current_frame_status = {
+                                "has_crate": False,
+                                "verdict": "CAMERA STANDBY",
+                                "verdict_level": "warn",
+                                "dominant_name": "Awaiting Signal",
+                                "total_packets": 0,
+                                "raw_optical_packets": 0,
+                                "temporal_smoothed_packets": 0,
+                                "verified_packets": 0,
+                                "expected_packets": 24,
+                                "total_liters": 0.0,
+                                "fps": round(fps, 1),
+                                "latency_ms": 0.5,
+                                "capture_fps": round(capture_fps, 1),
+                                "inference_fps": 0.0,
+                                "encode_fps": round(encode_fps, 1),
+                                "stream_fps": round(encode_fps, 1) if self.stream_subscribers > 0 else 0.0,
+                                "frame_age_ms": 0.0,
+                                "pipeline_status": "STANDBY",
+                                "decode_mode": "STANDBY",
+                                "stream_subscribers": self.stream_subscribers,
+                                "conveyor_state": "STANDBY",
+                                "conveyor_speed_px": 0.0,
+                                "overlap_note": f"Camera {getattr(self, 'standby_cam_id', 0)} in Standby Mode",
+                                "regulation_note": "Awaiting physical camera or OBS virtual stream connection",
+                                "compensation_type": "DIRECT",
+                                "is_compensated": False,
+                            }
+                        now_tick = time.perf_counter()
+                        if (now_tick - last_sse_tick) >= 0.25:
+                            last_sse_tick = now_tick
+                            try:
+                                sse_broker.publish("tick", build_stats_payload())
+                            except Exception:
+                                pass
                     continue
 
                 else:
@@ -2344,26 +2422,18 @@ class VideoCameraStream:
                     continue
 
                 now_cap = time.perf_counter()
-                frame_dt = (now_cap - last_capture_time) if last_capture_time > 0 else (1.0 / 30.0)
-                if last_capture_time > 0:
-                    inst = 1.0 / max(frame_dt, 1e-5)
-                    capture_fps = 0.9 * capture_fps + 0.1 * inst if capture_fps > 0 else inst
-                last_capture_time = now_cap
-                if self.source_type == "video":
-                    decode_mode = "VIDEO"
-                    # For video files, use native frame interval so speed estimation matches real belt velocity
-                    vid_fps = getattr(self.reader, "video_fps", 25.0) if self.reader else 25.0
-                    motion_dt = 1.0 / max(1.0, vid_fps)
-                elif self.source_type == "sim":
-                    decode_mode = "SIM"
-                    motion_dt = frame_dt
-                else:
-                    motion_dt = frame_dt
+                if source_type == "sim":
+                    captured_at = now_cap
+                    if last_capture_time > 0:
+                        motion_dt = now_cap - last_capture_time
+                        capture_fps = 0.9 * capture_fps + 0.1 / max(motion_dt, 1e-5)
+                    last_capture_time = now_cap
+                frame_age_s = now_cap - captured_at
+                is_stalled = source_type in ("camera", "cctv") and frame_age_s > 2.0
 
                 # 3. Run AI Model Inference directly on GPU (working resolution <= 1280px wide)
                 t0 = time.perf_counter()
-                frame_rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-                boxes, scores, classes = ai_engine.predict(frame_rgb, state.confidence_threshold)
+                boxes, scores, classes = ai_engine.predict_bgr(frame, state.confidence_threshold)
                 latency_ms = (time.perf_counter() - t0) * 1000.0
                 ai_engine.record_latency(latency_ms)
 
@@ -2371,63 +2441,85 @@ class VideoCameraStream:
                 fps = 0.9 * fps + 0.1 * (1.0 / max(curr_time - prev_time, 1e-5)) if fps > 0 else (1.0 / max(curr_time - prev_time, 1e-5))
                 prev_time = curr_time
 
-                # 4. Segment Crates, Update Motion-Predicted Tracker & Motion State
-                annotated_frame, frame_summary = self._process_detections(
-                    frame.copy(),
-                    boxes,
-                    scores,
-                    classes,
-                    fps,
-                    latency_ms,
-                    is_stalled=is_stalled,
-                    motion_dt=motion_dt,
-                    raw_frame_bgr=frame,
-                )
+                with self.switch_lock:
+                    if not self.is_running or reader is not self.reader or source_type != self.source_type:
+                        continue
+                    if reader is not None and new_epoch:
+                        self._reset_motion_detector()
+                        last_loop_epoch = sample.epoch
+                    # 4. Segment Crates, Update Motion-Predicted Tracker & Motion State
+                    track_start = time.perf_counter()
+                    annotated_frame, frame_summary = self._process_detections(
+                        frame.copy(),
+                        boxes,
+                        scores,
+                        classes,
+                        fps,
+                        latency_ms,
+                        is_stalled=is_stalled,
+                        motion_dt=motion_dt,
+                        raw_frame_bgr=frame,
+                    )
 
-                # Hand off to dedicated async JPEG encoder thread & optional NVENC HLS encoder
-                last_encode_time, _did_encode = self._encode_for_stream(
-                    annotated_frame, now_cap, last_encode_time
-                )
-                nvenc_hls.push(annotated_frame)
-                encode_fps = self._async_encode_fps
+                    pipeline_timings.record("tracking_and_overlay", track_start)
+                    pipeline_timings.record("capture_to_result", captured_at)
 
-                telemetry = {
-                    "fps": round(fps, 1),
-                    "latency_ms": round(latency_ms, 1),
-                    "capture_fps": round(capture_fps, 1),
-                    "inference_fps": round(fps, 1),
-                    "encode_fps": round(encode_fps, 1),
-                    "stream_fps": round(encode_fps, 1) if self.stream_subscribers > 0 else 0.0,
-                    "frame_age_ms": round(frame_age_s * 1000.0, 1),
-                    "pipeline_status": "STALE" if is_stalled else ("SIM" if self.source_type == "sim" else "LIVE"),
-                    "decode_mode": decode_mode,
-                    "stream_subscribers": self.stream_subscribers,
-                }
-                frame_summary.update(telemetry)
+                    # Hand off to dedicated async JPEG encoder thread & optional NVENC HLS encoder
+                    self._encode_for_stream(annotated_frame, captured_at)
+                    nvenc_hls.push(annotated_frame)
+                    encode_fps = self._async_encode_fps
 
-                with self.frame_cond:
-                    self.current_raw_frame = frame
-                    self.current_annotated_frame = annotated_frame
-                with state.lock:
-                    state.current_frame_status = frame_summary
+                    telemetry = {
+                        "fps": round(fps, 1),
+                        "latency_ms": round(latency_ms, 1),
+                        "capture_fps": round(capture_fps, 1),
+                        "skipped_live_frames": skipped_frames,
+                        "source_frame_id": last_processed_frame_id if reader is not None else None,
+                        "inference_fps": round(fps, 1),
+                        "encode_fps": round(encode_fps, 1),
+                        "stream_fps": round(encode_fps, 1) if self.stream_subscribers > 0 else 0.0,
+                        "frame_age_ms": round(frame_age_s * 1000.0, 1),
+                        "pipeline_status": "STALE" if is_stalled else ("SIM" if source_type == "sim" else "LIVE"),
+                        "decode_mode": decode_mode,
+                        "stream_subscribers": self.stream_subscribers,
+                    }
+                    frame_summary.update(telemetry)
 
-                now_tick = time.perf_counter()
-                if (now_tick - last_sse_tick) >= 0.25:
-                    last_sse_tick = now_tick
-                    try:
-                        sse_broker.publish("tick", build_stats_payload())
-                    except Exception:
-                        pass
+                    with self.frame_cond:
+                        self.current_raw_frame = frame
+                        self.current_annotated_frame = annotated_frame
+                    with state.lock:
+                        state.current_frame_status = frame_summary
 
-                # 5. Auto-trigger Crate Lifecycle
-                if not is_stalled:
-                    self._handle_crate_lifecycle(frame_summary, annotated_frame)
+                    now_tick = time.perf_counter()
+                    if (now_tick - last_sse_tick) >= 0.25:
+                        last_sse_tick = now_tick
+                        try:
+                            sse_broker.publish("tick", build_stats_payload())
+                        except Exception:
+                            pass
+
+                    # 5. Auto-trigger Crate Lifecycle
+                    if not is_stalled:
+                        self._handle_crate_lifecycle(frame_summary, annotated_frame)
             except Exception as e:
+                self.capture_errors += 1
                 print(f"[Capture Loop Exception]: {e}")
                 time.sleep(0.03)
 
             if self.source_type == "sim":
                 time.sleep(0.004)
+
+    def _publish_stalled(self, reader, age):
+        with state.lock:
+            previous = state.current_frame_status
+            state.current_frame_status = {
+                **previous, "pipeline_status": "STALE", "decode_mode": reader.decode_mode,
+                "has_crate": False, "is_stalled": True, "capture_fps": 0.0,
+                "fps": 0.0, "inference_fps": 0.0, "encode_fps": 0.0, "stream_fps": 0.0,
+                "frame_age_ms": round(age * 1000, 1),
+            }
+        sse_broker.publish("tick", build_stats_payload())
 
     @staticmethod
     def _cluster_packets(
@@ -3190,14 +3282,11 @@ class VideoCameraStream:
             "is_stalled": bool(is_stalled),
         }
 
-        with state.lock:
-            state.current_frame_status = summary
-
         return cv_frame, summary
 
-    def _handle_crate_lifecycle(self, summary: Dict[str, Any], frame_to_save: np.ndarray):
+    def _handle_crate_lifecycle(self, summary: Dict[str, Any], frame_to_save: np.ndarray, now=None):
         """Auto-logs each tracked crate exactly once after ROI stabilization inside the center gate."""
-        now = time.time()
+        now = time.monotonic() if now is None else now
         if not summary.get("has_crate", False) or summary.get("active_is_scanning", False):
             state.steady_count_history.clear()
             return
@@ -3219,14 +3308,15 @@ class VideoCameraStream:
         min_frames = (6 if exiting_roi else 12) if self.conveyor_state == "MOVING" else 6
         if frames_in_roi >= min_frames and (reg_conf >= 0.70 or frames_in_roi >= min_frames + 3):
             if state.auto_log_enabled and (now - state.last_logged_time > 0.4):
+                try:
+                    self.log_crate(summary, frame_to_save)
+                except sqlite3.Error as e:
+                    print(f"[Log Crate Exception]: {e}")
+                    return
                 state.last_logged_time = now
                 if summary.get("active_crate_center") is not None:
                     self.last_logged_crate_center = summary["active_crate_center"]
                 self.accuracy_regulator.mark_logged(track_id)
-                try:
-                    self.log_crate(summary, frame_to_save)
-                except Exception as e:
-                    print(f"[Log Crate Exception]: {e}")
 
     def log_crate(self, summary: Dict[str, Any], frame_to_save: np.ndarray) -> Dict[str, Any]:
         """Record inspected crate, persist snapshot, update shift totals, and generate alerts."""
@@ -3238,7 +3328,6 @@ class VideoCameraStream:
         snap_path = SNAPSHOT_DIR / snap_filename
         thumb_filename = f"thumb_{crate_id}.jpg"
         thumb_path = SNAPSHOT_DIR / thumb_filename
-        snapshot_writer.enqueue(snap_path, thumb_path, frame_to_save)
 
         crate_record = {
             "crate_id": crate_id,
@@ -3260,98 +3349,82 @@ class VideoCameraStream:
             "thumbnail_url": f"/snapshots/{thumb_filename}",
         }
 
+        dom_id = crate_record["dominant_id"]
+        packets = crate_record["total_packets"]
+        passed = crate_record["verdict_level"] == "pass"
+        alert = None if passed else state.make_alert(
+            f"Defect on {crate_id}: {crate_record['verdict']}", crate_record["verdict_level"], crate_id,
+        )
         with state.lock:
-            state.total_crates += 1
-            dom_id = summary.get("dominant_id", "")
-            if dom_id in state.crate_variant_counts:
-                state.crate_variant_counts[dom_id] += 1
-
-            state.total_packets += summary.get("total_packets", 0)
-            state.total_liters += summary.get("total_liters", 0.0)
-            state.total_value_rs += summary.get("total_value_rs", 0.0)
-
-            # Update packet variant breakdown
-            if dom_id in state.variant_counts:
-                state.variant_counts[dom_id] += summary.get("total_packets", 0)
+            crate_counts = dict(state.crate_variant_counts)
+            if dom_id in crate_counts:
+                crate_counts[dom_id] += 1
+            packet_counts = dict(state.variant_counts)
+            if dom_id in packet_counts:
+                packet_counts[dom_id] += packets
             else:
-                for k, v in summary.get("breakdown", {}).items():
-                    state.variant_counts[k] = state.variant_counts.get(k, 0) + v
-
-            # Update booth loading count
-            if dom_id in state.active_booth["loaded"]:
-                state.active_booth["loaded"][dom_id] += summary.get("total_packets", 0)
-
-            v_level = summary.get("verdict_level", "normal")
-            if v_level == "pass":
-                state.passed_crates += 1
-            else:
-                state.defect_crates += 1
-                state.add_alert(
-                    f"Defect on {crate_id}: {summary.get('verdict', 'Defective')}",
-                    level=v_level,
-                    crate_id=crate_id,
-                )
-
-            state.recent_crates.appendleft(crate_record)
-            shift_snapshot = {
-                "shift_id": getattr(state, "shift_id", 1),
-                "total_crates": state.total_crates,
-                "passed_crates": state.passed_crates,
-                "defect_crates": state.defect_crates,
-                "total_packets": state.total_packets,
-                "total_liters": state.total_liters,
-                "total_value_rs": state.total_value_rs,
-                "crate_variant_counts": dict(state.crate_variant_counts),
-                "variant_counts": dict(state.variant_counts),
-                "booth": dict(state.active_booth),
+                for key, count in crate_record["breakdown"].items():
+                    packet_counts[key] = packet_counts.get(key, 0) + count
+            booth = {**state.active_booth, "loaded": dict(state.active_booth["loaded"])}
+            if dom_id in booth["loaded"]:
+                booth["loaded"][dom_id] += packets
+            totals = {
+                "total_crates": state.total_crates + 1,
+                "passed_crates": state.passed_crates + int(passed),
+                "defect_crates": state.defect_crates + int(not passed),
+                "total_packets": state.total_packets + packets,
+                "total_liters": state.total_liters + crate_record["total_liters"],
+                "total_value_rs": state.total_value_rs + crate_record["total_value_rs"],
+                "crate_variant_counts": crate_counts,
+                "variant_counts": packet_counts,
             }
-
-        try:
-            db.insert_crate(shift_snapshot["shift_id"], crate_record)
-            db.update_shift_totals(
-                shift_snapshot["shift_id"],
-                shift_snapshot["total_crates"],
-                shift_snapshot["passed_crates"],
-                shift_snapshot["defect_crates"],
-                shift_snapshot["total_packets"],
-                shift_snapshot["total_liters"],
-                shift_snapshot["total_value_rs"],
-                shift_snapshot["crate_variant_counts"],
-                shift_snapshot["variant_counts"],
-            )
-            db.save_booth(shift_snapshot["booth"])
-        except Exception as e:
-            print(f"[DB Crate Persist Note]: {e}")
-
-        try:
+            db_started = time.perf_counter()
+            try:
+                db.persist_inspection(state.shift_id, crate_record, totals, booth, alert)
+            except sqlite3.Error:
+                self.audit_errors += 1
+                raise
+            finally:
+                pipeline_timings.record("audit_sqlite", db_started)
+            for key, value in totals.items():
+                setattr(state, key, value)
+            state.active_booth = booth
+            state.recent_crates.appendleft(crate_record)
+            snapshot_writer.enqueue(snap_path, thumb_path, frame_to_save)
+            if alert is not None:
+                state.alerts.appendleft(alert)
+                sse_broker.publish("alert", alert)
             sse_broker.publish("crate", crate_record)
-        except Exception:
-            pass
+            if dom_id in booth["loaded"]:
+                sse_broker.publish("booth", booth)
 
-        # Append to CSV outside lock
+        csv_started = time.perf_counter()
         try:
-            write_header = not AUDIT_LOG_CSV.exists()
-            with open(AUDIT_LOG_CSV, "a", newline="", encoding="utf-8") as f:
-                writer = csv.writer(f)
-                if write_header:
-                    writer.writerow(["Timestamp", "Crate_ID", "Verdict", "Total_Packets", "Liters", "Value_Rs", "Breakdown"])
-                writer.writerow([
-                    now_dt.strftime("%Y-%m-%d %H:%M:%S"),
-                    crate_id,
-                    summary.get("verdict", ""),
-                    summary.get("total_packets", 0),
-                    summary.get("total_liters", 0.0),
-                    summary.get("total_value_rs", 0.0),
-                    str(summary.get("breakdown", {})),
-                ])
+            with audit_csv_lock:
+                write_header = not AUDIT_LOG_CSV.exists()
+                with open(AUDIT_LOG_CSV, "a", newline="", encoding="utf-8") as f:
+                    writer = csv.writer(f)
+                    if write_header:
+                        writer.writerow(["Timestamp", "Crate_ID", "Verdict", "Total_Packets", "Liters", "Value_Rs", "Breakdown"])
+                    writer.writerow([
+                        now_dt.strftime("%Y-%m-%d %H:%M:%S"),
+                        crate_id,
+                        summary.get("verdict", ""),
+                        summary.get("total_packets", 0),
+                        summary.get("total_liters", 0.0),
+                        summary.get("total_value_rs", 0.0),
+                        str(summary.get("breakdown", {})),
+                    ])
         except Exception as e:
             print(f"[Audit CSV Write Error]: {e}")
+        finally:
+            pipeline_timings.record("audit_csv", csv_started)
 
         print(f"[LOGGED CRATE] {crate_id} -> {summary.get('verdict', '')} | Liters: {summary.get('total_liters', 0.0)}L")
         return crate_record
 
 
-camera_stream = VideoCameraStream()
+camera_stream = VideoCameraStream(start_capture=os.environ.get("AAVIN_DISABLE_CAPTURE_START") != "1")
 
 import atexit
 import signal
@@ -3381,21 +3454,19 @@ def generate_frames():
     camera_stream.add_stream_subscriber()
     last_seq = -1
     try:
-        while True:
+        while camera_stream.is_running:
             with camera_stream.frame_cond:
-                if camera_stream.current_jpeg_seq == last_seq:
-                    camera_stream.frame_cond.wait(timeout=1.0)
+                camera_stream.frame_cond.wait_for(
+                    lambda: not camera_stream.is_running
+                    or (camera_stream.current_mjpeg_part is not None and camera_stream.current_jpeg_seq != last_seq),
+                    timeout=1.0,
+                )
                 seq = camera_stream.current_jpeg_seq
-                jpeg_bytes = camera_stream.current_jpeg_bytes
-            if jpeg_bytes is None or seq == last_seq:
-                # No new frame yet; loop and wait again. The outer server will
-                # close this generator when the client disconnects.
+                part = camera_stream.current_mjpeg_part
+            if part is None or seq == last_seq:
                 continue
             last_seq = seq
-            yield (
-                b"--frame\r\n"
-                b"Content-Type: image/jpeg\r\n\r\n" + jpeg_bytes + b"\r\n"
-            )
+            yield part
     except GeneratorExit:
         raise
     finally:
@@ -3410,7 +3481,7 @@ def index():
     """Main Plant Management Dashboard (React SPA or fallback template)."""
     dist_index = FRONTEND_DIST / "index.html"
     if dist_index.exists():
-        return send_from_directory(FRONTEND_DIST, "index.html")
+        return send_from_directory(FRONTEND_DIST, "index.html", max_age=0)
     return render_template("index.html")
 
 
@@ -3419,7 +3490,7 @@ def monitor():
     """Overhead Conveyor Kiosk Display for plant floor workers."""
     dist_monitor = FRONTEND_DIST / "monitor.html"
     if dist_monitor.exists():
-        return send_from_directory(FRONTEND_DIST, "monitor.html")
+        return send_from_directory(FRONTEND_DIST, "monitor.html", max_age=0)
     return render_template("monitor.html")
 
 
@@ -3474,14 +3545,24 @@ def healthz():
     healthy = pipeline_status in ("LIVE", "SIM", "STANDBY")
     p50_ms, p95_ms = ai_engine.get_latency_percentiles()
     rtsp_reconnects = 0
-    if camera_stream.reader is not None and hasattr(camera_stream.reader, "reconnect_count"):
-        rtsp_reconnects = int(camera_stream.reader.reconnect_count)
+    reader = camera_stream.reader
+    if reader is not None and hasattr(reader, "reconnect_count"):
+        rtsp_reconnects = int(reader.reconnect_count)
 
     return jsonify({
         "status": "ok" if healthy else "degraded",
         "pipeline_status": pipeline_status,
         "decode_mode": status_summary.get("decode_mode", "UNKNOWN"),
         "capture_fps": status_summary.get("capture_fps", 0.0),
+        "source_fps": 0.0 if pipeline_status == "STANDBY" else status_summary.get("capture_fps", 0.0),
+        "processed_fps": status_summary.get("inference_fps", 0.0),
+        "skipped_live_frames": status_summary.get("skipped_live_frames", 0),
+        "source_frame_id": status_summary.get("source_frame_id"),
+        "inference_provider": ai_engine.provider,
+        "gpu_pipeline": ai_engine.gpu_pipeline,
+        "stage_timings_ms": pipeline_timings.snapshot(),
+        "capture_errors": camera_stream.capture_errors,
+        "audit_errors": camera_stream.audit_errors,
         "inference_fps": status_summary.get("inference_fps", 0.0),
         "inference_p50_ms": p50_ms,
         "inference_p95_ms": p95_ms,
@@ -3683,21 +3764,27 @@ def get_alerts():
 @app.route("/api/trigger_crate", methods=["POST"])
 def trigger_crate():
     """Manual or hardware sensor trigger to log current crate."""
-    with camera_stream.frame_lock:
-        frame = camera_stream.current_annotated_frame
-    summary = state.current_frame_status
-    if frame is None or not summary.get("has_crate", False):
-        return jsonify({"success": False, "message": "No crate detected in camera view"}), 400
-
-    record = camera_stream.log_crate(summary, frame)
+    with camera_stream.switch_lock:
+        with camera_stream.frame_lock:
+            frame = camera_stream.current_annotated_frame
+        with state.lock:
+            summary = state.current_frame_status
+        if frame is None or not summary.get("has_crate", False):
+            return jsonify({"success": False, "message": "No crate detected in camera view"}), 400
+        try:
+            record = camera_stream.log_crate(summary, frame)
+        except sqlite3.Error as e:
+            print(f"[Manual crate persistence error]: {e}")
+            return jsonify({"success": False, "message": "Could not save crate inspection"}), 503
     return jsonify({"success": True, "crate": record})
 
 
 @app.route("/api/reset_shift", methods=["POST"])
 def reset_shift():
     """Reset shift production counts."""
-    state.reset_shift()
-    camera_stream._reset_motion_detector()
+    with camera_stream.switch_lock:
+        state.reset_shift()
+        camera_stream._reset_motion_detector()
     return jsonify({"success": True, "message": "Shift statistics reset successfully"})
 
 
@@ -3739,27 +3826,20 @@ def manage_booth():
     if request.method == "POST":
         data = request.json or {}
         with state.lock:
-            if "booth_id" in data:
-                state.active_booth["booth_id"] = data["booth_id"]
-            if "name" in data:
-                state.active_booth["name"] = data["name"]
-            if "vehicle_no" in data:
-                state.active_booth["vehicle_no"] = data["vehicle_no"]
-            if "requirements" in data:
-                state.active_booth["requirements"] = data["requirements"]
-            if "reset_loaded" in data and data["reset_loaded"]:
-                for k in state.active_booth["loaded"]:
-                    state.active_booth["loaded"][k] = 0
-            booth_copy = dict(state.active_booth)
-        try:
-            db.save_booth(booth_copy)
-        except Exception as e:
-            print(f"[DB Booth Save Note]: {e}")
-        try:
-            sse_broker.publish("booth", booth_copy)
-        except Exception:
-            pass
-        return jsonify({"success": True, "booth": booth_copy})
+            booth = {**state.active_booth, "loaded": dict(state.active_booth["loaded"])}
+            for key in ("booth_id", "name", "vehicle_no", "requirements"):
+                if key in data:
+                    booth[key] = data[key]
+            if data.get("reset_loaded"):
+                booth["loaded"] = dict.fromkeys(booth["loaded"], 0)
+            try:
+                db.save_booth(booth)
+            except sqlite3.Error as e:
+                print(f"[DB Booth Save Note]: {e}")
+                return jsonify({"success": False, "message": "Could not save booth"}), 503
+            state.active_booth = booth
+            sse_broker.publish("booth", booth)
+        return jsonify({"success": True, "booth": booth})
 
     with state.lock:
         return jsonify(state.active_booth)
@@ -3818,10 +3898,10 @@ def catch_all_spa(path):
         abort(404)
     file_in_dist = FRONTEND_DIST / path
     if file_in_dist.is_file():
-        return send_from_directory(FRONTEND_DIST, path)
+        return send_from_directory(FRONTEND_DIST, path, max_age=0 if file_in_dist.suffix == ".html" else None)
     dist_index = FRONTEND_DIST / "index.html"
     if dist_index.exists():
-        return send_from_directory(FRONTEND_DIST, "index.html")
+        return send_from_directory(FRONTEND_DIST, "index.html", max_age=0)
     abort(404)
 
 

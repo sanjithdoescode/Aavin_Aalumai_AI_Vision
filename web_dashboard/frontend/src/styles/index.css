@@ -1,12 +1,7 @@
-@import "tailwindcss";
-
-:root {
-  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, "Noto Sans", sans-serif;
-  color-scheme: light;
-  --bg-primary: #ffffff;
-  --accent-secondary: #0ea5e9;
-  --accent-light: #e0f2fe;
-}
+@import "@fontsource-variable/source-sans-3";
+@import "tailwindcss" source("../");
+@source "../../index.html";
+@source "../../monitor.html";
 
 /* Custom scrollbars for clean light enterprise UI */
 ::-webkit-scrollbar {
@@ -24,12 +19,156 @@
   background: #38bdf8;
 }
 
-/* Pulse animation utility */
-@keyframes beacon {
-  0%, 100% { opacity: 1; transform: scale(1); }
-  50% { opacity: 0.4; transform: scale(0.95); }
+@theme inline {
+  --color-ring: #165bbb;
 }
 
-.animate-beacon {
-  animation: beacon 2s cubic-bezier(0.4, 0, 0.6, 1) infinite;
+:root {
+  font-family: "Source Sans 3 Variable", system-ui, sans-serif;
+  color: #142d4b;
+  color-scheme: light;
+  font-variant-numeric: tabular-nums;
+}
+
+.dashboard-frame .obsidian-dashboard-shell,
+body .obsidian-dashboard-shell-layer {
+  --obsidian-dashboard-shell-background: #f7f8f5;
+  --obsidian-dashboard-shell-sidebar: #fdfdfa;
+  --obsidian-dashboard-shell-panel: #fff;
+  --obsidian-dashboard-shell-control: #fff;
+  --obsidian-dashboard-shell-border: #dce3eb;
+  --obsidian-dashboard-shell-border-strong: #c5d2df;
+  --obsidian-dashboard-shell-foreground: #142d4b;
+  --obsidian-dashboard-shell-text-muted: #475b71;
+  --obsidian-dashboard-shell-text-subtle: #4d6279;
+  --obsidian-dashboard-shell-icon: #175695;
+  --obsidian-dashboard-shell-muted: #e6eef9;
+  --obsidian-dashboard-shell-muted-hover: #dfeaf8;
+  --obsidian-dashboard-shell-ring: #165bbb;
+  --obsidian-dashboard-shell-accent: #165bbb;
+  --obsidian-dashboard-shell-accent-hover: #104685;
+}
+
+.dashboard-frame .obsidian-dashboard-shell header {
+  background: #fdfdfa;
+  border-bottom: 1px solid #dce3eb;
+}
+
+.dashboard-frame .obsidian-dashboard-shell header h1 {
+  font-size: clamp(1rem, 2vw, 1.4rem);
+  font-weight: 700;
+  line-height: 1.15;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.dashboard-frame .obsidian-dashboard-shell nav a {
+  min-height: 2.5rem;
+}
+
+.dashboard-frame .obsidian-dashboard-shell nav a[aria-current="page"] {
+  color: #164f93;
+  font-weight: 700;
+}
+
+@layer components {
+  .console-panel {
+    border: 1px solid #dce3eb;
+    border-radius: 0.875rem;
+    background: #fff;
+    box-shadow: 0 1px 2px rgb(20 45 75 / 5%);
+  }
+}
+
+.console-button {
+  display: inline-flex;
+  flex-shrink: 0;
+  align-items: center;
+  justify-content: center;
+  gap: 0.45rem;
+  min-height: 2.5rem;
+  min-width: 2.5rem;
+  border: 1px solid #c5d2df;
+  border-radius: 0.55rem;
+  background: #fff;
+  padding: 0.4rem 0.7rem;
+  color: #174878;
+  font-size: 0.875rem;
+  font-weight: 650;
+}
+
+.console-button:hover:not(:disabled) { background: #eaf1f9; }
+.console-button:disabled { opacity: 0.55; }
+.console-primary { border-color: #165bbb; background: #165bbb; color: #fff; }
+.console-primary:hover:not(:disabled) { background: #104685; }
+
+.console-input {
+  width: 100%;
+  min-height: 2.5rem;
+  border: 1px solid #a9b9cc;
+  border-radius: 0.55rem;
+  background: #fff;
+  padding: 0.4rem 0.65rem;
+  font-size: 1rem;
+  font-weight: 400;
+}
+
+.connection-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+  max-width: 7rem;
+  padding: 0.25rem 0.5rem;
+  border: 1px solid;
+  border-radius: 0.4rem;
+  font-size: 0.8rem;
+  font-weight: 700;
+  line-height: 1.15;
+}
+
+.connection-badge span { width: 0.4rem; height: 0.4rem; flex-shrink: 0; border-radius: 50%; background: currentColor; }
+.connection-live { color: #156343; background: #edf9f1; border-color: #a5d3b6; }
+.connection-waiting { color: #794613; background: #fff6e5; border-color: #e2c691; }
+
+:where(a, button, input, select, summary):focus-visible {
+  outline: 2px solid #165bbb;
+  outline-offset: 2px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    scroll-behavior: auto !important;
+    transition-duration: 0.01ms !important;
+  }
+}
+
+.mobile-site-label {
+  display: none;
+}
+
+select.console-input {
+  appearance: none;
+  padding-right: 2rem;
+  background-image:
+    linear-gradient(45deg, transparent 50%, #475b71 50%),
+    linear-gradient(135deg, #475b71 50%, transparent 50%);
+  background-position: right 1.07rem center, right 0.77rem center;
+  background-size: 0.3rem 0.3rem;
+  background-repeat: no-repeat;
+}
+
+@media (width < 42rem) {
+  .mobile-site-label {
+    display: block;
+    margin-bottom: 0.18rem;
+    color: #174878;
+    font-size: 0.75rem;
+    font-weight: 650;
+  }
+
+  .connection-badge span {
+    display: none;
+  }
 }

@@ -1,147 +1,171 @@
-import { useEffect, useState, useRef, useCallback } from 'react';
-import type { ProductionStats, CrateRecord, AlertItem, BoothData } from '../types';
+import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from 'react';
+import { getJson } from '../lib/api';
+import { alertKey } from '../lib/format';
+import type { ProductionStats, CrateRecord, AlertItem } from '../types';
 
-export function useSSE() {
-  const [stats, setStats] = useState<ProductionStats | null>(null);
+const LIVE_TIMEOUT_MS = 3500;
+
+function mergeRecent<T>(newer: T[], older: T[], id: (item: T) => string, limit: number) {
+  const items = new Map<string, T>();
+  for (const item of [...newer, ...older]) {
+    const key = id(item);
+    if (!items.has(key)) items.set(key, item);
+    if (items.size === limit) break;
+  }
+  return [...items.values()];
+}
+
+const crateId = (crate: CrateRecord) => crate.crate_id;
+
+const noStats = () => null;
+const skipSubscription = () => () => {};
+
+function createStatsStore() {
+  let value: ProductionStats | null = null;
+  const listeners = new Set<() => void>();
+  return {
+    get: () => value,
+    set(next: ProductionStats | null) {
+      value = next;
+      listeners.forEach((listener) => listener());
+    },
+    subscribe(listener: () => void) {
+      listeners.add(listener);
+      return () => { listeners.delete(listener); };
+    },
+  };
+}
+
+export function useSSE({ monitor = false, showTelemetry = true } = {}) {
+  const [statsStore] = useState(createStatsStore);
+  const stats = useSyncExternalStore(
+    showTelemetry ? statsStore.subscribe : skipSubscription,
+    showTelemetry ? statsStore.get : noStats,
+  );
+  const [cratesLoaded, setCratesLoaded] = useState(false);
   const [crates, setCrates] = useState<CrateRecord[]>([]);
   const [alerts, setAlerts] = useState<AlertItem[]>([]);
-  const [booth, setBooth] = useState<BoothData | null>(null);
-  const [connected, setConnected] = useState<boolean>(false);
-  const [lastTickTs, setLastTickTs] = useState<number>(Date.now());
+  const [streamError, setStreamError] = useState(false);
+  const [receivedTick, setReceivedTick] = useState(false);
+  const [connected, setConnected] = useState(false);
+  const [tickExpired, setTickExpired] = useState(false);
+  const [errors, setErrors] = useState<Partial<Record<'stats' | 'crates' | 'alerts', boolean>>>({});
+  const refresh = useRef<(part?: 'crates') => void | Promise<void>>(() => {});
 
-  const eventSourceRef = useRef<EventSource | null>(null);
-  const reconnectTimeoutRef = useRef<number | null>(null);
-
-  // Initial data hydration via REST
-  const hydrate = useCallback(async () => {
-    try {
-      const [statsRes, cratesRes, alertsRes, boothRes] = await Promise.allSettled([
-        fetch('/api/stats').then((r) => r.json()),
-        fetch('/api/crates').then((r) => r.json()),
-        fetch('/api/alerts').then((r) => r.json()),
-        fetch('/api/booth').then((r) => r.json()),
-      ]);
-
-      if (statsRes.status === 'fulfilled') setStats(statsRes.value);
-      if (cratesRes.status === 'fulfilled') setCrates(cratesRes.value);
-      if (alertsRes.status === 'fulfilled') setAlerts(alertsRes.value);
-      if (boothRes.status === 'fulfilled') setBooth(boothRes.value);
-    } catch (e) {
-      console.warn('[SSE Hydrate Warning]:', e);
-    }
-  }, []);
-
-  const connect = useCallback(() => {
-    if (eventSourceRef.current) {
-      eventSourceRef.current.close();
-    }
-
+  useEffect(() => {
     const es = new EventSource('/api/v1/stream');
-    eventSourceRef.current = es;
+    const controller = new AbortController();
+    let shift = 0;
+    let refreshOnOpen = false;
+    let tickVersion = 0;
+    let tickTimer: number | undefined;
+    let crateEvents: CrateRecord[] = [];
+    let alertEvents: AlertItem[] = [];
+    const requestIds = { stats: 0, crates: 0, alerts: 0 };
+
+    async function read<T>(part: keyof typeof requestIds, path: string, accept: (data: T) => void) {
+      const request = ++requestIds[part];
+      const currentShift = shift;
+      const isCurrent = () => !controller.signal.aborted && currentShift === shift && request === requestIds[part];
+      try {
+        const data = await getJson<T>(path, { signal: controller.signal, cache: 'no-store' });
+        if (isCurrent()) {
+          accept(data);
+          setErrors((prev) => ({ ...prev, [part]: false }));
+        }
+      } catch {
+        if (isCurrent()) setErrors((prev) => ({ ...prev, [part]: true }));
+      }
+    }
+
+    const refreshCrates = () => {
+      crateEvents = [];
+      return read<CrateRecord[]>('crates', '/api/crates', (rows) => {
+        setCrates(mergeRecent(crateEvents, rows, crateId, 100));
+        setCratesLoaded(true);
+      });
+    };
+    const hydrate = () => {
+      const version = tickVersion;
+      void read<ProductionStats>('stats', '/api/stats', (data) => {
+        if (version === tickVersion) statsStore.set(data);
+      });
+      if (monitor) return;
+      refreshCrates();
+      alertEvents = [];
+      void read<AlertItem[]>('alerts', '/api/alerts', (rows) => setAlerts(mergeRecent(alertEvents, rows, alertKey, 50)));
+    };
+    refresh.current = (part) => {
+      if (part === 'crates') return refreshCrates();
+      hydrate();
+    };
+
+    function listen<T>(name: string, consume: (data: T) => void) {
+      es.addEventListener(name, (e: MessageEvent<string>) => {
+        try {
+          consume(JSON.parse(e.data) as T);
+        } catch {
+          console.warn(`Invalid ${name} event received`);
+        }
+      });
+    }
 
     es.onopen = () => {
       setConnected(true);
+      if (refreshOnOpen) hydrate();
+      refreshOnOpen = true;
     };
-
-    es.addEventListener('tick', (e: MessageEvent) => {
-      try {
-        const data = JSON.parse(e.data) as ProductionStats;
-        setStats(data);
-        setLastTickTs(Date.now());
-      } catch (err) {
-        console.error('[SSE Tick Parse Error]', err);
-      }
+    es.onerror = () => {
+      refreshOnOpen = true;
+      setConnected(false);
+      setReceivedTick(false);
+      setStreamError(true);
+    };
+    listen<ProductionStats>('tick', (data) => {
+      tickVersion++;
+      statsStore.set(data);
+      setReceivedTick(true);
+      setStreamError(false);
+      setTickExpired(false);
+      window.clearTimeout(tickTimer);
+      tickTimer = window.setTimeout(() => setTickExpired(true), LIVE_TIMEOUT_MS);
     });
-
-    es.addEventListener('crate', (e: MessageEvent) => {
-      try {
-        const crate = JSON.parse(e.data) as CrateRecord;
-        setCrates((prev) => [crate, ...prev.slice(0, 99)]);
-      } catch (err) {
-        console.error('[SSE Crate Parse Error]', err);
-      }
-    });
-
-    es.addEventListener('alert', (e: MessageEvent) => {
-      try {
-        const alert = JSON.parse(e.data) as AlertItem;
-        setAlerts((prev) => [alert, ...prev.slice(0, 49)]);
-      } catch (err) {
-        console.error('[SSE Alert Parse Error]', err);
-      }
-    });
-
-    es.addEventListener('booth', (e: MessageEvent) => {
-      try {
-        const b = JSON.parse(e.data) as BoothData;
-        setBooth(b);
-      } catch (err) {
-        console.error('[SSE Booth Parse Error]', err);
-      }
-    });
-
+    if (!monitor) {
+      listen<CrateRecord>('crate', (crate) => {
+        crateEvents = mergeRecent([crate], crateEvents, crateId, 100);
+        setCrates((prev) => mergeRecent([crate], prev, crateId, 100));
+      });
+      listen<AlertItem>('alert', (alert) => {
+        alertEvents = mergeRecent([alert], alertEvents, alertKey, 50);
+        setAlerts((prev) => mergeRecent([alert], prev, alertKey, 50));
+      });
+    }
     es.addEventListener('reset', () => {
+      shift++;
+      setReceivedTick(false);
+      setTickExpired(false);
+      window.clearTimeout(tickTimer);
+      statsStore.set(null);
+      setCrates([]);
+      setCratesLoaded(false);
+      setAlerts([]);
       hydrate();
     });
-
-    es.onerror = () => {
-      setConnected(false);
-      es.close();
-      if (!reconnectTimeoutRef.current) {
-        reconnectTimeoutRef.current = window.setTimeout(() => {
-          reconnectTimeoutRef.current = null;
-          connect();
-        }, 2000);
-      }
-    };
-  }, [hydrate]);
-
-  useEffect(() => {
     hydrate();
-    connect();
 
     return () => {
-      if (eventSourceRef.current) {
-        eventSourceRef.current.close();
-      }
-      if (reconnectTimeoutRef.current) {
-        clearTimeout(reconnectTimeoutRef.current);
-      }
+      refresh.current = () => {};
+      window.clearTimeout(tickTimer);
+      es.close();
+      controller.abort();
     };
-  }, [hydrate, connect]);
+  }, [monitor, statsStore]);
 
-  const refreshCrates = useCallback(async () => {
-    try {
-      const res = await fetch('/api/crates');
-      if (res.ok) {
-        const data = await res.json();
-        setCrates(data);
-      }
-    } catch (e) {
-      console.warn('[refreshCrates Error]:', e);
-    }
-  }, []);
-
-  const refreshBooth = useCallback(async () => {
-    try {
-      const res = await fetch('/api/booth');
-      if (res.ok) {
-        const data = await res.json();
-        setBooth(data);
-      }
-    } catch (e) {
-      console.warn('[refreshBooth Error]:', e);
-    }
-  }, []);
-
+  const live = connected && receivedTick && !tickExpired;
+  const connectionLabel = live ? 'Live data' : streamError ? 'Reconnecting' : receivedTick ? 'Data delayed' : 'Connecting';
   return {
-    stats,
-    crates,
-    alerts,
-    booth,
-    connected,
-    lastTickTs,
-    refreshCrates,
-    refreshBooth,
+    stats, crates, cratesLoaded, alerts, errors, live, connectionLabel,
+    refreshCrates: useCallback(() => refresh.current('crates'), []),
+    retry: useCallback(() => refresh.current(), []),
   };
 }

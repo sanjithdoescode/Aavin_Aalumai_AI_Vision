@@ -1,356 +1,202 @@
-import React, { useState, useMemo } from 'react';
-import {
-  FileSpreadsheet,
-  Download,
-  Search,
-  Filter,
-  Eye,
-  X,
-  CheckCircle,
-  AlertTriangle,
-  ChevronLeft,
-  ChevronRight,
-} from 'lucide-react';
+import { useMemo, useRef, useState } from 'react';
+import * as Dialog from '@radix-ui/react-dialog';
+import { Download, ImageOff, X } from 'lucide-react';
+import { DashboardFilterMenu } from '@/components/block/dashboard-shell';
+import { count, currency, volume } from '../lib/format';
 import type { CrateRecord } from '../types';
 
-interface AuditLogProps {
-  crates: CrateRecord[];
+const pageSize = 15;
+const verdictOptions = [
+  { value: 'all', label: 'All' },
+  { value: 'pass', label: 'Passed' },
+  { value: 'warn', label: 'Warnings' },
+  { value: 'defect', label: 'Defects' },
+];
+
+function Snapshot({ src, detail = false }: { src?: string; detail?: boolean }) {
+  const [failed, setFailed] = useState(false);
+  if (!src || failed) {
+    return <span className={`flex items-center justify-center gap-2 bg-slate-100 text-slate-700 ${detail ? 'min-h-32 p-4 text-sm' : 'h-10 w-15 rounded' }`}>
+      <ImageOff aria-hidden="true" className="size-4" />{detail ? 'Snapshot unavailable' : <span className="sr-only">Thumbnail unavailable</span>}
+    </span>;
+  }
+  return (
+    <img
+      src={src}
+      alt={detail ? 'Inspection snapshot of the milk crate' : ''}
+      loading={detail ? 'eager' : 'lazy'}
+      decoding="async"
+      onError={() => setFailed(true)}
+      className={detail ? 'mx-auto max-h-[42dvh] w-full object-contain' : 'h-10 w-15 rounded object-cover'}
+    />
+  );
 }
 
-export const AuditLog: React.FC<AuditLogProps> = ({ crates }) => {
-  const [searchTerm, setSearchTerm] = useState('');
-  const [verdictFilter, setVerdictFilter] = useState<string>('all');
-  const [selectedCrate, setSelectedCrate] = useState<CrateRecord | null>(null);
-  const [currentPage, setCurrentPage] = useState(1);
-  const pageSize = 15;
+function Verdict({ crate }: { crate: CrateRecord }) {
+  const tone = crate.verdict_level === 'pass' ? 'border-emerald-200 bg-emerald-50 text-emerald-900'
+    : crate.verdict_level === 'warn' ? 'border-amber-200 bg-amber-50 text-amber-900'
+    : crate.verdict_level === 'defect' ? 'border-rose-200 bg-rose-50 text-rose-900'
+    : 'border-slate-200 bg-slate-50 text-slate-800';
+  return <span className={`inline-flex rounded-md border px-2 py-1 text-xs font-semibold ${tone}`}>{crate.verdict}</span>;
+}
 
-  const filteredCrates = useMemo(() => {
-    return crates.filter((c) => {
-      const matchSearch =
-        c.crate_id.toLowerCase().includes(searchTerm.toLowerCase()) ||
-        c.dominant_name.toLowerCase().includes(searchTerm.toLowerCase());
+export function AuditLog({ crates, unavailable, loaded }: { crates: CrateRecord[]; unavailable: boolean; loaded: boolean }) {
+  const [search, setSearch] = useState('');
+  const [verdict, setVerdict] = useState('all');
+  const [page, setPage] = useState(1);
+  const [exporting, setExporting] = useState(false);
+  const [exportError, setExportError] = useState('');
+  const [selected, setSelected] = useState<CrateRecord | null>(null);
+  const opener = useRef<HTMLButtonElement | null>(null);
+  const searchInput = useRef<HTMLInputElement | null>(null);
+  const filtered = useMemo(() => {
+    const query = search.trim().toLowerCase();
+    return crates.filter((crate) => (
+      (verdict === 'all' || crate.verdict_level === verdict)
+      && (crate.crate_id.toLowerCase().includes(query) || crate.dominant_name.toLowerCase().includes(query))
+    ));
+  }, [crates, search, verdict]);
+  const totalPages = Math.max(1, Math.ceil(filtered.length / pageSize));
+  const currentPage = Math.min(page, totalPages);
+  const firstIndex = (currentPage - 1) * pageSize;
+  const visible = filtered.slice(firstIndex, firstIndex + pageSize);
 
-      const matchVerdict =
-        verdictFilter === 'all'
-          ? true
-          : verdictFilter === 'pass'
-          ? c.verdict_level === 'pass'
-          : c.verdict_level !== 'pass';
-
-      return matchSearch && matchVerdict;
-    });
-  }, [crates, searchTerm, verdictFilter]);
-
-  const totalPages = Math.max(1, Math.ceil(filteredCrates.length / pageSize));
-  const paginatedCrates = useMemo(() => {
-    const start = (currentPage - 1) * pageSize;
-    return filteredCrates.slice(start, start + pageSize);
-  }, [filteredCrates, currentPage]);
+  async function exportShift() {
+    setExporting(true);
+    setExportError('');
+    try {
+      const response = await fetch('/api/export_csv');
+      if (response.status === 404) {
+        setExportError('No audit records are available to export.');
+        return;
+      }
+      if (!response.ok || !response.headers.get('content-type')?.includes('text/csv')) {
+        throw new Error('CSV download failed.');
+      }
+      const url = URL.createObjectURL(await response.blob());
+      const link = document.createElement('a');
+      const filename = response.headers.get('content-disposition')?.match(/filename="?([\w.-]+\.csv)"?/i)?.[1];
+      link.href = url;
+      link.download = filename ?? 'shift-audit.csv';
+      document.body.append(link);
+      link.click();
+      link.remove();
+      window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+    } catch {
+      setExportError('The shift CSV could not be downloaded. Try again.');
+    } finally {
+      setExporting(false);
+    }
+  }
 
   return (
-    <div className="space-y-4">
-      {/* Control Bar: Search, Filter & CSV Export */}
-      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 p-4 bg-white border border-sky-100 rounded-xl shadow-xs">
-        <div className="flex flex-wrap items-center gap-3">
-          {/* Search Box */}
-          <div className="relative">
-            <Search className="w-4 h-4 absolute left-3 top-2.5 text-slate-400" />
-            <input
-              type="text"
-              placeholder="Search Crate ID or SKU..."
-              value={searchTerm}
-              onChange={(e) => {
-                setSearchTerm(e.target.value);
-                setCurrentPage(1);
-              }}
-              className="pl-9 pr-3 py-1.5 bg-slate-50 border border-slate-200 rounded-lg text-xs text-slate-900 placeholder-slate-400 focus:outline-none focus:border-sky-500 focus:ring-1 focus:ring-sky-500 w-56 font-mono"
-            />
-          </div>
-
-          {/* Verdict Filter */}
-          <div className="flex items-center gap-1.5 bg-slate-100 p-1 rounded-lg border border-slate-200 text-xs">
-            <Filter className="w-3.5 h-3.5 text-slate-500 ml-1.5" />
-            <button
-              onClick={() => {
-                setVerdictFilter('all');
-                setCurrentPage(1);
-              }}
-              className={`px-2.5 py-1 rounded-md text-xs font-semibold transition ${
-                verdictFilter === 'all'
-                  ? 'bg-sky-500 text-white shadow-xs'
-                  : 'text-slate-600 hover:text-slate-900'
-              }`}
-            >
-              All ({crates.length})
-            </button>
-            <button
-              onClick={() => {
-                setVerdictFilter('pass');
-                setCurrentPage(1);
-              }}
-              className={`px-2.5 py-1 rounded-md text-xs font-semibold transition ${
-                verdictFilter === 'pass'
-                  ? 'bg-emerald-600 text-white shadow-xs'
-                  : 'text-slate-600 hover:text-slate-900'
-              }`}
-            >
-              Passed
-            </button>
-            <button
-              onClick={() => {
-                setVerdictFilter('defect');
-                setCurrentPage(1);
-              }}
-              className={`px-2.5 py-1 rounded-md text-xs font-semibold transition ${
-                verdictFilter === 'defect'
-                  ? 'bg-rose-600 text-white shadow-xs'
-                  : 'text-slate-600 hover:text-slate-900'
-              }`}
-            >
-              Defects
-            </button>
-          </div>
+    <section className="console-panel overflow-hidden" aria-labelledby="audit-records">
+      <div className="space-y-3 border-b border-slate-200 p-4 sm:p-5">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <h2 id="audit-records" className="text-lg font-bold">Recent crate inspections</h2>
+          <button type="button" className="console-button console-primary" onClick={exportShift} disabled={exporting}>
+            <Download aria-hidden="true" className="size-4" />{exporting ? 'Preparing CSV…' : 'Export shift CSV'}
+          </button>
         </div>
-
-        {/* CSV Export Button */}
-        <a
-          href="/api/export_csv"
-          download
-          className="flex items-center justify-center gap-1.5 px-3.5 py-1.5 rounded-lg text-xs font-semibold bg-emerald-600 hover:bg-emerald-500 text-white shadow-xs transition border border-emerald-600"
-        >
-          <Download className="w-3.5 h-3.5" />
-          <span>Export Shift Audit CSV</span>
-        </a>
+        {exportError && <p role="alert" className="text-sm font-medium text-rose-800">{exportError}</p>}
+        <div className="flex flex-wrap items-center gap-3">
+          <label className="w-full space-y-1 text-sm font-semibold sm:max-w-xs">
+            <span className="sr-only">Search crate ID or milk variant</span>
+            <input ref={searchInput} type="search" className="console-input" placeholder="Search crate ID or milk variant" value={search} onChange={(event) => { setSearch(event.target.value); setPage(1); }} />
+          </label>
+          <DashboardFilterMenu label="Verdict" value={verdict} options={verdictOptions} onValueChange={(value) => { setVerdict(value); setPage(1); }} />
+        </div>
       </div>
-
-      {/* Audit Log Table */}
-      <div className="bg-white border border-sky-100 rounded-xl overflow-hidden shadow-xs">
-        <div className="overflow-x-auto">
-          <table className="w-full text-left border-collapse text-xs">
-            <thead>
-              <tr className="bg-sky-50/60 text-slate-600 font-bold border-b border-sky-100 uppercase tracking-wider text-[11px]">
-                <th className="py-3 px-4">Thumb</th>
-                <th className="py-3 px-4">Crate ID</th>
-                <th className="py-3 px-4">Time</th>
-                <th className="py-3 px-4">Identified SKU</th>
-                <th className="py-3 px-4 text-center">Packets</th>
-                <th className="py-3 px-4 text-center">Volume</th>
-                <th className="py-3 px-4 text-center">Value</th>
-                <th className="py-3 px-4">Machine Verdict</th>
-                <th className="py-3 px-4 text-right">Action</th>
+      {visible.length ? (
+        <div className="overflow-x-auto" role="region" aria-label="Crate inspection table" tabIndex={0}>
+          <table className="w-full min-w-195 text-left text-sm">
+            <thead className="bg-slate-50 text-slate-700">
+              <tr>
+                {['Snapshot', 'Crate ID', 'Time', 'Milk variant', 'Pouches', 'Volume', 'Value', 'Verdict'].map((label) => <th key={label} scope="col" className="px-3 py-2 first:pl-4">{label}</th>)}
               </tr>
             </thead>
-            <tbody className="divide-y divide-slate-100">
-              {paginatedCrates.length > 0 ? (
-                paginatedCrates.map((crate) => {
-                  const isPass = crate.verdict_level === 'pass';
-                  const thumbSrc = crate.thumbnail_url || crate.snapshot_url;
-
-                  return (
-                    <tr
-                      key={crate.crate_id}
-                      className="hover:bg-sky-50/40 transition group"
+            <tbody className="divide-y divide-slate-200">
+              {visible.map((crate) => (
+                <tr key={crate.crate_id} className="hover:bg-blue-50/40">
+                  <td className="py-2 pl-4 pr-2">
+                    <button
+                      type="button"
+                      aria-label={`View snapshot for ${crate.crate_id}`}
+                      className="rounded"
+                      onClick={(event) => { opener.current = event.currentTarget; setSelected(crate); }}
                     >
-                      {/* Thumbnail with lazy load */}
-                      <td className="py-2 px-4">
-                        <img
-                          src={thumbSrc}
-                          alt={crate.crate_id}
-                          loading="lazy"
-                          decoding="async"
-                          className="w-12 h-9 object-cover rounded bg-slate-100 border border-slate-200 cursor-pointer group-hover:border-sky-500 transition shadow-xs"
-                          onClick={() => setSelectedCrate(crate)}
-                        />
-                      </td>
-
-                      {/* Crate ID */}
-                      <td className="py-2.5 px-4 font-mono font-bold text-slate-900">
-                        {crate.crate_id}
-                      </td>
-
-                      {/* Timestamp */}
-                      <td className="py-2.5 px-4 font-mono text-slate-500">
-                        {crate.timestamp}
-                      </td>
-
-                      {/* Dominant SKU */}
-                      <td className="py-2.5 px-4 text-slate-800 font-medium">
-                        {crate.dominant_name}
-                      </td>
-
-                      {/* Packet Count vs Expected */}
-                      <td className="py-2.5 px-4 text-center font-mono">
-                        <span className="font-bold text-slate-900">
-                          {crate.total_packets}
-                        </span>
-                        <span className="text-slate-400 text-[11px]">
-                          /{crate.expected_packets}
-                        </span>
-                      </td>
-
-                      {/* Volume (Liters) */}
-                      <td className="py-2.5 px-4 text-center font-mono text-sky-700 font-bold">
-                        {crate.total_liters.toFixed(1)}L
-                      </td>
-
-                      {/* Valuation */}
-                      <td className="py-2.5 px-4 text-center font-mono text-amber-700 font-medium">
-                        ₹{crate.total_value_rs}
-                      </td>
-
-                      {/* Verdict Pill */}
-                      <td className="py-2.5 px-4">
-                        <span
-                          className={`inline-flex items-center gap-1 px-2.5 py-0.5 rounded text-[11px] font-semibold border ${
-                            isPass
-                              ? 'bg-emerald-50 text-emerald-700 border-emerald-300'
-                              : 'bg-rose-50 text-rose-700 border-rose-300'
-                          }`}
-                        >
-                          {isPass ? (
-                            <CheckCircle className="w-3 h-3" />
-                          ) : (
-                            <AlertTriangle className="w-3 h-3" />
-                          )}
-                          <span>{crate.verdict}</span>
-                        </span>
-                      </td>
-
-                      {/* Action */}
-                      <td className="py-2.5 px-4 text-right">
-                        <button
-                          onClick={() => setSelectedCrate(crate)}
-                          className="p-1.5 rounded-lg bg-sky-50 text-sky-700 hover:bg-sky-100 hover:text-sky-800 border border-sky-200 transition"
-                          title="View High-Res Snapshot & Detailed Breakdown"
-                        >
-                          <Eye className="w-3.5 h-3.5" />
-                        </button>
-                      </td>
-                    </tr>
-                  );
-                })
-              ) : (
-                <tr>
-                  <td colSpan={9} className="py-10 text-center text-slate-400 font-medium">
-                    No inspected crates matching current criteria.
+                      <Snapshot key={crate.thumbnail_url || crate.snapshot_url} src={crate.thumbnail_url || crate.snapshot_url} />
+                    </button>
                   </td>
+                  <th scope="row" className="whitespace-nowrap px-3 py-2 font-semibold">{crate.crate_id}</th>
+                  <td className="px-3 py-2 text-slate-700">{crate.timestamp}</td>
+                  <td className="px-3 py-2">{crate.dominant_name}</td>
+                  <td className="whitespace-nowrap px-3 py-2">{count(crate.total_packets)} / {count(crate.expected_packets)}</td>
+                  <td className="whitespace-nowrap px-3 py-2">{volume(crate.total_liters)} L</td>
+                  <td className="px-3 py-2">{currency(crate.total_value_rs)}</td>
+                  <td className="px-3 py-2"><Verdict crate={crate} /></td>
                 </tr>
-              )}
+              ))}
             </tbody>
           </table>
         </div>
-
-        {/* Pagination Bar */}
-        <div className="flex items-center justify-between px-4 py-3 bg-white border-t border-sky-100 text-xs">
-          <span className="text-slate-500 font-medium">
-            Showing {(currentPage - 1) * pageSize + 1} to{' '}
-            {Math.min(currentPage * pageSize, filteredCrates.length)} of{' '}
-            {filteredCrates.length} inspected crates
-          </span>
-
-          <div className="flex items-center gap-2">
-            <button
-              onClick={() => setCurrentPage((p) => Math.max(1, p - 1))}
-              disabled={currentPage <= 1}
-              className="p-1.5 rounded-lg bg-white border border-slate-200 text-slate-600 disabled:opacity-40 hover:text-slate-900 hover:bg-slate-50 transition"
-            >
-              <ChevronLeft className="w-4 h-4" />
-            </button>
-            <span className="font-mono font-semibold text-slate-700">
-              {currentPage} / {totalPages}
-            </span>
-            <button
-              onClick={() => setCurrentPage((p) => Math.min(totalPages, p + 1))}
-              disabled={currentPage >= totalPages}
-              className="p-1.5 rounded-lg bg-white border border-slate-200 text-slate-600 disabled:opacity-40 hover:text-slate-900 hover:bg-slate-50 transition"
-            >
-              <ChevronRight className="w-4 h-4" />
-            </button>
-          </div>
+      ) : (
+        <p role="status" className="px-4 py-8 text-sm text-slate-700">
+          {unavailable ? 'Inspection records could not be refreshed.' : !loaded ? 'Loading inspection records…' : crates.length ? 'No inspections match these filters.' : 'No inspected crates recorded.'}
+        </p>
+      )}
+      <div className="flex flex-wrap items-center justify-between gap-3 border-t border-slate-200 p-4 text-sm">
+        <p>{filtered.length ? `${count(firstIndex + 1)}–${count(firstIndex + visible.length)} of ${count(filtered.length)} records` : '0 records shown'}</p>
+        <div className="flex flex-wrap items-center gap-2">
+          <button type="button" className="console-button" disabled={currentPage <= 1} onClick={() => setPage(currentPage - 1)}>Previous</button>
+          <span>{currentPage} / {totalPages}</span>
+          <button type="button" className="console-button" disabled={currentPage >= totalPages} onClick={() => setPage(currentPage + 1)}>Next</button>
         </div>
       </div>
 
-      {/* Snapshot & Detailed Inspection Modal */}
-      {selectedCrate && (
-        <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-sm flex items-center justify-center p-4">
-          <div className="bg-white border border-sky-100 rounded-2xl max-w-3xl w-full overflow-hidden shadow-2xl animate-in fade-in zoom-in-95 duration-200">
-            {/* Modal Header */}
-            <div className="flex items-center justify-between p-4 border-b border-sky-100 bg-sky-50/50">
-              <div className="flex items-center gap-3">
-                <span className="text-base font-bold text-slate-900 font-mono">
-                  {selectedCrate.crate_id}
-                </span>
-                <span
-                  className={`text-xs px-2.5 py-0.5 rounded-full font-semibold border ${
-                    selectedCrate.verdict_level === 'pass'
-                      ? 'bg-emerald-50 text-emerald-700 border-emerald-300'
-                      : 'bg-rose-50 text-rose-700 border-rose-300'
-                  }`}
-                >
-                  {selectedCrate.verdict}
-                </span>
+      <Dialog.Root open={Boolean(selected)} onOpenChange={(open) => { if (!open) setSelected(null); }}>
+        <Dialog.Portal>
+          <Dialog.Overlay className="fixed inset-0 z-50 bg-slate-950/65" />
+          <Dialog.Content
+            aria-describedby={undefined}
+            className="fixed inset-x-4 top-1/2 z-50 mx-auto max-h-[calc(100dvh-2rem)] max-w-3xl -translate-y-1/2 overflow-auto rounded-xl bg-white p-4 shadow-xl sm:p-6"
+            onCloseAutoFocus={(event) => {
+              event.preventDefault();
+              (opener.current?.isConnected ? opener.current : searchInput.current)?.focus();
+            }}
+          >
+            {selected && (
+              <div className="space-y-4">
+                <div className="flex items-start justify-between gap-4">
+                  <div>
+                    <Dialog.Title className="mb-2 text-xl font-bold">Crate {selected.crate_id}</Dialog.Title>
+                    <Verdict crate={selected} />
+                  </div>
+                  <Dialog.Close asChild>
+                    <button type="button" className="console-button" aria-label="Close snapshot"><X aria-hidden="true" className="size-4" /></button>
+                  </Dialog.Close>
+                </div>
+                <div className="overflow-hidden rounded-lg bg-slate-950">
+                  <Snapshot key={selected.crate_id} src={selected.snapshot_url} detail />
+                </div>
+                <dl className="grid grid-cols-2 gap-3 sm:grid-cols-4">
+                  {Object.entries({
+                    'Inspection time': selected.timestamp,
+                    'Verified pouches': `${count(selected.verified_packets ?? selected.total_packets)} / ${count(selected.expected_packets)}`,
+                    'Crate volume': `${volume(selected.total_liters)} L`,
+                    'Retail value': currency(selected.total_value_rs),
+                  }).map(([label, value]) => (
+                    <div key={label} className="rounded-lg border border-slate-200 bg-slate-50 p-3 text-sm">
+                      <dt className="text-slate-700">{label}</dt><dd className="font-bold">{value}</dd>
+                    </div>
+                  ))}
+                </dl>
+                {selected.overlap_note && <p className="rounded-lg border border-blue-200 bg-blue-50 p-3 text-sm">{selected.overlap_note}</p>}
               </div>
-              <button
-                onClick={() => setSelectedCrate(null)}
-                className="p-1.5 rounded-lg text-slate-400 hover:text-slate-700 hover:bg-white transition"
-              >
-                <X className="w-5 h-5" />
-              </button>
-            </div>
-
-            {/* Modal Content */}
-            <div className="p-5 space-y-4 max-h-[80vh] overflow-y-auto">
-              {/* High-Resolution Crate Snapshot */}
-              <div className="rounded-xl overflow-hidden border border-slate-200 bg-black flex items-center justify-center">
-                <img
-                  src={selectedCrate.snapshot_url}
-                  alt={selectedCrate.crate_id}
-                  className="w-full max-h-96 object-contain"
-                />
-              </div>
-
-              {/* Inspection Details Grid */}
-              <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs">
-                <div className="p-3 rounded-xl bg-slate-50 border border-slate-200">
-                  <div className="text-slate-500 text-[11px] font-semibold">Inspection Time</div>
-                  <div className="font-mono font-bold text-slate-900 mt-0.5">
-                    {selectedCrate.timestamp}
-                  </div>
-                </div>
-
-                <div className="p-3 rounded-xl bg-slate-50 border border-slate-200">
-                  <div className="text-slate-500 text-[11px] font-semibold">Packets Counted</div>
-                  <div className="font-mono font-bold text-slate-900 mt-0.5">
-                    {selectedCrate.total_packets} / {selectedCrate.expected_packets}
-                  </div>
-                </div>
-
-                <div className="p-3 rounded-xl bg-slate-50 border border-slate-200">
-                  <div className="text-slate-500 text-[11px] font-semibold">Total Volume</div>
-                  <div className="font-mono font-bold text-sky-700 mt-0.5">
-                    {selectedCrate.total_liters.toFixed(1)} Liters
-                  </div>
-                </div>
-
-                <div className="p-3 rounded-xl bg-slate-50 border border-slate-200">
-                  <div className="text-slate-500 text-[11px] font-semibold">Retail Valuation</div>
-                  <div className="font-mono font-bold text-amber-700 mt-0.5">
-                    ₹{selectedCrate.total_value_rs}
-                  </div>
-                </div>
-              </div>
-
-              {/* Overlap & Regulation Note if any */}
-              {selectedCrate.overlap_note && (
-                <div className="p-3 rounded-xl bg-sky-50 border border-sky-200 text-xs text-slate-700">
-                  <span className="font-bold text-slate-900">Compliance Note: </span>
-                  {selectedCrate.overlap_note}
-                </div>
-              )}
-            </div>
-          </div>
-        </div>
-      )}
-    </div>
+            )}
+          </Dialog.Content>
+        </Dialog.Portal>
+      </Dialog.Root>
+    </section>
   );
-};
+}
