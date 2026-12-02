@@ -445,6 +445,10 @@ class ProductionState:
         self.auto_log_enabled = True
         self.strict_counting = os.environ.get("AAVIN_STRICT_COUNTING", "0") == "1"
         self.roi_margin = float(os.environ.get("AAVIN_ROI_MARGIN", "0.20"))
+        cfg_axis = os.environ.get("AAVIN_CONVEYOR_AXIS", "auto").strip().lower()
+        self.conveyor_axis = cfg_axis if cfg_axis in ("horizontal", "vertical", "auto") else "auto"
+        cfg_dir = os.environ.get("AAVIN_BELT_DIRECTION", "auto").strip().lower()
+        self.belt_direction = cfg_dir if cfg_dir in ("auto", "ltr", "rtl", "ttb", "btt") else "auto"
 
         # Hydrate persisted shift, recent crates, alerts, and booth state from SQLite WAL
         try:
@@ -590,6 +594,7 @@ def build_stats_payload() -> Dict[str, Any]:
             else 100.0
         )
         frame = dict(state.current_frame_status)
+        frame.pop("exited_crates", None)
         payload = {
             "shift_start": state.shift_start.strftime("%Y-%m-%d %H:%M:%S"),
             "server_time": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
@@ -1100,8 +1105,10 @@ class CrateTrackRecord:
     velocity: Tuple[float, float] = (0.0, 0.0)  # smoothed px/frame velocity
     raw_history: deque = field(default_factory=lambda: deque(maxlen=15))
     variant_history: deque = field(default_factory=lambda: deque(maxlen=15))
-    roi_history: deque = field(default_factory=lambda: deque(maxlen=15))
-    roi_variant_history: deque = field(default_factory=lambda: deque(maxlen=15))
+    roi_history: deque = field(default_factory=lambda: deque(maxlen=300))
+    roi_variant_history: deque = field(default_factory=lambda: deque(maxlen=300))
+    roi_observations: deque = field(default_factory=lambda: deque(maxlen=300))
+    entry_center: Optional[Tuple[float, float]] = None
     frames_seen: int = 0
     frames_in_roi: int = 0
     consecutive_roi_frames: int = 0
@@ -1121,19 +1128,23 @@ class CrateTrackRecord:
     regulation_note: str = "Standard Inspection"
     regulation_confidence: float = 1.0
     locked_result: Optional[Dict[str, Any]] = None
+    best_snapshot_frame: Optional[np.ndarray] = None
+    best_snapshot_score: Tuple[int, int, int, int, float] = (-1, -1, -1, -1, -1e9)
 
 
 class CrateAccuracyRegulator:
     """
     High-Performance Industrial Multi-Frame Temporal Filter, Kalman+Hungarian Tracker & ROI Gate Engine.
     """
-    def __init__(self, max_disappeared: int = 12, iou_thresh: float = 0.25):
+    def __init__(self, max_disappeared: int = 12, iou_thresh: float = 0.25, exit_disappear_frames: int = 3):
         self.next_id = 1
         self.tracks: Dict[int, CrateTrackRecord] = {}
+        self.pending_exits: Dict[int, Dict[str, Any]] = {}
         self.max_disappeared = max_disappeared
+        self.exit_disappear_frames = max(1, int(exit_disappear_frames))
         self.iou_thresh = iou_thresh
         self.motion_axis = "auto"  # "horizontal", "vertical", or "auto"
-        self._axis_votes = deque(maxlen=20)
+        self._axis_votes = deque(maxlen=40)
         self._ref_w_samples = deque(maxlen=30)
         self._ref_h_samples = deque(maxlen=30)
         self.ref_crate_w: Optional[float] = None
@@ -1142,6 +1153,7 @@ class CrateAccuracyRegulator:
     def reset(self) -> None:
         self.next_id = 1
         self.tracks.clear()
+        self.pending_exits.clear()
         self.motion_axis = "auto"
         self._axis_votes.clear()
         self._ref_w_samples.clear()
@@ -1163,8 +1175,230 @@ class CrateAccuracyRegulator:
         return centers
 
     def mark_logged(self, track_id: Optional[int]) -> None:
-        if track_id is not None and track_id in self.tracks:
-            self.tracks[track_id].is_logged = True
+        if track_id is not None:
+            self.pending_exits.pop(track_id, None)
+            if track_id in self.tracks:
+                self.tracks[track_id].is_logged = True
+                self.tracks[track_id].best_snapshot_frame = None
+
+    def _compute_pass_consensus(self, track: CrateTrackRecord, fallback_dom_id: str = "blue_500") -> Dict[str, Any]:
+        """Compute full-transit sustained-peak consensus across clean unclipped ROI observations."""
+        all_obs = list(track.roi_observations)
+        if not all_obs:
+            return {
+                "dominant_id": fallback_dom_id,
+                "stabilized_pkts": 0,
+                "verified_packets": 0,
+                "expected_packets": 24,
+                "is_compensated": False,
+                "compensation_type": "DEFECT",
+                "regulation_note": "No Clean ROI Observations",
+                "regulation_confidence": 0.0,
+                "temporal_smoothed_packets": 0,
+                "variant_counts": {},
+                "raw_optical_packets": track.raw_optical_packets,
+            }
+
+        axis = self.motion_axis
+        if axis == "horizontal":
+            core_obs = [o for o in all_obs if 0.18 <= o["cx_norm"] <= 0.82]
+        elif axis == "vertical":
+            core_obs = [o for o in all_obs if 0.18 <= o["cy_norm"] <= 0.82]
+        else:
+            core_obs = all_obs
+
+        target_obs = core_obs if len(core_obs) >= 3 else all_obs
+        counts = [int(o["raw_count"]) for o in target_obs]
+        hist_counts = Counter(counts)
+
+        # Sustained-peak consensus: pick the highest count consistently observed across >= min_sustain
+        # clean frames so ramp-up frames don't drag down the count while 1-frame glitches are rejected.
+        n_obs = len(target_obs)
+        min_sustain = 3 if n_obs >= 5 else (2 if n_obs >= 2 else 1)
+        sustained = [cnt for cnt, freq in hist_counts.items() if freq >= min_sustain]
+        if sustained:
+            stabilized_pkts = max(sustained)
+        else:
+            stabilized_pkts = max(hist_counts.items(), key=lambda kv: (kv[1], kv[0]))[0]
+
+        blue_200_frames = sum(1 for o in target_obs if o["variant_counts"].get("blue_200", 0) > 0)
+        if stabilized_pkts > 0 and blue_200_frames >= (2 if n_obs >= 3 else 1):
+            dom_id = "blue_200"
+        elif stabilized_pkts == 0:
+            dom_id = "empty_crate"
+        else:
+            matching_obs = [o for o in target_obs if int(o["raw_count"]) == stabilized_pkts]
+            score_pool = matching_obs if matching_obs else target_obs
+            combined_variants = Counter()
+            for o in score_pool:
+                for k, v in o["variant_counts_weighted"].items():
+                    combined_variants[k] += float(v)
+            dom_id = (
+                max(combined_variants.items(), key=lambda x: x[1])[0]
+                if combined_variants
+                else (fallback_dom_id if fallback_dom_id != "none" else "blue_500")
+            )
+
+        if dom_id == "empty_crate":
+            verif_pkts, exp_pkts, is_comp, overlap_note = 0, 24, False, "Empty Container"
+            v_counts_locked: Dict[str, int] = {}
+        else:
+            verif_pkts, exp_pkts, is_comp, overlap_note = resolve_crate_capacity(dom_id, stabilized_pkts)
+            matching_obs = [o for o in target_obs if int(o["raw_count"]) == stabilized_pkts]
+            best_obs = max(
+                matching_obs if matching_obs else target_obs,
+                key=lambda o: (o["variant_counts"].get(dom_id, 0), o["conf_sum"]),
+            )
+            v_counts_locked = dict(best_obs["variant_counts"])
+            if dom_id == "blue_200" and verif_pkts == 60:
+                v_counts_locked["blue_200"] = 60
+
+        if is_comp:
+            comp_type = "OCCLUSION_RESOLVED"
+        elif verif_pkts == exp_pkts:
+            comp_type = "EXACT_OPTICAL"
+        elif verif_pkts < exp_pkts:
+            comp_type = "DEFECT"
+        else:
+            comp_type = "OVERFILLED"
+
+        support_count = hist_counts.get(stabilized_pkts, 1)
+        reg_conf = min(1.0, max(len(all_obs) / 6.0, support_count / float(max(1, min_sustain))))
+
+        return {
+            "dominant_id": dom_id,
+            "stabilized_pkts": stabilized_pkts,
+            "temporal_smoothed_packets": verif_pkts if dom_id == "blue_200" else stabilized_pkts,
+            "verified_packets": verif_pkts,
+            "expected_packets": exp_pkts,
+            "is_compensated": is_comp,
+            "compensation_type": comp_type,
+            "regulation_note": overlap_note,
+            "regulation_confidence": reg_conf,
+            "variant_counts": v_counts_locked,
+            "raw_optical_packets": stabilized_pkts if dom_id != "blue_200" else track.raw_optical_packets,
+        }
+
+    def _is_track_qualified_for_exit(self, track: CrateTrackRecord, min_clean_frames: int = 6) -> bool:
+        return (
+            not track.is_logged
+            and track.entered_center_gate
+            and track.frames_in_roi >= min_clean_frames
+            and track.locked_result is not None
+        )
+
+    def _has_track_exited_frame(
+        self,
+        track: CrateTrackRecord,
+        img_w: int,
+        img_h: int,
+        belt_direction: str = "auto",
+    ) -> bool:
+        """Return True once a qualified track exits the downstream edge or clears the frame."""
+        mx = max(24, int(img_w * 0.045))
+        my = max(20, int(img_h * 0.045))
+        bx1, by1, bx2, by2 = track.bbox
+        cx, cy = track.center
+        vx, vy = track.velocity
+        entry_cx, entry_cy = track.entry_center if track.entry_center is not None else track.center
+        net_dx = cx - entry_cx
+        net_dy = cy - entry_cy
+
+        if self.motion_axis == "horizontal":
+            direction = belt_direction if belt_direction in ("ltr", "rtl") else None
+            if direction is None:
+                if net_dx >= 0.08 * img_w:
+                    direction = "ltr"
+                elif net_dx <= -0.08 * img_w:
+                    direction = "rtl"
+                elif vx >= 0.6:
+                    direction = "ltr"
+                elif vx <= -0.6:
+                    direction = "rtl"
+                else:
+                    return False
+
+            if direction == "ltr":
+                at_exit_side = (bx2 >= img_w - mx) or (cx >= 0.74 * img_w)
+                cleared_off_edge = (track.frames_since_seen >= self.exit_disappear_frames) and at_exit_side
+                far_past_edge = (bx1 >= 0.88 * img_w) or (cx >= 0.92 * img_w)
+                return cleared_off_edge or far_past_edge
+            else:
+                at_exit_side = (bx1 <= mx) or (cx <= 0.26 * img_w)
+                cleared_off_edge = (track.frames_since_seen >= self.exit_disappear_frames) and at_exit_side
+                far_past_edge = (bx2 <= 0.12 * img_w) or (cx <= 0.08 * img_w)
+                return cleared_off_edge or far_past_edge
+
+        if self.motion_axis == "vertical":
+            direction = belt_direction if belt_direction in ("ttb", "btt") else None
+            if direction is None:
+                if net_dy >= 0.08 * img_h:
+                    direction = "ttb"
+                elif net_dy <= -0.08 * img_h:
+                    direction = "btt"
+                elif vy >= 0.6:
+                    direction = "ttb"
+                elif vy <= -0.6:
+                    direction = "btt"
+                else:
+                    return False
+
+            if direction == "ttb":
+                at_exit_side = (by2 >= img_h - my) or (cy >= 0.74 * img_h)
+                cleared_off_edge = (track.frames_since_seen >= self.exit_disappear_frames) and at_exit_side
+                far_past_edge = (by1 >= 0.88 * img_h) or (cy >= 0.92 * img_h)
+                return cleared_off_edge or far_past_edge
+            else:
+                at_exit_side = (by1 <= my) or (cy <= 0.26 * img_h)
+                cleared_off_edge = (track.frames_since_seen >= self.exit_disappear_frames) and at_exit_side
+                far_past_edge = (by2 <= 0.12 * img_h) or (cy <= 0.08 * img_h)
+                return cleared_off_edge or far_past_edge
+
+        # Static photo / unknown axis: allow commit only for full-frame static photos after full stabilization
+        bw = max(1, bx2 - bx1)
+        bh = max(1, by2 - by1)
+        is_full_frame = (bw >= 0.72 * img_w) and (bh >= 0.72 * img_h)
+        return bool(is_full_frame and track.frames_in_roi >= 12)
+
+    def _build_exit_record(self, track: CrateTrackRecord) -> Dict[str, Any]:
+        lr = dict(track.locked_result or {})
+        return {
+            "track_id": track.track_id,
+            "center": [float(track.center[0]), float(track.center[1])],
+            "crate_height": float(max(1, track.bbox[3] - track.bbox[1])),
+            "frames_in_roi": int(track.frames_in_roi),
+            "dominant_id": lr.get("dominant_id", "blue_500"),
+            "raw_optical_packets": int(lr.get("raw_optical_packets", track.raw_optical_packets)),
+            "temporal_smoothed_packets": int(lr.get("temporal_smoothed_packets", track.temporal_smoothed_packets)),
+            "verified_packets": int(lr.get("verified_packets", track.verified_packets)),
+            "expected_packets": int(lr.get("expected_packets", track.expected_packets)),
+            "is_compensated": bool(lr.get("is_compensated", track.is_compensated)),
+            "compensation_type": str(lr.get("compensation_type", track.compensation_type)),
+            "regulation_note": str(lr.get("regulation_note", track.regulation_note)),
+            "regulation_confidence": float(lr.get("regulation_confidence", track.regulation_confidence)),
+            "variant_counts": dict(lr.get("variant_counts", {})),
+            "snapshot_frame": track.best_snapshot_frame,
+        }
+
+    def collect_exited_crates(
+        self,
+        img_w: int,
+        img_h: int,
+        belt_direction: str = "auto",
+        min_clean_frames: int = 6,
+    ) -> List[Dict[str, Any]]:
+        """Collect all qualified crates that have exited the frame (plus un-committed retries)."""
+        exited: List[Dict[str, Any]] = []
+        for tid in sorted(self.tracks.keys()):
+            track = self.tracks[tid]
+            if not self._is_track_qualified_for_exit(track, min_clean_frames=min_clean_frames):
+                continue
+            if self._has_track_exited_frame(track, img_w, img_h, belt_direction=belt_direction):
+                if tid not in self.pending_exits:
+                    self.pending_exits[tid] = self._build_exit_record(track)
+        for tid in sorted(self.pending_exits.keys()):
+            exited.append(self.pending_exits[tid])
+        return exited
 
     def _is_crate_in_roi(
         self,
@@ -1214,6 +1448,17 @@ class CrateAccuracyRegulator:
         is_clipped = clipped_x or clipped_y
         in_band = (0.15 * img_w <= cx <= 0.85 * img_w) and (0.15 * img_h <= cy <= 0.85 * img_h)
         return (in_band and not is_clipped), is_clipped
+
+    def get_exit_snapshot(self, track_id: Optional[int]) -> Optional[np.ndarray]:
+        if track_id is None:
+            return None
+        pending = self.pending_exits.get(track_id)
+        if pending is not None and pending.get("snapshot_frame") is not None:
+            return pending["snapshot_frame"]
+        track = self.tracks.get(track_id)
+        if track is not None:
+            return track.best_snapshot_frame
+        return None
 
     def update_and_regulate(
         self,
@@ -1301,13 +1546,13 @@ class CrateAccuracyRegulator:
                         alpha * raw_dy + (1.0 - alpha) * track.velocity[1],
                     )
 
-                if disp >= 1.5:
+                if axis_hint == "auto" and disp >= 1.5:
                     self._axis_votes.append((abs(raw_dx), abs(raw_dy)))
-                    if len(self._axis_votes) >= 3:
+                    if len(self._axis_votes) >= 5:
                         mean_vx = float(np.mean([v[0] for v in self._axis_votes]))
                         mean_vy = float(np.mean([v[1] for v in self._axis_votes]))
-                        if max(mean_vx, mean_vy) >= 1.2:
-                            self.motion_axis = "horizontal" if mean_vx >= mean_vy * 1.15 else "vertical"
+                        if max(mean_vx, mean_vy) >= 1.5:
+                            self.motion_axis = "horizontal" if mean_vx >= mean_vy * 1.2 else "vertical"
 
                 track.bbox = c_box
                 track.center = (cx, cy)
@@ -1321,6 +1566,7 @@ class CrateAccuracyRegulator:
                     bbox=c_box,
                     center=(cx, cy),
                     kf=KalmanBoxTracker(c_box),
+                    entry_center=(cx, cy),
                     frames_seen=1,
                     frames_since_seen=0,
                 )
@@ -1352,6 +1598,14 @@ class CrateAccuracyRegulator:
                 track.consecutive_roi_frames += 1
                 track.roi_history.append(raw_pkt_count)
                 track.roi_variant_history.append(weighted_variants)
+                track.roi_observations.append({
+                    "raw_count": raw_pkt_count,
+                    "variant_counts_weighted": dict(weighted_variants),
+                    "variant_counts": dict(crate["variant_counts"]),
+                    "cx_norm": float(cx) / max(1.0, float(img_w)),
+                    "cy_norm": float(cy) / max(1.0, float(img_h)),
+                    "conf_sum": float(sum(weighted_variants.values())),
+                })
 
                 # Learn single-crate reference dimensions from clean, unclipped detections
                 bw_c = max(1, roi_box[2] - roi_box[0])
@@ -1370,53 +1624,32 @@ class CrateAccuracyRegulator:
                     track.frames_in_roi = 0
                     track.roi_history.clear()
                     track.roi_variant_history.clear()
+                    track.roi_observations.clear()
                     track.locked_result = None
+                    track.best_snapshot_frame = None
+                    track.best_snapshot_score = (-1, -1, -1, -1, -1e9)
 
             # Use ROI-clean observations when available; otherwise fall back to locked ROI result or scanning state
-            if len(track.roi_history) > 0 and (in_roi or track.locked_result is None):
-                dom_id = crate.get("dominant_id")
-                if crate.get("variant_counts", {}).get("blue_200", 0) > 0:
-                    dom_id = "blue_200"
-                elif not dom_id or dom_id == "none":
-                    combined_variants = Counter()
-                    for v_dict in track.roi_variant_history:
-                        for k, v in v_dict.items():
-                            combined_variants[k] += float(v)
-                    dom_id = (
-                        max(combined_variants.items(), key=lambda x: x[1])[0]
-                        if combined_variants
-                        else "blue_500"
-                    )
+            if len(track.roi_observations) > 0 and (in_roi or track.locked_result is None):
+                fallback_dom = crate.get("dominant_id") or "blue_500"
+                consensus = self._compute_pass_consensus(track, fallback_dom_id=fallback_dom)
+                dom_id = consensus["dominant_id"]
+                verif_pkts = consensus["verified_packets"]
+                exp_pkts = consensus["expected_packets"]
+                is_comp = consensus["is_compensated"]
 
-                # Stabilized optical count: mode across clean ROI window (ties favor higher count)
-                hist_counts = Counter(track.roi_history)
-                stabilized_pkts = max(hist_counts.items(), key=lambda kv: (kv[1], kv[0]))[0]
-
-                verif_pkts, exp_pkts, is_comp, overlap_note = resolve_crate_capacity(
-                    dom_id, stabilized_pkts
-                )
-                track.temporal_smoothed_packets = verif_pkts if dom_id == "blue_200" else stabilized_pkts
+                track.temporal_smoothed_packets = consensus["temporal_smoothed_packets"]
                 track.verified_packets = verif_pkts
                 track.expected_packets = exp_pkts
                 track.is_compensated = is_comp
-                track.regulation_note = overlap_note
-                track.regulation_confidence = min(1.0, len(track.roi_history) / 6.0)
+                track.regulation_note = consensus["regulation_note"]
+                track.regulation_confidence = consensus["regulation_confidence"]
+                track.compensation_type = consensus["compensation_type"]
 
-                if is_comp:
-                    track.compensation_type = "OCCLUSION_RESOLVED"
-                elif verif_pkts == exp_pkts:
-                    track.compensation_type = "EXACT_OPTICAL"
-                elif verif_pkts < exp_pkts:
-                    track.compensation_type = "DEFECT"
-                else:
-                    track.compensation_type = "OVERFILLED"
-
-                if track.consecutive_roi_frames >= 6:
-                    v_counts_locked = dict(crate["variant_counts"])
-                    if dom_id == "blue_200" and verif_pkts == 60:
-                        v_counts_locked["blue_200"] = 60
+                if track.consecutive_roi_frames >= 6 or (track.entered_center_gate and track.frames_in_roi >= 6):
                     track.locked_result = {
                         "dominant_id": dom_id,
+                        "raw_optical_packets": consensus["raw_optical_packets"],
                         "temporal_smoothed_packets": track.temporal_smoothed_packets,
                         "verified_packets": verif_pkts,
                         "expected_packets": exp_pkts,
@@ -1424,13 +1657,12 @@ class CrateAccuracyRegulator:
                         "compensation_type": track.compensation_type,
                         "regulation_note": track.regulation_note,
                         "regulation_confidence": track.regulation_confidence,
-                        "variant_counts": v_counts_locked,
+                        "variant_counts": dict(consensus["variant_counts"]),
                     }
 
                 crate["is_scanning"] = False
                 crate["dominant_id"] = dom_id
-                if dom_id == "blue_200" and verif_pkts == 60:
-                    crate["variant_counts"]["blue_200"] = 60
+                crate["variant_counts"] = dict(consensus["variant_counts"])
 
             elif track.locked_result is not None and track.entered_center_gate:
                 # Crate is exiting frame after full ROI & center-gate inspection: preserve its locked verdict
@@ -1507,14 +1739,26 @@ class CrateAccuracyRegulator:
             else:
                 if track.in_roi and track.consecutive_roi_frames >= 3:
                     track.entered_center_gate = True
-                crate["in_center_gate"] = bool(track.in_roi)
+                crate["in_center_gate"] = bool(track.in_roi and track.consecutive_roi_frames >= 3)
 
-        # Prune disappeared tracks
+        # Age unmatched tracks and prune disappeared tracks (promoting qualified exits before deletion)
         for tid in list(self.tracks.keys()):
             if tid not in matched_track_ids:
-                self.tracks[tid].frames_since_seen += 1
-                if self.tracks[tid].frames_since_seen > self.max_disappeared:
+                tr = self.tracks[tid]
+                tr.frames_since_seen += 1
+                if tr.frames_since_seen > self.max_disappeared:
+                    if (
+                        self._is_track_qualified_for_exit(tr)
+                        and self._has_track_exited_frame(tr, img_w, img_h)
+                        and tid not in self.pending_exits
+                    ):
+                        self.pending_exits[tid] = self._build_exit_record(tr)
                     del self.tracks[tid]
+
+        # Bound pending_exits cache if auto-logging is paused or DB is unreachable for a long period
+        while len(self.pending_exits) > 24:
+            oldest_tid = next(iter(self.pending_exits))
+            del self.pending_exits[oldest_tid]
 
         return segmented_crates, displacements, vectors
 
@@ -2947,6 +3191,100 @@ class VideoCameraStream:
 
         return separated_crates
 
+    @staticmethod
+    def _evaluate_crate_dict(crate: Dict[str, Any]) -> None:
+        """Populate display/audit metrics (variant name, liters, value, verdict) in-place."""
+        v_counts = crate.get("variant_counts", {})
+        verif_pkts = int(crate.get("verified_packets", 0))
+        exp_pkts = int(crate.get("expected_packets", 24))
+        is_comp = bool(crate.get("is_compensated", False))
+        overlap_note = str(crate.get("regulation_note", ""))
+        is_scanning = bool(crate.get("is_scanning", False))
+
+        if is_scanning:
+            dom_id = crate.get("dominant_id", "blue_500")
+            dom_info = next((v for v in VARIANTS.values() if v["id"] == dom_id), VARIANTS[2])
+            vol_per_pkt = dom_info.get("volume_l", 0.5)
+            price_per_pkt = dom_info.get("price_rs", 24.0)
+            crate.update({
+                "dominant_id": dom_id,
+                "dominant_name": dom_info["name"],
+                "dominant_sku": dom_info["sku"],
+                "verified_packets": verif_pkts,
+                "expected_packets": exp_pkts,
+                "total_liters": round(verif_pkts * vol_per_pkt, 1),
+                "total_value_rs": round(verif_pkts * price_per_pkt, 2),
+                "is_compensated": False,
+                "overlap_note": overlap_note,
+                "verdict": f"SCANNING ENTRY ({verif_pkts} pkts visible)",
+                "verdict_level": "normal",
+                "color_bgr": (200, 130, 30),
+            })
+        elif verif_pkts > 0:
+            dom_id = crate.get("dominant_id") or (max(v_counts.items(), key=lambda x: x[1])[0] if v_counts else "blue_500")
+            dom_info = next((v for v in VARIANTS.values() if v["id"] == dom_id), VARIANTS[2])
+            vol_per_pkt = dom_info.get("volume_l", 0.5)
+            price_per_pkt = dom_info.get("price_rs", 24.0)
+            crate_liters = verif_pkts * vol_per_pkt
+            crate_val = verif_pkts * price_per_pkt
+
+            # Filter out single-packet stray noise from mixed-crate determination
+            significant_variants = {
+                k: v for k, v in v_counts.items() if v >= 2 or k == dom_id
+            }
+            is_pure = (len(significant_variants) <= 1)
+
+            if verif_pkts == exp_pkts:
+                if is_pure:
+                    crate_verdict = f"PASSED ({crate_liters:.1f}L / {verif_pkts} Pkts)"
+                    crate_level = "pass"
+                    crate_color = (16, 180, 20)
+                else:
+                    mixed_desc = ", ".join(f"{v} {k.split('_')[0].upper()}" for k, v in significant_variants.items())
+                    crate_verdict = f"MIXED CRATE ({mixed_desc})"
+                    crate_level = "warn"
+                    crate_color = (0, 140, 255)
+            elif verif_pkts < exp_pkts:
+                shortage = exp_pkts - verif_pkts
+                crate_verdict = f"UNDERFILLED ({verif_pkts}/{exp_pkts}) - Missing {shortage} Pkts"
+                crate_level = "defect"
+                crate_color = (20, 20, 220)
+            else:
+                excess = verif_pkts - exp_pkts
+                crate_verdict = f"OVERFILLED ({verif_pkts}/{exp_pkts}) - Excess +{excess} Pkts"
+                crate_level = "warn"
+                crate_color = (0, 140, 255)
+
+            crate.update({
+                "dominant_id": dom_id,
+                "dominant_name": dom_info["name"],
+                "dominant_sku": dom_info["sku"],
+                "verified_packets": verif_pkts,
+                "expected_packets": exp_pkts,
+                "total_liters": round(crate_liters, 1),
+                "total_value_rs": round(crate_val, 2),
+                "is_compensated": is_comp,
+                "overlap_note": overlap_note,
+                "verdict": crate_verdict,
+                "verdict_level": crate_level,
+                "color_bgr": crate_color,
+            })
+        else:
+            crate.update({
+                "dominant_id": "empty_crate",
+                "dominant_name": "Empty Crate",
+                "dominant_sku": "Crate_Empty",
+                "verified_packets": 0,
+                "expected_packets": 24,
+                "total_liters": 0.0,
+                "total_value_rs": 0.0,
+                "is_compensated": False,
+                "overlap_note": "Empty Container",
+                "verdict": "EMPTY CRATE DETECTED (0 Packets)",
+                "verdict_level": "warn",
+                "color_bgr": (0, 140, 255),
+            })
+
     def _process_detections(
         self,
         cv_frame: np.ndarray,
@@ -2968,12 +3306,28 @@ class VideoCameraStream:
         prev_thumb = getattr(self, "_prev_scene_thumb", None)
         if prev_thumb is not None and prev_thumb.shape == thumb.shape:
             mad = float(np.mean(np.abs(thumb.astype(np.int16) - prev_thumb.astype(np.int16))))
-            if mad >= 24.0:
+            if (self.source_type in ("sim", "video") and mad >= 24.0) or (mad >= 55.0):
                 self._reset_motion_detector()
         self._prev_scene_thumb = thumb
 
         # 1. Segment crates and isolate packets crate-by-crate (with merged-crate splitting)
-        axis_hint = getattr(self.motion_detector, "dominant_axis", "auto") if self.motion_detector else "auto"
+        cfg_axis = getattr(state, "conveyor_axis", "auto")
+        if cfg_axis in ("horizontal", "vertical"):
+            axis_hint = cfg_axis
+        elif self.source_type == "cctv":
+            axis_hint = "horizontal"
+        else:
+            axis_hint = "auto"
+
+        split_axis_hint = (
+            axis_hint
+            if axis_hint in ("horizontal", "vertical")
+            else (
+                self.accuracy_regulator.motion_axis
+                if self.accuracy_regulator.motion_axis in ("horizontal", "vertical")
+                else "auto"
+            )
+        )
         ref_w, ref_h = self.accuracy_regulator.get_reference_crate_size()
         pred_centers = self.accuracy_regulator.get_predicted_crate_centers()
         crates_data = self._segment_crates_and_packets(
@@ -2983,7 +3337,7 @@ class VideoCameraStream:
             w,
             h,
             hud_height,
-            axis_hint=axis_hint,
+            axis_hint=split_axis_hint,
             ref_w=ref_w,
             ref_h=ref_h,
             raw_frame_bgr=raw_frame_bgr if raw_frame_bgr is not None else cv_frame,
@@ -3018,97 +3372,7 @@ class VideoCameraStream:
 
         # 4. Evaluate each crate individually with ROI & error regulation metrics
         for crate in crates_data:
-            v_counts = crate["variant_counts"]
-            verif_pkts = crate["verified_packets"]
-            exp_pkts = crate["expected_packets"]
-            is_comp = crate["is_compensated"]
-            comp_type = crate["compensation_type"]
-            overlap_note = crate["regulation_note"]
-            is_scanning = crate.get("is_scanning", False)
-
-            if is_scanning:
-                dom_id = crate.get("dominant_id", "blue_500")
-                dom_info = next((v for v in VARIANTS.values() if v["id"] == dom_id), VARIANTS[2])
-                vol_per_pkt = dom_info.get("volume_l", 0.5)
-                price_per_pkt = dom_info.get("price_rs", 24.0)
-                crate.update({
-                    "dominant_id": dom_id,
-                    "dominant_name": dom_info["name"],
-                    "dominant_sku": dom_info["sku"],
-                    "verified_packets": verif_pkts,
-                    "expected_packets": exp_pkts,
-                    "total_liters": round(verif_pkts * vol_per_pkt, 1),
-                    "total_value_rs": round(verif_pkts * price_per_pkt, 2),
-                    "is_compensated": False,
-                    "overlap_note": overlap_note,
-                    "verdict": f"SCANNING ENTRY ({verif_pkts} pkts visible)",
-                    "verdict_level": "normal",
-                    "color_bgr": (200, 130, 30),
-                })
-            elif verif_pkts > 0:
-                dom_id = crate.get("dominant_id") or (max(v_counts.items(), key=lambda x: x[1])[0] if v_counts else "blue_500")
-                dom_info = next((v for v in VARIANTS.values() if v["id"] == dom_id), VARIANTS[2])
-                vol_per_pkt = dom_info.get("volume_l", 0.5)
-                price_per_pkt = dom_info.get("price_rs", 24.0)
-                crate_liters = verif_pkts * vol_per_pkt
-                crate_val = verif_pkts * price_per_pkt
-
-                # Filter out single-packet stray noise from mixed-crate determination
-                significant_variants = {
-                    k: v for k, v in v_counts.items() if v >= 2 or k == dom_id
-                }
-                is_pure = (len(significant_variants) <= 1)
-
-                if verif_pkts == exp_pkts:
-                    if is_pure:
-                        crate_verdict = f"PASSED ({crate_liters:.1f}L / {verif_pkts} Pkts)"
-                        crate_level = "pass"
-                        crate_color = (16, 180, 20)
-                    else:
-                        mixed_desc = ", ".join(f"{v} {k.split('_')[0].upper()}" for k, v in significant_variants.items())
-                        crate_verdict = f"MIXED CRATE ({mixed_desc})"
-                        crate_level = "warn"
-                        crate_color = (0, 140, 255)
-                elif verif_pkts < exp_pkts:
-                    shortage = exp_pkts - verif_pkts
-                    crate_verdict = f"UNDERFILLED ({verif_pkts}/{exp_pkts}) - Missing {shortage} Pkts"
-                    crate_level = "defect"
-                    crate_color = (20, 20, 220)
-                else:
-                    excess = verif_pkts - exp_pkts
-                    crate_verdict = f"OVERFILLED ({verif_pkts}/{exp_pkts}) - Excess +{excess} Pkts"
-                    crate_level = "warn"
-                    crate_color = (0, 140, 255)
-
-                crate.update({
-                    "dominant_id": dom_id,
-                    "dominant_name": dom_info["name"],
-                    "dominant_sku": dom_info["sku"],
-                    "verified_packets": verif_pkts,
-                    "expected_packets": exp_pkts,
-                    "total_liters": round(crate_liters, 1),
-                    "total_value_rs": round(crate_val, 2),
-                    "is_compensated": is_comp,
-                    "overlap_note": overlap_note,
-                    "verdict": crate_verdict,
-                    "verdict_level": crate_level,
-                    "color_bgr": crate_color,
-                })
-            else:
-                crate.update({
-                    "dominant_id": "empty_crate",
-                    "dominant_name": "Empty Crate",
-                    "dominant_sku": "Crate_Empty",
-                    "verified_packets": 0,
-                    "expected_packets": 24,
-                    "total_liters": 0.0,
-                    "total_value_rs": 0.0,
-                    "is_compensated": False,
-                    "overlap_note": "Empty Container",
-                    "verdict": "EMPTY CRATE DETECTED (0 Packets)",
-                    "verdict_level": "warn",
-                    "color_bgr": (0, 140, 255),
-                })
+            self._evaluate_crate_dict(crate)
 
         # 5. Axis-Aware Conveyor Inspection Gate: Prioritize ROI crates closest to frame center
         axis = self.accuracy_regulator.motion_axis
@@ -3289,6 +3553,72 @@ class VideoCameraStream:
 
         active_in_gate = bool(active_crate.get("in_center_gate", False)) if (active_crate is not None and not active_is_scanning) else False
 
+        # 8.5 Capture best clean center snapshot for active unlogged ROI tracks
+        for c in crates_data:
+            if not c.get("in_roi", False) or c.get("is_logged", False):
+                continue
+            tid = c.get("track_id")
+            tr = self.accuracy_regulator.tracks.get(tid)
+            if tr is None or tr.is_logged:
+                continue
+            raw_pkts = int(c.get("raw_optical_packets", 0))
+            verif_pkts_c = int(c.get("verified_packets", 0))
+            is_act = int(bool(c.get("is_active", False)))
+            matches_consensus = int(raw_pkts == verif_pkts_c or c.get("dominant_id") == "blue_200")
+            axis_coord = (c["center"][1] / max(1.0, float(h))) if axis == "vertical" else (c["center"][0] / max(1.0, float(w)))
+            in_core = int(0.20 <= axis_coord <= 0.80)
+            center_score = -abs(axis_coord - 0.50)
+            snap_score = (is_act, matches_consensus, in_core, verif_pkts_c, center_score)
+            if snap_score > tr.best_snapshot_score:
+                tr.best_snapshot_score = snap_score
+                tr.best_snapshot_frame = cv_frame.copy()
+
+        # 8.6 Collect qualified crates that have exited the frame (JSON-serializable summaries only)
+        belt_dir = getattr(state, "belt_direction", "auto")
+        exited_raw = self.accuracy_regulator.collect_exited_crates(w, h, belt_direction=belt_dir)
+        exited_crates: List[Dict[str, Any]] = []
+        for ex in exited_raw:
+            self._evaluate_crate_dict(ex)
+            ex_verif = int(ex.get("verified_packets", 0))
+            ex_raw = int(ex.get("raw_optical_packets", ex_verif))
+            ex_smooth = int(ex.get("temporal_smoothed_packets", ex_verif))
+            ex_note = str(ex.get("regulation_note", ex.get("overlap_note", "")))
+            exited_crates.append({
+                "has_crate": True,
+                "conveyor_state": str(self.conveyor_state),
+                "conveyor_speed_px": float(self.conveyor_speed_px),
+                "crates_in_view": int(len(crates_data)),
+                "raw_optical_packets": ex_raw,
+                "temporal_smoothed_packets": ex_smooth,
+                "verified_packets": ex_verif,
+                "total_packets": ex_verif,
+                "total_liters": round(float(ex.get("total_liters", 0.0)), 1),
+                "total_value_rs": round(float(ex.get("total_value_rs", 0.0)), 2),
+                "is_compensated": bool(ex.get("is_compensated", False)),
+                "compensation_type": str(ex.get("compensation_type", "DIRECT")),
+                "regulation_note": ex_note,
+                "regulation_confidence": float(ex.get("regulation_confidence", 1.0)),
+                "overlap_note": ex_note,
+                "dominant_sku": str(ex.get("dominant_sku", "None")),
+                "dominant_name": str(ex.get("dominant_name", "Standard Crate")),
+                "dominant_id": str(ex.get("dominant_id", "none")),
+                "expected_packets": int(ex.get("expected_packets", 24)),
+                "verdict": str(ex.get("verdict", "INSPECTING")),
+                "verdict_level": str(ex.get("verdict_level", "normal")),
+                "breakdown": {str(k): int(v) for k, v in ex.get("variant_counts", {}).items()},
+                "active_crate_center": list(ex["center"]) if ex.get("center") else None,
+                "active_crate_height": float(ex.get("crate_height", 100.0)),
+                "active_track_id": ex.get("track_id"),
+                "active_in_roi": False,
+                "active_in_gate": False,
+                "active_frames_in_roi": int(ex.get("frames_in_roi", 0)),
+                "active_is_logged": False,
+                "active_is_scanning": False,
+                "fps": round(float(fps), 1),
+                "latency_ms": round(float(latency_ms), 1),
+                "is_stalled": bool(is_stalled),
+            })
+
         summary = {
             "has_crate": bool(has_crate),
             "conveyor_state": str(self.conveyor_state),
@@ -3320,6 +3650,7 @@ class VideoCameraStream:
             "active_frames_in_roi": active_frames_in_roi,
             "active_is_logged": active_is_logged,
             "active_is_scanning": active_is_scanning,
+            "exited_crates": exited_crates,
             "fps": round(float(fps), 1),
             "latency_ms": round(float(latency_ms), 1),
             "is_stalled": bool(is_stalled),
@@ -3328,38 +3659,38 @@ class VideoCameraStream:
         return cv_frame, summary
 
     def _handle_crate_lifecycle(self, summary: Dict[str, Any], frame_to_save: np.ndarray, now=None):
-        """Auto-logs each tracked crate exactly once after ROI stabilization inside the center gate."""
+        """Auto-logs each tracked crate exactly once after it exits the camera frame."""
         now = time.monotonic() if now is None else now
-        if not summary.get("has_crate", False) or summary.get("active_is_scanning", False):
-            state.steady_count_history.clear()
+        exited_crates = summary.get("exited_crates")
+        if not exited_crates:
+            if not summary.get("has_crate", False) or summary.get("active_is_scanning", False):
+                state.steady_count_history.clear()
             return
 
-        track_id = summary.get("active_track_id")
-        if summary.get("active_is_logged", False):
+        if not state.auto_log_enabled:
+            for exit_summary in exited_crates:
+                self.accuracy_regulator.mark_logged(exit_summary.get("active_track_id"))
             return
 
-        if not summary.get("active_in_gate", False):
-            return
-
-        # Belt Stoppage Guard: Do not re-log stationary crates that were already sitting on a halted belt
-        if self.conveyor_state == "STOPPED" and summary.get("active_frames_in_roi", 0) > 10:
-            return
-
-        frames_in_roi = int(summary.get("active_frames_in_roi", 0))
-        reg_conf = float(summary.get("regulation_confidence", 0.0))
-        exiting_roi = not bool(summary.get("active_in_roi", True))
-        min_frames = (6 if exiting_roi else 12) if self.conveyor_state == "MOVING" else 6
-        if frames_in_roi >= min_frames and (reg_conf >= 0.70 or frames_in_roi >= min_frames + 3):
-            if state.auto_log_enabled and (now - state.last_logged_time > 0.4):
-                try:
-                    self.log_crate(summary, frame_to_save)
-                except sqlite3.Error as e:
-                    print(f"[Log Crate Exception]: {e}")
-                    return
-                state.last_logged_time = now
-                if summary.get("active_crate_center") is not None:
-                    self.last_logged_crate_center = summary["active_crate_center"]
+        for exit_summary in exited_crates:
+            track_id = exit_summary.get("active_track_id")
+            if exit_summary.get("active_is_logged", False):
                 self.accuracy_regulator.mark_logged(track_id)
+                continue
+
+            snap_frame = self.accuracy_regulator.get_exit_snapshot(track_id)
+            if snap_frame is None:
+                snap_frame = frame_to_save
+
+            try:
+                self.log_crate(exit_summary, snap_frame)
+            except sqlite3.Error as e:
+                print(f"[Log Crate Exception]: {e}")
+                return
+            state.last_logged_time = now
+            if exit_summary.get("active_crate_center") is not None:
+                self.last_logged_crate_center = exit_summary["active_crate_center"]
+            self.accuracy_regulator.mark_logged(track_id)
 
     def log_crate(self, summary: Dict[str, Any], frame_to_save: np.ndarray) -> Dict[str, Any]:
         """Record inspected crate, persist snapshot, update shift totals, and generate alerts."""
