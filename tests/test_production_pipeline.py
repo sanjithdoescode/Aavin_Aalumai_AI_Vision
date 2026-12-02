@@ -108,8 +108,16 @@ def test_auto_inspection_retries_a_failed_commit(monkeypatch):
 
     monkeypatch.setattr(stream, "log_crate", save)
     frame = np.zeros((2, 2, 3), dtype=np.uint8)
-    summary = {"has_crate": True, "active_track_id": 5, "active_in_gate": True,
-               "active_in_roi": True, "active_frames_in_roi": 13, "regulation_confidence": 1.0}
+    exit_summary = {
+        "has_crate": True,
+        "active_track_id": 5,
+        "active_is_logged": False,
+        "active_crate_center": [1210.0, 360.0],
+        "dominant_id": "red_1000",
+        "verified_packets": 12,
+        "total_packets": 12,
+    }
+    summary = {"has_crate": False, "exited_crates": [exit_summary]}
     stream._handle_crate_lifecycle(summary, frame, now=1.0)
     assert marked == []
     assert app.state.last_logged_time == 0.0
@@ -399,3 +407,183 @@ def test_partial_entry_crate_stays_scanning_no_premature_underfill():
     assert out[0]["in_center_gate"] is True
     assert out[0]["verified_packets"] == 24
     assert out[0]["compensation_type"] == "EXACT_OPTICAL"
+
+
+def _make_teammate_frame_detections(x1: int, x2: int, n_pkts: int, y1: int = 160, y2: int = 540):
+    crate_box = np.array([[max(0, x1), y1, min(1280, x2), y2]], dtype=np.float32)
+    pkt_boxes = []
+    for i in range(n_pkts):
+        col = i % 2
+        row = i // 2
+        px1 = max(0, x1 + 18 + col * max(20, (x2 - x1 - 36) // 2))
+        px2 = min(1280, px1 + 75)
+        py1 = y1 + 15 + row * 56
+        py2 = py1 + 48
+        pkt_boxes.append([px1, py1, px2, py2])
+    if pkt_boxes:
+        boxes = np.vstack([crate_box, np.array(pkt_boxes, dtype=np.float32)])
+        scores = np.full((len(boxes),), 0.90, dtype=np.float32)
+        classes = np.array([1] + [4] * n_pkts, dtype=int)
+    else:
+        boxes = crate_box
+        scores = np.array([0.90], dtype=np.float32)
+        classes = np.array([1], dtype=int)
+    return boxes, scores, classes
+
+
+def test_exit_only_logging_waits_for_full_pass_and_ramp_up(monkeypatch):
+    import app
+
+    app.camera_stream.stop()
+    app.snapshot_writer.stop()
+
+    stream = app.VideoCameraStream(start_capture=False)
+    stream.source_type = "cctv"
+    # Even if optical flow claims vertical on an empty belt, CCTV horizontal lock prevents edge clipping bypass
+    if stream.motion_detector is not None:
+        stream.motion_detector.dominant_axis = "vertical"
+
+    logged = []
+    monkeypatch.setattr(app.state, "auto_log_enabled", True)
+    monkeypatch.setattr(app.state, "last_logged_time", 0.0)
+    monkeypatch.setattr(stream, "log_crate", lambda s, f: logged.append((s, f.copy())))
+
+    img_h, img_w = 720, 1280
+    blank = np.full((img_h, img_w, 3), 120, dtype=np.uint8)
+
+    # 1. Partial left-edge entry with low packet count (must stay scanning and never log)
+    for step in range(8):
+        x1 = 0
+        x2 = 200 + step * 18
+        boxes, scores, classes = _make_teammate_frame_detections(x1, x2, n_pkts=min(4, 1 + step // 2))
+        ann, res = stream._process_detections(blank.copy(), boxes, scores, classes, 30.0, 5.0, raw_frame_bgr=blank)
+        stream._handle_crate_lifecycle(res, ann, now=10.0 + step * 0.03)
+        assert stream.accuracy_regulator.motion_axis == "horizontal"
+        assert logged == []
+
+    # 2. Enters ROI and ramps up 6 -> 8 -> 10 -> 11 -> 12 across central pass (must STILL NOT log mid-frame)
+    ramp_counts = [6, 7, 8, 9, 10, 10, 11, 11, 11, 12, 12, 12, 12, 12, 12, 12, 11, 12]
+    for step, cnt in enumerate(ramp_counts):
+        x1 = 160 + step * 35
+        x2 = x1 + 340
+        boxes, scores, classes = _make_teammate_frame_detections(x1, x2, n_pkts=cnt)
+        ann, res = stream._process_detections(blank.copy(), boxes, scores, classes, 30.0, 5.0, raw_frame_bgr=blank)
+        stream._handle_crate_lifecycle(res, ann, now=11.0 + step * 0.03)
+        assert logged == [], f"Crate logged prematurely mid-frame at step {step} (x1={x1}, x2={x2})"
+
+    # 3. Exits on right edge (clipped right side with fewer packets visible) -> still waits until cleared
+    for step in range(4):
+        x1 = 860 + step * 65
+        x2 = min(1280, x1 + 340)
+        boxes, scores, classes = _make_teammate_frame_detections(x1, x2, n_pkts=max(2, 10 - step * 3))
+        ann, res = stream._process_detections(blank.copy(), boxes, scores, classes, 30.0, 5.0, raw_frame_bgr=blank)
+        stream._handle_crate_lifecycle(res, ann, now=12.0 + step * 0.03)
+        assert logged == []
+
+    # 4. Tray has exited the frame (empty belt for 3 frames) -> logs exactly once with full 12/12 PASSED
+    empty_b = np.empty((0, 4), dtype=np.float32)
+    empty_s = np.empty((0,), dtype=np.float32)
+    empty_c = np.empty((0,), dtype=int)
+    for step in range(4):
+        ann, res = stream._process_detections(blank.copy(), empty_b, empty_s, empty_c, 30.0, 5.0, raw_frame_bgr=blank)
+        stream._handle_crate_lifecycle(res, ann, now=13.0 + step * 0.03)
+
+    assert len(logged) == 1
+    log_summary, _snap = logged[0]
+    assert log_summary["dominant_id"] == "red_1000"
+    assert log_summary["verified_packets"] == 12
+    assert log_summary["verdict_level"] == "pass"
+    assert log_summary["breakdown"] == {"red_1000": 12}
+
+
+def test_sustained_peak_rejects_single_frame_spike_on_underfill(monkeypatch):
+    import app
+
+    app.camera_stream.stop()
+    app.snapshot_writer.stop()
+
+    stream = app.VideoCameraStream(start_capture=False)
+    stream.source_type = "cctv"
+    logged = []
+    monkeypatch.setattr(app.state, "auto_log_enabled", True)
+    monkeypatch.setattr(app.state, "last_logged_time", 0.0)
+    monkeypatch.setattr(stream, "log_crate", lambda s, f: logged.append(s))
+
+    blank = np.full((720, 1280, 3), 120, dtype=np.uint8)
+    counts = [11, 11, 11, 11, 11, 12, 11, 11, 11, 11, 11, 11, 11, 11]
+    for step, cnt in enumerate(counts):
+        x1 = 150 + step * 50
+        x2 = x1 + 340
+        boxes, scores, classes = _make_teammate_frame_detections(x1, x2, n_pkts=cnt)
+        ann, res = stream._process_detections(blank.copy(), boxes, scores, classes, 30.0, 5.0, raw_frame_bgr=blank)
+        stream._handle_crate_lifecycle(res, ann, now=20.0 + step * 0.03)
+
+    empty_b = np.empty((0, 4), dtype=np.float32)
+    empty_s = np.empty((0,), dtype=np.float32)
+    empty_c = np.empty((0,), dtype=int)
+    for step in range(4):
+        ann, res = stream._process_detections(blank.copy(), empty_b, empty_s, empty_c, 30.0, 5.0, raw_frame_bgr=blank)
+        stream._handle_crate_lifecycle(res, ann, now=21.0 + step * 0.03)
+
+    assert len(logged) == 1
+    assert logged[0]["verified_packets"] == 11
+    assert logged[0]["verdict_level"] == "defect"
+
+
+def test_two_simultaneous_trays_both_log_on_exit_without_dropping(monkeypatch):
+    import app
+
+    app.camera_stream.stop()
+    app.snapshot_writer.stop()
+
+    stream = app.VideoCameraStream(start_capture=False)
+    stream.source_type = "cctv"
+    logged = []
+    monkeypatch.setattr(app.state, "auto_log_enabled", True)
+    monkeypatch.setattr(app.state, "last_logged_time", 0.0)
+    monkeypatch.setattr(stream, "log_crate", lambda s, f: logged.append(s))
+
+    blank = np.full((720, 1280, 3), 120, dtype=np.uint8)
+
+    # Tray A (TeaMate 12/12) traverses while Tray B (10/12 underfilled) enters behind it and takes over center active_crate
+    for step in range(34):
+        ax1 = 120 + step * 35
+        ax2 = ax1 + 320
+        all_b, all_s, all_c = [], [], []
+        if ax1 < 1230:
+            ba, sa, ca = _make_teammate_frame_detections(ax1, ax2, n_pkts=12 if ax2 <= 1220 else 4)
+            all_b.append(ba)
+            all_s.append(sa)
+            all_c.append(ca)
+        if step >= 10:
+            bx1 = 120 + (step - 10) * 35
+            bx2 = bx1 + 320
+            if bx1 < 1230:
+                bb, sb, cb = _make_teammate_frame_detections(bx1, bx2, n_pkts=10 if bx2 <= 1220 else 4)
+                all_b.append(bb)
+                all_s.append(sb)
+                all_c.append(cb)
+
+        if all_b:
+            boxes = np.vstack(all_b)
+            scores = np.concatenate(all_s)
+            classes = np.concatenate(all_c)
+        else:
+            boxes = np.empty((0, 4), dtype=np.float32)
+            scores = np.empty((0,), dtype=np.float32)
+            classes = np.empty((0,), dtype=int)
+
+        ann, res = stream._process_detections(blank.copy(), boxes, scores, classes, 30.0, 5.0, raw_frame_bgr=blank)
+        stream._handle_crate_lifecycle(res, ann, now=30.0 + step * 0.03)
+
+    empty_b = np.empty((0, 4), dtype=np.float32)
+    empty_s = np.empty((0,), dtype=np.float32)
+    empty_c = np.empty((0,), dtype=int)
+    for step in range(5):
+        ann, res = stream._process_detections(blank.copy(), empty_b, empty_s, empty_c, 30.0, 5.0, raw_frame_bgr=blank)
+        stream._handle_crate_lifecycle(res, ann, now=32.0 + step * 0.03)
+
+    assert len(logged) == 2
+    assert [r["verified_packets"] for r in logged] == [12, 10]
+    assert logged[0]["verdict_level"] == "pass"
+    assert logged[1]["verdict_level"] == "defect"
