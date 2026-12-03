@@ -116,33 +116,42 @@ class BoundGpuInference:
                 self._bind(self.binding.bind_output, output.name, device)
                 self.outputs.append(device)
                 self.host_outputs.append(torch.empty_like(device, device="cpu", pin_memory=True))
-        self.host_frame = None
-        self.device_frame = None
+        self._frame_buffers = {}
 
     @staticmethod
     def _bind(bind, name, tensor):
         bind(name, "cuda", tensor.device.index, np.float32, tuple(tensor.shape), tensor.data_ptr())
 
+    def _get_frame_buffers(self, shape):
+        torch = self.torch
+        bufs = self._frame_buffers.get(shape)
+        if bufs is None:
+            if len(self._frame_buffers) >= 4:
+                self._frame_buffers.clear()
+            host_frame = torch.empty(shape, dtype=torch.uint8, pin_memory=True)
+            device_frame = torch.empty_like(host_frame, device="cuda")
+            float_frame = torch.empty_like(device_frame, dtype=torch.float32)
+            bufs = (host_frame, device_frame, float_frame)
+            self._frame_buffers[shape] = bufs
+        return bufs
+
     def run(self, image, *, bgr=False):
         torch = self.torch
         with torch.cuda.stream(self.stream):
-            if self.host_frame is None or tuple(self.host_frame.shape) != image.shape:
-                self.host_frame = torch.empty(image.shape, dtype=torch.uint8, pin_memory=True)
-                self.device_frame = torch.empty_like(self.host_frame, device="cuda")
-                self.float_frame = torch.empty_like(self.device_frame, dtype=torch.float32)
-            host = self.host_frame.numpy()
+            host_frame, device_frame, float_frame = self._get_frame_buffers(tuple(image.shape))
+            host = host_frame.numpy()
             np.copyto(host, image)
-            self.device_frame.copy_(self.host_frame, non_blocking=True)
-            src = self.device_frame.flip(2) if bgr else self.device_frame
-            self.float_frame.copy_(src).mul_(1.0 / 255.0)
-            pixels = self.float_frame.permute(2, 0, 1).unsqueeze(0)
+            device_frame.copy_(host_frame, non_blocking=True)
+            src = device_frame.flip(2) if bgr else device_frame
+            float_frame.copy_(src).mul_(1.0 / 255.0)
+            pixels = float_frame.permute(2, 0, 1).unsqueeze(0)
             torch.ops.aten.upsample_bilinear2d.out(
                 pixels, [self.height, self.width], False, out=self.resized,
             )
             self.input.copy_(self.resized)
             self.input.sub_(self.mean).div_(self.std)
             self.session.run_with_iobinding(self.binding, self.run_options)
-            for host, device in zip(self.host_outputs, self.outputs):
-                host.copy_(device, non_blocking=True)
+            for host_out, device_out in zip(self.host_outputs, self.outputs):
+                host_out.copy_(device_out, non_blocking=True)
         self.stream.synchronize()
         return [output.numpy() for output in self.host_outputs]

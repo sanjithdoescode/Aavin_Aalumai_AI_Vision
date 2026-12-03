@@ -587,3 +587,123 @@ def test_two_simultaneous_trays_both_log_on_exit_without_dropping(monkeypatch):
     assert [r["verified_packets"] for r in logged] == [12, 10]
     assert logged[0]["verdict_level"] == "pass"
     assert logged[1]["verdict_level"] == "defect"
+
+
+def test_crate_sized_packet_hallucination_rejected():
+    import app
+
+    app.camera_stream.stop()
+    app.snapshot_writer.stop()
+
+    worker = app.VideoCameraStream.__new__(app.VideoCameraStream)
+    img_w, img_h = 1280, 720
+    crate = np.array([[220, 140, 560, 460]], dtype=np.float32)
+    # Single crate-spanning Red_Packet hallucination (~85% of crate) must be dropped
+    giant_pkt = np.array([[235, 155, 545, 445]], dtype=np.float32)
+    boxes = np.vstack([crate, giant_pkt])
+    scores = np.array([0.85, 0.51], dtype=np.float32)
+    classes = np.array([1, 4], dtype=int)
+
+    crates = worker._segment_crates_and_packets(boxes, scores, classes, img_w, img_h, axis_hint="horizontal")
+    assert len(crates) == 1
+    assert crates[0]["total_optical_packets"] == 0
+
+    # Real 1L TeaMate packets inside the same crate (~140x48 each) must be preserved
+    t_boxes, t_scores, t_classes = _make_teammate_frame_detections(220, 560, n_pkts=12, y1=140, y2=460)
+    crates_real = worker._segment_crates_and_packets(t_boxes, t_scores, t_classes, img_w, img_h, axis_hint="horizontal")
+    assert len(crates_real) == 1
+    assert crates_real[0]["total_optical_packets"] == 12
+
+
+def test_enhance_crate_crop_adaptive_trigger():
+    import app
+
+    # Well-exposed crop should remain untouched
+    normal_crop = np.full((120, 120, 3), 120, dtype=np.uint8)
+    out_norm, did_norm = app.enhance_crate_crop_for_inference(normal_crop)
+    assert did_norm is False
+    assert out_norm is normal_crop
+
+    # Overexposed crop (dark rim + bright glare interior) should trigger highlight compression + CLAHE
+    glare_crop = np.full((120, 120, 3), 235, dtype=np.uint8)
+    glare_crop[:10, :] = 60
+    glare_crop[-10:, :] = 60
+    glare_crop[30:90, 30:90] = 250
+    out_glare, did_glare = app.enhance_crate_crop_for_inference(glare_crop)
+    assert did_glare is True
+    assert out_glare.shape == glare_crop.shape
+    assert float(out_glare.std()) > float(glare_crop.std())
+
+
+def test_two_stage_crate_crop_refinement_and_upper_cluster_consensus():
+    import app
+
+    app.camera_stream.stop()
+    app.snapshot_writer.stop()
+
+    class StubEngine:
+        in_w = 544
+        in_h = 544
+
+        def __init__(self):
+            self.calls = []
+
+        def predict_bgr(self, img, conf_thresh):
+            self.calls.append((img.shape, float(conf_thresh)))
+            # Emit 24 Gold (Yellow_Packet=6) boxes in 544x544 crop coordinates
+            pkt_boxes = [
+                [40 + c * 78, 40 + r * 115, 108 + c * 78, 145 + r * 115]
+                for r in range(4)
+                for c in range(6)
+            ]
+            return (
+                np.array(pkt_boxes, dtype=np.float32),
+                np.full((24,), 0.48, dtype=np.float32),
+                np.full((24,), 6, dtype=int),
+            )
+
+    stub = StubEngine()
+    frame = np.full((720, 1280, 3), 230, dtype=np.uint8)
+    # Pass 1 detected one small crate (340x320) with 1 crate-sized Red_Packet hallucination
+    p1_boxes = np.array([[500, 140, 840, 460], [515, 155, 825, 445]], dtype=np.float32)
+    p1_scores = np.array([0.82, 0.44], dtype=np.float32)
+    p1_classes = np.array([1, 4], dtype=int)
+
+    out_b, out_s, out_c = app.VideoCameraStream._refine_small_crates(
+        frame, p1_boxes, p1_scores, p1_classes, 0.40, engine=stub
+    )
+    assert len(stub.calls) == 1
+    assert stub.calls[0][0] == (544, 544, 3)
+    assert stub.calls[0][1] == pytest.approx(0.25)
+    assert int(np.sum(out_c == 1)) == 1
+    assert int(np.sum(out_c == 6)) == 24
+    assert int(np.sum(out_c == 4)) == 0
+    # Mapped coordinates must fall inside the full-frame crate region
+    pkt_b = out_b[out_c == 6]
+    assert float(pkt_b[:, 0].min()) >= 480.0 and float(pkt_b[:, 2].max()) <= 860.0
+
+    # Close-up full-frame crate (>= 65% width & height) must skip Pass 2
+    stub_full = StubEngine()
+    big_b = np.array([[40, 20, 1220, 700]], dtype=np.float32)
+    big_s = np.array([0.90], dtype=np.float32)
+    big_c = np.array([1], dtype=int)
+    app.VideoCameraStream._refine_small_crates(frame, big_b, big_s, big_c, 0.40, engine=stub_full)
+    assert stub_full.calls == []
+
+    # Consensus should promote a split upper cluster [22, 23, 24, 23, 22] over glare-zone [7, 7, 7, 8, 8, 8]
+    reg = app.CrateAccuracyRegulator()
+    tr = app.CrateTrackRecord(track_id=1, bbox=[500, 140, 840, 460], center=(670.0, 300.0))
+    for i, cnt in enumerate([7, 7, 7, 8, 8, 8, 22, 23, 24, 23, 22]):
+        is_glare = cnt < 10
+        tr.roi_observations.append({
+            "raw_count": cnt,
+            "variant_counts_weighted": {"red_500" if is_glare else "gold_500": float(cnt) * 0.4},
+            "variant_counts": {"red_500" if is_glare else "gold_500": cnt},
+            "cx_norm": 0.30 + i * 0.04,
+            "cy_norm": 0.42,
+            "conf_sum": float(cnt) * 0.4,
+        })
+    res = reg._compute_pass_consensus(tr)
+    assert res["dominant_id"] == "gold_500"
+    assert res["verified_packets"] in (22, 23)
+

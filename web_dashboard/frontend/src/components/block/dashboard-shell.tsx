@@ -8,8 +8,9 @@ import * as TabsPrimitive from "@radix-ui/react-tabs";
 import { cva, type VariantProps } from "class-variance-authority";
 import { Check, ChevronDown, Menu, X } from "lucide-react";
 import { animate, AnimatePresence, motion, useMotionValue, useReducedMotion } from "motion/react";
-import { createContext, createElement, memo, useCallback, useContext, useEffect, useId, useMemo, useRef, useState } from "react";
+import { createContext, createElement, forwardRef, memo, useCallback, useContext, useEffect, useId, useMemo, useRef, useState } from "react";
 import type { ComponentProps, CSSProperties, ElementType, FocusEvent, KeyboardEvent, PointerEvent, ReactNode, Ref, RefObject } from "react";
+import { Button, type ButtonProps, type ButtonVariant } from "@/components/motion/button/base";
 import { cn } from "@/lib/utils";
 import "./dashboard-shell.css";
 
@@ -50,11 +51,31 @@ export const dashboardButtonVariants = cva(
   },
 );
 
-export type DashboardButtonProps = ComponentProps<"button"> & VariantProps<typeof dashboardButtonVariants>;
+const BASE_VARIANT_MAP: Record<NonNullable<VariantProps<typeof dashboardButtonVariants>["variant"]>, ButtonVariant> = {
+  primary: "primary",
+  secondary: "secondary",
+  muted: "secondary",
+  ghost: "ghost",
+  danger: "primary",
+};
 
-export function DashboardButton({ variant, size, className, type = "button", ...props }: DashboardButtonProps) {
-  return <button type={type} className={cn(dashboardButtonVariants({ variant, size }), className)} {...props} />;
-}
+export type DashboardButtonProps = Omit<ButtonProps, "variant" | "size"> & VariantProps<typeof dashboardButtonVariants>;
+
+export const DashboardButton = forwardRef<HTMLButtonElement, DashboardButtonProps>(function DashboardButton(
+  { variant, size, className, type = "button", ...props },
+  ref,
+) {
+  return (
+    <Button
+      ref={ref}
+      type={type}
+      variant={BASE_VARIANT_MAP[variant ?? "secondary"]}
+      size={size ?? "sm"}
+      className={cn(dashboardButtonVariants({ variant, size }), className)}
+      {...props}
+    />
+  );
+});
 
 // Menus and popovers portal to the body, outside the shell, so they carry the layer class that holds the palette.
 const layerClassName =
@@ -432,6 +453,8 @@ export type DashboardShellProps = Omit<ComponentProps<"div">, "title" | "childre
   navigationLabel?: string;
   /** Renders navigation items that have an `href`, such as Next.js `Link` for client-side routing. Defaults to `<a>`. */
   linkComponent?: ElementType;
+  /** Custom renderer for the sidebar navigation area. */
+  renderNavigation?: (ctx: { activeItemId?: string; onSelect: (id: string) => void }) => ReactNode;
 };
 
 const ShellLinkContext = createContext<ElementType>("a");
@@ -497,6 +520,7 @@ export function DashboardShell({
   maxSidebarWidth = 400,
   navigationLabel = "Navigation",
   linkComponent = "a",
+  renderNavigation,
   className,
   style,
   ...props
@@ -628,7 +652,7 @@ export function DashboardShell({
 
   const Heading = `h${headingLevel}` as "h1" | "h2" | "h3";
 
-  const sidebarProps = { brand, navigation, secondaryNavigation, footer: sidebarFooter, activeItemId: activeItem, navigationLabel };
+  const sidebarProps = { brand, navigation, secondaryNavigation, footer: sidebarFooter, activeItemId: activeItem, navigationLabel, renderNavigation };
 
   const renderHeader = (tabList?: ReactNode) => (
     <header className="shrink-0">
@@ -871,6 +895,7 @@ type SidebarContentProps = {
   footer?: ReactNode;
   activeItemId?: string;
   navigationLabel: string;
+  renderNavigation?: DashboardShellProps["renderNavigation"];
   onSelect: (id: string) => void;
   onClose?: () => void;
   closeButtonRef?: Ref<HTMLButtonElement>;
@@ -883,6 +908,7 @@ const SidebarContent = memo(function SidebarContent({
   footer,
   activeItemId,
   navigationLabel,
+  renderNavigation,
   onSelect,
   onClose,
   closeButtonRef,
@@ -912,19 +938,23 @@ const SidebarContent = memo(function SidebarContent({
         aria-label={navigationLabel}
         className="obsidian-dashboard-shell-scroll min-h-0 flex-1 overflow-y-auto overflow-x-hidden overscroll-contain"
       >
-        <HoverHighlightList>
-          {navigation.map((section, index) => (
-            <NavSection
-              key={section.id}
-              title={section.title}
-              items={section.items}
-              activeItemId={activeItemId}
-              pillId={pillId}
-              onSelect={onSelect}
-              className={index < navigation.length - 1 ? "border-b border-(--obsidian-dashboard-shell-border)" : undefined}
-            />
-          ))}
-        </HoverHighlightList>
+        {renderNavigation ? (
+          renderNavigation({ activeItemId, onSelect })
+        ) : (
+          <HoverHighlightList>
+            {navigation.map((section, index) => (
+              <NavSection
+                key={section.id}
+                title={section.title}
+                items={section.items}
+                activeItemId={activeItemId}
+                pillId={pillId}
+                onSelect={onSelect}
+                className={index < navigation.length - 1 ? "border-b border-(--obsidian-dashboard-shell-border)" : undefined}
+              />
+            ))}
+          </HoverHighlightList>
+        )}
       </motion.nav>
 
       {secondaryNavigation && secondaryNavigation.length > 0 && (
@@ -1029,9 +1059,9 @@ function NavItem({ item, isActive, isQuiet, pillId, onSelect }: NavItemProps) {
         // The link component comes from the app, usually next/link, and keeps its identity between renders.
         createElement(linkComponent, { href: item.href, ...shared }, content)
       ) : (
-        <button type="button" {...shared}>
+        <Button variant="ghost" size="sm" {...shared}>
           {content}
-        </button>
+        </Button>
       )}
     </li>
   );

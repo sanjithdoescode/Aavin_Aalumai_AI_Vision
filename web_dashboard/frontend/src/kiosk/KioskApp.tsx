@@ -4,9 +4,10 @@ import {
   Gauge, Maximize, Minimize, Package, ScanLine, Wifi, WifiOff,
 } from 'lucide-react';
 import logo from '../assets/aavin_aalumai_logo.jpg';
+import { Button } from '@/components/motion/button/base';
+import { AnimatedCounter } from '@/components/ui/animated-counter';
 import { useSSE } from '../hooks/useSSE';
 import { useCameraFeed } from '../hooks/useCameraFeed';
-import { count, passRate, volume } from '../lib/format';
 
 const verdictStyles = {
   normal: { icon: ScanLine, classes: 'border-sky-200 bg-sky-50 text-sky-950' },
@@ -63,10 +64,10 @@ export function KioskApp() {
   else if (hasCrate) verdict = frame?.verdict || 'Inspecting crate';
 
   const shiftMetrics = [
-    { label: 'Shift crates', value: count(stats?.total_crates), icon: Package, color: 'bg-sky-50 text-sky-700' },
-    { label: 'Passed', value: count(stats?.passed_crates), icon: CheckCircle2, color: 'bg-emerald-50 text-emerald-700' },
-    { label: 'Defects', value: count(stats?.defect_crates), icon: AlertOctagon, color: 'bg-rose-50 text-rose-700' },
-    { label: 'Pass rate', value: passRate(stats), icon: Gauge, color: 'bg-sky-50 text-sky-700' },
+    { label: 'Shift crates', value: stats ? <AnimatedCounter value={stats.total_crates} grouping="indian" /> : '—', icon: Package, color: 'bg-sky-50 text-sky-700' },
+    { label: 'Passed', value: stats ? <AnimatedCounter value={stats.passed_crates} grouping="indian" /> : '—', icon: CheckCircle2, color: 'bg-emerald-50 text-emerald-700' },
+    { label: 'Defects', value: stats ? <AnimatedCounter value={stats.defect_crates} grouping="indian" /> : '—', icon: AlertOctagon, color: 'bg-rose-50 text-rose-700' },
+    { label: 'Pass rate', value: stats?.total_crates ? <AnimatedCounter value={stats.pass_rate_pct} decimals={1} grouping="indian" suffix="%" /> : '—', icon: Gauge, color: 'bg-sky-50 text-sky-700' },
   ];
 
   return (
@@ -86,14 +87,15 @@ export function KioskApp() {
               {connectionLabel}
             </span>
             {document.fullscreenEnabled && (
-              <button
-                type="button"
+              <Button
+                variant="outline"
+                size="md"
                 onClick={toggleFullscreen}
-                className="inline-flex items-center gap-2 rounded-lg border border-sky-200 bg-sky-50 px-3 py-1.5 text-sm font-semibold text-sky-900 hover:bg-sky-100 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-sky-600 sm:text-base"
+                className="rounded-lg border-sky-200 bg-sky-50 px-3 text-sm font-semibold text-sky-900 hover:bg-sky-100 sm:text-base"
               >
                 {fullscreen ? <Minimize aria-hidden="true" className="size-4" /> : <Maximize aria-hidden="true" className="size-4" />}
                 {fullscreen ? 'Exit fullscreen' : 'Fullscreen'}
-              </button>
+              </Button>
             )}
           </div>
         </div>
@@ -145,9 +147,13 @@ export function KioskApp() {
                   Milk pouches
                 </dt>
                 <dd className="mt-2 font-mono text-[clamp(1.75rem,3.2vw,4rem)] leading-none font-bold tracking-tight">
-                  {hasCrate ? count(frame?.verified_packets ?? frame?.total_packets) : '—'}
+                  {hasCrate && (frame?.verified_packets ?? frame?.total_packets) != null
+                    ? <AnimatedCounter value={frame?.verified_packets ?? frame?.total_packets ?? 0} grouping="indian" />
+                    : '—'}
                   {hasCrate && frame?.expected_packets != null && (
-                    <span className="ml-1 inline-block text-[clamp(0.9rem,1.5vw,1.75rem)] font-medium text-slate-600">/ {count(frame.expected_packets)}</span>
+                    <span className="ml-1 inline-block text-[clamp(0.9rem,1.5vw,1.75rem)] font-medium text-slate-600">
+                      / <AnimatedCounter value={frame.expected_packets} grouping="indian" />
+                    </span>
                   )}
                 </dd>
                 {hasCrate && frame?.dominant_name && <dd className="mt-2 text-sm font-medium wrap-break-word text-slate-600 xl:text-base">{frame.dominant_name}</dd>}
@@ -158,7 +164,9 @@ export function KioskApp() {
                   Crate volume
                 </dt>
                 <dd className="mt-2 font-mono text-[clamp(1.75rem,3.2vw,4rem)] leading-none font-bold tracking-tight text-sky-800">
-                  {hasCrate ? volume(frame?.total_liters) : '—'}
+                  {hasCrate && frame?.total_liters != null
+                    ? <AnimatedCounter value={frame.total_liters} decimals={1} grouping="indian" />
+                    : '—'}
                   <span className="ml-1 text-[clamp(0.9rem,1.5vw,1.75rem)] font-medium text-slate-600">L</span>
                 </dd>
                 <dd className="mt-2 text-sm font-medium text-slate-600 xl:text-base">12.0 L target</dd>
@@ -189,8 +197,8 @@ export function KioskApp() {
         <div className="mx-auto flex max-w-[120rem] flex-wrap items-center justify-between gap-x-6 gap-y-2 px-4 py-3 text-sm text-slate-600 sm:px-6 lg:px-8">
           <dl className="flex flex-wrap gap-x-5 gap-y-1">
             <div className="flex gap-2"><dt>Decode</dt><dd className="font-mono font-semibold text-slate-900">{frame?.decode_mode ?? '—'}</dd></div>
-            <div className="flex gap-2"><dt>Inference</dt><dd className="font-mono font-semibold text-slate-900">{inferenceFps == null ? '—' : `${volume(inferenceFps)} fps`}</dd></div>
-            <div className="flex gap-2"><dt>Latency</dt><dd className="font-mono font-semibold text-slate-900">{frame?.latency_ms == null ? '—' : `${volume(frame.latency_ms)} ms`}</dd></div>
+            <div className="flex gap-2"><dt>Inference</dt><dd className="font-mono font-semibold text-slate-900">{inferenceFps == null ? '—' : <AnimatedCounter value={inferenceFps} decimals={1} grouping="indian" suffix=" fps" />}</dd></div>
+            <div className="flex gap-2"><dt>Latency</dt><dd className="font-mono font-semibold text-slate-900">{frame?.latency_ms == null ? '—' : <AnimatedCounter value={frame.latency_ms} decimals={1} grouping="indian" suffix=" ms" />}</dd></div>
           </dl>
           <p>Aavin Madurai · Aavin Aalumai</p>
         </div>

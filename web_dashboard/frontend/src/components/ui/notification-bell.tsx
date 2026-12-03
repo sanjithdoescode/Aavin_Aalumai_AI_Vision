@@ -16,6 +16,7 @@ import {
   type AnimationPlaybackControls,
   type MotionValue,
 } from "motion/react";
+import { Button } from "@/components/motion/button/base";
 import { cn } from "@/lib/utils";
 
 const SURFACE = "bg-[#F4F4F9] dark:bg-[#262626]";
@@ -336,8 +337,9 @@ export function NotificationBell({
   }
 
   return (
-    <button
-      type="button"
+    <Button
+      variant="ghost"
+      size="icon"
       data-slot="notification-bell"
       className={cn(
         "relative grid place-items-center rounded-full outline-none transition-transform active:scale-90 focus-visible:ring-2 focus-visible:ring-ring motion-reduce:active:scale-100",
@@ -351,7 +353,7 @@ export function NotificationBell({
       {label}
       <BellIcon side={size * ICON} swing={swing} clapper={clapper} />
       {badge}
-    </button>
+    </Button>
   );
 }
 
