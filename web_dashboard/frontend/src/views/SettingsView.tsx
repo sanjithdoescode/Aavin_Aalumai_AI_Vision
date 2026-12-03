@@ -1,8 +1,16 @@
-import { useEffect, useState, type FormEvent } from 'react';
-import { Camera, RefreshCw, Save, Terminal, Upload } from 'lucide-react';
+import { useEffect, useState, type FormEvent, type ReactNode } from 'react';
+import { Camera, ChevronDown, RefreshCw, Save, Terminal, Upload } from 'lucide-react';
+import { Button } from '@/components/motion/button/base';
+import { AnimatedCounter } from '@/components/ui/animated-counter';
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuRadioGroup,
+  DropdownMenuRadioItem,
+  DropdownMenuTrigger,
+} from '@/components/motion/dropdown-menu';
 import { toast } from '@/components/ui/toast';
 import { getJson, postForm, type MutationResult } from '../lib/api';
-import { count, volume } from '../lib/format';
 import type { CameraOption, DiagnosticsData, ProductionStats } from '../types';
 
 type Settings = { confidence_threshold?: number; auto_log_enabled?: boolean; camera_index?: string | number };
@@ -25,6 +33,8 @@ export function SettingsView({ stats, live, onUpdateSettings }: {
   const [confidence, setConfidence] = useState<number>();
   const [autoLog, setAutoLog] = useState<boolean>();
   const activeCamera = cameras.find((camera) => camera.active)?.id ?? stats?.camera_index;
+  const currentCameraId = selectedCamera ?? (activeCamera !== undefined ? String(activeCamera) : '');
+  const currentCamera = cameras.find((camera) => camera.id === currentCameraId);
   const confidenceValue = confidence ?? stats?.confidence_threshold;
   const autoLogValue = autoLog ?? stats?.auto_log_enabled;
   const frame = live ? stats?.current_frame : undefined;
@@ -117,20 +127,20 @@ export function SettingsView({ stats, live, onUpdateSettings }: {
     }
   }
 
-  const status = [
+  const status: [string, ReactNode][] = [
     ['Active source', diagnostics?.active_source_label],
     ['Pipeline', diagnostics?.pipeline_status],
     ['Decoder', diagnostics?.decode_mode],
     ['NVDEC H.265', diagnostics && (diagnostics.gstreamer_caps.nvh265dec ? 'Available' : 'Unavailable')],
     ['Model mode', diagnostics?.model_mode ?? stats?.model_mode],
     ['GPU', diagnostics?.gpu_name],
-    ['GPU memory', diagnostics && `${count(diagnostics.gpu_vram_mb)} / ${count(diagnostics.gpu_total_mb)} MB`],
-    ['Capture', frame && `${volume(frame.capture_fps)} fps`],
-    ['Inference', frame && `${volume(frame.inference_fps ?? frame.fps)} fps`],
-    ['Stream', frame && `${volume(frame.stream_fps)} fps`],
-    ['Frame age', frame && `${volume(frame.frame_age_ms)} ms`],
-    ['Inference latency', frame && `${volume(frame.latency_ms)} ms`],
-    ['Stream subscribers', count(diagnostics?.stream_subscribers)],
+    ['GPU memory', diagnostics && <><AnimatedCounter value={diagnostics.gpu_vram_mb} grouping="indian" /> / <AnimatedCounter value={diagnostics.gpu_total_mb} grouping="indian" suffix=" MB" /></>],
+    ['Capture', frame && <AnimatedCounter value={frame.capture_fps} decimals={1} grouping="indian" suffix=" fps" />],
+    ['Inference', frame && <AnimatedCounter value={frame.inference_fps ?? frame.fps} decimals={1} grouping="indian" suffix=" fps" />],
+    ['Stream', frame && <AnimatedCounter value={frame.stream_fps} decimals={1} grouping="indian" suffix=" fps" />],
+    ['Frame age', frame && <AnimatedCounter value={frame.frame_age_ms} decimals={1} grouping="indian" suffix=" ms" />],
+    ['Inference latency', frame && <AnimatedCounter value={frame.latency_ms} decimals={1} grouping="indian" suffix=" ms" />],
+    ['Stream subscribers', diagnostics ? <AnimatedCounter value={diagnostics.stream_subscribers} grouping="indian" /> : undefined],
     ['App version', diagnostics?.app_version ?? stats?.app_version],
   ];
 
@@ -140,23 +150,49 @@ export function SettingsView({ stats, live, onUpdateSettings }: {
         <section aria-labelledby="camera-settings" className="console-panel min-w-0 p-4 sm:p-5">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <h2 id="camera-settings" className="flex items-center gap-2 text-lg font-bold"><Camera aria-hidden="true" className="size-5 text-blue-700" />Camera source</h2>
-            <button type="button" className="console-button" disabled={loadingCameras || Boolean(pending)} onClick={() => void fetchCameras()}>
+            <Button variant="secondary" size="sm" disabled={loadingCameras || Boolean(pending)} onClick={() => void fetchCameras()}>
               <RefreshCw aria-hidden="true" className="size-4" />{loadingCameras ? 'Refreshing…' : 'Refresh sources'}
-            </button>
+            </Button>
           </div>
           <form onSubmit={changeSource} className="mt-4 space-y-3">
-            <label className="block space-y-1 text-sm font-semibold">
-              <span>Video input</span>
-              <select className="console-input" value={selectedCamera ?? activeCamera ?? ''} disabled={Boolean(pending) || !cameras.length} onChange={(event) => setSelectedCamera(event.target.value)}>
-                <option value="" disabled>Choose a source</option>
-                {cameras.map((camera) => <option key={camera.id} value={camera.id}>{camera.name}</option>)}
-              </select>
-            </label>
+            <div className="space-y-1">
+              <label htmlFor="video-input-trigger" className="block text-sm font-semibold">
+                Video input
+              </label>
+              <DropdownMenu>
+                <DropdownMenuTrigger disabled={Boolean(pending) || !cameras.length}>
+                  <Button
+                    variant="outline"
+                    size="md"
+                    id="video-input-trigger"
+                    disabled={Boolean(pending) || !cameras.length}
+                    className="w-full justify-between rounded-[0.55rem] border-[#a9b9cc] bg-white px-2.5 text-left text-base font-normal hover:bg-white disabled:cursor-not-allowed disabled:opacity-55"
+                  >
+                    <span className={currentCamera ? 'truncate' : 'truncate text-slate-500'}>
+                      {currentCamera ? currentCamera.name : 'Choose a source'}
+                    </span>
+                    <ChevronDown
+                      aria-hidden="true"
+                      className="size-4 shrink-0 text-slate-600 transition-transform [[data-state=open]>&]:rotate-180"
+                    />
+                  </Button>
+                </DropdownMenuTrigger>
+                <DropdownMenuContent className="min-w-64 max-w-[min(24rem,calc(100vw-2rem))]">
+                  <DropdownMenuRadioGroup value={currentCameraId} onValueChange={setSelectedCamera}>
+                    {cameras.map((camera) => (
+                      <DropdownMenuRadioItem key={camera.id} value={camera.id} closeOnSelect>
+                        <span className="truncate">{camera.name}</span>
+                      </DropdownMenuRadioItem>
+                    ))}
+                  </DropdownMenuRadioGroup>
+                </DropdownMenuContent>
+              </DropdownMenu>
+            </div>
             {cameraListError && <p role="alert" className="text-sm text-rose-800">{cameraListError}</p>}
             {!cameras.length && !loadingCameras && !cameraListError && <p className="text-sm text-slate-600">No camera sources found.</p>}
-            <button className="console-button console-primary" disabled={Boolean(pending) || selectedCamera === undefined || String(activeCamera) === selectedCamera}>
+            <Button type="submit" variant="primary" size="md" disabled={Boolean(pending) || selectedCamera === undefined || String(activeCamera) === selectedCamera}>
               {pending === 'camera' ? 'Switching…' : 'Apply camera source'}
-            </button>
+            </Button>
           </form>
           <div className="mt-4 border-t border-slate-200 pt-4">
             <label className="space-y-2 text-sm font-semibold">
@@ -171,7 +207,7 @@ export function SettingsView({ stats, live, onUpdateSettings }: {
           <h2 id="inspection-settings" className="text-lg font-bold">Inspection settings</h2>
           <fieldset className="mt-4 space-y-4" disabled={Boolean(pending) || confidenceValue == null || autoLogValue == null}>
             <label className="block space-y-2 text-sm font-semibold">
-              <span className="flex justify-between gap-2">Confidence threshold <span>{confidenceValue == null ? '—' : `${Math.round(confidenceValue * 100)}%`}</span></span>
+              <span className="flex justify-between gap-2">Confidence threshold <span>{confidenceValue == null ? '—' : <AnimatedCounter value={Math.round(confidenceValue * 100)} suffix="%" />}</span></span>
               <input className="block w-full accent-blue-700" type="range" min={0.1} max={0.9} step={0.05} value={confidenceValue ?? 0.4} onChange={(event) => setConfidence(Number(event.target.value))} />
             </label>
             <label className="flex items-start gap-3 rounded-lg border border-slate-200 bg-slate-50 p-3 text-sm">
@@ -179,18 +215,18 @@ export function SettingsView({ stats, live, onUpdateSettings }: {
               <span><span className="block font-bold">Automatically log inspected crates</span>Record each crate as it passes the inspection boundary.</span>
             </label>
             {settingsError && <p role="alert" className="text-sm font-medium text-rose-800">{settingsError}</p>}
-            <button className="console-button console-primary" disabled={confidenceValue === stats?.confidence_threshold && autoLogValue === stats?.auto_log_enabled && !settingsError}>
+            <Button type="submit" variant="primary" size="md" disabled={confidenceValue === stats?.confidence_threshold && autoLogValue === stats?.auto_log_enabled && !settingsError}>
               <Save aria-hidden="true" className="size-4" />{pending === 'inspection' ? 'Saving…' : 'Save inspection settings'}
-            </button>
+            </Button>
           </fieldset>
         </form>
       </div>
       <section aria-labelledby="diagnostics" className="console-panel p-4 sm:p-5">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <h2 id="diagnostics" className="flex items-center gap-2 text-lg font-bold"><Terminal aria-hidden="true" className="size-5 text-blue-700" />Pipeline diagnostics</h2>
-          <button type="button" className="console-button" disabled={loadingDiagnostics} onClick={() => void fetchDiagnostics()}>
+          <Button type="button" variant="secondary" size="sm" disabled={loadingDiagnostics} onClick={() => void fetchDiagnostics()}>
             <RefreshCw aria-hidden="true" className="size-4" />{loadingDiagnostics ? 'Refreshing…' : 'Refresh diagnostics'}
-          </button>
+          </Button>
         </div>
         {diagnosticsError && <p role="alert" className="mt-2 text-sm text-rose-800">{diagnosticsError}</p>}
         <dl className="mt-4 grid grid-cols-2 gap-2 sm:grid-cols-3 xl:grid-cols-5">

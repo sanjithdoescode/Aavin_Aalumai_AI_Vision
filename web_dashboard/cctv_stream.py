@@ -141,14 +141,14 @@ class GstRTSPReader:
     def __init__(
         self,
         rtsp_url: Optional[str] = None,
-        width: int = 1280,
-        height: int = 720,
+        width: Optional[int] = None,
+        height: Optional[int] = None,
         reconnect_delay: float = 1.5,
     ):
         self.rtsp_url = rtsp_url or DEFAULT_CCTV_RTSP
-        self.width = width
-        self.height = height
-        self.frame_bytes = width * height * 3
+        self.width = max(320, int(width if width is not None else os.environ.get("AAVIN_CCTV_WIDTH", "1280")))
+        self.height = max(240, int(height if height is not None else os.environ.get("AAVIN_CCTV_HEIGHT", "720")))
+        self.frame_bytes = self.width * self.height * 3
         self.reconnect_delay = reconnect_delay
 
         self.lock = threading.RLock()

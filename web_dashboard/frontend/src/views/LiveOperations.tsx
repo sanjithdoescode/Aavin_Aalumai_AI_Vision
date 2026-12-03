@@ -1,10 +1,11 @@
 import { useRef, useState } from 'react';
 import { AlertOctagon, AlertTriangle, Camera, CameraOff, CheckCircle2, PlayCircle, RotateCcw, ScanLine } from 'lucide-react';
 import { DashboardConfirmDialog } from '@/components/block/dashboard-shell';
+import { Button } from '@/components/motion/button/base';
+import { AnimatedCounter } from '@/components/ui/animated-counter';
 import { useCameraFeed } from '../hooks/useCameraFeed';
-import { alertKey, count, volume } from '../lib/format';
 import { milkVariantName } from '../lib/variants';
-import type { ProductionStats, AlertItem } from '../types';
+import type { ProductionStats } from '../types';
 
 const verdictStyles = {
   pass: { icon: CheckCircle2, style: 'border-emerald-200 bg-emerald-50 text-emerald-950', label: 'Inspection passed' },
@@ -13,10 +14,9 @@ const verdictStyles = {
   normal: { icon: ScanLine, style: 'border-slate-200 bg-white text-slate-900', label: 'Crate inspection' },
 };
 
-export function LiveOperations({ stats, live, alerts, onTriggerInspection, onResetShift }: {
+export function LiveOperations({ stats, live, onTriggerInspection, onResetShift }: {
   stats: ProductionStats | null;
   live: boolean;
-  alerts: AlertItem[];
   onTriggerInspection: () => Promise<void>;
   onResetShift: () => Promise<void>;
 }) {
@@ -33,7 +33,6 @@ export function LiveOperations({ stats, live, alerts, onTriggerInspection, onRes
   const inspection = live && !cameraStatus && frame?.has_crate ? frame : undefined;
   const verdict = verdictStyles[inspection?.verdict_level ?? (cameraStatus || !live ? 'warn' : 'normal')] ?? verdictStyles.normal;
   const verdictText = !live ? 'Waiting for live data' : cameraStatus ?? inspection?.verdict ?? 'Awaiting crate';
-  const exceptions = alerts.filter((alert) => alert.level !== 'info');
   const isSimulation = frame?.pipeline_status === 'SIM' || frame?.decode_mode === 'SIM';
 
   async function inspect() {
@@ -71,9 +70,9 @@ export function LiveOperations({ stats, live, alerts, onTriggerInspection, onRes
           </div>
           <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-3 sm:px-5">
             <span className="text-sm font-medium text-slate-700">{stats ? (stats.auto_log_enabled ? 'Automatic inspection enabled' : 'Automatic inspection disabled') : 'Inspection settings unavailable'}</span>
-            <button type="button" onClick={inspect} disabled={triggering || !inspection} className="console-button console-primary">
+            <Button variant="primary" size="md" onClick={inspect} disabled={triggering || !inspection}>
               <PlayCircle aria-hidden="true" className="size-4" />{triggering ? 'Inspecting…' : 'Inspect crate'}
-            </button>
+            </Button>
           </div>
         </section>
         <section aria-labelledby="live-verdict" className={`console-panel min-w-0 p-5 sm:p-6 ${verdict.style}`}>
@@ -84,11 +83,23 @@ export function LiveOperations({ stats, live, alerts, onTriggerInspection, onRes
           <dl className="mt-5 grid grid-cols-2 gap-3">
             <div className="min-w-0 rounded-lg border border-current/15 bg-white/70 p-3">
               <dt className="text-sm font-semibold">Verified pouches</dt>
-              <dd className="mt-1 text-2xl font-bold">{count(inspection?.verified_packets ?? inspection?.total_packets)}{inspection && <span className="text-sm font-medium"> / {count(inspection.expected_packets)}</span>}</dd>
+              <dd className="mt-1 text-2xl font-bold">
+                {inspection && (inspection.verified_packets ?? inspection.total_packets) != null
+                  ? <AnimatedCounter value={inspection.verified_packets ?? inspection.total_packets} grouping="indian" />
+                  : '—'}
+                {inspection && (
+                  <span className="text-sm font-medium">
+                    {' '}/ <AnimatedCounter value={inspection.expected_packets} grouping="indian" />
+                  </span>
+                )}
+              </dd>
             </div>
             <div className="min-w-0 rounded-lg border border-current/15 bg-white/70 p-3">
               <dt className="text-sm font-semibold">Crate volume</dt>
-              <dd className="mt-1 text-2xl font-bold">{volume(inspection?.total_liters)} <span className="text-sm font-medium">L</span></dd>
+              <dd className="mt-1 text-2xl font-bold">
+                {inspection?.total_liters != null ? <AnimatedCounter value={inspection.total_liters} decimals={1} grouping="indian" /> : '—'}{' '}
+                <span className="text-sm font-medium">L</span>
+              </dd>
               <dd className="text-sm">12.0 L target</dd>
             </div>
           </dl>
@@ -98,7 +109,7 @@ export function LiveOperations({ stats, live, alerts, onTriggerInspection, onRes
             {!!Object.keys(inspection.breakdown ?? {}).length && (
               <dl aria-label="Detected pouch breakdown" className="mt-3 divide-y divide-current/15 border-t border-current/15 text-sm">
                 {Object.entries(inspection.breakdown).map(([sku, total]) => (
-                  <div key={sku} className="flex justify-between gap-3 py-1.5"><dt>{milkVariantName(sku)}</dt><dd className="font-semibold">{count(total)}</dd></div>
+                  <div key={sku} className="flex justify-between gap-3 py-1.5"><dt>{milkVariantName(sku)}</dt><dd className="font-semibold"><AnimatedCounter value={total} grouping="indian" /></dd></div>
                 ))}
               </dl>
             )}
@@ -106,25 +117,11 @@ export function LiveOperations({ stats, live, alerts, onTriggerInspection, onRes
         </section>
       </div>
 
-      <section aria-labelledby="live-exceptions" className="console-panel p-4 sm:p-5">
-        <div className="flex flex-wrap items-center justify-between gap-3">
-          <h2 id="live-exceptions" className="text-base font-bold">Recent exceptions</h2>
-          <button ref={resetButton} type="button" onClick={() => setConfirmReset(true)} disabled={resetting || !stats} className="console-button">
-            <RotateCcw aria-hidden="true" className="size-4" />{resetting ? 'Resetting…' : 'Reset shift counters'}
-          </button>
-        </div>
-        {exceptions.length ? (
-          <ul className="mt-2 divide-y divide-slate-200">
-            {exceptions.slice(0, 5).map((alert) => (
-              <li key={alertKey(alert)} className="flex flex-wrap gap-x-4 gap-y-1 py-2 text-sm">
-                <span className="font-medium text-slate-600">{alert.timestamp}</span>
-                <span className="min-w-0 flex-1 wrap-break-word">{alert.message}</span>
-                {alert.crate_id && alert.crate_id !== 'N/A' && <span className="text-slate-600">{alert.crate_id}</span>}
-              </li>
-            ))}
-          </ul>
-        ) : <p className="mt-2 text-sm text-slate-600">No exceptions to show.</p>}
-      </section>
+      <div className="flex flex-wrap items-center justify-end gap-3">
+        <Button ref={resetButton} variant="secondary" size="md" onClick={() => setConfirmReset(true)} disabled={resetting || !stats}>
+          <RotateCcw aria-hidden="true" className="size-4" />{resetting ? 'Resetting…' : 'Reset shift counters'}
+        </Button>
+      </div>
       <DashboardConfirmDialog
         open={confirmReset}
         onOpenChange={setConfirmReset}

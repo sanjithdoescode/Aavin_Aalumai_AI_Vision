@@ -34,9 +34,62 @@ export interface FrameStatus {
   stream_subscribers: number;
 }
 
+export interface ShiftInfo {
+  key: string;
+  folder: string;
+  label: string;
+  window: string;
+  shift_date: string;
+  month: string;
+  week: string;
+  day: string;
+}
+
+export interface FolderMetrics {
+  crate_count: number;
+  passed_count: number;
+  defect_count: number;
+  total_packets: number;
+  total_liters: number;
+  total_value_rs: number;
+}
+
+export interface ShiftFolderNode extends FolderMetrics {
+  id: string;
+  key: string;
+  label: string;
+  window: string;
+  is_current: boolean;
+  path: string;
+}
+
+export interface DayFolderNode extends FolderMetrics {
+  id: string;
+  label: string;
+  shifts: ShiftFolderNode[];
+}
+
+export interface WeekFolderNode extends FolderMetrics {
+  id: string;
+  label: string;
+  days: DayFolderNode[];
+}
+
+export interface MonthFolderNode extends FolderMetrics {
+  id: string;
+  label: string;
+  weeks: WeekFolderNode[];
+}
+
+export interface LogsHierarchy {
+  current_shift: ShiftInfo;
+  months: MonthFolderNode[];
+}
+
 export interface ProductionStats {
   shift_start: string;
   server_time: string;
+  current_shift?: ShiftInfo;
   total_crates: number;
   passed_crates: number;
   defect_crates: number;

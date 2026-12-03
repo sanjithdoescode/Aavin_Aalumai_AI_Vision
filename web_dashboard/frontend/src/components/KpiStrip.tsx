@@ -1,14 +1,41 @@
 import { Package, CheckCircle2, Droplets, IndianRupee, Layers } from 'lucide-react';
-import { count, currency, passRate, volume } from '../lib/format';
+import { AnimatedCounter } from '@/components/ui/animated-counter';
 import type { ProductionStats } from '../types';
 
 export function KpiStrip({ stats }: { stats: ProductionStats | null }) {
   const metrics = [
-    { label: 'Crates inspected', value: count(stats?.total_crates), icon: Package, detail: stats ? `${count(stats.passed_crates)} passed · ${count(stats.defect_crates)} defects` : null },
-    { label: 'Pass rate', value: passRate(stats), icon: CheckCircle2, tone: 'text-emerald-800' },
-    { label: 'Milk pouches', value: count(stats?.total_packets), icon: Layers },
-    { label: 'Milk volume', value: stats ? `${volume(stats.total_liters)} L` : '—', icon: Droplets },
-    { label: 'Shift valuation', value: currency(stats?.total_value_rs), icon: IndianRupee },
+    {
+      label: 'Crates inspected',
+      value: stats ? <AnimatedCounter value={stats.total_crates} grouping="indian" /> : '—',
+      icon: Package,
+      detail: stats ? (
+        <>
+          <AnimatedCounter value={stats.passed_crates} grouping="indian" /> passed ·{' '}
+          <AnimatedCounter value={stats.defect_crates} grouping="indian" /> defects
+        </>
+      ) : null,
+    },
+    {
+      label: 'Pass rate',
+      value: stats?.total_crates ? <AnimatedCounter value={stats.pass_rate_pct} decimals={1} grouping="indian" suffix="%" /> : '—',
+      icon: CheckCircle2,
+      tone: 'text-emerald-800',
+    },
+    {
+      label: 'Milk pouches',
+      value: stats ? <AnimatedCounter value={stats.total_packets} grouping="indian" /> : '—',
+      icon: Layers,
+    },
+    {
+      label: 'Milk volume',
+      value: stats ? <AnimatedCounter value={stats.total_liters} decimals={1} grouping="indian" suffix=" L" /> : '—',
+      icon: Droplets,
+    },
+    {
+      label: 'Shift valuation',
+      value: stats ? <AnimatedCounter value={stats.total_value_rs} grouping="indian" prefix="₹" /> : '—',
+      icon: IndianRupee,
+    },
   ];
 
   return (

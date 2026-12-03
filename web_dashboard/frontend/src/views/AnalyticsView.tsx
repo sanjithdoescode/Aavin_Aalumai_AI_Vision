@@ -1,7 +1,7 @@
 import { Clock, Droplets, Gauge } from 'lucide-react';
+import { AnimatedCounter } from '@/components/ui/animated-counter';
 import { KpiStrip } from '../components/KpiStrip';
-import { count, volume } from '../lib/format';
-import { milkVariantName } from '../lib/variants';
+import { milkVariantBarColors, milkVariantName } from '../lib/variants';
 import type { ProductionStats } from '../types';
 
 function parsePlantTime(value: string) {
@@ -36,11 +36,11 @@ export function AnalyticsView({ stats, live }: { stats: ProductionStats | null; 
           <dl className="mt-4 grid grid-cols-2 gap-3">
             <div className="rounded-lg border border-slate-200 bg-slate-50 p-3">
               <dt className="flex items-center gap-2 text-sm font-semibold"><Gauge aria-hidden="true" className="size-4 text-blue-700" />Crates per hour</dt>
-              <dd className="mt-2 text-2xl font-bold">{hasDuration ? count(Math.round(stats.total_crates / elapsedHours)) : '—'}</dd>
+              <dd className="mt-2 text-2xl font-bold">{hasDuration ? <AnimatedCounter value={Math.round(stats.total_crates / elapsedHours)} grouping="indian" /> : '—'}</dd>
             </div>
             <div className="rounded-lg border border-slate-200 bg-slate-50 p-3">
               <dt className="flex items-center gap-2 text-sm font-semibold"><Droplets aria-hidden="true" className="size-4 text-blue-700" />Litres per hour</dt>
-              <dd className="mt-2 text-2xl font-bold">{hasDuration ? volume(stats.total_liters / elapsedHours) : '—'}</dd>
+              <dd className="mt-2 text-2xl font-bold">{hasDuration ? <AnimatedCounter value={stats.total_liters / elapsedHours} decimals={1} grouping="indian" /> : '—'}</dd>
             </div>
           </dl>
         </section>
@@ -50,14 +50,18 @@ export function AnalyticsView({ stats, live }: { stats: ProductionStats | null; 
             <ul className="mt-4 space-y-4">
               {variants.map(([sku, packets]) => {
                 const share = 100 * packets / variantTotal;
+                const barColors = milkVariantBarColors(sku);
                 return (
                   <li key={sku}>
                     <div className="flex flex-wrap justify-between gap-2 text-sm">
                       <span className="font-semibold">{milkVariantName(sku)}</span>
-                      <span>{count(packets)} pouches · {volume(share)}%</span>
+                      <span>
+                        <AnimatedCounter value={packets} grouping="indian" /> pouches ·{' '}
+                        <AnimatedCounter value={share} decimals={1} grouping="indian" suffix="%" />
+                      </span>
                     </div>
-                    <div aria-hidden="true" className="mt-1.5 h-2 overflow-hidden rounded-full bg-blue-100">
-                      <div className="h-full rounded-full bg-blue-700" style={{ width: `${share}%` }} />
+                    <div aria-hidden="true" className={`mt-1.5 h-2 overflow-hidden rounded-full ${barColors.track}`}>
+                      <div className={`h-full rounded-full ${barColors.fill}`} style={{ width: `${share}%` }} />
                     </div>
                   </li>
                 );

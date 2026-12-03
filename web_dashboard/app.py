@@ -131,12 +131,26 @@ UPLOAD_DIR = BASE_DIR / "uploads"
 UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
 FRONTEND_DIST = Path(os.environ.get("AAVIN_FRONTEND_DIST", BASE_DIR / "frontend" / "dist"))
 AUDIT_LOG_CSV = DATA_DIR / "aavin_production_audit.csv"
+LOGS_DIR = DATA_DIR / "logs"
+LOGS_DIR.mkdir(parents=True, exist_ok=True)
 DB_PATH = DATA_DIR / "aavin_production.db"
 
 sys.path.insert(0, str(BASE_DIR))
 from db import ProductionDB
 from performance import BoundGpuInference, CapturedFrame, LatestFrame, PipelineTimings, read_bgr_frame
+from shift_logs import (
+    append_crate_to_shift_log,
+    build_logs_hierarchy,
+    classify_shift,
+    read_shift_folder_records,
+    resolve_shift_csv_path,
+    sync_db_crates_to_folders,
+)
 db = ProductionDB(DB_PATH)
+try:
+    sync_db_crates_to_folders(LOGS_DIR, db)
+except Exception as e:
+    print(f"[Shift Logs Sync Note]: {e}")
 pipeline_timings = PipelineTimings()
 audit_csv_lock = threading.Lock()
 
@@ -239,6 +253,7 @@ except Exception as e:
     ConveyorState = None
 
 # Import Hi-Focus CCTV RTSP Streaming Engine
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 try:
     from cctv_stream import GstRTSPReader, check_cctv_online, DEFAULT_CCTV_RTSP
 except Exception as e:
@@ -269,7 +284,7 @@ VARIANTS = {
     },
     2: {
         "id": "blue_500",
-        "name": "Blue (Standard Toned 500ml)",
+        "name": "Aavin Delite 500ml",
         "sku": "Purple_Packet",
         "is_crate": False,
         "volume_l": 0.5,
@@ -280,7 +295,7 @@ VARIANTS = {
     },
     3: {
         "id": "blue_200",
-        "name": "Blue (Standard Toned 200ml)",
+        "name": "Aavin Delite 200ml",
         "sku": "Purple_Packet_200",
         "is_crate": False,
         "volume_l": 0.2,
@@ -291,7 +306,7 @@ VARIANTS = {
     },
     4: {
         "id": "red_1000",
-        "name": "Red (Full Cream 1L)",
+        "name": "Aavin TeaMate 1000ml",
         "sku": "Red_Packet",
         "is_crate": False,
         "volume_l": 1.0,
@@ -302,7 +317,7 @@ VARIANTS = {
     },
     5: {
         "id": "red_500",
-        "name": "Red (Full Cream 500ml)",
+        "name": "Aavin TeaMate 500ml",
         "sku": "Red_Packet_500",
         "is_crate": False,
         "volume_l": 0.5,
@@ -313,7 +328,7 @@ VARIANTS = {
     },
     6: {
         "id": "gold_500",
-        "name": "Gold (Rich Special 500ml)",
+        "name": "Aavin Gold 500ml",
         "sku": "Yellow_Packet",
         "is_crate": False,
         "volume_l": 0.5,
@@ -598,6 +613,7 @@ def build_stats_payload() -> Dict[str, Any]:
         payload = {
             "shift_start": state.shift_start.strftime("%Y-%m-%d %H:%M:%S"),
             "server_time": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            "current_shift": classify_shift().to_dict(),
             "total_crates": int(state.total_crates),
             "passed_crates": int(state.passed_crates),
             "defect_crates": int(state.defect_crates),
@@ -1039,6 +1055,54 @@ def resolve_crate_capacity(dominant_id: str, raw_count: int, strict_mode: bool =
         return raw_count, expected, False, f"Underfilled (-{expected - raw_count} missing pkts)"
 
 
+_GAMMA_LUTS: Dict[float, np.ndarray] = {}
+_CLAHE_CROP = cv2.createCLAHE(clipLimit=3.0, tileGridSize=(8, 8))
+
+
+def _get_gamma_lut(gamma: float) -> np.ndarray:
+    lut = _GAMMA_LUTS.get(gamma)
+    if lut is None:
+        lut = np.array(
+            [min(255, int(((i / 255.0) ** gamma) * 255.0 + 0.5)) for i in range(256)],
+            dtype=np.uint8,
+        )
+        _GAMMA_LUTS[gamma] = lut
+    return lut
+
+
+def is_crate_sized_packet_box(pkt_box: Any, crate_box: Any) -> bool:
+    """Return True if a packet box spans an implausible fraction of its enclosing crate."""
+    pw = max(0.0, float(pkt_box[2]) - float(pkt_box[0]))
+    ph = max(0.0, float(pkt_box[3]) - float(pkt_box[1]))
+    cw = max(1.0, float(crate_box[2]) - float(crate_box[0]))
+    ch = max(1.0, float(crate_box[3]) - float(crate_box[1]))
+    if (pw * ph) > 0.32 * (cw * ch):
+        return True
+    if pw > 0.62 * cw and ph > 0.50 * ch:
+        return True
+    return False
+
+
+def enhance_crate_crop_for_inference(crop_bgr: np.ndarray) -> Tuple[np.ndarray, bool]:
+    """Apply adaptive highlight compression + LAB CLAHE only when a crate crop is overexposed."""
+    if crop_bgr is None or crop_bgr.size == 0 or crop_bgr.shape[0] < 16 or crop_bgr.shape[1] < 16:
+        return crop_bgr, False
+    sample = crop_bgr[::2, ::2]
+    gray = cv2.cvtColor(sample, cv2.COLOR_BGR2GRAY)
+    mean_gray = float(gray.mean())
+    pct_bright = float(np.mean(gray >= 230))
+    if mean_gray < 165.0 and pct_bright < 0.15:
+        return crop_bgr, False
+
+    gamma = 1.6 if (mean_gray >= 185.0 or pct_bright >= 0.25) else 1.35
+    lut = _get_gamma_lut(gamma)
+    lab = cv2.cvtColor(crop_bgr, cv2.COLOR_BGR2LAB)
+    l_ch, a_ch, b_ch = cv2.split(lab)
+    l_enhanced = lut[_CLAHE_CROP.apply(l_ch)]
+    enhanced_bgr = cv2.cvtColor(cv2.merge([l_enhanced, a_ch, b_ch]), cv2.COLOR_LAB2BGR)
+    return enhanced_bgr, True
+
+
 # -----------------------------------------------------------------------------
 # Crate Tracking & Temporal Accuracy Regulation Engine
 # -----------------------------------------------------------------------------
@@ -1218,6 +1282,12 @@ class CrateAccuracyRegulator:
         sustained = [cnt for cnt, freq in hist_counts.items() if freq >= min_sustain]
         if sustained:
             stabilized_pkts = max(sustained)
+            # Promote a distinct higher-count cluster (>= stabilized_pkts + 2) spanning >= min_sustain
+            # frames when clean downstream frames split across adjacent counts after a glare zone.
+            high_counts = [c for c in counts if c >= stabilized_pkts + 2]
+            if len(high_counts) >= min_sustain:
+                high_hist = Counter(high_counts)
+                stabilized_pkts = max(high_hist.items(), key=lambda kv: (kv[1], kv[0]))[0]
         else:
             stabilized_pkts = max(hist_counts.items(), key=lambda kv: (kv[1], kv[0]))[0]
 
@@ -2721,6 +2791,9 @@ class VideoCameraStream:
                 # 3. Run AI Model Inference directly on GPU (working resolution <= 1280px wide)
                 t0 = time.perf_counter()
                 boxes, scores, classes = ai_engine.predict_bgr(frame, state.confidence_threshold)
+                boxes, scores, classes = self._refine_small_crates(
+                    frame, boxes, scores, classes, state.confidence_threshold
+                )
                 latency_ms = (time.perf_counter() - t0) * 1000.0
                 ai_engine.record_latency(latency_ms)
 
@@ -2807,6 +2880,192 @@ class VideoCameraStream:
                 "frame_age_ms": round(age * 1000, 1),
             }
         sse_broker.publish("tick", build_stats_payload())
+
+    @staticmethod
+    def _refine_small_crates(
+        frame_bgr: np.ndarray,
+        boxes: np.ndarray,
+        scores: np.ndarray,
+        classes: np.ndarray,
+        conf_thresh: float,
+        engine: Optional[AIModelEngine] = None,
+        max_crops: int = 2,
+    ) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """Run high-res crate-crop Pass 2 on distant/small crates with glare recovery."""
+        if (
+            os.environ.get("AAVIN_DISABLE_CRATE_REFINE", "0") == "1"
+            or frame_bgr is None
+            or frame_bgr.size == 0
+            or len(boxes) == 0
+        ):
+            return boxes, scores, classes
+
+        eng = engine if engine is not None else ai_engine
+        img_h, img_w = frame_bgr.shape[:2]
+
+        crate_indices = [i for i, cid in enumerate(classes) if int(cid) in (0, 1)]
+        if not crate_indices:
+            return boxes, scores, classes
+
+        # Map Pass-1 packets to their closest enclosing Pass-1 crate and drop crate-sized hallucinations
+        pkt_indices = [
+            i for i, cid in enumerate(classes)
+            if int(cid) in VARIANTS and not VARIANTS[int(cid)].get("is_crate", False)
+        ]
+        pkt_assigned_crate: Dict[int, int] = {}
+        crate_p1_pkts: Dict[int, List[int]] = {ci: [] for ci in crate_indices}
+        dropped_p1_pkts = set()
+
+        for pi in pkt_indices:
+            pb = boxes[pi]
+            px = float((pb[0] + pb[2]) * 0.5)
+            py = float((pb[1] + pb[3]) * 0.5)
+            best_ci = None
+            best_dist = float("inf")
+            for ci in crate_indices:
+                cb = boxes[ci]
+                cw = max(1.0, float(cb[2] - cb[0]))
+                ch = max(1.0, float(cb[3] - cb[1]))
+                if (cb[0] - 0.02 * cw <= px <= cb[2] + 0.02 * cw) and (cb[1] - 0.02 * ch <= py <= cb[3] + 0.02 * ch):
+                    d = float(np.hypot(px - (cb[0] + cb[2]) * 0.5, py - (cb[1] + cb[3]) * 0.5))
+                    if d < best_dist:
+                        best_dist = d
+                        best_ci = ci
+            if best_ci is not None:
+                if is_crate_sized_packet_box(pb, boxes[best_ci]):
+                    dropped_p1_pkts.add(pi)
+                else:
+                    pkt_assigned_crate[pi] = best_ci
+                    crate_p1_pkts[best_ci].append(pi)
+
+        # Select distant/small crates for high-resolution Pass-2 crop inference
+        candidates: List[Tuple[int, float, int]] = []
+        for ci in crate_indices:
+            cb = boxes[ci]
+            cw = float(cb[2] - cb[0])
+            ch = float(cb[3] - cb[1])
+            if cw < 64.0 or ch < 64.0:
+                continue
+            if cw >= 0.65 * img_w or ch >= 0.65 * img_h:
+                continue
+            if cw < 0.10 * img_w or ch < 0.10 * img_h:
+                continue
+            is_edge = 1 if (cb[0] <= 8.0 or cb[2] >= img_w - 8.0) else 0
+            dist_center = abs((cb[0] + cb[2]) * 0.5 - img_w * 0.5)
+            candidates.append((is_edge, dist_center, ci))
+
+        if not candidates and not dropped_p1_pkts:
+            return boxes, scores, classes
+
+        candidates.sort(key=lambda item: (item[0], item[1]))
+        selected = [item[2] for item in candidates[:max(0, int(max_crops))]]
+
+        replaced_crates = set()
+        p2_boxes_list: List[np.ndarray] = []
+        p2_scores_list: List[float] = []
+        p2_classes_list: List[int] = []
+
+        in_w = max(64, int(getattr(eng, "in_w", 544)))
+        in_h = max(64, int(getattr(eng, "in_h", 544)))
+
+        for ci in selected:
+            cb = boxes[ci]
+            bx1, by1, bx2, by2 = float(cb[0]), float(cb[1]), float(cb[2]), float(cb[3])
+            cw = max(1.0, bx2 - bx1)
+            ch = max(1.0, by2 - by1)
+            pad_x = cw * 0.05
+            pad_y = ch * 0.05
+            cx1 = max(0, int(np.floor(bx1 - pad_x)))
+            cy1 = max(0, int(np.floor(by1 - pad_y)))
+            cx2 = min(img_w, int(np.ceil(bx2 + pad_x)))
+            cy2 = min(img_h, int(np.ceil(by2 + pad_y)))
+            crop_w = cx2 - cx1
+            crop_h = cy2 - cy1
+            if crop_w < 32 or crop_h < 32:
+                continue
+
+            crop = frame_bgr[cy1:cy2, cx1:cx2]
+            crop_enh, did_enh = enhance_crate_crop_for_inference(crop)
+            if crop_enh.shape[1] != in_w or crop_enh.shape[0] != in_h:
+                infer_img = cv2.resize(crop_enh, (in_w, in_h), interpolation=cv2.INTER_LINEAR)
+            else:
+                infer_img = crop_enh
+
+            crop_conf = (
+                max(0.25, float(conf_thresh) * 0.625)
+                if did_enh
+                else max(0.32, float(conf_thresh) * 0.85)
+            )
+            r_boxes, r_scores, r_classes = eng.predict_bgr(infer_img, crop_conf)
+
+            sx = crop_w / float(in_w)
+            sy = crop_h / float(in_h)
+            valid_p2: List[Tuple[np.ndarray, float, int]] = []
+            for rb, rs, rc in zip(r_boxes, r_scores, r_classes):
+                rc_int = int(rc)
+                if rc_int not in VARIANTS or VARIANTS[rc_int].get("is_crate", False):
+                    continue
+                mx1 = float(rb[0]) * sx + cx1
+                my1 = float(rb[1]) * sy + cy1
+                mx2 = float(rb[2]) * sx + cx1
+                my2 = float(rb[3]) * sy + cy1
+                mapped = np.array([mx1, my1, mx2, my2], dtype=np.float32)
+                mpx = (mx1 + mx2) * 0.5
+                mpy = (my1 + my2) * 0.5
+                if not ((bx1 - 0.02 * cw <= mpx <= bx2 + 0.02 * cw) and (by1 - 0.02 * ch <= mpy <= by2 + 0.02 * ch)):
+                    continue
+                if is_crate_sized_packet_box(mapped, cb):
+                    continue
+                valid_p2.append((mapped, float(rs), rc_int))
+
+            p1_count = len(crate_p1_pkts.get(ci, []))
+            if valid_p2 and (len(valid_p2) >= p1_count or (did_enh and len(valid_p2) >= max(2, p1_count - 1))):
+                replaced_crates.add(ci)
+                for mb, ms, mc in valid_p2:
+                    p2_boxes_list.append(mb)
+                    p2_scores_list.append(ms)
+                    p2_classes_list.append(mc)
+
+        if not replaced_crates and not dropped_p1_pkts:
+            return boxes, scores, classes
+
+        kept_crate_boxes = [boxes[i] for i in crate_indices]
+        kept_crate_scores = [float(scores[i]) for i in crate_indices]
+        kept_crate_classes = [int(classes[i]) for i in crate_indices]
+
+        kept_pkt_boxes: List[np.ndarray] = []
+        kept_pkt_scores: List[float] = []
+        kept_pkt_classes: List[int] = []
+        for pi in pkt_indices:
+            if pi in dropped_p1_pkts:
+                continue
+            assigned = pkt_assigned_crate.get(pi)
+            if assigned in replaced_crates:
+                continue
+            kept_pkt_boxes.append(boxes[pi])
+            kept_pkt_scores.append(float(scores[pi]))
+            kept_pkt_classes.append(int(classes[pi]))
+
+        kept_pkt_boxes.extend(p2_boxes_list)
+        kept_pkt_scores.extend(p2_scores_list)
+        kept_pkt_classes.extend(p2_classes_list)
+
+        if kept_pkt_boxes:
+            pb_arr = np.asarray(kept_pkt_boxes, dtype=np.float32)
+            ps_arr = np.asarray(kept_pkt_scores, dtype=np.float32)
+            pc_arr = np.asarray(kept_pkt_classes, dtype=int)
+            nms_idx = AIModelEngine._nms_indices(pb_arr, ps_arr, 0.45)
+            pb_arr, ps_arr, pc_arr = pb_arr[nms_idx], ps_arr[nms_idx], pc_arr[nms_idx]
+        else:
+            pb_arr = np.empty((0, 4), dtype=np.float32)
+            ps_arr = np.empty((0,), dtype=np.float32)
+            pc_arr = np.empty((0,), dtype=int)
+
+        out_boxes = np.concatenate([np.asarray(kept_crate_boxes, dtype=np.float32), pb_arr], axis=0)
+        out_scores = np.concatenate([np.asarray(kept_crate_scores, dtype=np.float32), ps_arr], axis=0)
+        out_classes = np.concatenate([np.asarray(kept_crate_classes, dtype=int), pc_arr], axis=0)
+        order = np.argsort(-out_scores, kind="mergesort")
+        return out_boxes[order], out_scores[order], out_classes[order]
 
     @staticmethod
     def _cluster_packets(
@@ -3153,6 +3412,8 @@ class VideoCameraStream:
                             best_dist = d
                             best_idx = idx
                 if best_idx is not None:
+                    if is_crate_sized_packet_box(p[0], crate_rects[best_idx]["raw_bbox"]):
+                        continue
                     crate_rects[best_idx]["packets"].append(p)
                 else:
                     unassigned_pkts.append(p)
@@ -3789,6 +4050,7 @@ class VideoCameraStream:
                         summary.get("total_value_rs", 0.0),
                         str(summary.get("breakdown", {})),
                     ])
+            append_crate_to_shift_log(LOGS_DIR, now_dt, crate_record)
         except Exception as e:
             print(f"[Audit CSV Write Error]: {e}")
         finally:
@@ -4120,6 +4382,49 @@ def get_recent_crates():
     """Returns recent inspected crates."""
     with state.lock:
         return jsonify(list(state.recent_crates))
+
+
+@app.route("/api/logs/hierarchy")
+def get_logs_hierarchy():
+    """Return Month -> Week -> Day -> Shift folder hierarchy and summary counts."""
+    return jsonify(build_logs_hierarchy(LOGS_DIR))
+
+
+@app.route("/api/logs/records")
+def get_shift_folder_records():
+    """Return crate inspection records for a specific month/week/day/shift folder."""
+    month = request.args.get("month", "")
+    week = request.args.get("week", "")
+    day = request.args.get("day", "")
+    shift = request.args.get("shift", "")
+    try:
+        limit = max(1, min(2000, int(request.args.get("limit", 500))))
+    except ValueError:
+        limit = 500
+    records = read_shift_folder_records(LOGS_DIR, month, week, day, shift, db=db, limit=limit)
+    if records is None:
+        return jsonify({"success": False, "message": "Shift log folder not found"}), 404
+    return jsonify(records)
+
+
+@app.route("/api/logs/export")
+def export_shift_folder_csv():
+    """Download the audit_log.csv for a specific month/week/day/shift folder."""
+    month = request.args.get("month", "")
+    week = request.args.get("week", "")
+    day = request.args.get("day", "")
+    shift = request.args.get("shift", "")
+    csv_path = resolve_shift_csv_path(LOGS_DIR, month, week, day, shift)
+    if csv_path is None or not csv_path.exists():
+        return "No audit logs available for this shift folder.", 404
+    with open(csv_path, "r", encoding="utf-8") as f:
+        content = f.read()
+    filename = f"aavin_audit_{day}_{shift}.csv"
+    return Response(
+        content,
+        mimetype="text/csv",
+        headers={"Content-disposition": f"attachment; filename={filename}"},
+    )
 
 
 @app.route("/api/telemetry")

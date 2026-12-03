@@ -1,10 +1,13 @@
 import { lazy, Suspense } from 'react';
-import { Navbar, useDashboardPath } from './components/Navbar';
+import { Navbar, navigateTo, useDashboardPath } from './components/Navbar';
 import { KpiStrip } from './components/KpiStrip';
 import { LiveOperations } from './views/LiveOperations';
+import { Button } from '@/components/motion/button/base';
+import { NotificationStack, type NotificationStackItem } from '@/components/motion/notification-stack';
 import { Toaster, toast } from '@/components/ui/toast';
 import { useSSE } from './hooks/useSSE';
 import { postJson } from './lib/api';
+import { alertKey } from './lib/format';
 import type { CrateRecord } from './types';
 
 const QualityControl = lazy(() => import('./views/QualityControl').then((module) => ({ default: module.QualityControl })));
@@ -49,17 +52,24 @@ export function App() {
   const dataFailed = (path === '/audit' && errors.crates)
     || (['/', '/quality', '/analytics', '/settings'].includes(path) && !live && errors.stats);
 
+  const alertItems: NotificationStackItem[] = alerts.map((alert) => ({
+    id: alertKey(alert),
+    title: alert.message,
+    description: alert.crate_id && alert.crate_id !== 'N/A' ? `Crate ${alert.crate_id}` : undefined,
+    trailing: alert.timestamp,
+  }));
+
   return (
-    <Navbar path={path} live={live} connectionLabel={connectionLabel} alerts={alerts} alertsUnavailable={Boolean(errors.alerts)}>
+    <Navbar path={path} live={live} connectionLabel={connectionLabel}>
       {dataFailed && (
         <div role="status" className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-300 bg-amber-50 p-3 text-sm text-amber-950">
           <span>Some dashboard data could not be refreshed.</span>
-          <button type="button" className="console-button" onClick={retry}>Retry</button>
+          <Button variant="secondary" size="sm" onClick={retry}>Retry</Button>
         </div>
       )}
       <Suspense fallback={<p role="status" className="rounded-xl border border-slate-200 bg-white p-5">Loading view…</p>}>
         {path === '/' && <>
-          <LiveOperations stats={stats} live={live} alerts={alerts} onTriggerInspection={inspect} onResetShift={resetShift} />
+          <LiveOperations stats={stats} live={live} onTriggerInspection={inspect} onResetShift={resetShift} />
           <section aria-labelledby="shift-summary">
             <h2 id="shift-summary" className="mb-3 text-lg font-bold">{live ? 'Shift summary' : 'Last reported shift summary'}</h2>
             <KpiStrip stats={stats} />
@@ -70,7 +80,18 @@ export function App() {
         {path === '/analytics' && <AnalyticsView stats={stats} live={live} />}
         {path === '/settings' && <SettingsView stats={stats} live={live} onUpdateSettings={updateSettings} />}
       </Suspense>
-      <Toaster position="bottom-right" />
+      <div className="fixed bottom-4 right-4 z-40 w-[min(22rem,calc(100vw-2rem))]">
+        <NotificationStack
+          items={alertItems}
+          maxVisible={3}
+          collapsedLabel="Recent alerts"
+          expandedLabel="View audit log"
+          emptyLabel={errors.alerts ? 'Alerts unavailable' : 'All caught up'}
+          onViewAll={() => navigateTo('/audit')}
+          className="shadow-lg"
+        />
+      </div>
+      <Toaster position="bottom-center" />
     </Navbar>
   );
 }

@@ -72,11 +72,11 @@ let lastAlertId = "";
 
 // Variant Specs for Math Calculations
 const VARIANT_SPECS = {
-  red_1000: { name: "Red 1000ml", vol: 1.0, price: 68.0, standard: 12 },
-  red_500:  { name: "Red 500ml",  vol: 0.5, price: 34.0, standard: 24 },
-  gold_500: { name: "Gold 500ml", vol: 0.5, price: 28.0, standard: 24 },
-  blue_500: { name: "Blue 500ml", vol: 0.5, price: 22.0, standard: 24 },
-  blue_200: { name: "Blue 200ml", vol: 0.2, price: 10.0, standard: 60 },
+  red_1000: { name: "Aavin TeaMate 1000ml", vol: 1.0, price: 68.0, standard: 12 },
+  red_500:  { name: "Aavin TeaMate 500ml",  vol: 0.5, price: 34.0, standard: 24 },
+  gold_500: { name: "Aavin Gold 500ml", vol: 0.5, price: 28.0, standard: 24 },
+  blue_500: { name: "Aavin Delite 500ml", vol: 0.5, price: 22.0, standard: 24 },
+  blue_200: { name: "Aavin Delite 200ml", vol: 0.2, price: 10.0, standard: 60 },
 };
 
 // -----------------------------------------------------------------------------
@@ -364,11 +364,11 @@ function renderBooth(booth) {
 
   const skuKeys = ["blue_500", "blue_200", "gold_500", "red_1000", "red_500"];
   const names = {
-    blue_500: "Blue 500ml",
-    blue_200: "Blue 200ml",
-    gold_500: "Gold 500ml",
-    red_1000: "Red 1 Liter",
-    red_500: "Red 500ml",
+    blue_500: "Aavin Delite 500ml",
+    blue_200: "Aavin Delite 200ml",
+    gold_500: "Aavin Gold 500ml",
+    red_1000: "Aavin TeaMate 1000ml",
+    red_500: "Aavin TeaMate 500ml",
   };
 
   tbody.innerHTML = skuKeys.map((k) => {

@@ -363,6 +363,42 @@ class ProductionDB:
                 self._insert_alert(conn, shift_id, alert)
         self.last_write_ms = round((time.perf_counter() - started_at) * 1000, 2)
 
+    def get_crates_by_ids(self, crate_ids: List[str]) -> Dict[str, Dict[str, Any]]:
+        """Look up full crate records by crate_id in chunks to stay below SQLite param limits."""
+        if not crate_ids:
+            return {}
+        result: Dict[str, Dict[str, Any]] = {}
+        with self._lock:
+            with self._connect() as conn:
+                for idx in range(0, len(crate_ids), 400):
+                    chunk = crate_ids[idx : idx + 400]
+                    placeholders = ",".join("?" for _ in chunk)
+                    rows = conn.execute(
+                        f"SELECT * FROM crates WHERE crate_id IN ({placeholders})",
+                        chunk,
+                    ).fetchall()
+                    for r in rows:
+                        result[r["crate_id"]] = {
+                            "crate_id": r["crate_id"],
+                            "timestamp": r["timestamp_str"],
+                            "dominant_name": r["dominant_name"],
+                            "dominant_id": r["dominant_id"],
+                            "raw_optical_packets": int(r["raw_optical_packets"]),
+                            "verified_packets": int(r["verified_packets"]),
+                            "total_packets": int(r["verified_packets"]),
+                            "is_compensated": bool(r["is_compensated"]),
+                            "overlap_note": r["overlap_note"],
+                            "expected_packets": int(r["expected_packets"]),
+                            "total_liters": float(r["total_liters"]),
+                            "total_value_rs": float(r["total_value_rs"]),
+                            "verdict": r["verdict"],
+                            "verdict_level": r["verdict_level"],
+                            "breakdown": json.loads(r["breakdown_json"] or "{}"),
+                            "snapshot_url": r["snapshot_url"],
+                            "thumbnail_url": r["thumbnail_url"],
+                        }
+        return result
+
     def iter_shift_crates_for_csv(self, shift_id: Optional[int] = None) -> List[Dict[str, Any]]:
         with self._lock:
             with self._connect() as conn:
