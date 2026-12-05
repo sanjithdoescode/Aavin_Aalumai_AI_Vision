@@ -52,7 +52,9 @@ OPTIMAL_THREADS=$(( CPU_CORES > 4 ? 4 : 2 ))
 
 export OMP_NUM_THREADS=$OPTIMAL_THREADS
 export MKL_NUM_THREADS=$OPTIMAL_THREADS
-export OPENBLAS_NUM_THREADS=$OPTIMAL_THREADS
+# Keep OpenBLAS single-threaded: OpenBLAS ignores OMP_WAIT_POLICY=PASSIVE and its
+# pthread pool spin-waits (~70ms per call), pegging 3 cores at 100% at 25-30 FPS.
+export OPENBLAS_NUM_THREADS=1
 export NUMEXPR_NUM_THREADS=$OPTIMAL_THREADS
 export OMP_WAIT_POLICY=PASSIVE
 export PYTORCH_CUDA_ALLOC_CONF="expandable_segments:True"

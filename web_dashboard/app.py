@@ -12,6 +12,21 @@ import os
 import sys
 import warnings
 
+# Hardware Performance Tuning (must run BEFORE importing rfdetr/transformers/numpy/torch/cv2
+# so OpenBLAS and OpenMP initialize with these limits regardless of how the server is launched).
+_cpu_count = os.cpu_count() or 6
+_optimal_threads = str(max(2, min(4, _cpu_count // 2)))
+
+os.environ["OMP_WAIT_POLICY"] = "PASSIVE"
+os.environ["PYTORCH_CUDA_ALLOC_CONF"] = "expandable_segments:True"
+os.environ["OMP_NUM_THREADS"] = _optimal_threads
+os.environ["MKL_NUM_THREADS"] = _optimal_threads
+# Keep OpenBLAS single-threaded: OpenBLAS ignores OMP_WAIT_POLICY=PASSIVE and its
+# pthread pool spin-waits (~70ms per call), pegging 3 cores at 100% at 25-30 FPS.
+os.environ["OPENBLAS_NUM_THREADS"] = "1"
+os.environ["NUMEXPR_NUM_THREADS"] = _optimal_threads
+os.environ["TF_CPP_MIN_LOG_LEVEL"] = "3"
+
 # Suppress third-party PyTorch JIT tracer, HuggingFace, and deprecation warnings
 warnings.filterwarnings("ignore")
 logging.getLogger("transformers").setLevel(logging.ERROR)
@@ -28,18 +43,6 @@ try:
     transformers.utils.logging.set_verbosity_error()
 except Exception:
     pass
-
-# Hardware Performance Tuning (Optimized for Ryzen 5 5500 6C/12T & RTX 3050 8GB)
-_cpu_count = os.cpu_count() or 6
-_optimal_threads = str(max(2, min(4, _cpu_count // 2)))
-
-os.environ["OMP_WAIT_POLICY"] = "PASSIVE"
-os.environ["PYTORCH_CUDA_ALLOC_CONF"] = "expandable_segments:True"
-os.environ["OMP_NUM_THREADS"] = _optimal_threads
-os.environ["MKL_NUM_THREADS"] = _optimal_threads
-os.environ["OPENBLAS_NUM_THREADS"] = _optimal_threads
-os.environ["NUMEXPR_NUM_THREADS"] = _optimal_threads
-os.environ["TF_CPP_MIN_LOG_LEVEL"] = "3"
 
 from collections import Counter, deque
 import csv
