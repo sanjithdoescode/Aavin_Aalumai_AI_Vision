@@ -707,3 +707,40 @@ def test_two_stage_crate_crop_refinement_and_upper_cluster_consensus():
     assert res["dominant_id"] == "gold_500"
     assert res["verified_packets"] in (22, 23)
 
+
+def test_cuda_nv12_to_bgr_and_headless_process_detections():
+    import app
+    import cv2
+    import torch
+    from performance import CudaNv12ToBgrConverter
+
+    if torch.cuda.is_available():
+        w, h = 64, 48
+        conv = CudaNv12ToBgrConverter(torch, w, h)
+        # Neutral mid-gray limited-range NV12 (Y=126, U=128, V=128) -> ~128 gray BGR
+        y = np.full((h, w), 126, dtype=np.uint8)
+        uv = np.full((h // 2, w // 2, 2), 128, dtype=np.uint8)
+        bgr = conv.convert(y, uv, full_range=False)
+        assert bgr.shape == (h, w, 3) and bgr.dtype == np.uint8
+        ref = cv2.cvtColorTwoPlane(y, uv, cv2.COLOR_YUV2BGR_NV12)
+        assert float(np.abs(bgr.astype(int) - ref.astype(int)).mean()) <= 2.0
+
+        # Full-range white (Y=255, U=128, V=128) -> (255, 255, 255)
+        y_w = np.full((h, w), 255, dtype=np.uint8)
+        bgr_w = conv.convert(y_w, uv, full_range=True)
+        assert int(bgr_w.min()) >= 254
+
+    os.environ["AAVIN_DISABLE_CAPTURE_START"] = "1"
+    stream = app.VideoCameraStream(start_capture=False)
+    frame = np.full((120, 160, 3), 42, dtype=np.uint8)
+    empty_b = np.empty((0, 4), dtype=np.float32)
+    empty_s = np.empty((0,), dtype=np.float32)
+    empty_c = np.empty((0,), dtype=int)
+    out_frame, summary = stream._process_detections(
+        frame, empty_b, empty_s, empty_c, 25.0, 6.0, raw_frame_bgr=frame, draw_overlay=False,
+    )
+    assert out_frame is frame
+    assert np.all(frame == 42)
+    assert summary["has_crate"] is False
+
+

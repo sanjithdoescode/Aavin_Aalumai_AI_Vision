@@ -155,3 +155,65 @@ class BoundGpuInference:
                 host_out.copy_(device_out, non_blocking=True)
         self.stream.synchronize()
         return [output.numpy() for output in self.host_outputs]
+
+
+class CudaNv12ToBgrConverter:
+    """Convert NV12 video frames to contiguous BGR uint8 arrays on CUDA."""
+
+    def __init__(self, torch, width: int, height: int):
+        self.torch = torch
+        self.width = width
+        self.height = height
+        self.stream = torch.cuda.Stream(device=0)
+        with torch.cuda.stream(self.stream):
+            self.host_y = torch.empty((height, width), dtype=torch.uint8, pin_memory=True)
+            self.host_uv = torch.empty((height // 2, width // 2, 2), dtype=torch.uint8, pin_memory=True)
+            self.host_bgr = torch.empty((height, width, 3), dtype=torch.uint8, pin_memory=True)
+            self.dev_y = torch.empty((height, width), dtype=torch.uint8, device="cuda")
+            self.dev_uv = torch.empty((height // 2, width // 2, 2), dtype=torch.uint8, device="cuda")
+            self.dev_uv_f = torch.empty((1, 2, height // 2, width // 2), dtype=torch.float32, device="cuda")
+            self.dev_uv_up = torch.empty((1, 2, height, width), dtype=torch.float32, device="cuda")
+            self.dev_yuv = torch.empty((height, width, 3), dtype=torch.float32, device="cuda")
+            # BT.601 studio-swing (MPEG/limited range) and JPEG/full-range YUV -> BGR matrices
+            self.mat_limited = torch.tensor(
+                [
+                    [1.16438356, 2.01723214, 0.0],
+                    [1.16438356, -0.39176229, -0.81296765],
+                    [1.16438356, 0.0, 1.59602679],
+                ],
+                device="cuda",
+                dtype=torch.float32,
+            ).t().contiguous()
+            self.offset_limited = torch.tensor([16.0, 128.0, 128.0], device="cuda", dtype=torch.float32)
+            self.mat_full = torch.tensor(
+                [
+                    [1.0, 1.772, 0.0],
+                    [1.0, -0.344136, -0.714136],
+                    [1.0, 0.0, 1.402],
+                ],
+                device="cuda",
+                dtype=torch.float32,
+            ).t().contiguous()
+            self.offset_full = torch.tensor([0.0, 128.0, 128.0], device="cuda", dtype=torch.float32)
+
+    def convert(self, y_plane: np.ndarray, uv_plane: np.ndarray, *, full_range: bool = False) -> np.ndarray:
+        """Upload NV12 Y and interleaved UV planes, upsample chroma + convert to BGR on CUDA."""
+        torch = self.torch
+        mat = self.mat_full if full_range else self.mat_limited
+        offset = self.offset_full if full_range else self.offset_limited
+        with torch.inference_mode(), torch.cuda.stream(self.stream):
+            np.copyto(self.host_y.numpy(), y_plane)
+            np.copyto(self.host_uv.numpy(), uv_plane)
+            self.dev_y.copy_(self.host_y, non_blocking=True)
+            self.dev_uv.copy_(self.host_uv, non_blocking=True)
+            self.dev_uv_f[0].copy_(self.dev_uv.permute(2, 0, 1))
+            torch.ops.aten.upsample_bilinear2d.out(
+                self.dev_uv_f, [self.height, self.width], False, out=self.dev_uv_up,
+            )
+            self.dev_yuv[..., 0].copy_(self.dev_y)
+            self.dev_yuv[..., 1:3].copy_(self.dev_uv_up[0].permute(1, 2, 0))
+            flat = self.dev_yuv.view(-1, 3) - offset
+            bgr_dev = torch.matmul(flat, mat).clamp_(0, 255).to(torch.uint8).view(self.height, self.width, 3)
+            self.host_bgr.copy_(bgr_dev, non_blocking=True)
+        self.stream.synchronize()
+        return self.host_bgr.numpy().copy()
