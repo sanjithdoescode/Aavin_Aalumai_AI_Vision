@@ -22,9 +22,9 @@ import urllib.parse
 import numpy as np
 
 if __package__:
-    from .performance import LatestFrame, read_bgr_frame
+    from .performance import CudaNv12ToBgrConverter, LatestFrame, read_bgr_frame
 else:
-    from performance import LatestFrame, read_bgr_frame
+    from performance import CudaNv12ToBgrConverter, LatestFrame, read_bgr_frame
 
 logger = logging.getLogger("cctv_stream")
 
@@ -71,6 +71,7 @@ def check_gstreamer_capabilities(force_refresh: bool = False) -> Dict[str, bool]
     caps = {
         "nvh265dec": False,
         "gst_available": False,
+        "hevc_cuvid": False,
     }
 
     try:
@@ -86,8 +87,18 @@ def check_gstreamer_capabilities(force_refresh: bool = False) -> Dict[str, bool]
         except Exception:
             caps["nvh265dec"] = False
 
+    if caps["gst_available"] and os.environ.get("AAVIN_DISABLE_CUVID_PIPE", "0") != "1":
+        try:
+            import av
+            import torch
+            if torch.cuda.is_available():
+                av.codec.Codec("hevc_cuvid", "r")
+                caps["hevc_cuvid"] = True
+        except Exception:
+            caps["hevc_cuvid"] = False
+
     _GST_CAPABILITIES = caps
-    record_gst_diagnostic(f"Hardware capability probe: NVDEC={caps['nvh265dec']}")
+    record_gst_diagnostic(f"Hardware capability probe: NVDEC={caps['nvh265dec']}, CUVID={caps['hevc_cuvid']}")
     return dict(_GST_CAPABILITIES)
 
 
@@ -188,42 +199,128 @@ class GstRTSPReader:
         except Exception:
             pass
 
+    def _publish_frame(self, frame: np.ndarray, captured_at: float) -> None:
+        with self.lock:
+            self.latest_frame = frame
+            self.last_frame_time = time.monotonic()
+            self.frame_id += 1
+        self.frames.publish(frame, captured_at)
+
+    def _run_cuvid_session(self, proc: subprocess.Popen) -> int:
+        """Decode H.265 Annex-B byte stream via NVDEC hevc_cuvid + CUDA NV12->BGR."""
+        import av
+        import torch
+
+        codec = av.CodecContext.create("hevc_cuvid", "r")
+        codec.options = {"resize": f"{self.width}x{self.height}"}
+        codec.open()
+        converter = CudaNv12ToBgrConverter(torch, self.width, self.height)
+        frame_count_session = 0
+        decode_errors = 0
+
+        try:
+            while self.running and proc.poll() is None:
+                chunk = proc.stdout.read1(65536) if hasattr(proc.stdout, "read1") else proc.stdout.read(65536)
+                if not chunk:
+                    break
+                latest_decoded = None
+                try:
+                    packets = codec.parse(chunk)
+                except Exception:
+                    decode_errors += 1
+                    if decode_errors > 30:
+                        break
+                    continue
+                for pkt in packets:
+                    try:
+                        decoded = codec.decode(pkt)
+                        decode_errors = 0
+                    except Exception:
+                        decode_errors += 1
+                        if decode_errors > 30:
+                            return frame_count_session
+                        continue
+                    for av_frame in decoded:
+                        latest_decoded = av_frame
+                if latest_decoded is None:
+                    continue
+                if latest_decoded.width != self.width or latest_decoded.height != self.height:
+                    raise RuntimeError(
+                        f"Unexpected CUVID frame size {latest_decoded.width}x{latest_decoded.height} "
+                        f"(expected {self.width}x{self.height})"
+                    )
+                y_plane = np.frombuffer(latest_decoded.planes[0], dtype=np.uint8).reshape(
+                    self.height, latest_decoded.planes[0].line_size
+                )[:, :self.width]
+                uv_plane = np.frombuffer(latest_decoded.planes[1], dtype=np.uint8).reshape(
+                    self.height // 2, latest_decoded.planes[1].line_size // 2, 2
+                )[:, :self.width // 2, :]
+                bgr = converter.convert(
+                    y_plane,
+                    uv_plane,
+                    full_range=(getattr(latest_decoded, "color_range", 1) == 2),
+                )
+                self._publish_frame(bgr, time.perf_counter())
+                frame_count_session += 1
+        finally:
+            try:
+                codec.close()
+            except Exception:
+                pass
+        return frame_count_session
+
     def _worker(self):
-        """Worker thread executing gst-launch-1.0 and reading raw BGR frames."""
+        """Worker thread executing gst-launch-1.0 and publishing BGR frames."""
+        cuvid_failed_once = False
         while self.running:
             caps = check_gstreamer_capabilities()
-            if not caps.get("nvh265dec", False):
+            use_cuvid = bool(caps.get("hevc_cuvid", False)) and not cuvid_failed_once
+            if not use_cuvid and not caps.get("nvh265dec", False):
                 self.decode_mode = "UNAVAILABLE"
-                record_gst_diagnostic("NVDEC (nvh265dec) plugin is unavailable; cannot start RTSP pipeline")
-                logger.warning("[GstRTSPReader] NVDEC (nvh265dec) plugin is unavailable")
+                record_gst_diagnostic("NVDEC (nvh265dec/hevc_cuvid) plugin is unavailable; cannot start RTSP pipeline")
+                logger.warning("[GstRTSPReader] NVDEC plugin is unavailable")
                 time.sleep(self.reconnect_delay)
                 continue
 
-            decoder_elem = "nvh265dec"
             self.decode_mode = "NVDEC"
 
-            cmd = [
-                "gst-launch-1.0", "-q",
-                "rtspsrc", f"location={self.rtsp_url}", "protocols=tcp", "latency=50", "drop-on-latency=true",
-                "tcp-timeout=5000000", "retry=10",
-                "!", "rtph265depay",
-                "!", "h265parse",
-                "!", decoder_elem,
-                "!", "videoscale", "n-threads=4",
-                "!", "videoconvert", "n-threads=4",
-                "!", f"video/x-raw,format=BGR,width={self.width},height={self.height}",
-                "!", "queue", "max-size-buffers=2", "leaky=downstream",
-                "!", "fdsink", "fd=1", "sync=false"
-            ]
+            if use_cuvid:
+                decoder_desc = "gst-h265+hevc_cuvid"
+                cmd = [
+                    "gst-launch-1.0", "-q",
+                    "rtspsrc", f"location={self.rtsp_url}", "protocols=tcp", "latency=50", "drop-on-latency=true",
+                    "tcp-timeout=5000000", "retry=10",
+                    "!", "rtph265depay",
+                    "!", "h265parse", "config-interval=-1",
+                    "!", "video/x-h265,stream-format=byte-stream,alignment=au",
+                    "!", "fdsink", "fd=1", "sync=false",
+                ]
+                bufsize = 65536
+            else:
+                decoder_desc = "nvh265dec"
+                cmd = [
+                    "gst-launch-1.0", "-q",
+                    "rtspsrc", f"location={self.rtsp_url}", "protocols=tcp", "latency=50", "drop-on-latency=true",
+                    "tcp-timeout=5000000", "retry=10",
+                    "!", "rtph265depay",
+                    "!", "h265parse",
+                    "!", "nvh265dec",
+                    "!", "videoscale", "n-threads=4",
+                    "!", "videoconvert", "n-threads=4",
+                    "!", f"video/x-raw,format=BGR,width={self.width},height={self.height}",
+                    "!", "queue", "max-size-buffers=2", "leaky=downstream",
+                    "!", "fdsink", "fd=1", "sync=false",
+                ]
+                bufsize = self.frame_bytes * 2
 
-            record_gst_diagnostic(f"Launching pipeline: decoder={decoder_elem}, target={mask_rtsp_url(self.rtsp_url)}")
+            record_gst_diagnostic(f"Launching pipeline: decoder={decoder_desc}, target={mask_rtsp_url(self.rtsp_url)}")
 
             try:
                 self.proc = subprocess.Popen(
                     cmd,
                     stdout=subprocess.PIPE,
                     stderr=subprocess.PIPE,
-                    bufsize=self.frame_bytes * 2
+                    bufsize=bufsize,
                 )
                 self._connected = True
 
@@ -251,26 +348,28 @@ class GstRTSPReader:
                 wd_th.start()
 
                 frame_count_session = 0
-                while self.running and self.proc.poll() is None:
-                    frame = read_bgr_frame(self.proc.stdout, self.width, self.height)
-                    if frame is None:
-                        break
-
-                    captured_at = time.perf_counter()
-                    with self.lock:
-                        self.latest_frame = frame
-                        self.last_frame_time = time.monotonic()
-                        self.frame_id += 1
-                    self.frames.publish(frame, captured_at)
-                    frame_count_session += 1
+                if use_cuvid:
+                    frame_count_session = self._run_cuvid_session(self.proc)
+                    if frame_count_session == 0 and self.running and caps.get("nvh265dec", False):
+                        cuvid_failed_once = True
+                        record_gst_diagnostic("CUVID decode produced 0 frames; falling back to nvh265dec pipeline")
+                else:
+                    while self.running and self.proc.poll() is None:
+                        frame = read_bgr_frame(self.proc.stdout, self.width, self.height)
+                        if frame is None:
+                            break
+                        self._publish_frame(frame, time.perf_counter())
+                        frame_count_session += 1
 
                 if frame_count_session == 0:
-                    logger.warning("[GstRTSPReader] NVDEC pipeline produced 0 frames")
-                    record_gst_diagnostic("NVDEC pipeline produced 0 frames")
+                    logger.warning(f"[GstRTSPReader] {decoder_desc} pipeline produced 0 frames")
+                    record_gst_diagnostic(f"{decoder_desc} pipeline produced 0 frames")
 
             except Exception as e:
                 logger.warning(f"[GstRTSPReader] Worker exception: {e}")
                 record_gst_diagnostic(f"Worker exception: {e}")
+                if use_cuvid and caps.get("nvh265dec", False):
+                    cuvid_failed_once = True
             finally:
                 self._cleanup_process()
                 with self.lock:

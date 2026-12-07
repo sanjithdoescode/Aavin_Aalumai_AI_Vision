@@ -731,7 +731,7 @@ class AIModelEngine:
                 ctypes.CDLL("libnvinfer.so.10")
                 import onnxruntime as ort
                 if "TensorrtExecutionProvider" in ort.get_available_providers() and torch.cuda.is_available():
-                    requested = os.environ.get("AAVIN_GPU_PIPELINE", "legacy").lower()
+                    requested = os.environ.get("AAVIN_GPU_PIPELINE", "bound").lower()
                     modes = (requested, "legacy") if requested in ("bound", "graph") else ("legacy",)
                     for mode in modes:
                         try:
@@ -2812,8 +2812,14 @@ class VideoCameraStream:
                         last_loop_epoch = sample.epoch
                     # 4. Segment Crates, Update Motion-Predicted Tracker & Motion State
                     track_start = time.perf_counter()
+                    draw_overlay = (
+                        self.stream_subscribers > 0
+                        or nvenc_hls.enabled
+                        or len(boxes) > 0
+                        or bool(self.accuracy_regulator.tracks)
+                    )
                     annotated_frame, frame_summary = self._process_detections(
-                        frame.copy(),
+                        frame.copy() if draw_overlay else frame,
                         boxes,
                         scores,
                         classes,
@@ -2822,6 +2828,7 @@ class VideoCameraStream:
                         is_stalled=is_stalled,
                         motion_dt=motion_dt,
                         raw_frame_bgr=frame,
+                        draw_overlay=draw_overlay,
                     )
 
                     pipeline_timings.record("tracking_and_overlay", track_start)
@@ -3560,6 +3567,7 @@ class VideoCameraStream:
         is_stalled: bool = False,
         motion_dt: Optional[float] = None,
         raw_frame_bgr: Optional[np.ndarray] = None,
+        draw_overlay: bool = True,
     ) -> Tuple[np.ndarray, Dict[str, Any]]:
         h, w = cv_frame.shape[:2]
         hud_height = 56
@@ -3670,69 +3678,71 @@ class VideoCameraStream:
             active_crate = None
 
         # 6. Draw Axis-Aware Conveyor Inspection Gate & ROI Zone Guide
-        if axis == "horizontal":
-            rx1, rx2 = int(w * 0.16), int(w * 0.84)
-            cv2.line(cv_frame, (int(gate_x), hud_height + 2), (int(gate_x), h - 4), (100, 116, 139), 1)
-            cv2.rectangle(cv_frame, (rx1, hud_height + 6), (rx2, h - 6), (71, 85, 105), 1)
-            cv2.putText(cv_frame, "INSPECTION ROI", (rx1 + 8, hud_height + 20),
-                        cv2.FONT_HERSHEY_SIMPLEX, 0.38, (148, 163, 184), 1, cv2.LINE_AA)
-        else:
-            gate_line_y = int(gate_y)
-            cv2.line(cv_frame, (10, gate_line_y), (w - 10, gate_line_y), (100, 116, 139), 1)
-            cv2.putText(cv_frame, "CONVEYOR INSPECTION GATE", (w - 195, gate_line_y - 6),
-                        cv2.FONT_HERSHEY_SIMPLEX, 0.35, (148, 163, 184), 1, cv2.LINE_AA)
+        if draw_overlay:
+            if axis == "horizontal":
+                rx1, rx2 = int(w * 0.16), int(w * 0.84)
+                cv2.line(cv_frame, (int(gate_x), hud_height + 2), (int(gate_x), h - 4), (100, 116, 139), 1)
+                cv2.rectangle(cv_frame, (rx1, hud_height + 6), (rx2, h - 6), (71, 85, 105), 1)
+                cv2.putText(cv_frame, "INSPECTION ROI", (rx1 + 8, hud_height + 20),
+                            cv2.FONT_HERSHEY_SIMPLEX, 0.38, (148, 163, 184), 1, cv2.LINE_AA)
+            else:
+                gate_line_y = int(gate_y)
+                cv2.line(cv_frame, (10, gate_line_y), (w - 10, gate_line_y), (100, 116, 139), 1)
+                cv2.putText(cv_frame, "CONVEYOR INSPECTION GATE", (w - 195, gate_line_y - 6),
+                            cv2.FONT_HERSHEY_SIMPLEX, 0.35, (148, 163, 184), 1, cv2.LINE_AA)
 
         # 7. Render Crates and Packets (Strict Crate-by-Crate Separation)
-        for c in crates_data:
-            bx1, by1, bx2, by2 = c["bbox"]
-            is_act = c.get("is_active", False)
-            color = c.get("color_bgr", (0, 140, 255)) if is_act else (148, 163, 184)
-            thickness = 3 if is_act else 1
+        if draw_overlay:
+            for c in crates_data:
+                bx1, by1, bx2, by2 = c["bbox"]
+                is_act = c.get("is_active", False)
+                color = c.get("color_bgr", (0, 140, 255)) if is_act else (148, 163, 184)
+                thickness = 3 if is_act else 1
 
-            cv2.rectangle(cv_frame, (bx1, by1), (bx2, by2), color, thickness)
+                cv2.rectangle(cv_frame, (bx1, by1), (bx2, by2), color, thickness)
 
-            if is_act:
-                blen = min(24, (bx2 - bx1) // 4, (by2 - by1) // 4)
-                cv2.line(cv_frame, (bx1, by1), (bx1 + blen, by1), (255, 255, 255), 4)
-                cv2.line(cv_frame, (bx1, by1), (bx1, by1 + blen), (255, 255, 255), 4)
-                cv2.line(cv_frame, (bx2, by1), (bx2 - blen, by1), (255, 255, 255), 4)
-                cv2.line(cv_frame, (bx2, by1), (bx2, by1 + blen), (255, 255, 255), 4)
-                cv2.line(cv_frame, (bx1, by2), (bx1 + blen, by2), (255, 255, 255), 4)
-                cv2.line(cv_frame, (bx1, by2), (bx1, by2 - blen), (255, 255, 255), 4)
-                cv2.line(cv_frame, (bx2, by2), (bx2 - blen, by2), (255, 255, 255), 4)
-                cv2.line(cv_frame, (bx2, by2), (bx2, by2 - blen), (255, 255, 255), 4)
+                if is_act:
+                    blen = min(24, (bx2 - bx1) // 4, (by2 - by1) // 4)
+                    cv2.line(cv_frame, (bx1, by1), (bx1 + blen, by1), (255, 255, 255), 4)
+                    cv2.line(cv_frame, (bx1, by1), (bx1, by1 + blen), (255, 255, 255), 4)
+                    cv2.line(cv_frame, (bx2, by1), (bx2 - blen, by1), (255, 255, 255), 4)
+                    cv2.line(cv_frame, (bx2, by1), (bx2, by1 + blen), (255, 255, 255), 4)
+                    cv2.line(cv_frame, (bx1, by2), (bx1 + blen, by2), (255, 255, 255), 4)
+                    cv2.line(cv_frame, (bx1, by2), (bx1, by2 - blen), (255, 255, 255), 4)
+                    cv2.line(cv_frame, (bx2, by2), (bx2 - blen, by2), (255, 255, 255), 4)
+                    cv2.line(cv_frame, (bx2, by2), (bx2, by2 - blen), (255, 255, 255), 4)
 
-                dom_name = c.get("dominant_name", "Crate")
-                pkts_num = c.get("verified_packets", c["total_optical_packets"])
-                tid_str = f"#{c['track_id']} " if c.get("track_id") else ""
-                c_lbl = f"[ACTIVE {tid_str}] {dom_name}: {pkts_num} Pkts | {c.get('verdict', '')}"
-                (lw, lh), _ = cv2.getTextSize(c_lbl, cv2.FONT_HERSHEY_SIMPLEX, 0.44, 1)
-                lbl_y = max(hud_height + lh + 4, by1 - 6)
-                cv2.rectangle(cv_frame, (bx1, lbl_y - lh - 4), (bx1 + lw + 8, lbl_y + 4), color, -1)
-                cv2.putText(cv_frame, c_lbl, (bx1 + 4, lbl_y), cv2.FONT_HERSHEY_SIMPLEX, 0.44, (255, 255, 255), 1, cv2.LINE_AA)
+                    dom_name = c.get("dominant_name", "Crate")
+                    pkts_num = c.get("verified_packets", c["total_optical_packets"])
+                    tid_str = f"#{c['track_id']} " if c.get("track_id") else ""
+                    c_lbl = f"[ACTIVE {tid_str}] {dom_name}: {pkts_num} Pkts | {c.get('verdict', '')}"
+                    (lw, lh), _ = cv2.getTextSize(c_lbl, cv2.FONT_HERSHEY_SIMPLEX, 0.44, 1)
+                    lbl_y = max(hud_height + lh + 4, by1 - 6)
+                    cv2.rectangle(cv_frame, (bx1, lbl_y - lh - 4), (bx1 + lw + 8, lbl_y + 4), color, -1)
+                    cv2.putText(cv_frame, c_lbl, (bx1 + 4, lbl_y), cv2.FONT_HERSHEY_SIMPLEX, 0.44, (255, 255, 255), 1, cv2.LINE_AA)
 
-                for p_box, p_score, p_cid in c["packets"]:
-                    px1, py1, px2, py2 = [int(v) for v in p_box]
-                    py1 = max(hud_height + 2, py1)
-                    p_info = VARIANTS.get(p_cid, VARIANTS[2])
-                    p_col = p_info["color_bgr"]
-                    cv2.rectangle(cv_frame, (px1, py1), (px2, py2), p_col, 2)
-                    tag = p_info["name"].split()[0]
-                    p_txt = f"{tag} {p_score:.2f}"
-                    (tw, th), _ = cv2.getTextSize(p_txt, cv2.FONT_HERSHEY_SIMPLEX, 0.36, 1)
-                    cv2.rectangle(cv_frame, (px1, py1), (px1 + tw + 4, py1 + th + 4), p_col, -1)
-                    cv2.putText(cv_frame, p_txt, (px1 + 2, py1 + th + 1), cv2.FONT_HERSHEY_SIMPLEX, 0.36, (255, 255, 255), 1, cv2.LINE_AA)
-            else:
-                q_dom = c.get("dominant_name", "Crate")
-                q_lbl = f"[{c['gate_status']}] {q_dom}: {c.get('verified_packets', c['total_optical_packets'])} Pkts"
-                (lw, lh), _ = cv2.getTextSize(q_lbl, cv2.FONT_HERSHEY_SIMPLEX, 0.40, 1)
-                lbl_y = max(hud_height + lh + 4, by1 - 6)
-                cv2.rectangle(cv_frame, (bx1, lbl_y - lh - 4), (bx1 + lw + 6, lbl_y + 4), (51, 65, 85), -1)
-                cv2.putText(cv_frame, q_lbl, (bx1 + 3, lbl_y), cv2.FONT_HERSHEY_SIMPLEX, 0.40, (226, 232, 240), 1, cv2.LINE_AA)
+                    for p_box, p_score, p_cid in c["packets"]:
+                        px1, py1, px2, py2 = [int(v) for v in p_box]
+                        py1 = max(hud_height + 2, py1)
+                        p_info = VARIANTS.get(p_cid, VARIANTS[2])
+                        p_col = p_info["color_bgr"]
+                        cv2.rectangle(cv_frame, (px1, py1), (px2, py2), p_col, 2)
+                        tag = p_info["name"].split()[0]
+                        p_txt = f"{tag} {p_score:.2f}"
+                        (tw, th), _ = cv2.getTextSize(p_txt, cv2.FONT_HERSHEY_SIMPLEX, 0.36, 1)
+                        cv2.rectangle(cv_frame, (px1, py1), (px1 + tw + 4, py1 + th + 4), p_col, -1)
+                        cv2.putText(cv_frame, p_txt, (px1 + 2, py1 + th + 1), cv2.FONT_HERSHEY_SIMPLEX, 0.36, (255, 255, 255), 1, cv2.LINE_AA)
+                else:
+                    q_dom = c.get("dominant_name", "Crate")
+                    q_lbl = f"[{c['gate_status']}] {q_dom}: {c.get('verified_packets', c['total_optical_packets'])} Pkts"
+                    (lw, lh), _ = cv2.getTextSize(q_lbl, cv2.FONT_HERSHEY_SIMPLEX, 0.40, 1)
+                    lbl_y = max(hud_height + lh + 4, by1 - 6)
+                    cv2.rectangle(cv_frame, (bx1, lbl_y - lh - 4), (bx1 + lw + 6, lbl_y + 4), (51, 65, 85), -1)
+                    cv2.putText(cv_frame, q_lbl, (bx1 + 3, lbl_y), cv2.FONT_HERSHEY_SIMPLEX, 0.40, (226, 232, 240), 1, cv2.LINE_AA)
 
-                for p_box, p_score, p_cid in c["packets"]:
-                    px1, py1, px2, py2 = [int(v) for v in p_box]
-                    cv2.rectangle(cv_frame, (px1, py1), (px2, py2), (100, 116, 139), 1)
+                    for p_box, p_score, p_cid in c["packets"]:
+                        px1, py1, px2, py2 = [int(v) for v in p_box]
+                        cv2.rectangle(cv_frame, (px1, py1), (px2, py2), (100, 116, 139), 1)
 
         # 8. Build Summary focused on Active Crate
         if active_crate is not None:
@@ -3789,31 +3799,32 @@ class VideoCameraStream:
             active_is_scanning = False
 
         # Top Banner (blend only the top hud_height strip instead of copying the whole frame)
-        banner_roi = cv_frame[:hud_height]
-        hud_overlay = np.empty_like(banner_roi)
-        hud_overlay[:] = banner_color
-        cv2.addWeighted(hud_overlay, 0.92, banner_roi, 0.08, 0, banner_roi)
-        cv2.line(cv_frame, (0, hud_height), (w, hud_height), (255, 255, 255), 1)
+        if draw_overlay:
+            banner_roi = cv_frame[:hud_height]
+            hud_overlay = np.empty_like(banner_roi)
+            hud_overlay[:] = banner_color
+            cv2.addWeighted(hud_overlay, 0.92, banner_roi, 0.08, 0, banner_roi)
+            cv2.line(cv_frame, (0, hud_height), (w, hud_height), (255, 255, 255), 1)
 
-        cv2.putText(cv_frame, f"AAVIN VISION: {verdict}", (12, 24), cv2.FONT_HERSHEY_SIMPLEX, 0.58, (255, 255, 255), 2, cv2.LINE_AA)
+            cv2.putText(cv_frame, f"AAVIN VISION: {verdict}", (12, 24), cv2.FONT_HERSHEY_SIMPLEX, 0.58, (255, 255, 255), 2, cv2.LINE_AA)
 
-        crate_count_str = f" | Total Crates in View: {len(crates_data)}" if len(crates_data) > 1 else ""
-        breakdown_txt = f"Crate: {verified_packets} pkts | Vol: {verified_liters:.1f}L | Val: Rs.{verified_value:.0f} | Latency: {latency_ms:.1f}ms{crate_count_str}"
-        cv2.putText(cv_frame, breakdown_txt, (12, 46), cv2.FONT_HERSHEY_SIMPLEX, 0.40, (226, 232, 240), 1, cv2.LINE_AA)
+            crate_count_str = f" | Total Crates in View: {len(crates_data)}" if len(crates_data) > 1 else ""
+            breakdown_txt = f"Crate: {verified_packets} pkts | Vol: {verified_liters:.1f}L | Val: Rs.{verified_value:.0f} | Latency: {latency_ms:.1f}ms{crate_count_str}"
+            cv2.putText(cv_frame, breakdown_txt, (12, 46), cv2.FONT_HERSHEY_SIMPLEX, 0.40, (226, 232, 240), 1, cv2.LINE_AA)
 
-        # Conveyor Motion State Overlay Badge
-        motion_bg = (16, 150, 20) if self.conveyor_state == "MOVING" else (200, 110, 0)
-        cv2.rectangle(cv_frame, (w - 180, 8), (w - 10, 46), motion_bg, -1)
-        cv2.putText(cv_frame, f"BELT: {self.conveyor_state}", (w - 172, 32), cv2.FONT_HERSHEY_SIMPLEX, 0.48, (255, 255, 255), 2, cv2.LINE_AA)
+            # Conveyor Motion State Overlay Badge
+            motion_bg = (16, 150, 20) if self.conveyor_state == "MOVING" else (200, 110, 0)
+            cv2.rectangle(cv_frame, (w - 180, 8), (w - 10, 46), motion_bg, -1)
+            cv2.putText(cv_frame, f"BELT: {self.conveyor_state}", (w - 172, 32), cv2.FONT_HERSHEY_SIMPLEX, 0.48, (255, 255, 255), 2, cv2.LINE_AA)
 
-        if is_stalled:
-            banner_y = h // 2
-            cv2.rectangle(cv_frame, (20, banner_y - 28), (w - 20, banner_y + 28), (15, 23, 42), -1)
-            cv2.rectangle(cv_frame, (20, banner_y - 28), (w - 20, banner_y + 28), (0, 140, 255), 2)
-            cv2.putText(cv_frame, "OBS VIDEO ENDED / FEED PAUSED", (40, banner_y - 2),
-                        cv2.FONT_HERSHEY_SIMPLEX, 0.65, (255, 255, 255), 2, cv2.LINE_AA)
-            cv2.putText(cv_frame, "Tip: Enable 'Loop' in OBS Media Source, or switch camera above.", (40, banner_y + 18),
-                        cv2.FONT_HERSHEY_SIMPLEX, 0.42, (200, 200, 200), 1, cv2.LINE_AA)
+            if is_stalled:
+                banner_y = h // 2
+                cv2.rectangle(cv_frame, (20, banner_y - 28), (w - 20, banner_y + 28), (15, 23, 42), -1)
+                cv2.rectangle(cv_frame, (20, banner_y - 28), (w - 20, banner_y + 28), (0, 140, 255), 2)
+                cv2.putText(cv_frame, "OBS VIDEO ENDED / FEED PAUSED", (40, banner_y - 2),
+                            cv2.FONT_HERSHEY_SIMPLEX, 0.65, (255, 255, 255), 2, cv2.LINE_AA)
+                cv2.putText(cv_frame, "Tip: Enable 'Loop' in OBS Media Source, or switch camera above.", (40, banner_y + 18),
+                            cv2.FONT_HERSHEY_SIMPLEX, 0.42, (200, 200, 200), 1, cv2.LINE_AA)
 
         active_in_gate = bool(active_crate.get("in_center_gate", False)) if (active_crate is not None and not active_is_scanning) else False
 
