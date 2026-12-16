@@ -10,7 +10,7 @@
   "author": "",
   "license": "ISC",
   "dependencies": {
-    "@remotion/cli": "^4.0.543",
+    "@remotion/cli": "^4.0.550",
     "@remotion/google-fonts": "^4.0.543",
     "@types/react": "^19.3.0",
     "@types/react-dom": "^19.3.0",
