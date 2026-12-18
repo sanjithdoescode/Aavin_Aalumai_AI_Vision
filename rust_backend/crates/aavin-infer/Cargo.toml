@@ -1,0 +1,12 @@
+[package]
+name = "aavin-infer"
+version = "0.1.0"
+edition.workspace = true
+
+[dependencies]
+aavin-core.workspace = true
+aavin-track.workspace = true
+anyhow.workspace = true
+cudarc.workspace = true
+fast_image_resize.workspace = true
+ort.workspace = true

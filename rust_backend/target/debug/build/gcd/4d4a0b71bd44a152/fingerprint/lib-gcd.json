@@ -1,0 +1,1 @@
+{"rustc":11801783704926852642,"features":"[]","declared_features":"[]","target":250621938397769597,"profile":8979240926782815398,"path":11531722163332974790,"deps":[],"local":[{"CheckDepInfo":{"dep_info":"debug/build/gcd/4d4a0b71bd44a152/fingerprint/dep-lib-gcd","fingerprint":"mtime"}}],"rustflags":["-C","target-cpu=native"],"config":9396254390672932401,"compile_kind":0}

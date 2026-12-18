@@ -1,0 +1,74 @@
+cargo:rerun-if-changed=build.rs
+cargo:rerun-if-env-changed=X86_64_UNKNOWN_LINUX_GNU_TURBOJPEG_STATIC
+X86_64_UNKNOWN_LINUX_GNU_TURBOJPEG_STATIC unset
+cargo:rerun-if-env-changed=TURBOJPEG_STATIC
+TURBOJPEG_STATIC unset
+cargo:rerun-if-env-changed=X86_64_UNKNOWN_LINUX_GNU_TURBOJPEG_DYNAMIC
+X86_64_UNKNOWN_LINUX_GNU_TURBOJPEG_DYNAMIC unset
+cargo:rerun-if-env-changed=TURBOJPEG_DYNAMIC
+TURBOJPEG_DYNAMIC unset
+cargo:rerun-if-env-changed=X86_64_UNKNOWN_LINUX_GNU_TURBOJPEG_SHARED
+X86_64_UNKNOWN_LINUX_GNU_TURBOJPEG_SHARED unset
+cargo:rerun-if-env-changed=TURBOJPEG_SHARED
+TURBOJPEG_SHARED unset
+cargo:rerun-if-env-changed=X86_64_UNKNOWN_LINUX_GNU_TURBOJPEG_SOURCE
+X86_64_UNKNOWN_LINUX_GNU_TURBOJPEG_SOURCE unset
+cargo:rerun-if-env-changed=TURBOJPEG_SOURCE
+TURBOJPEG_SOURCE unset
+Using pkg-config to find libturbojpeg
+cargo:rerun-if-env-changed=LIBTURBOJPEG_NO_PKG_CONFIG
+cargo:rerun-if-env-changed=PKG_CONFIG_x86_64-unknown-linux-gnu
+cargo:rerun-if-env-changed=PKG_CONFIG_x86_64_unknown_linux_gnu
+cargo:rerun-if-env-changed=HOST_PKG_CONFIG
+cargo:rerun-if-env-changed=PKG_CONFIG
+cargo:rerun-if-env-changed=LIBTURBOJPEG_STATIC
+cargo:rerun-if-env-changed=LIBTURBOJPEG_DYNAMIC
+cargo:rerun-if-env-changed=PKG_CONFIG_ALL_STATIC
+cargo:rerun-if-env-changed=PKG_CONFIG_ALL_DYNAMIC
+cargo:rerun-if-env-changed=PKG_CONFIG_PATH_x86_64-unknown-linux-gnu
+cargo:rerun-if-env-changed=PKG_CONFIG_PATH_x86_64_unknown_linux_gnu
+cargo:rerun-if-env-changed=HOST_PKG_CONFIG_PATH
+cargo:rerun-if-env-changed=PKG_CONFIG_PATH
+cargo:rerun-if-env-changed=PKG_CONFIG_LIBDIR_x86_64-unknown-linux-gnu
+cargo:rerun-if-env-changed=PKG_CONFIG_LIBDIR_x86_64_unknown_linux_gnu
+cargo:rerun-if-env-changed=HOST_PKG_CONFIG_LIBDIR
+cargo:rerun-if-env-changed=PKG_CONFIG_LIBDIR
+cargo:rerun-if-env-changed=PKG_CONFIG_SYSROOT_DIR_x86_64-unknown-linux-gnu
+cargo:rerun-if-env-changed=PKG_CONFIG_SYSROOT_DIR_x86_64_unknown_linux_gnu
+cargo:rerun-if-env-changed=HOST_PKG_CONFIG_SYSROOT_DIR
+cargo:rerun-if-env-changed=PKG_CONFIG_SYSROOT_DIR
+cargo:rerun-if-env-changed=PKG_CONFIG_SYSROOT_DIR
+cargo:rerun-if-env-changed=SYSROOT
+cargo:rerun-if-env-changed=LIBTURBOJPEG_STATIC
+cargo:rerun-if-env-changed=LIBTURBOJPEG_DYNAMIC
+cargo:rerun-if-env-changed=PKG_CONFIG_ALL_STATIC
+cargo:rerun-if-env-changed=PKG_CONFIG_ALL_DYNAMIC
+cargo:rustc-link-search=native=/usr/lib/x86_64-linux-gnu
+cargo:rustc-link-lib=turbojpeg
+cargo:rerun-if-env-changed=PKG_CONFIG_x86_64-unknown-linux-gnu
+cargo:rerun-if-env-changed=PKG_CONFIG_x86_64_unknown_linux_gnu
+cargo:rerun-if-env-changed=HOST_PKG_CONFIG
+cargo:rerun-if-env-changed=PKG_CONFIG
+cargo:rerun-if-env-changed=LIBTURBOJPEG_STATIC
+cargo:rerun-if-env-changed=LIBTURBOJPEG_DYNAMIC
+cargo:rerun-if-env-changed=PKG_CONFIG_ALL_STATIC
+cargo:rerun-if-env-changed=PKG_CONFIG_ALL_DYNAMIC
+cargo:rerun-if-env-changed=PKG_CONFIG_PATH_x86_64-unknown-linux-gnu
+cargo:rerun-if-env-changed=PKG_CONFIG_PATH_x86_64_unknown_linux_gnu
+cargo:rerun-if-env-changed=HOST_PKG_CONFIG_PATH
+cargo:rerun-if-env-changed=PKG_CONFIG_PATH
+cargo:rerun-if-env-changed=PKG_CONFIG_LIBDIR_x86_64-unknown-linux-gnu
+cargo:rerun-if-env-changed=PKG_CONFIG_LIBDIR_x86_64_unknown_linux_gnu
+cargo:rerun-if-env-changed=HOST_PKG_CONFIG_LIBDIR
+cargo:rerun-if-env-changed=PKG_CONFIG_LIBDIR
+cargo:rerun-if-env-changed=PKG_CONFIG_SYSROOT_DIR_x86_64-unknown-linux-gnu
+cargo:rerun-if-env-changed=PKG_CONFIG_SYSROOT_DIR_x86_64_unknown_linux_gnu
+cargo:rerun-if-env-changed=HOST_PKG_CONFIG_SYSROOT_DIR
+cargo:rerun-if-env-changed=PKG_CONFIG_SYSROOT_DIR
+cargo:rerun-if-env-changed=X86_64_UNKNOWN_LINUX_GNU_TURBOJPEG_BINDING
+X86_64_UNKNOWN_LINUX_GNU_TURBOJPEG_BINDING unset
+cargo:rerun-if-env-changed=TURBOJPEG_BINDING
+TURBOJPEG_BINDING unset
+Using pregenerated bindings
+cargo:rerun-if-changed=/home/aavin/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/turbojpeg-sys-1.2.0/bindings.rs
+cargo:include=/usr/include

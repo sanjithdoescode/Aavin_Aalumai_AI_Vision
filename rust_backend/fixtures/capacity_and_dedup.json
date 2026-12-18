@@ -1,0 +1,2651 @@
+{
+  "capacity_cases": [
+    {
+      "dominant_id": "blue_200",
+      "raw_count": 0,
+      "strict_mode": false,
+      "error_correction": false,
+      "verified": 0,
+      "expected": 60,
+      "is_compensated": false,
+      "note": "Empty 200ml Crate (0 Packets)"
+    },
+    {
+      "dominant_id": "blue_200",
+      "raw_count": 0,
+      "strict_mode": false,
+      "error_correction": true,
+      "verified": 0,
+      "expected": 60,
+      "is_compensated": false,
+      "note": "Empty 200ml Crate (0 Packets)"
+    },
+    {
+      "dominant_id": "blue_200",
+      "raw_count": 0,
+      "strict_mode": true,
+      "error_correction": false,
+      "verified": 0,
+      "expected": 60,
+      "is_compensated": false,
+      "note": "Empty 200ml Crate (0 Packets)"
+    },
+    {
+      "dominant_id": "blue_200",
+      "raw_count": 0,
+      "strict_mode": true,
+      "error_correction": true,
+      "verified": 0,
+      "expected": 60,
+      "is_compensated": false,
+      "note": "Empty 200ml Crate (0 Packets)"
+    },
+    {
+      "dominant_id": "blue_200",
+      "raw_count": 1,
+      "strict_mode": false,
+      "error_correction": false,
+      "verified": 60,
+      "expected": 60,
+      "is_compensated": true,
+      "note": "Layer Stack: 1 visible -> 60 Packets (Full Crate)"
+    },
+    {
+      "dominant_id": "blue_200",
+      "raw_count": 1,
+      "strict_mode": false,
+      "error_correction": true,
+      "verified": 60,
+      "expected": 60,
+      "is_compensated": true,
+      "note": "Layer Stack: 1 visible -> 60 Packets (Full Crate)"
+    },
+    {
+      "dominant_id": "blue_200",
+      "raw_count": 1,
+      "strict_mode": true,
+      "error_correction": false,
+      "verified": 60,
+      "expected": 60,
+      "is_compensated": true,
+      "note": "Layer Stack: 1 visible -> 60 Packets (Full Crate)"
+    },
+    {
+      "dominant_id": "blue_200",
+      "raw_count": 1,
+      "strict_mode": true,
+      "error_correction": true,
+      "verified": 60,
+      "expected": 60,
+      "is_compensated": true,
+      "note": "Layer Stack: 1 visible -> 60 Packets (Full Crate)"
+    },
+    {
+      "dominant_id": "blue_200",
+      "raw_count": 10,
+      "strict_mode": false,
+      "error_correction": false,
+      "verified": 60,
+      "expected": 60,
+      "is_compensated": true,
+      "note": "Layer Stack: 10 visible -> 60 Packets (Full Crate)"
+    },
+    {
+      "dominant_id": "blue_200",
+      "raw_count": 10,
+      "strict_mode": false,
+      "error_correction": true,
+      "verified": 60,
+      "expected": 60,
+      "is_compensated": true,
+      "note": "Layer Stack: 10 visible -> 60 Packets (Full Crate)"
+    },
+    {
+      "dominant_id": "blue_200",
+      "raw_count": 10,
+      "strict_mode": true,
+      "error_correction": false,
+      "verified": 60,
+      "expected": 60,
+      "is_compensated": true,
+      "note": "Layer Stack: 10 visible -> 60 Packets (Full Crate)"
+    },
+    {
+      "dominant_id": "blue_200",
+      "raw_count": 10,
+      "strict_mode": true,
+      "error_correction": true,
+      "verified": 60,
+      "expected": 60,
+      "is_compensated": true,
+      "note": "Layer Stack: 10 visible -> 60 Packets (Full Crate)"
+    },
+    {
+      "dominant_id": "blue_200",
+      "raw_count": 11,
+      "strict_mode": false,
+      "error_correction": false,
+      "verified": 60,
+      "expected": 60,
+      "is_compensated": true,
+      "note": "Layer Stack: 11 visible -> 60 Packets (Full Crate)"
+    },
+    {
+      "dominant_id": "blue_200",
+      "raw_count": 11,
+      "strict_mode": false,
+      "error_correction": true,
+      "verified": 60,
+      "expected": 60,
+      "is_compensated": true,
+      "note": "Layer Stack: 11 visible -> 60 Packets (Full Crate)"
+    },
+    {
+      "dominant_id": "blue_200",
+      "raw_count": 11,
+      "strict_mode": true,
+      "error_correction": false,
+      "verified": 60,
+      "expected": 60,
+      "is_compensated": true,
+      "note": "Layer Stack: 11 visible -> 60 Packets (Full Crate)"
+    },
+    {
+      "dominant_id": "blue_200",
+      "raw_count": 11,
+      "strict_mode": true,
+      "error_correction": true,
+      "verified": 60,
+      "expected": 60,
+      "is_compensated": true,
+      "note": "Layer Stack: 11 visible -> 60 Packets (Full Crate)"
+    },
+    {
+      "dominant_id": "blue_200",
+      "raw_count": 12,
+      "strict_mode": false,
+      "error_correction": false,
+      "verified": 60,
+      "expected": 60,
+      "is_compensated": true,
+      "note": "Layer Stack: 12 visible -> 60 Packets (Full Crate)"
+    },
+    {
+      "dominant_id": "blue_200",
+      "raw_count": 12,
+      "strict_mode": false,
+      "error_correction": true,
+      "verified": 60,
+      "expected": 60,
+      "is_compensated": true,
+      "note": "Layer Stack: 12 visible -> 60 Packets (Full Crate)"
+    },
+    {
+      "dominant_id": "blue_200",
+      "raw_count": 12,
+      "strict_mode": true,
+      "error_correction": false,
+      "verified": 60,
+      "expected": 60,
+      "is_compensated": true,
+      "note": "Layer Stack: 12 visible -> 60 Packets (Full Crate)"
+    },
+    {
+      "dominant_id": "blue_200",
+      "raw_count": 12,
+      "strict_mode": true,
+      "error_correction": true,
+      "verified": 60,
+      "expected": 60,
+      "is_compensated": true,
+      "note": "Layer Stack: 12 visible -> 60 Packets (Full Crate)"
+    },
+    {
+      "dominant_id": "blue_200",
+      "raw_count": 13,
+      "strict_mode": false,
+      "error_correction": false,
+      "verified": 60,
+      "expected": 60,
+      "is_compensated": true,
+      "note": "Layer Stack: 13 visible -> 60 Packets (Full Crate)"
+    },
+    {
+      "dominant_id": "blue_200",
+      "raw_count": 13,
+      "strict_mode": false,
+      "error_correction": true,
+      "verified": 60,
+      "expected": 60,
+      "is_compensated": true,
+      "note": "Layer Stack: 13 visible -> 60 Packets (Full Crate)"
+    },
+    {
+      "dominant_id": "blue_200",
+      "raw_count": 13,
+      "strict_mode": true,
+      "error_correction": false,
+      "verified": 60,
+      "expected": 60,
+      "is_compensated": true,
+      "note": "Layer Stack: 13 visible -> 60 Packets (Full Crate)"
+    },
+    {
+      "dominant_id": "blue_200",
+      "raw_count": 13,
+      "strict_mode": true,
+      "error_correction": true,
+      "verified": 60,
+      "expected": 60,
+      "is_compensated": true,
+      "note": "Layer Stack: 13 visible -> 60 Packets (Full Crate)"
+    },
+    {
+      "dominant_id": "blue_200",
+      "raw_count": 22,
+      "strict_mode": false,
+      "error_correction": false,
+      "verified": 60,
+      "expected": 60,
+      "is_compensated": true,
+      "note": "Layer Stack: 22 visible -> 60 Packets (Full Crate)"
+    },
+    {
+      "dominant_id": "blue_200",
+      "raw_count": 22,
+      "strict_mode": false,
+      "error_correction": true,
+      "verified": 60,
+      "expected": 60,
+      "is_compensated": true,
+      "note": "Layer Stack: 22 visible -> 60 Packets (Full Crate)"
+    },
+    {
+      "dominant_id": "blue_200",
+      "raw_count": 22,
+      "strict_mode": true,
+      "error_correction": false,
+      "verified": 60,
+      "expected": 60,
+      "is_compensated": true,
+      "note": "Layer Stack: 22 visible -> 60 Packets (Full Crate)"
+    },
+    {
+      "dominant_id": "blue_200",
+      "raw_count": 22,
+      "strict_mode": true,
+      "error_correction": true,
+      "verified": 60,
+      "expected": 60,
+      "is_compensated": true,
+      "note": "Layer Stack: 22 visible -> 60 Packets (Full Crate)"
+    },
+    {
+      "dominant_id": "blue_200",
+      "raw_count": 23,
+      "strict_mode": false,
+      "error_correction": false,
+      "verified": 60,
+      "expected": 60,
+      "is_compensated": true,
+      "note": "Layer Stack: 23 visible -> 60 Packets (Full Crate)"
+    },
+    {
+      "dominant_id": "blue_200",
+      "raw_count": 23,
+      "strict_mode": false,
+      "error_correction": true,
+      "verified": 60,
+      "expected": 60,
+      "is_compensated": true,
+      "note": "Layer Stack: 23 visible -> 60 Packets (Full Crate)"
+    },
+    {
+      "dominant_id": "blue_200",
+      "raw_count": 23,
+      "strict_mode": true,
+      "error_correction": false,
+      "verified": 60,
+      "expected": 60,
+      "is_compensated": true,
+      "note": "Layer Stack: 23 visible -> 60 Packets (Full Crate)"
+    },
+    {
+      "dominant_id": "blue_200",
+      "raw_count": 23,
+      "strict_mode": true,
+      "error_correction": true,
+      "verified": 60,
+      "expected": 60,
+      "is_compensated": true,
+      "note": "Layer Stack: 23 visible -> 60 Packets (Full Crate)"
+    },
+    {
+      "dominant_id": "blue_200",
+      "raw_count": 24,
+      "strict_mode": false,
+      "error_correction": false,
+      "verified": 60,
+      "expected": 60,
+      "is_compensated": true,
+      "note": "Layer Stack: 24 visible -> 60 Packets (Full Crate)"
+    },
+    {
+      "dominant_id": "blue_200",
+      "raw_count": 24,
+      "strict_mode": false,
+      "error_correction": true,
+      "verified": 60,
+      "expected": 60,
+      "is_compensated": true,
+      "note": "Layer Stack: 24 visible -> 60 Packets (Full Crate)"
+    },
+    {
+      "dominant_id": "blue_200",
+      "raw_count": 24,
+      "strict_mode": true,
+      "error_correction": false,
+      "verified": 60,
+      "expected": 60,
+      "is_compensated": true,
+      "note": "Layer Stack: 24 visible -> 60 Packets (Full Crate)"
+    },
+    {
+      "dominant_id": "blue_200",
+      "raw_count": 24,
+      "strict_mode": true,
+      "error_correction": true,
+      "verified": 60,
+      "expected": 60,
+      "is_compensated": true,
+      "note": "Layer Stack: 24 visible -> 60 Packets (Full Crate)"
+    },
+    {
+      "dominant_id": "blue_200",
+      "raw_count": 25,
+      "strict_mode": false,
+      "error_correction": false,
+      "verified": 60,
+      "expected": 60,
+      "is_compensated": true,
+      "note": "Layer Stack: 25 visible -> 60 Packets (Full Crate)"
+    },
+    {
+      "dominant_id": "blue_200",
+      "raw_count": 25,
+      "strict_mode": false,
+      "error_correction": true,
+      "verified": 60,
+      "expected": 60,
+      "is_compensated": true,
+      "note": "Layer Stack: 25 visible -> 60 Packets (Full Crate)"
+    },
+    {
+      "dominant_id": "blue_200",
+      "raw_count": 25,
+      "strict_mode": true,
+      "error_correction": false,
+      "verified": 60,
+      "expected": 60,
+      "is_compensated": true,
+      "note": "Layer Stack: 25 visible -> 60 Packets (Full Crate)"
+    },
+    {
+      "dominant_id": "blue_200",
+      "raw_count": 25,
+      "strict_mode": true,
+      "error_correction": true,
+      "verified": 60,
+      "expected": 60,
+      "is_compensated": true,
+      "note": "Layer Stack: 25 visible -> 60 Packets (Full Crate)"
+    },
+    {
+      "dominant_id": "blue_200",
+      "raw_count": 26,
+      "strict_mode": false,
+      "error_correction": false,
+      "verified": 60,
+      "expected": 60,
+      "is_compensated": true,
+      "note": "Layer Stack: 26 visible -> 60 Packets (Full Crate)"
+    },
+    {
+      "dominant_id": "blue_200",
+      "raw_count": 26,
+      "strict_mode": false,
+      "error_correction": true,
+      "verified": 60,
+      "expected": 60,
+      "is_compensated": true,
+      "note": "Layer Stack: 26 visible -> 60 Packets (Full Crate)"
+    },
+    {
+      "dominant_id": "blue_200",
+      "raw_count": 26,
+      "strict_mode": true,
+      "error_correction": false,
+      "verified": 60,
+      "expected": 60,
+      "is_compensated": true,
+      "note": "Layer Stack: 26 visible -> 60 Packets (Full Crate)"
+    },
+    {
+      "dominant_id": "blue_200",
+      "raw_count": 26,
+      "strict_mode": true,
+      "error_correction": true,
+      "verified": 60,
+      "expected": 60,
+      "is_compensated": true,
+      "note": "Layer Stack: 26 visible -> 60 Packets (Full Crate)"
+    },
+    {
+      "dominant_id": "blue_200",
+      "raw_count": 60,
+      "strict_mode": false,
+      "error_correction": false,
+      "verified": 60,
+      "expected": 60,
+      "is_compensated": false,
+      "note": "Exact 60 Packets (Full Crate)"
+    },
+    {
+      "dominant_id": "blue_200",
+      "raw_count": 60,
+      "strict_mode": false,
+      "error_correction": true,
+      "verified": 60,
+      "expected": 60,
+      "is_compensated": false,
+      "note": "Exact 60 Packets (Full Crate)"
+    },
+    {
+      "dominant_id": "blue_200",
+      "raw_count": 60,
+      "strict_mode": true,
+      "error_correction": false,
+      "verified": 60,
+      "expected": 60,
+      "is_compensated": false,
+      "note": "Exact 60 Packets (Full Crate)"
+    },
+    {
+      "dominant_id": "blue_200",
+      "raw_count": 60,
+      "strict_mode": true,
+      "error_correction": true,
+      "verified": 60,
+      "expected": 60,
+      "is_compensated": false,
+      "note": "Exact 60 Packets (Full Crate)"
+    },
+    {
+      "dominant_id": "blue_500",
+      "raw_count": 0,
+      "strict_mode": false,
+      "error_correction": false,
+      "verified": 0,
+      "expected": 24,
+      "is_compensated": false,
+      "note": "Underfilled (-24 missing pkts)"
+    },
+    {
+      "dominant_id": "blue_500",
+      "raw_count": 0,
+      "strict_mode": false,
+      "error_correction": true,
+      "verified": 0,
+      "expected": 24,
+      "is_compensated": false,
+      "note": "Underfilled (-24 missing pkts)"
+    },
+    {
+      "dominant_id": "blue_500",
+      "raw_count": 0,
+      "strict_mode": true,
+      "error_correction": false,
+      "verified": 0,
+      "expected": 24,
+      "is_compensated": false,
+      "note": "Underfilled (-24 missing pkts)"
+    },
+    {
+      "dominant_id": "blue_500",
+      "raw_count": 0,
+      "strict_mode": true,
+      "error_correction": true,
+      "verified": 0,
+      "expected": 24,
+      "is_compensated": false,
+      "note": "Underfilled (-24 missing pkts)"
+    },
+    {
+      "dominant_id": "blue_500",
+      "raw_count": 1,
+      "strict_mode": false,
+      "error_correction": false,
+      "verified": 1,
+      "expected": 24,
+      "is_compensated": false,
+      "note": "Underfilled (-23 missing pkts)"
+    },
+    {
+      "dominant_id": "blue_500",
+      "raw_count": 1,
+      "strict_mode": false,
+      "error_correction": true,
+      "verified": 1,
+      "expected": 24,
+      "is_compensated": false,
+      "note": "Underfilled (-23 missing pkts)"
+    },
+    {
+      "dominant_id": "blue_500",
+      "raw_count": 1,
+      "strict_mode": true,
+      "error_correction": false,
+      "verified": 1,
+      "expected": 24,
+      "is_compensated": false,
+      "note": "Underfilled (-23 missing pkts)"
+    },
+    {
+      "dominant_id": "blue_500",
+      "raw_count": 1,
+      "strict_mode": true,
+      "error_correction": true,
+      "verified": 1,
+      "expected": 24,
+      "is_compensated": false,
+      "note": "Underfilled (-23 missing pkts)"
+    },
+    {
+      "dominant_id": "blue_500",
+      "raw_count": 10,
+      "strict_mode": false,
+      "error_correction": false,
+      "verified": 10,
+      "expected": 24,
+      "is_compensated": false,
+      "note": "Underfilled (-14 missing pkts)"
+    },
+    {
+      "dominant_id": "blue_500",
+      "raw_count": 10,
+      "strict_mode": false,
+      "error_correction": true,
+      "verified": 10,
+      "expected": 24,
+      "is_compensated": false,
+      "note": "Underfilled (-14 missing pkts)"
+    },
+    {
+      "dominant_id": "blue_500",
+      "raw_count": 10,
+      "strict_mode": true,
+      "error_correction": false,
+      "verified": 10,
+      "expected": 24,
+      "is_compensated": false,
+      "note": "Underfilled (-14 missing pkts)"
+    },
+    {
+      "dominant_id": "blue_500",
+      "raw_count": 10,
+      "strict_mode": true,
+      "error_correction": true,
+      "verified": 10,
+      "expected": 24,
+      "is_compensated": false,
+      "note": "Underfilled (-14 missing pkts)"
+    },
+    {
+      "dominant_id": "blue_500",
+      "raw_count": 11,
+      "strict_mode": false,
+      "error_correction": false,
+      "verified": 11,
+      "expected": 24,
+      "is_compensated": false,
+      "note": "Underfilled (-13 missing pkts)"
+    },
+    {
+      "dominant_id": "blue_500",
+      "raw_count": 11,
+      "strict_mode": false,
+      "error_correction": true,
+      "verified": 11,
+      "expected": 24,
+      "is_compensated": false,
+      "note": "Underfilled (-13 missing pkts)"
+    },
+    {
+      "dominant_id": "blue_500",
+      "raw_count": 11,
+      "strict_mode": true,
+      "error_correction": false,
+      "verified": 11,
+      "expected": 24,
+      "is_compensated": false,
+      "note": "Underfilled (-13 missing pkts)"
+    },
+    {
+      "dominant_id": "blue_500",
+      "raw_count": 11,
+      "strict_mode": true,
+      "error_correction": true,
+      "verified": 11,
+      "expected": 24,
+      "is_compensated": false,
+      "note": "Underfilled (-13 missing pkts)"
+    },
+    {
+      "dominant_id": "blue_500",
+      "raw_count": 12,
+      "strict_mode": false,
+      "error_correction": false,
+      "verified": 12,
+      "expected": 24,
+      "is_compensated": false,
+      "note": "Underfilled (-12 missing pkts)"
+    },
+    {
+      "dominant_id": "blue_500",
+      "raw_count": 12,
+      "strict_mode": false,
+      "error_correction": true,
+      "verified": 12,
+      "expected": 24,
+      "is_compensated": false,
+      "note": "Underfilled (-12 missing pkts)"
+    },
+    {
+      "dominant_id": "blue_500",
+      "raw_count": 12,
+      "strict_mode": true,
+      "error_correction": false,
+      "verified": 12,
+      "expected": 24,
+      "is_compensated": false,
+      "note": "Underfilled (-12 missing pkts)"
+    },
+    {
+      "dominant_id": "blue_500",
+      "raw_count": 12,
+      "strict_mode": true,
+      "error_correction": true,
+      "verified": 12,
+      "expected": 24,
+      "is_compensated": false,
+      "note": "Underfilled (-12 missing pkts)"
+    },
+    {
+      "dominant_id": "blue_500",
+      "raw_count": 13,
+      "strict_mode": false,
+      "error_correction": false,
+      "verified": 13,
+      "expected": 24,
+      "is_compensated": false,
+      "note": "Underfilled (-11 missing pkts)"
+    },
+    {
+      "dominant_id": "blue_500",
+      "raw_count": 13,
+      "strict_mode": false,
+      "error_correction": true,
+      "verified": 13,
+      "expected": 24,
+      "is_compensated": false,
+      "note": "Underfilled (-11 missing pkts)"
+    },
+    {
+      "dominant_id": "blue_500",
+      "raw_count": 13,
+      "strict_mode": true,
+      "error_correction": false,
+      "verified": 13,
+      "expected": 24,
+      "is_compensated": false,
+      "note": "Underfilled (-11 missing pkts)"
+    },
+    {
+      "dominant_id": "blue_500",
+      "raw_count": 13,
+      "strict_mode": true,
+      "error_correction": true,
+      "verified": 13,
+      "expected": 24,
+      "is_compensated": false,
+      "note": "Underfilled (-11 missing pkts)"
+    },
+    {
+      "dominant_id": "blue_500",
+      "raw_count": 22,
+      "strict_mode": false,
+      "error_correction": false,
+      "verified": 22,
+      "expected": 24,
+      "is_compensated": false,
+      "note": "Underfilled (-2 missing pkts)"
+    },
+    {
+      "dominant_id": "blue_500",
+      "raw_count": 22,
+      "strict_mode": false,
+      "error_correction": true,
+      "verified": 22,
+      "expected": 24,
+      "is_compensated": false,
+      "note": "Underfilled (-2 missing pkts)"
+    },
+    {
+      "dominant_id": "blue_500",
+      "raw_count": 22,
+      "strict_mode": true,
+      "error_correction": false,
+      "verified": 22,
+      "expected": 24,
+      "is_compensated": false,
+      "note": "Underfilled (-2 missing pkts)"
+    },
+    {
+      "dominant_id": "blue_500",
+      "raw_count": 22,
+      "strict_mode": true,
+      "error_correction": true,
+      "verified": 22,
+      "expected": 24,
+      "is_compensated": false,
+      "note": "Underfilled (-2 missing pkts)"
+    },
+    {
+      "dominant_id": "blue_500",
+      "raw_count": 23,
+      "strict_mode": false,
+      "error_correction": false,
+      "verified": 23,
+      "expected": 24,
+      "is_compensated": false,
+      "note": "Underfilled (-1 missing pkts)"
+    },
+    {
+      "dominant_id": "blue_500",
+      "raw_count": 23,
+      "strict_mode": false,
+      "error_correction": true,
+      "verified": 24,
+      "expected": 24,
+      "is_compensated": true,
+      "note": "\u00b11 Precision Pass: 23 optical -> 24 Packets"
+    },
+    {
+      "dominant_id": "blue_500",
+      "raw_count": 23,
+      "strict_mode": true,
+      "error_correction": false,
+      "verified": 23,
+      "expected": 24,
+      "is_compensated": false,
+      "note": "Underfilled (-1 missing pkts)"
+    },
+    {
+      "dominant_id": "blue_500",
+      "raw_count": 23,
+      "strict_mode": true,
+      "error_correction": true,
+      "verified": 23,
+      "expected": 24,
+      "is_compensated": false,
+      "note": "Underfilled (-1 missing pkts)"
+    },
+    {
+      "dominant_id": "blue_500",
+      "raw_count": 24,
+      "strict_mode": false,
+      "error_correction": false,
+      "verified": 24,
+      "expected": 24,
+      "is_compensated": false,
+      "note": "Exact 24 Packets (Direct Optical)"
+    },
+    {
+      "dominant_id": "blue_500",
+      "raw_count": 24,
+      "strict_mode": false,
+      "error_correction": true,
+      "verified": 24,
+      "expected": 24,
+      "is_compensated": false,
+      "note": "Exact 24 Packets (Direct Optical)"
+    },
+    {
+      "dominant_id": "blue_500",
+      "raw_count": 24,
+      "strict_mode": true,
+      "error_correction": false,
+      "verified": 24,
+      "expected": 24,
+      "is_compensated": false,
+      "note": "Exact 24 Packets (Direct Optical)"
+    },
+    {
+      "dominant_id": "blue_500",
+      "raw_count": 24,
+      "strict_mode": true,
+      "error_correction": true,
+      "verified": 24,
+      "expected": 24,
+      "is_compensated": false,
+      "note": "Exact 24 Packets (Direct Optical)"
+    },
+    {
+      "dominant_id": "blue_500",
+      "raw_count": 25,
+      "strict_mode": false,
+      "error_correction": false,
+      "verified": 25,
+      "expected": 24,
+      "is_compensated": false,
+      "note": "Overfilled (+1 extra pkts)"
+    },
+    {
+      "dominant_id": "blue_500",
+      "raw_count": 25,
+      "strict_mode": false,
+      "error_correction": true,
+      "verified": 24,
+      "expected": 24,
+      "is_compensated": true,
+      "note": "\u00b11 Precision Pass: 25 optical -> 24 Packets"
+    },
+    {
+      "dominant_id": "blue_500",
+      "raw_count": 25,
+      "strict_mode": true,
+      "error_correction": false,
+      "verified": 25,
+      "expected": 24,
+      "is_compensated": false,
+      "note": "Overfilled (+1 extra pkts)"
+    },
+    {
+      "dominant_id": "blue_500",
+      "raw_count": 25,
+      "strict_mode": true,
+      "error_correction": true,
+      "verified": 25,
+      "expected": 24,
+      "is_compensated": false,
+      "note": "Overfilled (+1 extra pkts)"
+    },
+    {
+      "dominant_id": "blue_500",
+      "raw_count": 26,
+      "strict_mode": false,
+      "error_correction": false,
+      "verified": 26,
+      "expected": 24,
+      "is_compensated": false,
+      "note": "Overfilled (+2 extra pkts)"
+    },
+    {
+      "dominant_id": "blue_500",
+      "raw_count": 26,
+      "strict_mode": false,
+      "error_correction": true,
+      "verified": 26,
+      "expected": 24,
+      "is_compensated": false,
+      "note": "Overfilled (+2 extra pkts)"
+    },
+    {
+      "dominant_id": "blue_500",
+      "raw_count": 26,
+      "strict_mode": true,
+      "error_correction": false,
+      "verified": 26,
+      "expected": 24,
+      "is_compensated": false,
+      "note": "Overfilled (+2 extra pkts)"
+    },
+    {
+      "dominant_id": "blue_500",
+      "raw_count": 26,
+      "strict_mode": true,
+      "error_correction": true,
+      "verified": 26,
+      "expected": 24,
+      "is_compensated": false,
+      "note": "Overfilled (+2 extra pkts)"
+    },
+    {
+      "dominant_id": "blue_500",
+      "raw_count": 60,
+      "strict_mode": false,
+      "error_correction": false,
+      "verified": 60,
+      "expected": 24,
+      "is_compensated": false,
+      "note": "Overfilled (+36 extra pkts)"
+    },
+    {
+      "dominant_id": "blue_500",
+      "raw_count": 60,
+      "strict_mode": false,
+      "error_correction": true,
+      "verified": 60,
+      "expected": 24,
+      "is_compensated": false,
+      "note": "Overfilled (+36 extra pkts)"
+    },
+    {
+      "dominant_id": "blue_500",
+      "raw_count": 60,
+      "strict_mode": true,
+      "error_correction": false,
+      "verified": 60,
+      "expected": 24,
+      "is_compensated": false,
+      "note": "Overfilled (+36 extra pkts)"
+    },
+    {
+      "dominant_id": "blue_500",
+      "raw_count": 60,
+      "strict_mode": true,
+      "error_correction": true,
+      "verified": 60,
+      "expected": 24,
+      "is_compensated": false,
+      "note": "Overfilled (+36 extra pkts)"
+    },
+    {
+      "dominant_id": "gold_500",
+      "raw_count": 0,
+      "strict_mode": false,
+      "error_correction": false,
+      "verified": 0,
+      "expected": 24,
+      "is_compensated": false,
+      "note": "Underfilled (-24 missing pkts)"
+    },
+    {
+      "dominant_id": "gold_500",
+      "raw_count": 0,
+      "strict_mode": false,
+      "error_correction": true,
+      "verified": 0,
+      "expected": 24,
+      "is_compensated": false,
+      "note": "Underfilled (-24 missing pkts)"
+    },
+    {
+      "dominant_id": "gold_500",
+      "raw_count": 0,
+      "strict_mode": true,
+      "error_correction": false,
+      "verified": 0,
+      "expected": 24,
+      "is_compensated": false,
+      "note": "Underfilled (-24 missing pkts)"
+    },
+    {
+      "dominant_id": "gold_500",
+      "raw_count": 0,
+      "strict_mode": true,
+      "error_correction": true,
+      "verified": 0,
+      "expected": 24,
+      "is_compensated": false,
+      "note": "Underfilled (-24 missing pkts)"
+    },
+    {
+      "dominant_id": "gold_500",
+      "raw_count": 1,
+      "strict_mode": false,
+      "error_correction": false,
+      "verified": 1,
+      "expected": 24,
+      "is_compensated": false,
+      "note": "Underfilled (-23 missing pkts)"
+    },
+    {
+      "dominant_id": "gold_500",
+      "raw_count": 1,
+      "strict_mode": false,
+      "error_correction": true,
+      "verified": 1,
+      "expected": 24,
+      "is_compensated": false,
+      "note": "Underfilled (-23 missing pkts)"
+    },
+    {
+      "dominant_id": "gold_500",
+      "raw_count": 1,
+      "strict_mode": true,
+      "error_correction": false,
+      "verified": 1,
+      "expected": 24,
+      "is_compensated": false,
+      "note": "Underfilled (-23 missing pkts)"
+    },
+    {
+      "dominant_id": "gold_500",
+      "raw_count": 1,
+      "strict_mode": true,
+      "error_correction": true,
+      "verified": 1,
+      "expected": 24,
+      "is_compensated": false,
+      "note": "Underfilled (-23 missing pkts)"
+    },
+    {
+      "dominant_id": "gold_500",
+      "raw_count": 10,
+      "strict_mode": false,
+      "error_correction": false,
+      "verified": 10,
+      "expected": 24,
+      "is_compensated": false,
+      "note": "Underfilled (-14 missing pkts)"
+    },
+    {
+      "dominant_id": "gold_500",
+      "raw_count": 10,
+      "strict_mode": false,
+      "error_correction": true,
+      "verified": 10,
+      "expected": 24,
+      "is_compensated": false,
+      "note": "Underfilled (-14 missing pkts)"
+    },
+    {
+      "dominant_id": "gold_500",
+      "raw_count": 10,
+      "strict_mode": true,
+      "error_correction": false,
+      "verified": 10,
+      "expected": 24,
+      "is_compensated": false,
+      "note": "Underfilled (-14 missing pkts)"
+    },
+    {
+      "dominant_id": "gold_500",
+      "raw_count": 10,
+      "strict_mode": true,
+      "error_correction": true,
+      "verified": 10,
+      "expected": 24,
+      "is_compensated": false,
+      "note": "Underfilled (-14 missing pkts)"
+    },
+    {
+      "dominant_id": "gold_500",
+      "raw_count": 11,
+      "strict_mode": false,
+      "error_correction": false,
+      "verified": 11,
+      "expected": 24,
+      "is_compensated": false,
+      "note": "Underfilled (-13 missing pkts)"
+    },
+    {
+      "dominant_id": "gold_500",
+      "raw_count": 11,
+      "strict_mode": false,
+      "error_correction": true,
+      "verified": 11,
+      "expected": 24,
+      "is_compensated": false,
+      "note": "Underfilled (-13 missing pkts)"
+    },
+    {
+      "dominant_id": "gold_500",
+      "raw_count": 11,
+      "strict_mode": true,
+      "error_correction": false,
+      "verified": 11,
+      "expected": 24,
+      "is_compensated": false,
+      "note": "Underfilled (-13 missing pkts)"
+    },
+    {
+      "dominant_id": "gold_500",
+      "raw_count": 11,
+      "strict_mode": true,
+      "error_correction": true,
+      "verified": 11,
+      "expected": 24,
+      "is_compensated": false,
+      "note": "Underfilled (-13 missing pkts)"
+    },
+    {
+      "dominant_id": "gold_500",
+      "raw_count": 12,
+      "strict_mode": false,
+      "error_correction": false,
+      "verified": 12,
+      "expected": 24,
+      "is_compensated": false,
+      "note": "Underfilled (-12 missing pkts)"
+    },
+    {
+      "dominant_id": "gold_500",
+      "raw_count": 12,
+      "strict_mode": false,
+      "error_correction": true,
+      "verified": 12,
+      "expected": 24,
+      "is_compensated": false,
+      "note": "Underfilled (-12 missing pkts)"
+    },
+    {
+      "dominant_id": "gold_500",
+      "raw_count": 12,
+      "strict_mode": true,
+      "error_correction": false,
+      "verified": 12,
+      "expected": 24,
+      "is_compensated": false,
+      "note": "Underfilled (-12 missing pkts)"
+    },
+    {
+      "dominant_id": "gold_500",
+      "raw_count": 12,
+      "strict_mode": true,
+      "error_correction": true,
+      "verified": 12,
+      "expected": 24,
+      "is_compensated": false,
+      "note": "Underfilled (-12 missing pkts)"
+    },
+    {
+      "dominant_id": "gold_500",
+      "raw_count": 13,
+      "strict_mode": false,
+      "error_correction": false,
+      "verified": 13,
+      "expected": 24,
+      "is_compensated": false,
+      "note": "Underfilled (-11 missing pkts)"
+    },
+    {
+      "dominant_id": "gold_500",
+      "raw_count": 13,
+      "strict_mode": false,
+      "error_correction": true,
+      "verified": 13,
+      "expected": 24,
+      "is_compensated": false,
+      "note": "Underfilled (-11 missing pkts)"
+    },
+    {
+      "dominant_id": "gold_500",
+      "raw_count": 13,
+      "strict_mode": true,
+      "error_correction": false,
+      "verified": 13,
+      "expected": 24,
+      "is_compensated": false,
+      "note": "Underfilled (-11 missing pkts)"
+    },
+    {
+      "dominant_id": "gold_500",
+      "raw_count": 13,
+      "strict_mode": true,
+      "error_correction": true,
+      "verified": 13,
+      "expected": 24,
+      "is_compensated": false,
+      "note": "Underfilled (-11 missing pkts)"
+    },
+    {
+      "dominant_id": "gold_500",
+      "raw_count": 22,
+      "strict_mode": false,
+      "error_correction": false,
+      "verified": 22,
+      "expected": 24,
+      "is_compensated": false,
+      "note": "Underfilled (-2 missing pkts)"
+    },
+    {
+      "dominant_id": "gold_500",
+      "raw_count": 22,
+      "strict_mode": false,
+      "error_correction": true,
+      "verified": 22,
+      "expected": 24,
+      "is_compensated": false,
+      "note": "Underfilled (-2 missing pkts)"
+    },
+    {
+      "dominant_id": "gold_500",
+      "raw_count": 22,
+      "strict_mode": true,
+      "error_correction": false,
+      "verified": 22,
+      "expected": 24,
+      "is_compensated": false,
+      "note": "Underfilled (-2 missing pkts)"
+    },
+    {
+      "dominant_id": "gold_500",
+      "raw_count": 22,
+      "strict_mode": true,
+      "error_correction": true,
+      "verified": 22,
+      "expected": 24,
+      "is_compensated": false,
+      "note": "Underfilled (-2 missing pkts)"
+    },
+    {
+      "dominant_id": "gold_500",
+      "raw_count": 23,
+      "strict_mode": false,
+      "error_correction": false,
+      "verified": 23,
+      "expected": 24,
+      "is_compensated": false,
+      "note": "Underfilled (-1 missing pkts)"
+    },
+    {
+      "dominant_id": "gold_500",
+      "raw_count": 23,
+      "strict_mode": false,
+      "error_correction": true,
+      "verified": 24,
+      "expected": 24,
+      "is_compensated": true,
+      "note": "\u00b11 Precision Pass: 23 optical -> 24 Packets"
+    },
+    {
+      "dominant_id": "gold_500",
+      "raw_count": 23,
+      "strict_mode": true,
+      "error_correction": false,
+      "verified": 23,
+      "expected": 24,
+      "is_compensated": false,
+      "note": "Underfilled (-1 missing pkts)"
+    },
+    {
+      "dominant_id": "gold_500",
+      "raw_count": 23,
+      "strict_mode": true,
+      "error_correction": true,
+      "verified": 23,
+      "expected": 24,
+      "is_compensated": false,
+      "note": "Underfilled (-1 missing pkts)"
+    },
+    {
+      "dominant_id": "gold_500",
+      "raw_count": 24,
+      "strict_mode": false,
+      "error_correction": false,
+      "verified": 24,
+      "expected": 24,
+      "is_compensated": false,
+      "note": "Exact 24 Packets (Direct Optical)"
+    },
+    {
+      "dominant_id": "gold_500",
+      "raw_count": 24,
+      "strict_mode": false,
+      "error_correction": true,
+      "verified": 24,
+      "expected": 24,
+      "is_compensated": false,
+      "note": "Exact 24 Packets (Direct Optical)"
+    },
+    {
+      "dominant_id": "gold_500",
+      "raw_count": 24,
+      "strict_mode": true,
+      "error_correction": false,
+      "verified": 24,
+      "expected": 24,
+      "is_compensated": false,
+      "note": "Exact 24 Packets (Direct Optical)"
+    },
+    {
+      "dominant_id": "gold_500",
+      "raw_count": 24,
+      "strict_mode": true,
+      "error_correction": true,
+      "verified": 24,
+      "expected": 24,
+      "is_compensated": false,
+      "note": "Exact 24 Packets (Direct Optical)"
+    },
+    {
+      "dominant_id": "gold_500",
+      "raw_count": 25,
+      "strict_mode": false,
+      "error_correction": false,
+      "verified": 25,
+      "expected": 24,
+      "is_compensated": false,
+      "note": "Overfilled (+1 extra pkts)"
+    },
+    {
+      "dominant_id": "gold_500",
+      "raw_count": 25,
+      "strict_mode": false,
+      "error_correction": true,
+      "verified": 24,
+      "expected": 24,
+      "is_compensated": true,
+      "note": "\u00b11 Precision Pass: 25 optical -> 24 Packets"
+    },
+    {
+      "dominant_id": "gold_500",
+      "raw_count": 25,
+      "strict_mode": true,
+      "error_correction": false,
+      "verified": 25,
+      "expected": 24,
+      "is_compensated": false,
+      "note": "Overfilled (+1 extra pkts)"
+    },
+    {
+      "dominant_id": "gold_500",
+      "raw_count": 25,
+      "strict_mode": true,
+      "error_correction": true,
+      "verified": 25,
+      "expected": 24,
+      "is_compensated": false,
+      "note": "Overfilled (+1 extra pkts)"
+    },
+    {
+      "dominant_id": "gold_500",
+      "raw_count": 26,
+      "strict_mode": false,
+      "error_correction": false,
+      "verified": 26,
+      "expected": 24,
+      "is_compensated": false,
+      "note": "Overfilled (+2 extra pkts)"
+    },
+    {
+      "dominant_id": "gold_500",
+      "raw_count": 26,
+      "strict_mode": false,
+      "error_correction": true,
+      "verified": 26,
+      "expected": 24,
+      "is_compensated": false,
+      "note": "Overfilled (+2 extra pkts)"
+    },
+    {
+      "dominant_id": "gold_500",
+      "raw_count": 26,
+      "strict_mode": true,
+      "error_correction": false,
+      "verified": 26,
+      "expected": 24,
+      "is_compensated": false,
+      "note": "Overfilled (+2 extra pkts)"
+    },
+    {
+      "dominant_id": "gold_500",
+      "raw_count": 26,
+      "strict_mode": true,
+      "error_correction": true,
+      "verified": 26,
+      "expected": 24,
+      "is_compensated": false,
+      "note": "Overfilled (+2 extra pkts)"
+    },
+    {
+      "dominant_id": "gold_500",
+      "raw_count": 60,
+      "strict_mode": false,
+      "error_correction": false,
+      "verified": 60,
+      "expected": 24,
+      "is_compensated": false,
+      "note": "Overfilled (+36 extra pkts)"
+    },
+    {
+      "dominant_id": "gold_500",
+      "raw_count": 60,
+      "strict_mode": false,
+      "error_correction": true,
+      "verified": 60,
+      "expected": 24,
+      "is_compensated": false,
+      "note": "Overfilled (+36 extra pkts)"
+    },
+    {
+      "dominant_id": "gold_500",
+      "raw_count": 60,
+      "strict_mode": true,
+      "error_correction": false,
+      "verified": 60,
+      "expected": 24,
+      "is_compensated": false,
+      "note": "Overfilled (+36 extra pkts)"
+    },
+    {
+      "dominant_id": "gold_500",
+      "raw_count": 60,
+      "strict_mode": true,
+      "error_correction": true,
+      "verified": 60,
+      "expected": 24,
+      "is_compensated": false,
+      "note": "Overfilled (+36 extra pkts)"
+    },
+    {
+      "dominant_id": "red_500",
+      "raw_count": 0,
+      "strict_mode": false,
+      "error_correction": false,
+      "verified": 0,
+      "expected": 24,
+      "is_compensated": false,
+      "note": "Underfilled (-24 missing pkts)"
+    },
+    {
+      "dominant_id": "red_500",
+      "raw_count": 0,
+      "strict_mode": false,
+      "error_correction": true,
+      "verified": 0,
+      "expected": 24,
+      "is_compensated": false,
+      "note": "Underfilled (-24 missing pkts)"
+    },
+    {
+      "dominant_id": "red_500",
+      "raw_count": 0,
+      "strict_mode": true,
+      "error_correction": false,
+      "verified": 0,
+      "expected": 24,
+      "is_compensated": false,
+      "note": "Underfilled (-24 missing pkts)"
+    },
+    {
+      "dominant_id": "red_500",
+      "raw_count": 0,
+      "strict_mode": true,
+      "error_correction": true,
+      "verified": 0,
+      "expected": 24,
+      "is_compensated": false,
+      "note": "Underfilled (-24 missing pkts)"
+    },
+    {
+      "dominant_id": "red_500",
+      "raw_count": 1,
+      "strict_mode": false,
+      "error_correction": false,
+      "verified": 1,
+      "expected": 24,
+      "is_compensated": false,
+      "note": "Underfilled (-23 missing pkts)"
+    },
+    {
+      "dominant_id": "red_500",
+      "raw_count": 1,
+      "strict_mode": false,
+      "error_correction": true,
+      "verified": 1,
+      "expected": 24,
+      "is_compensated": false,
+      "note": "Underfilled (-23 missing pkts)"
+    },
+    {
+      "dominant_id": "red_500",
+      "raw_count": 1,
+      "strict_mode": true,
+      "error_correction": false,
+      "verified": 1,
+      "expected": 24,
+      "is_compensated": false,
+      "note": "Underfilled (-23 missing pkts)"
+    },
+    {
+      "dominant_id": "red_500",
+      "raw_count": 1,
+      "strict_mode": true,
+      "error_correction": true,
+      "verified": 1,
+      "expected": 24,
+      "is_compensated": false,
+      "note": "Underfilled (-23 missing pkts)"
+    },
+    {
+      "dominant_id": "red_500",
+      "raw_count": 10,
+      "strict_mode": false,
+      "error_correction": false,
+      "verified": 10,
+      "expected": 24,
+      "is_compensated": false,
+      "note": "Underfilled (-14 missing pkts)"
+    },
+    {
+      "dominant_id": "red_500",
+      "raw_count": 10,
+      "strict_mode": false,
+      "error_correction": true,
+      "verified": 10,
+      "expected": 24,
+      "is_compensated": false,
+      "note": "Underfilled (-14 missing pkts)"
+    },
+    {
+      "dominant_id": "red_500",
+      "raw_count": 10,
+      "strict_mode": true,
+      "error_correction": false,
+      "verified": 10,
+      "expected": 24,
+      "is_compensated": false,
+      "note": "Underfilled (-14 missing pkts)"
+    },
+    {
+      "dominant_id": "red_500",
+      "raw_count": 10,
+      "strict_mode": true,
+      "error_correction": true,
+      "verified": 10,
+      "expected": 24,
+      "is_compensated": false,
+      "note": "Underfilled (-14 missing pkts)"
+    },
+    {
+      "dominant_id": "red_500",
+      "raw_count": 11,
+      "strict_mode": false,
+      "error_correction": false,
+      "verified": 11,
+      "expected": 24,
+      "is_compensated": false,
+      "note": "Underfilled (-13 missing pkts)"
+    },
+    {
+      "dominant_id": "red_500",
+      "raw_count": 11,
+      "strict_mode": false,
+      "error_correction": true,
+      "verified": 11,
+      "expected": 24,
+      "is_compensated": false,
+      "note": "Underfilled (-13 missing pkts)"
+    },
+    {
+      "dominant_id": "red_500",
+      "raw_count": 11,
+      "strict_mode": true,
+      "error_correction": false,
+      "verified": 11,
+      "expected": 24,
+      "is_compensated": false,
+      "note": "Underfilled (-13 missing pkts)"
+    },
+    {
+      "dominant_id": "red_500",
+      "raw_count": 11,
+      "strict_mode": true,
+      "error_correction": true,
+      "verified": 11,
+      "expected": 24,
+      "is_compensated": false,
+      "note": "Underfilled (-13 missing pkts)"
+    },
+    {
+      "dominant_id": "red_500",
+      "raw_count": 12,
+      "strict_mode": false,
+      "error_correction": false,
+      "verified": 12,
+      "expected": 24,
+      "is_compensated": false,
+      "note": "Underfilled (-12 missing pkts)"
+    },
+    {
+      "dominant_id": "red_500",
+      "raw_count": 12,
+      "strict_mode": false,
+      "error_correction": true,
+      "verified": 12,
+      "expected": 24,
+      "is_compensated": false,
+      "note": "Underfilled (-12 missing pkts)"
+    },
+    {
+      "dominant_id": "red_500",
+      "raw_count": 12,
+      "strict_mode": true,
+      "error_correction": false,
+      "verified": 12,
+      "expected": 24,
+      "is_compensated": false,
+      "note": "Underfilled (-12 missing pkts)"
+    },
+    {
+      "dominant_id": "red_500",
+      "raw_count": 12,
+      "strict_mode": true,
+      "error_correction": true,
+      "verified": 12,
+      "expected": 24,
+      "is_compensated": false,
+      "note": "Underfilled (-12 missing pkts)"
+    },
+    {
+      "dominant_id": "red_500",
+      "raw_count": 13,
+      "strict_mode": false,
+      "error_correction": false,
+      "verified": 13,
+      "expected": 24,
+      "is_compensated": false,
+      "note": "Underfilled (-11 missing pkts)"
+    },
+    {
+      "dominant_id": "red_500",
+      "raw_count": 13,
+      "strict_mode": false,
+      "error_correction": true,
+      "verified": 13,
+      "expected": 24,
+      "is_compensated": false,
+      "note": "Underfilled (-11 missing pkts)"
+    },
+    {
+      "dominant_id": "red_500",
+      "raw_count": 13,
+      "strict_mode": true,
+      "error_correction": false,
+      "verified": 13,
+      "expected": 24,
+      "is_compensated": false,
+      "note": "Underfilled (-11 missing pkts)"
+    },
+    {
+      "dominant_id": "red_500",
+      "raw_count": 13,
+      "strict_mode": true,
+      "error_correction": true,
+      "verified": 13,
+      "expected": 24,
+      "is_compensated": false,
+      "note": "Underfilled (-11 missing pkts)"
+    },
+    {
+      "dominant_id": "red_500",
+      "raw_count": 22,
+      "strict_mode": false,
+      "error_correction": false,
+      "verified": 22,
+      "expected": 24,
+      "is_compensated": false,
+      "note": "Underfilled (-2 missing pkts)"
+    },
+    {
+      "dominant_id": "red_500",
+      "raw_count": 22,
+      "strict_mode": false,
+      "error_correction": true,
+      "verified": 22,
+      "expected": 24,
+      "is_compensated": false,
+      "note": "Underfilled (-2 missing pkts)"
+    },
+    {
+      "dominant_id": "red_500",
+      "raw_count": 22,
+      "strict_mode": true,
+      "error_correction": false,
+      "verified": 22,
+      "expected": 24,
+      "is_compensated": false,
+      "note": "Underfilled (-2 missing pkts)"
+    },
+    {
+      "dominant_id": "red_500",
+      "raw_count": 22,
+      "strict_mode": true,
+      "error_correction": true,
+      "verified": 22,
+      "expected": 24,
+      "is_compensated": false,
+      "note": "Underfilled (-2 missing pkts)"
+    },
+    {
+      "dominant_id": "red_500",
+      "raw_count": 23,
+      "strict_mode": false,
+      "error_correction": false,
+      "verified": 23,
+      "expected": 24,
+      "is_compensated": false,
+      "note": "Underfilled (-1 missing pkts)"
+    },
+    {
+      "dominant_id": "red_500",
+      "raw_count": 23,
+      "strict_mode": false,
+      "error_correction": true,
+      "verified": 24,
+      "expected": 24,
+      "is_compensated": true,
+      "note": "\u00b11 Precision Pass: 23 optical -> 24 Packets"
+    },
+    {
+      "dominant_id": "red_500",
+      "raw_count": 23,
+      "strict_mode": true,
+      "error_correction": false,
+      "verified": 23,
+      "expected": 24,
+      "is_compensated": false,
+      "note": "Underfilled (-1 missing pkts)"
+    },
+    {
+      "dominant_id": "red_500",
+      "raw_count": 23,
+      "strict_mode": true,
+      "error_correction": true,
+      "verified": 23,
+      "expected": 24,
+      "is_compensated": false,
+      "note": "Underfilled (-1 missing pkts)"
+    },
+    {
+      "dominant_id": "red_500",
+      "raw_count": 24,
+      "strict_mode": false,
+      "error_correction": false,
+      "verified": 24,
+      "expected": 24,
+      "is_compensated": false,
+      "note": "Exact 24 Packets (Direct Optical)"
+    },
+    {
+      "dominant_id": "red_500",
+      "raw_count": 24,
+      "strict_mode": false,
+      "error_correction": true,
+      "verified": 24,
+      "expected": 24,
+      "is_compensated": false,
+      "note": "Exact 24 Packets (Direct Optical)"
+    },
+    {
+      "dominant_id": "red_500",
+      "raw_count": 24,
+      "strict_mode": true,
+      "error_correction": false,
+      "verified": 24,
+      "expected": 24,
+      "is_compensated": false,
+      "note": "Exact 24 Packets (Direct Optical)"
+    },
+    {
+      "dominant_id": "red_500",
+      "raw_count": 24,
+      "strict_mode": true,
+      "error_correction": true,
+      "verified": 24,
+      "expected": 24,
+      "is_compensated": false,
+      "note": "Exact 24 Packets (Direct Optical)"
+    },
+    {
+      "dominant_id": "red_500",
+      "raw_count": 25,
+      "strict_mode": false,
+      "error_correction": false,
+      "verified": 25,
+      "expected": 24,
+      "is_compensated": false,
+      "note": "Overfilled (+1 extra pkts)"
+    },
+    {
+      "dominant_id": "red_500",
+      "raw_count": 25,
+      "strict_mode": false,
+      "error_correction": true,
+      "verified": 24,
+      "expected": 24,
+      "is_compensated": true,
+      "note": "\u00b11 Precision Pass: 25 optical -> 24 Packets"
+    },
+    {
+      "dominant_id": "red_500",
+      "raw_count": 25,
+      "strict_mode": true,
+      "error_correction": false,
+      "verified": 25,
+      "expected": 24,
+      "is_compensated": false,
+      "note": "Overfilled (+1 extra pkts)"
+    },
+    {
+      "dominant_id": "red_500",
+      "raw_count": 25,
+      "strict_mode": true,
+      "error_correction": true,
+      "verified": 25,
+      "expected": 24,
+      "is_compensated": false,
+      "note": "Overfilled (+1 extra pkts)"
+    },
+    {
+      "dominant_id": "red_500",
+      "raw_count": 26,
+      "strict_mode": false,
+      "error_correction": false,
+      "verified": 26,
+      "expected": 24,
+      "is_compensated": false,
+      "note": "Overfilled (+2 extra pkts)"
+    },
+    {
+      "dominant_id": "red_500",
+      "raw_count": 26,
+      "strict_mode": false,
+      "error_correction": true,
+      "verified": 26,
+      "expected": 24,
+      "is_compensated": false,
+      "note": "Overfilled (+2 extra pkts)"
+    },
+    {
+      "dominant_id": "red_500",
+      "raw_count": 26,
+      "strict_mode": true,
+      "error_correction": false,
+      "verified": 26,
+      "expected": 24,
+      "is_compensated": false,
+      "note": "Overfilled (+2 extra pkts)"
+    },
+    {
+      "dominant_id": "red_500",
+      "raw_count": 26,
+      "strict_mode": true,
+      "error_correction": true,
+      "verified": 26,
+      "expected": 24,
+      "is_compensated": false,
+      "note": "Overfilled (+2 extra pkts)"
+    },
+    {
+      "dominant_id": "red_500",
+      "raw_count": 60,
+      "strict_mode": false,
+      "error_correction": false,
+      "verified": 60,
+      "expected": 24,
+      "is_compensated": false,
+      "note": "Overfilled (+36 extra pkts)"
+    },
+    {
+      "dominant_id": "red_500",
+      "raw_count": 60,
+      "strict_mode": false,
+      "error_correction": true,
+      "verified": 60,
+      "expected": 24,
+      "is_compensated": false,
+      "note": "Overfilled (+36 extra pkts)"
+    },
+    {
+      "dominant_id": "red_500",
+      "raw_count": 60,
+      "strict_mode": true,
+      "error_correction": false,
+      "verified": 60,
+      "expected": 24,
+      "is_compensated": false,
+      "note": "Overfilled (+36 extra pkts)"
+    },
+    {
+      "dominant_id": "red_500",
+      "raw_count": 60,
+      "strict_mode": true,
+      "error_correction": true,
+      "verified": 60,
+      "expected": 24,
+      "is_compensated": false,
+      "note": "Overfilled (+36 extra pkts)"
+    },
+    {
+      "dominant_id": "red_1000",
+      "raw_count": 0,
+      "strict_mode": false,
+      "error_correction": false,
+      "verified": 0,
+      "expected": 12,
+      "is_compensated": false,
+      "note": "Underfilled (-12 missing pkts)"
+    },
+    {
+      "dominant_id": "red_1000",
+      "raw_count": 0,
+      "strict_mode": false,
+      "error_correction": true,
+      "verified": 0,
+      "expected": 12,
+      "is_compensated": false,
+      "note": "Underfilled (-12 missing pkts)"
+    },
+    {
+      "dominant_id": "red_1000",
+      "raw_count": 0,
+      "strict_mode": true,
+      "error_correction": false,
+      "verified": 0,
+      "expected": 12,
+      "is_compensated": false,
+      "note": "Underfilled (-12 missing pkts)"
+    },
+    {
+      "dominant_id": "red_1000",
+      "raw_count": 0,
+      "strict_mode": true,
+      "error_correction": true,
+      "verified": 0,
+      "expected": 12,
+      "is_compensated": false,
+      "note": "Underfilled (-12 missing pkts)"
+    },
+    {
+      "dominant_id": "red_1000",
+      "raw_count": 1,
+      "strict_mode": false,
+      "error_correction": false,
+      "verified": 1,
+      "expected": 12,
+      "is_compensated": false,
+      "note": "Underfilled (-11 missing pkts)"
+    },
+    {
+      "dominant_id": "red_1000",
+      "raw_count": 1,
+      "strict_mode": false,
+      "error_correction": true,
+      "verified": 1,
+      "expected": 12,
+      "is_compensated": false,
+      "note": "Underfilled (-11 missing pkts)"
+    },
+    {
+      "dominant_id": "red_1000",
+      "raw_count": 1,
+      "strict_mode": true,
+      "error_correction": false,
+      "verified": 1,
+      "expected": 12,
+      "is_compensated": false,
+      "note": "Underfilled (-11 missing pkts)"
+    },
+    {
+      "dominant_id": "red_1000",
+      "raw_count": 1,
+      "strict_mode": true,
+      "error_correction": true,
+      "verified": 1,
+      "expected": 12,
+      "is_compensated": false,
+      "note": "Underfilled (-11 missing pkts)"
+    },
+    {
+      "dominant_id": "red_1000",
+      "raw_count": 10,
+      "strict_mode": false,
+      "error_correction": false,
+      "verified": 10,
+      "expected": 12,
+      "is_compensated": false,
+      "note": "Underfilled (-2 missing pkts)"
+    },
+    {
+      "dominant_id": "red_1000",
+      "raw_count": 10,
+      "strict_mode": false,
+      "error_correction": true,
+      "verified": 10,
+      "expected": 12,
+      "is_compensated": false,
+      "note": "Underfilled (-2 missing pkts)"
+    },
+    {
+      "dominant_id": "red_1000",
+      "raw_count": 10,
+      "strict_mode": true,
+      "error_correction": false,
+      "verified": 10,
+      "expected": 12,
+      "is_compensated": false,
+      "note": "Underfilled (-2 missing pkts)"
+    },
+    {
+      "dominant_id": "red_1000",
+      "raw_count": 10,
+      "strict_mode": true,
+      "error_correction": true,
+      "verified": 10,
+      "expected": 12,
+      "is_compensated": false,
+      "note": "Underfilled (-2 missing pkts)"
+    },
+    {
+      "dominant_id": "red_1000",
+      "raw_count": 11,
+      "strict_mode": false,
+      "error_correction": false,
+      "verified": 11,
+      "expected": 12,
+      "is_compensated": false,
+      "note": "Underfilled (-1 missing pkts)"
+    },
+    {
+      "dominant_id": "red_1000",
+      "raw_count": 11,
+      "strict_mode": false,
+      "error_correction": true,
+      "verified": 12,
+      "expected": 12,
+      "is_compensated": true,
+      "note": "\u00b11 Precision Pass: 11 optical -> 12 Packets"
+    },
+    {
+      "dominant_id": "red_1000",
+      "raw_count": 11,
+      "strict_mode": true,
+      "error_correction": false,
+      "verified": 11,
+      "expected": 12,
+      "is_compensated": false,
+      "note": "Underfilled (-1 missing pkts)"
+    },
+    {
+      "dominant_id": "red_1000",
+      "raw_count": 11,
+      "strict_mode": true,
+      "error_correction": true,
+      "verified": 11,
+      "expected": 12,
+      "is_compensated": false,
+      "note": "Underfilled (-1 missing pkts)"
+    },
+    {
+      "dominant_id": "red_1000",
+      "raw_count": 12,
+      "strict_mode": false,
+      "error_correction": false,
+      "verified": 12,
+      "expected": 12,
+      "is_compensated": false,
+      "note": "Exact 12 Packets (Direct Optical)"
+    },
+    {
+      "dominant_id": "red_1000",
+      "raw_count": 12,
+      "strict_mode": false,
+      "error_correction": true,
+      "verified": 12,
+      "expected": 12,
+      "is_compensated": false,
+      "note": "Exact 12 Packets (Direct Optical)"
+    },
+    {
+      "dominant_id": "red_1000",
+      "raw_count": 12,
+      "strict_mode": true,
+      "error_correction": false,
+      "verified": 12,
+      "expected": 12,
+      "is_compensated": false,
+      "note": "Exact 12 Packets (Direct Optical)"
+    },
+    {
+      "dominant_id": "red_1000",
+      "raw_count": 12,
+      "strict_mode": true,
+      "error_correction": true,
+      "verified": 12,
+      "expected": 12,
+      "is_compensated": false,
+      "note": "Exact 12 Packets (Direct Optical)"
+    },
+    {
+      "dominant_id": "red_1000",
+      "raw_count": 13,
+      "strict_mode": false,
+      "error_correction": false,
+      "verified": 13,
+      "expected": 12,
+      "is_compensated": false,
+      "note": "Overfilled (+1 extra pkts)"
+    },
+    {
+      "dominant_id": "red_1000",
+      "raw_count": 13,
+      "strict_mode": false,
+      "error_correction": true,
+      "verified": 12,
+      "expected": 12,
+      "is_compensated": true,
+      "note": "\u00b11 Precision Pass: 13 optical -> 12 Packets"
+    },
+    {
+      "dominant_id": "red_1000",
+      "raw_count": 13,
+      "strict_mode": true,
+      "error_correction": false,
+      "verified": 13,
+      "expected": 12,
+      "is_compensated": false,
+      "note": "Overfilled (+1 extra pkts)"
+    },
+    {
+      "dominant_id": "red_1000",
+      "raw_count": 13,
+      "strict_mode": true,
+      "error_correction": true,
+      "verified": 13,
+      "expected": 12,
+      "is_compensated": false,
+      "note": "Overfilled (+1 extra pkts)"
+    },
+    {
+      "dominant_id": "red_1000",
+      "raw_count": 22,
+      "strict_mode": false,
+      "error_correction": false,
+      "verified": 22,
+      "expected": 12,
+      "is_compensated": false,
+      "note": "Overfilled (+10 extra pkts)"
+    },
+    {
+      "dominant_id": "red_1000",
+      "raw_count": 22,
+      "strict_mode": false,
+      "error_correction": true,
+      "verified": 22,
+      "expected": 12,
+      "is_compensated": false,
+      "note": "Overfilled (+10 extra pkts)"
+    },
+    {
+      "dominant_id": "red_1000",
+      "raw_count": 22,
+      "strict_mode": true,
+      "error_correction": false,
+      "verified": 22,
+      "expected": 12,
+      "is_compensated": false,
+      "note": "Overfilled (+10 extra pkts)"
+    },
+    {
+      "dominant_id": "red_1000",
+      "raw_count": 22,
+      "strict_mode": true,
+      "error_correction": true,
+      "verified": 22,
+      "expected": 12,
+      "is_compensated": false,
+      "note": "Overfilled (+10 extra pkts)"
+    },
+    {
+      "dominant_id": "red_1000",
+      "raw_count": 23,
+      "strict_mode": false,
+      "error_correction": false,
+      "verified": 23,
+      "expected": 12,
+      "is_compensated": false,
+      "note": "Overfilled (+11 extra pkts)"
+    },
+    {
+      "dominant_id": "red_1000",
+      "raw_count": 23,
+      "strict_mode": false,
+      "error_correction": true,
+      "verified": 23,
+      "expected": 12,
+      "is_compensated": false,
+      "note": "Overfilled (+11 extra pkts)"
+    },
+    {
+      "dominant_id": "red_1000",
+      "raw_count": 23,
+      "strict_mode": true,
+      "error_correction": false,
+      "verified": 23,
+      "expected": 12,
+      "is_compensated": false,
+      "note": "Overfilled (+11 extra pkts)"
+    },
+    {
+      "dominant_id": "red_1000",
+      "raw_count": 23,
+      "strict_mode": true,
+      "error_correction": true,
+      "verified": 23,
+      "expected": 12,
+      "is_compensated": false,
+      "note": "Overfilled (+11 extra pkts)"
+    },
+    {
+      "dominant_id": "red_1000",
+      "raw_count": 24,
+      "strict_mode": false,
+      "error_correction": false,
+      "verified": 24,
+      "expected": 12,
+      "is_compensated": false,
+      "note": "Overfilled (+12 extra pkts)"
+    },
+    {
+      "dominant_id": "red_1000",
+      "raw_count": 24,
+      "strict_mode": false,
+      "error_correction": true,
+      "verified": 24,
+      "expected": 12,
+      "is_compensated": false,
+      "note": "Overfilled (+12 extra pkts)"
+    },
+    {
+      "dominant_id": "red_1000",
+      "raw_count": 24,
+      "strict_mode": true,
+      "error_correction": false,
+      "verified": 24,
+      "expected": 12,
+      "is_compensated": false,
+      "note": "Overfilled (+12 extra pkts)"
+    },
+    {
+      "dominant_id": "red_1000",
+      "raw_count": 24,
+      "strict_mode": true,
+      "error_correction": true,
+      "verified": 24,
+      "expected": 12,
+      "is_compensated": false,
+      "note": "Overfilled (+12 extra pkts)"
+    },
+    {
+      "dominant_id": "red_1000",
+      "raw_count": 25,
+      "strict_mode": false,
+      "error_correction": false,
+      "verified": 25,
+      "expected": 12,
+      "is_compensated": false,
+      "note": "Overfilled (+13 extra pkts)"
+    },
+    {
+      "dominant_id": "red_1000",
+      "raw_count": 25,
+      "strict_mode": false,
+      "error_correction": true,
+      "verified": 25,
+      "expected": 12,
+      "is_compensated": false,
+      "note": "Overfilled (+13 extra pkts)"
+    },
+    {
+      "dominant_id": "red_1000",
+      "raw_count": 25,
+      "strict_mode": true,
+      "error_correction": false,
+      "verified": 25,
+      "expected": 12,
+      "is_compensated": false,
+      "note": "Overfilled (+13 extra pkts)"
+    },
+    {
+      "dominant_id": "red_1000",
+      "raw_count": 25,
+      "strict_mode": true,
+      "error_correction": true,
+      "verified": 25,
+      "expected": 12,
+      "is_compensated": false,
+      "note": "Overfilled (+13 extra pkts)"
+    },
+    {
+      "dominant_id": "red_1000",
+      "raw_count": 26,
+      "strict_mode": false,
+      "error_correction": false,
+      "verified": 26,
+      "expected": 12,
+      "is_compensated": false,
+      "note": "Overfilled (+14 extra pkts)"
+    },
+    {
+      "dominant_id": "red_1000",
+      "raw_count": 26,
+      "strict_mode": false,
+      "error_correction": true,
+      "verified": 26,
+      "expected": 12,
+      "is_compensated": false,
+      "note": "Overfilled (+14 extra pkts)"
+    },
+    {
+      "dominant_id": "red_1000",
+      "raw_count": 26,
+      "strict_mode": true,
+      "error_correction": false,
+      "verified": 26,
+      "expected": 12,
+      "is_compensated": false,
+      "note": "Overfilled (+14 extra pkts)"
+    },
+    {
+      "dominant_id": "red_1000",
+      "raw_count": 26,
+      "strict_mode": true,
+      "error_correction": true,
+      "verified": 26,
+      "expected": 12,
+      "is_compensated": false,
+      "note": "Overfilled (+14 extra pkts)"
+    },
+    {
+      "dominant_id": "red_1000",
+      "raw_count": 60,
+      "strict_mode": false,
+      "error_correction": false,
+      "verified": 60,
+      "expected": 12,
+      "is_compensated": false,
+      "note": "Overfilled (+48 extra pkts)"
+    },
+    {
+      "dominant_id": "red_1000",
+      "raw_count": 60,
+      "strict_mode": false,
+      "error_correction": true,
+      "verified": 60,
+      "expected": 12,
+      "is_compensated": false,
+      "note": "Overfilled (+48 extra pkts)"
+    },
+    {
+      "dominant_id": "red_1000",
+      "raw_count": 60,
+      "strict_mode": true,
+      "error_correction": false,
+      "verified": 60,
+      "expected": 12,
+      "is_compensated": false,
+      "note": "Overfilled (+48 extra pkts)"
+    },
+    {
+      "dominant_id": "red_1000",
+      "raw_count": 60,
+      "strict_mode": true,
+      "error_correction": true,
+      "verified": 60,
+      "expected": 12,
+      "is_compensated": false,
+      "note": "Overfilled (+48 extra pkts)"
+    }
+  ],
+  "smart_dedup": {
+    "boxes": [
+      [
+        100.0,
+        100.0,
+        170.0,
+        160.0
+      ],
+      [
+        122.0,
+        100.0,
+        192.0,
+        160.0
+      ],
+      [
+        103.0,
+        102.0,
+        172.0,
+        162.0
+      ],
+      [
+        132.0,
+        110.0,
+        168.0,
+        148.0
+      ],
+      [
+        240.0,
+        100.0,
+        355.0,
+        190.0
+      ],
+      [
+        200.0,
+        100.0,
+        270.0,
+        160.0
+      ]
+    ],
+    "scores": [
+      0.8500000238418579,
+      0.8199999928474426,
+      0.5199999809265137,
+      0.44999998807907104,
+      0.550000011920929,
+      0.8799999952316284
+    ],
+    "classes": [
+      2,
+      2,
+      2,
+      2,
+      2,
+      2
+    ],
+    "expected_boxes": [
+      [
+        200.0,
+        100.0,
+        270.0,
+        160.0
+      ],
+      [
+        100.0,
+        100.0,
+        170.0,
+        160.0
+      ],
+      [
+        122.0,
+        100.0,
+        192.0,
+        160.0
+      ]
+    ],
+    "expected_scores": [
+      0.8799999952316284,
+      0.8500000238418579,
+      0.8199999928474426
+    ],
+    "expected_classes": [
+      2,
+      2,
+      2
+    ]
+  },
+  "postprocess": {
+    "boxes": [
+      [
+        10.0,
+        10.0,
+        60.0,
+        60.0
+      ],
+      [
+        12.0,
+        12.0,
+        62.0,
+        62.0
+      ],
+      [
+        100.0,
+        100.0,
+        150.0,
+        150.0
+      ],
+      [
+        0.0,
+        0.0,
+        1200.0,
+        700.0
+      ]
+    ],
+    "scores": [
+      0.9200000166893005,
+      0.7799999713897705,
+      0.8799999952316284,
+      0.800000011920929
+    ],
+    "classes": [
+      2,
+      4,
+      2,
+      0
+    ],
+    "img_w": 1280,
+    "img_h": 720,
+    "conf_thresh": 0.4,
+    "crate_thresh": 0.28,
+    "expected_boxes": [
+      [
+        10.0,
+        10.0,
+        60.0,
+        60.0
+      ],
+      [
+        100.0,
+        100.0,
+        150.0,
+        150.0
+      ],
+      [
+        0.0,
+        0.0,
+        1200.0,
+        700.0
+      ]
+    ],
+    "expected_scores": [
+      0.9200000166893005,
+      0.8799999952316284,
+      0.800000011920929
+    ],
+    "expected_classes": [
+      2,
+      2,
+      0
+    ],
+    "tied_nms_boxes": [
+      [
+        0.0,
+        0.0,
+        3.0,
+        2.0
+      ],
+      [
+        0.0,
+        0.0,
+        3.0,
+        2.0
+      ],
+      [
+        1.0,
+        0.0,
+        4.0,
+        2.0
+      ]
+    ],
+    "tied_nms_expected_indices": [
+      0,
+      2
+    ]
+  },
+  "tta_fusion": {
+    "orig_boxes": [
+      [
+        100.0,
+        100.0,
+        170.0,
+        160.0
+      ],
+      [
+        200.0,
+        100.0,
+        270.0,
+        160.0
+      ]
+    ],
+    "orig_scores": [
+      0.8500000238418579,
+      0.25
+    ],
+    "orig_classes": [
+      2,
+      2
+    ],
+    "flip_boxes": [
+      [
+        274.0,
+        100.0,
+        344.0,
+        160.0
+      ]
+    ],
+    "flip_scores": [
+      0.550000011920929
+    ],
+    "flip_classes": [
+      2
+    ],
+    "img_w": 544,
+    "high_conf": 0.34,
+    "rescue_conf": 0.22,
+    "expected_boxes": [
+      [
+        100.0,
+        100.0,
+        170.0,
+        160.0
+      ],
+      [
+        200.0,
+        100.0,
+        270.0,
+        160.0
+      ]
+    ],
+    "expected_scores": [
+      0.8500000238418579,
+      0.550000011920929
+    ],
+    "expected_classes": [
+      2,
+      2
+    ]
+  }
+}

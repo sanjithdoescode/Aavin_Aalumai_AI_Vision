@@ -1,0 +1,1 @@
+{"rustc":11801783704926852642,"features":"","declared_features":"","target":0,"profile":0,"path":0,"deps":[[17605717126308396068,"build_script_build",false,2196795323080289037]],"local":[{"RerunIfChanged":{"output":"release/build/paste/d69ba4b34e6b86c9/run/stdout","paths":["build.rs"]}}],"rustflags":["-C","target-cpu=native"],"config":0,"compile_kind":0}

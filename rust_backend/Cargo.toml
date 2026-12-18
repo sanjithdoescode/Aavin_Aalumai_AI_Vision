@@ -1,0 +1,53 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/phase0-spikes",
+    "crates/aavin-core",
+    "crates/aavin-track",
+    "crates/aavin-store",
+    "crates/aavin-infer",
+    "crates/aavin-video",
+    "crates/aavin-server",
+    "crates/aavin-bench",
+]
+
+[workspace.package]
+edition = "2024"
+
+[workspace.dependencies]
+aavin-core = { path = "crates/aavin-core" }
+aavin-track = { path = "crates/aavin-track" }
+aavin-store = { path = "crates/aavin-store" }
+aavin-infer = { path = "crates/aavin-infer" }
+aavin-video = { path = "crates/aavin-video" }
+ab_glyph = "0.2"
+anyhow = "1"
+axum = { version = "0.8", features = ["multipart"] }
+base64 = "0.22"
+bytes = "1"
+chrono = { version = "0.4", features = ["serde"] }
+crossbeam-channel = "0.5"
+csv = "1"
+cudarc = { version = "0.19", default-features = false, features = ["std", "driver", "nvrtc", "dynamic-loading", "cuda-13000"] }
+fast_image_resize = "5"
+futures-util = "0.3"
+gstreamer = "0.25"
+gstreamer-app = "0.25"
+gstreamer-video = "0.25"
+hdrhistogram = "7"
+image = { version = "0.25", default-features = false }
+imageproc = { version = "0.25", default-features = false }
+libc = "0.2"
+libloading = "0.9"
+mime_guess = "2"
+nalgebra = "0.33"
+nvml-wrapper = "0.11"
+ort = { version = "2.0.0-rc.15", default-features = false, features = ["std", "ndarray", "load-dynamic", "api-24", "cuda", "tensorrt"] }
+rusqlite = { version = "0.32", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+thiserror = "2"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "signal", "sync", "time", "fs", "io-util"] }
+tower-http = { version = "0.6", features = ["cors"] }
+turbojpeg = { version = "1.6", default-features = false, features = ["pkg-config"] }

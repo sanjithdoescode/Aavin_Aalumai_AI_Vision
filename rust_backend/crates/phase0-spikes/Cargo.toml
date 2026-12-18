@@ -1,0 +1,16 @@
+[package]
+name = "phase0-spikes"
+version = "0.1.0"
+edition.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+base64.workspace = true
+cudarc.workspace = true
+gstreamer.workspace = true
+gstreamer-app.workspace = true
+gstreamer-video.workspace = true
+ort.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+turbojpeg.workspace = true

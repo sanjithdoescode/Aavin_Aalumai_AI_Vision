@@ -1,0 +1,22 @@
+[package]
+name = "aavin-video"
+version = "0.1.0"
+edition.workspace = true
+
+[dependencies]
+aavin-core.workspace = true
+aavin-infer.workspace = true
+aavin-track.workspace = true
+ab_glyph.workspace = true
+anyhow.workspace = true
+bytes.workspace = true
+chrono.workspace = true
+crossbeam-channel.workspace = true
+gstreamer.workspace = true
+gstreamer-app.workspace = true
+gstreamer-video.workspace = true
+image.workspace = true
+imageproc.workspace = true
+libloading.workspace = true
+serde.workspace = true
+turbojpeg.workspace = true

@@ -1,0 +1,404 @@
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use aavin_core::BgrImage;
+use anyhow::{Context, Result};
+use crossbeam_channel::{Receiver, Sender, bounded};
+use gstreamer as gst;
+use gstreamer::prelude::*;
+use gstreamer_app as gst_app;
+use gstreamer_video as gst_video;
+
+use crate::diagnostics::{check_gstreamer_capabilities, record_gst_diagnostic};
+use crate::source::{CapturedVideoFrame, FramePayload};
+
+const MAX_WORK_WIDTH: usize = 1280;
+
+#[derive(Debug, Clone)]
+pub struct VideoFileConfig {
+    pub paced: bool,
+    pub max_loops: Option<u64>,
+    pub prefer_nvdec: bool,
+}
+
+impl Default for VideoFileConfig {
+    fn default() -> Self {
+        Self {
+            paced: true,
+            max_loops: None,
+            prefer_nvdec: true,
+        }
+    }
+}
+
+pub struct VideoFileReader {
+    running: Arc<AtomicBool>,
+    rx: Receiver<CapturedVideoFrame>,
+    decode_mode: Arc<Mutex<String>>,
+    loop_epoch: Arc<AtomicU64>,
+    frame_id: Arc<AtomicU64>,
+    worker: Option<JoinHandle<()>>,
+}
+
+fn probe_codec_and_fps(path: &Path) -> (String, f64) {
+    let out = Command::new("ffprobe")
+        .args([
+            "-v",
+            "error",
+            "-select_streams",
+            "v:0",
+            "-show_entries",
+            "stream=codec_name,r_frame_rate",
+            "-of",
+            "csv=p=0",
+            &path.to_string_lossy(),
+        ])
+        .output();
+    let Ok(out) = out else {
+        return (String::new(), 25.0);
+    };
+    let s = String::from_utf8_lossy(&out.stdout);
+    let mut parts = s.trim().split(',');
+    let codec = parts.next().unwrap_or("").trim().to_ascii_lowercase();
+    let fps_str = parts.next().unwrap_or("25/1").trim();
+    let fps = if let Some((num, den)) = fps_str.split_once('/') {
+        let n: f64 = num.parse().unwrap_or(25.0);
+        let d: f64 = den.parse().unwrap_or(1.0);
+        if d > 0.0 { n / d } else { 25.0 }
+    } else {
+        fps_str.parse().unwrap_or(25.0)
+    };
+    let clamped = if fps > 1.0 { fps.clamp(10.0, 60.0) } else { 25.0 };
+    (codec, clamped)
+}
+
+fn downscale_bgr(src: &BgrImage, dst_w: usize, dst_h: usize) -> BgrImage {
+    let scale_x = src.width as f64 / dst_w as f64;
+    let scale_y = src.height as f64 / dst_h as f64;
+    let mut data = vec![0u8; dst_w * dst_h * 3];
+    for dy in 0..dst_h {
+        let sy0 = dy as f64 * scale_y;
+        let sy1 = (dy + 1) as f64 * scale_y;
+        let iy0 = sy0.floor() as usize;
+        let iy1 = (sy1.ceil() as usize).min(src.height);
+        for dx in 0..dst_w {
+            let sx0 = dx as f64 * scale_x;
+            let sx1 = (dx + 1) as f64 * scale_x;
+            let ix0 = sx0.floor() as usize;
+            let ix1 = (sx1.ceil() as usize).min(src.width);
+            let mut b = 0.0f64;
+            let mut g = 0.0f64;
+            let mut r = 0.0f64;
+            let mut ws = 0.0f64;
+            for sy in iy0..iy1 {
+                let wy = (sy1.min((sy + 1) as f64) - sy0.max(sy as f64)).max(0.0);
+                for sx in ix0..ix1 {
+                    let wx = (sx1.min((sx + 1) as f64) - sx0.max(sx as f64)).max(0.0);
+                    let w = wx * wy;
+                    let px = src.pixel(sx, sy);
+                    b += px[0] as f64 * w;
+                    g += px[1] as f64 * w;
+                    r += px[2] as f64 * w;
+                    ws += w;
+                }
+            }
+            let inv = if ws > 0.0 { 1.0 / ws } else { 0.0 };
+            let i = (dy * dst_w + dx) * 3;
+            data[i] = (b * inv).round().clamp(0.0, 255.0) as u8;
+            data[i + 1] = (g * inv).round().clamp(0.0, 255.0) as u8;
+            data[i + 2] = (r * inv).round().clamp(0.0, 255.0) as u8;
+        }
+    }
+    BgrImage {
+        width: dst_w,
+        height: dst_h,
+        data,
+    }
+}
+
+fn build_file_pipeline_desc(path: &Path, codec: &str, use_nvdec: bool) -> (String, bool) {
+    let loc = path.to_string_lossy();
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let caps = check_gstreamer_capabilities();
+
+    if use_nvdec {
+        let demux = match ext.as_str() {
+            "mkv" | "webm" => Some("matroskademux"),
+            "mp4" | "mov" | "m4v" => Some("qtdemux"),
+            "ts" | "mts" => Some("tsdemux"),
+            _ => None,
+        };
+        if let Some(dmx) = demux {
+            if codec == "hevc" && caps.get("nvh265dec").copied().unwrap_or(false) {
+                return (
+                    format!(
+                        "filesrc location=\"{loc}\" ! {dmx} ! h265parse ! nvh265dec ! \
+                         video/x-raw(memory:CUDAMemory),format=NV12 ! appsink name=sink sync=false max-buffers=4 drop=false"
+                    ),
+                    true,
+                );
+            }
+            if codec == "h264" && caps.get("nvh264dec").copied().unwrap_or(false) {
+                return (
+                    format!(
+                        "filesrc location=\"{loc}\" ! {dmx} ! h264parse ! nvh264dec ! \
+                         video/x-raw(memory:CUDAMemory),format=NV12 ! appsink name=sink sync=false max-buffers=4 drop=false"
+                    ),
+                    true,
+                );
+            }
+        }
+    }
+
+    (
+        format!(
+            "filesrc location=\"{loc}\" ! decodebin ! videoconvert ! \
+             video/x-raw,format=BGR ! appsink name=sink sync=false max-buffers=4 drop=false"
+        ),
+        false,
+    )
+}
+
+impl VideoFileReader {
+    pub fn start(path: PathBuf, cfg: VideoFileConfig) -> Self {
+        let running = Arc::new(AtomicBool::new(true));
+        let (tx, rx) = bounded::<CapturedVideoFrame>(4);
+        let decode_mode = Arc::new(Mutex::new("PROBING".to_string()));
+        let loop_epoch = Arc::new(AtomicU64::new(0));
+        let frame_id = Arc::new(AtomicU64::new(0));
+
+        let r_run = Arc::clone(&running);
+        let r_mode = Arc::clone(&decode_mode);
+        let r_epoch = Arc::clone(&loop_epoch);
+        let r_fid = Arc::clone(&frame_id);
+
+        let worker = thread::Builder::new()
+            .name("VideoFileReader".to_string())
+            .spawn(move || {
+                let (codec, fps) = probe_codec_and_fps(&path);
+                let frame_interval = Duration::from_secs_f64(1.0 / fps);
+                let mut nvdec_allowed = cfg.prefer_nvdec;
+                let mut loops_done = 0u64;
+
+                while r_run.load(Ordering::Acquire) {
+                    if let Some(max_l) = cfg.max_loops
+                        && loops_done >= max_l
+                    {
+                        break;
+                    }
+                    let (desc, is_nvdec) = build_file_pipeline_desc(&path, &codec, nvdec_allowed);
+                    *r_mode.lock().unwrap_or_else(|e| e.into_inner()) = if is_nvdec {
+                        "NVDEC".to_string()
+                    } else {
+                        "VIDEO".to_string()
+                    };
+
+                    let produced = run_one_file_pass(
+                        &desc,
+                        is_nvdec,
+                        cfg.paced,
+                        frame_interval,
+                        &r_run,
+                        &tx,
+                        &r_fid,
+                        &r_epoch,
+                    )
+                    .unwrap_or_else(|e| {
+                        record_gst_diagnostic(format!("VideoFileReader error: {e:#}"));
+                        0
+                    });
+
+                    if produced == 0 && nvdec_allowed {
+                        nvdec_allowed = false;
+                        record_gst_diagnostic("NVDEC file pass produced 0 frames; falling back to software decodebin");
+                        continue;
+                    }
+                    if produced == 0 {
+                        thread::sleep(Duration::from_millis(50));
+                        continue;
+                    }
+                    loops_done += 1;
+                    r_epoch.fetch_add(1, Ordering::AcqRel);
+                }
+            })
+            .ok();
+
+        Self {
+            running,
+            rx,
+            decode_mode,
+            loop_epoch,
+            frame_id,
+            worker,
+        }
+    }
+
+    pub fn next_frame(&self, timeout: Duration) -> Option<CapturedVideoFrame> {
+        self.rx.recv_timeout(timeout).ok()
+    }
+
+    pub fn decode_mode(&self) -> String {
+        self.decode_mode.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    pub fn loop_epoch(&self) -> u64 {
+        self.loop_epoch.load(Ordering::Acquire)
+    }
+
+    pub fn frame_id(&self) -> u64 {
+        self.frame_id.load(Ordering::Acquire)
+    }
+
+    pub fn stop(&mut self) {
+        self.running.store(false, Ordering::Release);
+        while self.rx.try_recv().is_ok() {}
+        if let Some(h) = self.worker.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+impl Drop for VideoFileReader {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_one_file_pass(
+    desc: &str,
+    is_nvdec: bool,
+    paced: bool,
+    frame_interval: Duration,
+    running: &AtomicBool,
+    tx: &Sender<CapturedVideoFrame>,
+    frame_id: &AtomicU64,
+    loop_epoch: &AtomicU64,
+) -> Result<u64> {
+    gst::init().context("gst::init failed")?;
+    let pipeline = gst::parse::launch(desc)
+        .with_context(|| format!("parse file pipeline: {desc}"))?
+        .downcast::<gst::Pipeline>()
+        .map_err(|_| anyhow::anyhow!("not a pipeline"))?;
+    let appsink = pipeline
+        .by_name("sink")
+        .context("missing appsink")?
+        .downcast::<gst_app::AppSink>()
+        .map_err(|_| anyhow::anyhow!("not an appsink"))?;
+    let bus = pipeline.bus().context("missing bus")?;
+
+    pipeline.set_state(gst::State::Playing)?;
+    let mut produced = 0u64;
+    let mut next_emit = Instant::now();
+
+    while running.load(Ordering::Acquire) {
+        while let Some(msg) = bus.pop_filtered(&[gst::MessageType::Error, gst::MessageType::Eos]) {
+            match msg.view() {
+                gst::MessageView::Error(err) => {
+                    record_gst_diagnostic(format!("[file-gst-error] {}", err.error()));
+                    let _ = pipeline.set_state(gst::State::Null);
+                    return Ok(produced);
+                }
+                gst::MessageView::Eos(_) => {
+                    let _ = pipeline.set_state(gst::State::Null);
+                    return Ok(produced);
+                }
+                _ => {}
+            }
+        }
+
+        let Some(sample) = appsink.try_pull_sample(gst::ClockTime::from_mseconds(200)) else {
+            if appsink.is_eos() {
+                break;
+            }
+            continue;
+        };
+        let Some(caps) = sample.caps() else {
+            continue;
+        };
+        let Ok(info) = gst_video::VideoInfo::from_caps(caps) else {
+            continue;
+        };
+
+        let payload = if is_nvdec {
+            FramePayload::CudaNv12 { sample, info }
+        } else {
+            let Some(buf) = sample.buffer() else {
+                continue;
+            };
+            let Ok(map) = buf.map_readable() else {
+                continue;
+            };
+            let w = info.width() as usize;
+            let h = info.height() as usize;
+            let stride = info.stride()[0].max(0) as usize;
+            let mut tight = vec![0u8; w * h * 3];
+            let src = map.as_slice();
+            for row in 0..h {
+                let s0 = row * stride;
+                let d0 = row * w * 3;
+                if s0 + w * 3 <= src.len() {
+                    tight[d0..d0 + w * 3].copy_from_slice(&src[s0..s0 + w * 3]);
+                }
+            }
+            drop(map);
+            let full = BgrImage {
+                width: w,
+                height: h,
+                data: tight,
+            };
+            if w > MAX_WORK_WIDTH {
+                let nh = ((h as f64 * (MAX_WORK_WIDTH as f64 / w as f64)).round() as usize).max(1);
+                let norm = downscale_bgr(&full, MAX_WORK_WIDTH, nh);
+                FramePayload::HostBgr {
+                    frame: norm,
+                    hq_frame: Some(full),
+                }
+            } else {
+                FramePayload::HostBgr {
+                    frame: full,
+                    hq_frame: None,
+                }
+            }
+        };
+
+        if paced {
+            let now = Instant::now();
+            if next_emit > now {
+                thread::sleep((next_emit - now).min(Duration::from_millis(50)));
+            }
+            next_emit = Instant::now().max(next_emit + frame_interval);
+        }
+
+        let fid = frame_id.fetch_add(1, Ordering::AcqRel) + 1;
+        let epoch = loop_epoch.load(Ordering::Acquire);
+        let mut msg = CapturedVideoFrame {
+            payload,
+            captured_at: Instant::now(),
+            frame_id: fid,
+            loop_epoch: epoch,
+        };
+        while running.load(Ordering::Acquire) {
+            match tx.send_timeout(msg, Duration::from_millis(100)) {
+                Ok(()) => break,
+                Err(crossbeam_channel::SendTimeoutError::Timeout(returned)) => msg = returned,
+                Err(crossbeam_channel::SendTimeoutError::Disconnected(_)) => {
+                    let _ = pipeline.set_state(gst::State::Null);
+                    return Ok(produced);
+                }
+            }
+        }
+        produced += 1;
+    }
+
+    let _ = pipeline.set_state(gst::State::Null);
+    Ok(produced)
+}

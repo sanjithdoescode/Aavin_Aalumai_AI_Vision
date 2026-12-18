@@ -1,0 +1,124 @@
+{
+  "shift_cases": [
+    {
+      "iso": "2026-11-29T09:00:00",
+      "rel_dir": "2026-11/Week-48/2026-11-29/Morning_Shift",
+      "info": {
+        "key": "morning",
+        "folder": "Morning_Shift",
+        "label": "Morning Shift",
+        "window": "09:00 - 14:00",
+        "shift_date": "2026-11-29",
+        "month": "2026-11",
+        "week": "Week-48",
+        "day": "2026-11-29"
+      }
+    },
+    {
+      "iso": "2026-11-29T13:59:59",
+      "rel_dir": "2026-11/Week-48/2026-11-29/Morning_Shift",
+      "info": {
+        "key": "morning",
+        "folder": "Morning_Shift",
+        "label": "Morning Shift",
+        "window": "09:00 - 14:00",
+        "shift_date": "2026-11-29",
+        "month": "2026-11",
+        "week": "Week-48",
+        "day": "2026-11-29"
+      }
+    },
+    {
+      "iso": "2026-11-29T14:00:00",
+      "rel_dir": "2026-11/Week-48/2026-11-29/Evening_Shift",
+      "info": {
+        "key": "evening",
+        "folder": "Evening_Shift",
+        "label": "Evening Shift",
+        "window": "14:00 - 21:00",
+        "shift_date": "2026-11-29",
+        "month": "2026-11",
+        "week": "Week-48",
+        "day": "2026-11-29"
+      }
+    },
+    {
+      "iso": "2026-11-29T20:59:59",
+      "rel_dir": "2026-11/Week-48/2026-11-29/Evening_Shift",
+      "info": {
+        "key": "evening",
+        "folder": "Evening_Shift",
+        "label": "Evening Shift",
+        "window": "14:00 - 21:00",
+        "shift_date": "2026-11-29",
+        "month": "2026-11",
+        "week": "Week-48",
+        "day": "2026-11-29"
+      }
+    },
+    {
+      "iso": "2026-11-29T21:00:00",
+      "rel_dir": "2026-11/Week-48/2026-11-29/Night_Shift",
+      "info": {
+        "key": "night",
+        "folder": "Night_Shift",
+        "label": "Night Shift",
+        "window": "21:00 - 06:00",
+        "shift_date": "2026-11-29",
+        "month": "2026-11",
+        "week": "Week-48",
+        "day": "2026-11-29"
+      }
+    },
+    {
+      "iso": "2026-11-30T05:30:00",
+      "rel_dir": "2026-11/Week-48/2026-11-29/Night_Shift",
+      "info": {
+        "key": "night",
+        "folder": "Night_Shift",
+        "label": "Night Shift",
+        "window": "21:00 - 06:00",
+        "shift_date": "2026-11-29",
+        "month": "2026-11",
+        "week": "Week-48",
+        "day": "2026-11-29"
+      }
+    },
+    {
+      "iso": "2026-11-29T07:15:00",
+      "rel_dir": "2026-11/Week-48/2026-11-29/Off_Shift",
+      "info": {
+        "key": "off_shift",
+        "folder": "Off_Shift",
+        "label": "Off-Shift",
+        "window": "06:00 - 09:00",
+        "shift_date": "2026-11-29",
+        "month": "2026-11",
+        "week": "Week-48",
+        "day": "2026-11-29"
+      }
+    }
+  ],
+  "breakdown_cases": [
+    {
+      "raw": "{\"blue_500\": 24}",
+      "expected": {
+        "blue_500": 24
+      }
+    },
+    {
+      "raw": "{'red_1000': 14}",
+      "expected": {
+        "red_1000": 14
+      }
+    },
+    {
+      "raw": "",
+      "expected": {}
+    },
+    {
+      "raw": "invalid",
+      "expected": {}
+    }
+  ]
+}

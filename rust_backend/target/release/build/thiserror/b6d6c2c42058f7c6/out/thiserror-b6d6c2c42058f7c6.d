@@ -1,0 +1,14 @@
+/home/aavin/Projects/Aavin-RFDETR/rust_backend/target/release/build/thiserror/b6d6c2c42058f7c6/out/thiserror-b6d6c2c42058f7c6.d: /home/aavin/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/thiserror-2.0.21/src/lib.rs /home/aavin/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/thiserror-2.0.21/src/aserror.rs /home/aavin/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/thiserror-2.0.21/src/display.rs /home/aavin/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/thiserror-2.0.21/src/var.rs /home/aavin/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/thiserror-2.0.21/src/private.rs /home/aavin/Projects/Aavin-RFDETR/rust_backend/target/release/build/thiserror/f80ec99b95e0e5b5/out/private.rs
+
+/home/aavin/Projects/Aavin-RFDETR/rust_backend/target/release/build/thiserror/b6d6c2c42058f7c6/out/libthiserror-b6d6c2c42058f7c6.rlib: /home/aavin/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/thiserror-2.0.21/src/lib.rs /home/aavin/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/thiserror-2.0.21/src/aserror.rs /home/aavin/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/thiserror-2.0.21/src/display.rs /home/aavin/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/thiserror-2.0.21/src/var.rs /home/aavin/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/thiserror-2.0.21/src/private.rs /home/aavin/Projects/Aavin-RFDETR/rust_backend/target/release/build/thiserror/f80ec99b95e0e5b5/out/private.rs
+
+/home/aavin/Projects/Aavin-RFDETR/rust_backend/target/release/build/thiserror/b6d6c2c42058f7c6/out/libthiserror-b6d6c2c42058f7c6.rmeta: /home/aavin/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/thiserror-2.0.21/src/lib.rs /home/aavin/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/thiserror-2.0.21/src/aserror.rs /home/aavin/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/thiserror-2.0.21/src/display.rs /home/aavin/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/thiserror-2.0.21/src/var.rs /home/aavin/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/thiserror-2.0.21/src/private.rs /home/aavin/Projects/Aavin-RFDETR/rust_backend/target/release/build/thiserror/f80ec99b95e0e5b5/out/private.rs
+
+/home/aavin/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/thiserror-2.0.21/src/lib.rs:
+/home/aavin/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/thiserror-2.0.21/src/aserror.rs:
+/home/aavin/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/thiserror-2.0.21/src/display.rs:
+/home/aavin/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/thiserror-2.0.21/src/var.rs:
+/home/aavin/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/thiserror-2.0.21/src/private.rs:
+/home/aavin/Projects/Aavin-RFDETR/rust_backend/target/release/build/thiserror/f80ec99b95e0e5b5/out/private.rs:
+
+# env-dep:OUT_DIR=/home/aavin/Projects/Aavin-RFDETR/rust_backend/target/release/build/thiserror/f80ec99b95e0e5b5/out

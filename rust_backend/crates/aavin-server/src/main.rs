@@ -1,0 +1,103 @@
+use std::os::unix::fs::PermissionsExt;
+use std::time::Duration;
+
+use aavin_server::{AppState, PipelineCmd, ServerConfig, SseEvent, VisionPipeline, build_router};
+use aavin_video::MjpegEncoder;
+use anyhow::{Context, Result};
+use crossbeam_channel::bounded;
+use tokio::net::{TcpListener, UnixListener};
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    let cfg = ServerConfig::from_env_and_args();
+    let encoder = MjpegEncoder::start(cfg.jpeg_quality);
+    let jpeg_hub = encoder.hub();
+    let (cmd_tx, cmd_rx) = bounded::<PipelineCmd>(32);
+
+    let state = AppState::init(cfg.clone(), jpeg_hub, cmd_tx.clone())?;
+    let mut pipeline = VisionPipeline::start(state.clone(), cmd_rx, encoder);
+
+    // 4 Hz SSE telemetry tick publisher
+    let tick_state = state.clone();
+    let tick_task = tokio::spawn(async move {
+        let mut interval = tokio::time::interval(Duration::from_millis(250));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            interval.tick().await;
+            if tick_state.sse_tx.receiver_count() == 0 {
+                continue;
+            }
+            let payload = tick_state.build_stats_payload();
+            if let Ok(json) = serde_json::to_string(&payload) {
+                let _ = tick_state.sse_tx.send(SseEvent::Tick(json));
+            }
+        }
+    });
+
+    let app = build_router(state.clone());
+
+    println!("\n======================================================================");
+    println!("   AAVIN VISION AI — RUST PRODUCTION BACKEND (SINGLE-CAMERA 5MP)");
+    if cfg.use_socket {
+        println!("   Unix Socket:          {}", cfg.socket_path.display());
+    } else {
+        println!("   Localhost Dashboard:  http://{}:{}", cfg.host, cfg.port);
+        println!("   Overhead Kiosk View:  http://{}:{}/monitor", cfg.host, cfg.port);
+    }
+    println!("   Data Directory:       {}", cfg.data_dir.display());
+    println!("   Frontend Dist:        {}", cfg.frontend_dist.display());
+    println!("   Initial Source:       {}", cfg.initial_camera_source);
+    println!("======================================================================\n");
+
+    let serve_res = if cfg.use_socket {
+        if let Some(parent) = cfg.socket_path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        if cfg.socket_path.exists() {
+            let _ = std::fs::remove_file(&cfg.socket_path);
+        }
+        let listener = UnixListener::bind(&cfg.socket_path)
+            .with_context(|| format!("bind Unix socket {}", cfg.socket_path.display()))?;
+        let _ = std::fs::set_permissions(&cfg.socket_path, std::fs::Permissions::from_mode(0o660));
+        axum::serve(listener, app)
+            .with_graceful_shutdown(shutdown_signal())
+            .await
+    } else {
+        let addr = format!("{}:{}", cfg.host, cfg.port);
+        let listener = TcpListener::bind(&addr)
+            .await
+            .with_context(|| format!("bind TCP {addr}"))?;
+        axum::serve(listener, app)
+            .with_graceful_shutdown(shutdown_signal())
+            .await
+    };
+
+    tick_task.abort();
+    let _ = cmd_tx.send(PipelineCmd::Shutdown);
+    state.jpeg_hub.close();
+    tokio::task::spawn_blocking(move || pipeline.join()).await.ok();
+    if cfg.use_socket {
+        let _ = std::fs::remove_file(&cfg.socket_path);
+    }
+    serve_res.context("axum::serve error")?;
+    Ok(())
+}
+
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+    #[cfg(unix)]
+    let terminate = async {
+        if let Ok(mut sig) = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        {
+            sig.recv().await;
+        }
+    };
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+    tokio::select! {
+        _ = ctrl_c => {},
+        _ = terminate => {},
+    }
+}

@@ -1,0 +1,1 @@
+cargo:rustc-env=MIME_TYPES_GENERATED_PATH=/home/aavin/Projects/Aavin-RFDETR/rust_backend/target/debug/build/mime_guess/fb7224ea8c7b17e1/out/mime_types_generated.rs
