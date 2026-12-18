@@ -1,0 +1,527 @@
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
+
+use aavin_core::{
+    ActiveShiftState, AlertRecord, BoothState, CrateRecord, ShiftTotalsUpdate,
+    default_variant_counts,
+};
+use anyhow::{Context, Result};
+use chrono::Local;
+use rusqlite::{Connection, OptionalExtension, params, params_from_iter};
+
+#[derive(Debug, Clone)]
+pub struct CsvCrateRow {
+    pub id: i64,
+    pub shift_id: i64,
+    pub crate_id: String,
+    pub created_at: String,
+    pub timestamp_str: String,
+    pub dominant_id: String,
+    pub dominant_name: String,
+    pub raw_optical_packets: i64,
+    pub verified_packets: i64,
+    pub expected_packets: i64,
+    pub total_liters: f64,
+    pub total_value_rs: f64,
+    pub is_compensated: i64,
+    pub overlap_note: String,
+    pub verdict: String,
+    pub verdict_level: String,
+    pub breakdown_json: String,
+    pub snapshot_url: String,
+    pub thumbnail_url: String,
+}
+
+#[derive(Clone)]
+pub struct ProductionDB {
+    db_path: PathBuf,
+    conn: Arc<Mutex<Connection>>,
+    last_write_ms: Arc<Mutex<f64>>,
+}
+
+impl ProductionDB {
+    pub fn open(db_path: impl AsRef<Path>) -> Result<Self> {
+        let db_path = db_path.as_ref().to_path_buf();
+        if let Some(parent) = db_path.parent() {
+            std::fs::create_dir_all(parent)
+                .with_context(|| format!("create DB dir {}", parent.display()))?;
+        }
+        let conn = Connection::open(&db_path)
+            .with_context(|| format!("open SQLite DB {}", db_path.display()))?;
+        conn.execute_batch(
+            "PRAGMA journal_mode=WAL;
+             PRAGMA synchronous=NORMAL;
+             PRAGMA busy_timeout=5000;",
+        )?;
+        let db = Self {
+            db_path,
+            conn: Arc::new(Mutex::new(conn)),
+            last_write_ms: Arc::new(Mutex::new(0.0)),
+        };
+        db.init_schema()?;
+        Ok(db)
+    }
+
+    pub fn db_path(&self) -> &Path {
+        &self.db_path
+    }
+
+    pub fn last_write_ms(&self) -> f64 {
+        *self.last_write_ms.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn set_last_write_ms(&self, started: Instant) {
+        let ms = (started.elapsed().as_secs_f64() * 1000.0 * 100.0).round() / 100.0;
+        *self.last_write_ms.lock().unwrap_or_else(|e| e.into_inner()) = ms;
+    }
+
+    fn init_schema(&self) -> Result<()> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS shifts (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                started_at TEXT NOT NULL,
+                is_active INTEGER NOT NULL DEFAULT 1,
+                total_crates INTEGER NOT NULL DEFAULT 0,
+                passed_crates INTEGER NOT NULL DEFAULT 0,
+                defect_crates INTEGER NOT NULL DEFAULT 0,
+                total_packets INTEGER NOT NULL DEFAULT 0,
+                total_liters REAL NOT NULL DEFAULT 0.0,
+                total_value_rs REAL NOT NULL DEFAULT 0.0,
+                crate_variant_counts TEXT NOT NULL DEFAULT '{}',
+                variant_counts TEXT NOT NULL DEFAULT '{}'
+            );
+
+            CREATE TABLE IF NOT EXISTS crates (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                shift_id INTEGER NOT NULL,
+                crate_id TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                timestamp_str TEXT NOT NULL,
+                dominant_id TEXT NOT NULL,
+                dominant_name TEXT NOT NULL,
+                raw_optical_packets INTEGER NOT NULL,
+                verified_packets INTEGER NOT NULL,
+                expected_packets INTEGER NOT NULL,
+                total_liters REAL NOT NULL,
+                total_value_rs REAL NOT NULL,
+                is_compensated INTEGER NOT NULL DEFAULT 0,
+                overlap_note TEXT NOT NULL DEFAULT '',
+                verdict TEXT NOT NULL,
+                verdict_level TEXT NOT NULL,
+                breakdown_json TEXT NOT NULL DEFAULT '{}',
+                snapshot_url TEXT NOT NULL DEFAULT '',
+                thumbnail_url TEXT NOT NULL DEFAULT ''
+            );
+            CREATE INDEX IF NOT EXISTS idx_crates_shift_id ON crates(shift_id, id DESC);
+
+            CREATE TABLE IF NOT EXISTS alerts (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                shift_id INTEGER NOT NULL,
+                created_at TEXT NOT NULL,
+                timestamp_str TEXT NOT NULL,
+                message TEXT NOT NULL,
+                level TEXT NOT NULL,
+                crate_id TEXT
+            );
+            CREATE INDEX IF NOT EXISTS idx_alerts_shift_id ON alerts(shift_id, id DESC);
+
+            CREATE TABLE IF NOT EXISTS booth_state (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                booth_id TEXT NOT NULL,
+                name TEXT NOT NULL,
+                vehicle_no TEXT NOT NULL,
+                requirements_json TEXT NOT NULL,
+                loaded_json TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS app_settings (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );",
+        )?;
+        Ok(())
+    }
+
+    fn parse_map(raw: Option<String>) -> BTreeMap<String, i64> {
+        let Some(s) = raw else {
+            return BTreeMap::new();
+        };
+        if s.is_empty() {
+            return BTreeMap::new();
+        }
+        serde_json::from_str(&s).unwrap_or_default()
+    }
+
+    pub fn get_or_create_active_shift(
+        &self,
+        default_crate_variants: &BTreeMap<String, i64>,
+        default_variants: &BTreeMap<String, i64>,
+    ) -> Result<ActiveShiftState> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let row = conn
+            .query_row(
+                "SELECT id, started_at, total_crates, passed_crates, defect_crates,
+                        total_packets, total_liters, total_value_rs,
+                        crate_variant_counts, variant_counts
+                 FROM shifts WHERE is_active = 1 ORDER BY id DESC LIMIT 1",
+                [],
+                |r| {
+                    Ok(ActiveShiftState {
+                        shift_id: r.get(0)?,
+                        started_at: r.get(1)?,
+                        total_crates: r.get(2)?,
+                        passed_crates: r.get(3)?,
+                        defect_crates: r.get(4)?,
+                        total_packets: r.get(5)?,
+                        total_liters: r.get(6)?,
+                        total_value_rs: r.get(7)?,
+                        crate_variant_counts: Self::parse_map(r.get(8)?),
+                        variant_counts: Self::parse_map(r.get(9)?),
+                    })
+                },
+            )
+            .optional()?;
+        if let Some(shift) = row {
+            return Ok(shift);
+        }
+
+        let now_iso = Local::now().format("%Y-%m-%dT%H:%M:%S%.6f").to_string();
+        conn.execute(
+            "INSERT INTO shifts (started_at, is_active, crate_variant_counts, variant_counts)
+             VALUES (?, 1, ?, ?)",
+            params![
+                now_iso,
+                serde_json::to_string(default_crate_variants)?,
+                serde_json::to_string(default_variants)?,
+            ],
+        )?;
+        let shift_id = conn.last_insert_rowid();
+        Ok(ActiveShiftState {
+            shift_id,
+            started_at: now_iso,
+            total_crates: 0,
+            passed_crates: 0,
+            defect_crates: 0,
+            total_packets: 0,
+            total_liters: 0.0,
+            total_value_rs: 0.0,
+            crate_variant_counts: default_crate_variants.clone(),
+            variant_counts: default_variants.clone(),
+        })
+    }
+
+    pub fn start_new_shift(
+        &self,
+        default_crate_variants: &BTreeMap<String, i64>,
+        default_variants: &BTreeMap<String, i64>,
+    ) -> Result<ActiveShiftState> {
+        {
+            let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+            conn.execute("UPDATE shifts SET is_active = 0 WHERE is_active = 1", [])?;
+        }
+        self.get_or_create_active_shift(default_crate_variants, default_variants)
+    }
+
+    fn insert_crate_tx(tx: &rusqlite::Transaction<'_>, shift_id: i64, cr: &CrateRecord) -> Result<()> {
+        let now_str = Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
+        tx.execute(
+            "INSERT INTO crates (
+                shift_id, crate_id, created_at, timestamp_str,
+                dominant_id, dominant_name, raw_optical_packets,
+                verified_packets, expected_packets, total_liters,
+                total_value_rs, is_compensated, overlap_note,
+                verdict, verdict_level, breakdown_json,
+                snapshot_url, thumbnail_url
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            params![
+                shift_id,
+                cr.crate_id,
+                now_str,
+                cr.timestamp,
+                cr.dominant_id,
+                cr.dominant_name,
+                cr.raw_optical_packets,
+                cr.verified_packets,
+                cr.expected_packets,
+                cr.total_liters,
+                cr.total_value_rs,
+                if cr.is_compensated { 1i64 } else { 0i64 },
+                cr.overlap_note,
+                cr.verdict,
+                cr.verdict_level,
+                serde_json::to_string(&cr.breakdown)?,
+                cr.snapshot_url,
+                cr.thumbnail_url,
+            ],
+        )?;
+        Ok(())
+    }
+
+    fn update_shift_totals_tx(
+        tx: &rusqlite::Transaction<'_>,
+        shift_id: i64,
+        totals: &ShiftTotalsUpdate,
+    ) -> Result<usize> {
+        let changed = tx.execute(
+            "UPDATE shifts
+             SET total_crates = ?, passed_crates = ?, defect_crates = ?,
+                 total_packets = ?, total_liters = ?, total_value_rs = ?,
+                 crate_variant_counts = ?, variant_counts = ?
+             WHERE id = ?",
+            params![
+                totals.total_crates,
+                totals.passed_crates,
+                totals.defect_crates,
+                totals.total_packets,
+                totals.total_liters,
+                totals.total_value_rs,
+                serde_json::to_string(&totals.crate_variant_counts)?,
+                serde_json::to_string(&totals.variant_counts)?,
+                shift_id,
+            ],
+        )?;
+        Ok(changed)
+    }
+
+    fn save_booth_tx(tx: &rusqlite::Transaction<'_>, booth: &BoothState) -> Result<()> {
+        let now_iso = Local::now().format("%Y-%m-%dT%H:%M:%S%.6f").to_string();
+        tx.execute(
+            "INSERT INTO booth_state (
+                id, booth_id, name, vehicle_no, requirements_json, loaded_json, updated_at
+            ) VALUES (1, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(id) DO UPDATE SET
+                booth_id = excluded.booth_id,
+                name = excluded.name,
+                vehicle_no = excluded.vehicle_no,
+                requirements_json = excluded.requirements_json,
+                loaded_json = excluded.loaded_json,
+                updated_at = excluded.updated_at",
+            params![
+                booth.booth_id,
+                booth.name,
+                booth.vehicle_no,
+                serde_json::to_string(&booth.requirements)?,
+                serde_json::to_string(&booth.loaded)?,
+                now_iso,
+            ],
+        )?;
+        Ok(())
+    }
+
+    fn insert_alert_tx(tx: &rusqlite::Transaction<'_>, shift_id: i64, alert: &AlertRecord) -> Result<()> {
+        let now_str = Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
+        tx.execute(
+            "INSERT INTO alerts (shift_id, created_at, timestamp_str, message, level, crate_id)
+             VALUES (?, ?, ?, ?, ?, ?)",
+            params![shift_id, now_str, alert.timestamp, alert.message, alert.level, alert.crate_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn persist_inspection(
+        &self,
+        shift_id: i64,
+        crate_rec: &CrateRecord,
+        totals: &ShiftTotalsUpdate,
+        booth: &BoothState,
+        alert: Option<&AlertRecord>,
+    ) -> Result<()> {
+        let started = Instant::now();
+        let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let tx = conn.transaction()?;
+        Self::insert_crate_tx(&tx, shift_id, crate_rec)?;
+        if Self::update_shift_totals_tx(&tx, shift_id, totals)? != 1 {
+            anyhow::bail!("Shift {shift_id} no longer exists");
+        }
+        Self::save_booth_tx(&tx, booth)?;
+        if let Some(a) = alert {
+            Self::insert_alert_tx(&tx, shift_id, a)?;
+        }
+        tx.commit()?;
+        self.set_last_write_ms(started);
+        Ok(())
+    }
+
+    fn map_crate_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<CrateRecord> {
+        let verified_packets: i64 = r.get("verified_packets")?;
+        let is_comp: i64 = r.get("is_compensated")?;
+        let breakdown_raw: Option<String> = r.get("breakdown_json")?;
+        Ok(CrateRecord {
+            crate_id: r.get("crate_id")?,
+            timestamp: r.get("timestamp_str")?,
+            dominant_name: r.get("dominant_name")?,
+            dominant_id: r.get("dominant_id")?,
+            raw_optical_packets: r.get("raw_optical_packets")?,
+            verified_packets,
+            total_packets: verified_packets,
+            is_compensated: is_comp != 0,
+            overlap_note: r.get("overlap_note")?,
+            expected_packets: r.get("expected_packets")?,
+            total_liters: r.get("total_liters")?,
+            total_value_rs: r.get("total_value_rs")?,
+            verdict: r.get("verdict")?,
+            verdict_level: r.get("verdict_level")?,
+            breakdown: Self::parse_map(breakdown_raw),
+            snapshot_url: r.get("snapshot_url")?,
+            thumbnail_url: r.get("thumbnail_url")?,
+        })
+    }
+
+    pub fn get_recent_crates(&self, shift_id: i64, limit: usize) -> Result<Vec<CrateRecord>> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let mut stmt = conn.prepare("SELECT * FROM crates WHERE shift_id = ? ORDER BY id DESC LIMIT ?")?;
+        let rows = stmt.query_map(params![shift_id, limit as i64], Self::map_crate_row)?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn get_recent_alerts(&self, shift_id: i64, limit: usize) -> Result<Vec<AlertRecord>> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let mut stmt = conn.prepare(
+            "SELECT timestamp_str, message, level, crate_id
+             FROM alerts WHERE shift_id = ? ORDER BY id DESC LIMIT ?",
+        )?;
+        let rows = stmt.query_map(params![shift_id, limit as i64], |r| {
+            Ok(AlertRecord {
+                timestamp: r.get(0)?,
+                message: r.get(1)?,
+                level: r.get(2)?,
+                crate_id: r.get(3)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn get_crates_by_ids(&self, crate_ids: &[String]) -> Result<BTreeMap<String, CrateRecord>> {
+        let mut result = BTreeMap::new();
+        if crate_ids.is_empty() {
+            return Ok(result);
+        }
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        for chunk in crate_ids.chunks(400) {
+            let placeholders = std::iter::repeat_n("?", chunk.len()).collect::<Vec<_>>().join(",");
+            let sql = format!("SELECT * FROM crates WHERE crate_id IN ({placeholders})");
+            let mut stmt = conn.prepare(&sql)?;
+            let rows = stmt.query_map(params_from_iter(chunk.iter()), Self::map_crate_row)?;
+            for r in rows {
+                let rec = r?;
+                result.insert(rec.crate_id.clone(), rec);
+            }
+        }
+        Ok(result)
+    }
+
+    pub fn iter_shift_crates_for_csv(&self, shift_id: Option<i64>) -> Result<Vec<CsvCrateRow>> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let map_row = |r: &rusqlite::Row<'_>| -> rusqlite::Result<CsvCrateRow> {
+            Ok(CsvCrateRow {
+                id: r.get("id")?,
+                shift_id: r.get("shift_id")?,
+                crate_id: r.get("crate_id")?,
+                created_at: r.get("created_at")?,
+                timestamp_str: r.get("timestamp_str")?,
+                dominant_id: r.get("dominant_id")?,
+                dominant_name: r.get("dominant_name")?,
+                raw_optical_packets: r.get("raw_optical_packets")?,
+                verified_packets: r.get("verified_packets")?,
+                expected_packets: r.get("expected_packets")?,
+                total_liters: r.get("total_liters")?,
+                total_value_rs: r.get("total_value_rs")?,
+                is_compensated: r.get("is_compensated")?,
+                overlap_note: r.get("overlap_note")?,
+                verdict: r.get("verdict")?,
+                verdict_level: r.get("verdict_level")?,
+                breakdown_json: r.get("breakdown_json")?,
+                snapshot_url: r.get("snapshot_url")?,
+                thumbnail_url: r.get("thumbnail_url")?,
+            })
+        };
+        let mut out = Vec::new();
+        if let Some(sid) = shift_id {
+            let mut stmt = conn.prepare("SELECT * FROM crates WHERE shift_id = ? ORDER BY id ASC")?;
+            for r in stmt.query_map(params![sid], map_row)? {
+                out.push(r?);
+            }
+        } else {
+            let mut stmt = conn.prepare("SELECT * FROM crates ORDER BY id ASC")?;
+            for r in stmt.query_map([], map_row)? {
+                out.push(r?);
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn count_all_crates(&self) -> Result<i64> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        Ok(conn.query_row("SELECT COUNT(*) FROM crates", [], |r| r.get(0))?)
+    }
+
+    pub fn get_or_init_booth(&self, default_booth: &BoothState) -> Result<BoothState> {
+        let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let row = conn
+            .query_row(
+                "SELECT booth_id, name, vehicle_no, requirements_json, loaded_json
+                 FROM booth_state WHERE id = 1",
+                [],
+                |r| {
+                    Ok(BoothState {
+                        booth_id: r.get(0)?,
+                        name: r.get(1)?,
+                        vehicle_no: r.get(2)?,
+                        requirements: Self::parse_map(r.get(3)?),
+                        loaded: Self::parse_map(r.get(4)?),
+                    })
+                },
+            )
+            .optional()?;
+        if let Some(b) = row {
+            return Ok(b);
+        }
+        let tx = conn.transaction()?;
+        Self::save_booth_tx(&tx, default_booth)?;
+        tx.commit()?;
+        Ok(default_booth.clone())
+    }
+
+    pub fn get_setting(&self, key: &str) -> Result<Option<String>> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        Ok(conn
+            .query_row("SELECT value FROM app_settings WHERE key = ?", params![key], |r| r.get(0))
+            .optional()?)
+    }
+
+    pub fn set_setting(&self, key: &str, value: &str) -> Result<()> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let now_iso = Local::now().format("%Y-%m-%dT%H:%M:%S%.6f").to_string();
+        conn.execute(
+            "INSERT INTO app_settings (key, value, updated_at) VALUES (?, ?, ?)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+            params![key, value, now_iso],
+        )?;
+        Ok(())
+    }
+
+    pub fn insert_alert(&self, shift_id: i64, alert: &AlertRecord) -> Result<()> {
+        let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let tx = conn.transaction()?;
+        Self::insert_alert_tx(&tx, shift_id, alert)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn default_crate_and_variant_maps() -> (BTreeMap<String, i64>, BTreeMap<String, i64>) {
+        (default_variant_counts(), default_variant_counts())
+    }
+}

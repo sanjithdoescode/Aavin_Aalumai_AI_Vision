@@ -1,0 +1,18 @@
+[package]
+name = "aavin-store"
+version = "0.1.0"
+edition.workspace = true
+
+[dependencies]
+aavin-core.workspace = true
+anyhow.workspace = true
+chrono.workspace = true
+crossbeam-channel.workspace = true
+csv.workspace = true
+fast_image_resize.workspace = true
+libc.workspace = true
+rusqlite.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+turbojpeg.workspace = true

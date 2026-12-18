@@ -1,0 +1,414 @@
+use std::net::TcpListener;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use aavin_infer::Nv12ColorSpec;
+use aavin_video::{
+    CrateOverlayItem, DEFAULT_HUD_HEIGHT, DEFAULT_JPEG_QUALITY, FramePayload, GstRTSPReader,
+    HudOverlayInput, HudRenderer, MappedCudaNv12, MjpegEncoder, PacketOverlayItem, RtspConfig,
+    SimulationSource, VideoFileConfig, VideoFileReader, check_cctv_online,
+    check_gstreamer_capabilities, encode_bgr_jpeg, get_gst_diagnostics, mask_rtsp_url,
+    parse_rtsp_host_port, record_gst_diagnostic,
+};
+
+fn read_vm_rss_kb() -> u64 {
+    let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+    for line in status.lines() {
+        if let Some(rest) = line.strip_prefix("VmRSS:") {
+            let kb_str = rest.split_whitespace().next().unwrap_or("0");
+            return kb_str.parse::<u64>().unwrap_or(0);
+        }
+    }
+    0
+}
+
+fn find_5mp_mkv() -> PathBuf {
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    // crates/aavin-video -> rust_backend -> Aavin-RFDETR
+    let root = manifest_dir
+        .parent()
+        .and_then(|p| p.parent())
+        .and_then(|p| p.parent())
+        .expect("workspace root");
+    let candidates = [
+        root.join("web_dashboard/uploads/part001_170914_00000.mkv"),
+        root.join("recordings/session_2026-12-15_17-09-14/part001_170914_00000.mkv"),
+    ];
+    for c in &candidates {
+        if c.exists() {
+            return c.clone();
+        }
+    }
+    panic!("5MP test MKV not found in any expected location: {candidates:?}");
+}
+
+#[test]
+fn diagnostics_masking_parsing_and_ring_bound() {
+    assert_eq!(
+        mask_rtsp_url("rtsp://admin:supersecret@192.168.1.2:554/live/ch0"),
+        "rtsp://admin:****@192.168.1.2:554/live/ch0"
+    );
+    assert_eq!(
+        mask_rtsp_url("rtsp://admin:p@ss:word@192.168.1.2:554/live/ch0"),
+        "rtsp://admin:****@192.168.1.2:554/live/ch0"
+    );
+    assert_eq!(
+        mask_rtsp_url("rtsp://192.168.1.2:554/live/ch0"),
+        "rtsp://192.168.1.2:554/live/ch0"
+    );
+
+    assert_eq!(
+        parse_rtsp_host_port("rtsp://u:p@10.0.0.5:8554/stream", "192.168.1.2", 554),
+        ("10.0.0.5".to_string(), 8554)
+    );
+    assert_eq!(
+        parse_rtsp_host_port("rtsp://10.0.0.9/live/ch0", "192.168.1.2", 554),
+        ("10.0.0.9".to_string(), 554)
+    );
+
+    for i in 0..120 {
+        record_gst_diagnostic(format!("ring-bound-entry-{i:03}"));
+    }
+    let lines = get_gst_diagnostics();
+    assert_eq!(lines.len(), 100, "diagnostic ring must cap at 100 entries");
+    assert!(
+        lines.last().unwrap().contains("ring-bound-entry-119"),
+        "latest entry missing: {:?}",
+        lines.last()
+    );
+    assert!(
+        !lines.iter().any(|l| l.contains("ring-bound-entry-019")),
+        "old entry 019 should have been evicted"
+    );
+
+    let caps = check_gstreamer_capabilities();
+    assert_eq!(caps.get("gst_available").copied(), Some(true));
+    assert_eq!(caps.get("nvh265dec").copied(), Some(true));
+    assert_eq!(caps.get("rtspsrc").copied(), Some(true));
+    assert_eq!(caps.get("hevc_cuvid").copied(), Some(false));
+
+    // Closed ephemeral localhost port must time out / fail quickly
+    let closed_port = {
+        let l = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
+        l.local_addr().unwrap().port()
+    };
+    let t0 = Instant::now();
+    assert!(!check_cctv_online(
+        &format!("rtsp://127.0.0.1:{closed_port}/live/ch0"),
+        Duration::from_millis(250)
+    ));
+    assert!(t0.elapsed() < Duration::from_secs(2));
+}
+
+#[test]
+fn rtsp_reconnect_and_watchdog_stress() {
+    // 1. Closed port fast error -> reconnect cycle
+    let closed_port = {
+        let l = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
+        l.local_addr().unwrap().port()
+    };
+    let url = format!("rtsp://user:hiddenpass@127.0.0.1:{closed_port}/live/ch0");
+    let mut reader = GstRTSPReader::start(
+        url,
+        RtspConfig {
+            watchdog_timeout: Duration::from_millis(600),
+            reconnect_delay: Duration::from_millis(120),
+            use_h264: false,
+        },
+    );
+    let deadline = Instant::now() + Duration::from_secs(8);
+    while Instant::now() < deadline && reader.telemetry().reconnect_count < 2 {
+        thread::sleep(Duration::from_millis(50));
+    }
+    let tel = reader.telemetry();
+    assert!(
+        tel.reconnect_count >= 2,
+        "expected >= 2 reconnects on closed port, got {}",
+        tel.reconnect_count
+    );
+    assert!(!tel.connected);
+    assert!(tel.target_url.contains("user:****@"));
+    assert!(!tel.target_url.contains("hiddenpass"));
+    let t_stop = Instant::now();
+    reader.stop();
+    assert!(
+        t_stop.elapsed() < Duration::from_secs(3),
+        "GstRTSPReader::stop hung: {:?}",
+        t_stop.elapsed()
+    );
+
+    // 2. Silent TCP server -> verifies frame-age watchdog triggers reconnect cleanly
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind silent tcp listener");
+    listener
+        .set_nonblocking(true)
+        .expect("set_nonblocking listener");
+    let port = listener.local_addr().unwrap().port();
+    let keep_server = Arc::new(AtomicBool::new(true));
+    let ks = Arc::clone(&keep_server);
+    let srv = thread::spawn(move || {
+        let mut sockets = Vec::new();
+        while ks.load(Ordering::Acquire) {
+            if let Ok((sock, _)) = listener.accept() {
+                sockets.push(sock);
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        drop(sockets);
+    });
+
+    let mut wd_reader = GstRTSPReader::start(
+        format!("rtsp://127.0.0.1:{port}/live/ch0"),
+        RtspConfig {
+            watchdog_timeout: Duration::from_millis(500),
+            reconnect_delay: Duration::from_millis(120),
+            use_h264: false,
+        },
+    );
+    let wd_deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < wd_deadline && wd_reader.telemetry().reconnect_count < 2 {
+        thread::sleep(Duration::from_millis(50));
+    }
+    let wd_tel = wd_reader.telemetry();
+    println!(
+        "RTSP watchdog stress: reconnects={} decode_mode={} age_ms={:.1}",
+        wd_tel.reconnect_count, wd_tel.decode_mode, wd_tel.frame_age_ms
+    );
+    assert!(
+        wd_tel.reconnect_count >= 2,
+        "expected >= 2 watchdog/error reconnects on silent TCP socket, got {}",
+        wd_tel.reconnect_count
+    );
+    let diag = get_gst_diagnostics();
+    assert!(
+        !diag.iter().any(|l| l.contains("hiddenpass")),
+        "masked RTSP password leaked into diagnostic ring buffer!"
+    );
+    let t_wd_stop = Instant::now();
+    wd_reader.stop();
+    keep_server.store(false, Ordering::Release);
+    let _ = srv.join();
+    assert!(
+        t_wd_stop.elapsed() < Duration::from_secs(3),
+        "silent-server GstRTSPReader::stop hung: {:?}",
+        t_wd_stop.elapsed()
+    );
+}
+
+#[test]
+fn simulation_hud_overlay_and_turbojpeg_gating() {
+    let mut sim = SimulationSource::new(1280, 720, 60.0);
+    let (base_frame, fid) = sim.next_frame();
+    assert_eq!(fid, 1);
+    let mut overlaid = base_frame.clone();
+
+    let hud = HudRenderer::new();
+    assert!(hud.has_fonts(), "expected DejaVu fonts present on Ubuntu host");
+
+    let crates = vec![
+        CrateOverlayItem {
+            bbox: [320, 180, 720, 560],
+            is_active: true,
+            is_passed_locked: false,
+            track_id: Some(7),
+            dominant_name: "Aavin Gold 500ml".to_string(),
+            verified_packets: 24,
+            verdict: "PASSED (12.0L / 24 Pkts)".to_string(),
+            gate_status: "ACTIVE".to_string(),
+            color_bgr: [16, 180, 20],
+            packets: vec![PacketOverlayItem {
+                bbox: [350.0, 210.0, 420.0, 280.0],
+                score: 0.94,
+                class_id: 6,
+            }],
+        },
+        CrateOverlayItem {
+            bbox: [820, 200, 1140, 520],
+            is_active: false,
+            is_passed_locked: true,
+            track_id: Some(6),
+            dominant_name: "Aavin Delite 500ml".to_string(),
+            verified_packets: 24,
+            verdict: "PASSED".to_string(),
+            gate_status: "PASSED LOCKED".to_string(),
+            color_bgr: [16, 180, 20],
+            packets: vec![PacketOverlayItem {
+                bbox: [850.0, 230.0, 910.0, 290.0],
+                score: 0.88,
+                class_id: 2,
+            }],
+        },
+    ];
+
+    hud.draw(
+        &mut overlaid,
+        &HudOverlayInput {
+            axis: "horizontal",
+            gate_x: 640.0,
+            gate_y: 360.0,
+            hud_height: DEFAULT_HUD_HEIGHT,
+            crates: &crates,
+            verdict: "PASSED (12.0L / 24 Pkts)",
+            verified_packets: 24,
+            verified_liters: 12.0,
+            verified_value: 672.0,
+            latency_ms: 10.6,
+            banner_color_bgr: [16, 180, 20],
+            conveyor_state: "MOVING",
+            is_stalled: true,
+        },
+    );
+
+    let changed_px = base_frame
+        .data
+        .iter()
+        .zip(overlaid.data.iter())
+        .filter(|(a, b)| a != b)
+        .count();
+    assert!(
+        changed_px > 100_000,
+        "expected substantial HUD + crate + stalled banner draw diff, got {changed_px} bytes"
+    );
+
+    // One-shot JPEG check
+    let one_shot = encode_bgr_jpeg(&overlaid, DEFAULT_JPEG_QUALITY).expect("encode_bgr_jpeg");
+    assert!(one_shot.len() > 5_000);
+    assert_eq!(&one_shot[..2], &[0xFF, 0xD8]);
+    assert_eq!(&one_shot[one_shot.len() - 2..], &[0xFF, 0xD9]);
+
+    // Subscriber-gated MjpegEncoder check
+    let mut enc = MjpegEncoder::start(DEFAULT_JPEG_QUALITY);
+    let hub = enc.hub();
+    assert_eq!(hub.subscriber_count(), 0);
+    assert!(!enc.submit_if_needed(&overlaid, Instant::now(), false));
+    assert!(hub.latest().is_none());
+
+    // Forced snapshot works with 0 subscribers
+    assert!(enc.submit_if_needed(&overlaid, Instant::now(), true));
+    let f1 = hub
+        .wait_next(0, Duration::from_secs(2))
+        .expect("forced snapshot jpeg");
+    assert_eq!(f1.seq, 1);
+    assert_eq!(f1.width, 1280);
+    assert_eq!(f1.height, 720);
+    assert_eq!(&f1.bytes[..2], &[0xFF, 0xD8]);
+    assert_eq!(&f1.bytes[f1.bytes.len() - 2..], &[0xFF, 0xD9]);
+
+    // RAII subscriber guard enables & disables encoding cleanly
+    {
+        let _sub = hub.subscribe();
+        assert_eq!(hub.subscriber_count(), 1);
+        assert!(enc.submit_if_needed(&overlaid, Instant::now(), false));
+        let f2 = hub
+            .wait_next(f1.seq, Duration::from_secs(2))
+            .expect("subscribed jpeg");
+        assert!(f2.seq > f1.seq);
+    }
+    assert_eq!(hub.subscriber_count(), 0);
+    assert!(!enc.submit_if_needed(&overlaid, Instant::now(), false));
+
+    let t_stop = Instant::now();
+    enc.stop();
+    assert!(t_stop.elapsed() < Duration::from_secs(2));
+}
+
+#[test]
+fn video_file_5mp_nvdec_multi_loop_soak() {
+    let mkv_path = find_5mp_mkv();
+    let max_loops = 3u64;
+    let mut reader = VideoFileReader::start(
+        mkv_path,
+        VideoFileConfig {
+            paced: false,
+            max_loops: Some(max_loops),
+            prefer_nvdec: true,
+        },
+    );
+
+    let mut frames_per_loop = vec![0usize; max_loops as usize];
+    let mut rss_per_loop = vec![0u64; max_loops as usize];
+    let mut total_cuda_frames = 0usize;
+    let mut seen_epochs = Vec::new();
+    let color = Nv12ColorSpec::default();
+    let t_start = Instant::now();
+
+    loop {
+        let Some(frame) = reader.next_frame(Duration::from_secs(5)) else {
+            if reader.loop_epoch() >= max_loops {
+                break;
+            }
+            if t_start.elapsed() > Duration::from_secs(60) {
+                panic!(
+                    "5MP soak timed out at epoch={} total={}",
+                    reader.loop_epoch(),
+                    total_cuda_frames
+                );
+            }
+            continue;
+        };
+
+        let ep = frame.loop_epoch as usize;
+        if seen_epochs.last().copied() != Some(frame.loop_epoch) {
+            seen_epochs.push(frame.loop_epoch);
+        }
+        match frame.payload {
+            FramePayload::CudaNv12 { sample, info } => {
+                let mapped = MappedCudaNv12::map(&sample, &info, color)
+                    .expect("MappedCudaNv12::map failed on 5MP frame");
+                assert_eq!(mapped.width, 2880);
+                assert_eq!(mapped.height, 1620);
+                assert_ne!(mapped.y_ptr, 0);
+                assert_ne!(mapped.uv_ptr, 0);
+                assert!(mapped.y_stride >= 2880);
+                total_cuda_frames += 1;
+            }
+            FramePayload::HostBgr { .. } => {
+                panic!(
+                    "expected zero-copy CudaNv12 from NVDEC on 5MP MKV, got HostBgr (mode={})",
+                    reader.decode_mode()
+                );
+            }
+        }
+        if ep < frames_per_loop.len() {
+            frames_per_loop[ep] += 1;
+            rss_per_loop[ep] = read_vm_rss_kb();
+        }
+    }
+
+    let mode = reader.decode_mode();
+    let final_epoch = reader.loop_epoch();
+    reader.stop();
+
+    println!(
+        "5MP NVDEC soak: mode={mode} epochs={seen_epochs:?} final_epoch={final_epoch} total_cuda={total_cuda_frames} frames_per_loop={frames_per_loop:?} rss_kb_per_loop={rss_per_loop:?} elapsed={:.2}s",
+        t_start.elapsed().as_secs_f64()
+    );
+
+    assert_eq!(mode, "NVDEC");
+    assert_eq!(final_epoch, max_loops);
+    assert_eq!(seen_epochs, vec![0, 1, 2]);
+    assert!(
+        frames_per_loop.iter().all(|&n| n >= 90),
+        "expected >= 90 frames per loop, got {frames_per_loop:?}"
+    );
+    assert_eq!(
+        frames_per_loop[0], frames_per_loop[1],
+        "loop 0 and 1 frame counts differed"
+    );
+    assert_eq!(
+        frames_per_loop[1], frames_per_loop[2],
+        "loop 1 and 2 frame counts differed"
+    );
+
+    let rss_loop1 = rss_per_loop[0] as f64;
+    let rss_loop3 = rss_per_loop[(max_loops - 1) as usize] as f64;
+    assert!(rss_loop1 > 0.0 && rss_loop3 > 0.0);
+    let drift_pct = ((rss_loop3 - rss_loop1) / rss_loop1) * 100.0;
+    println!("5MP NVDEC soak RSS drift (loop 1 -> loop 3): {drift_pct:+.2}%");
+    assert!(
+        drift_pct < 5.0,
+        "RSS drift {drift_pct:+.2}% exceeded 5% budget (loop1={rss_loop1} KB, loop3={rss_loop3} KB)"
+    );
+}

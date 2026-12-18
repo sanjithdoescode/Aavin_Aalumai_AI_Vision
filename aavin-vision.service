@@ -1,5 +1,5 @@
 [Unit]
-Description=Aavin Dairy Conveyor Vision AI & Quality Inspection Server
+Description=Aavin Dairy Conveyor Vision AI & Quality Inspection Server (Rust)
 After=network.target
 
 [Service]
@@ -15,10 +15,13 @@ RestartSec=3
 KillSignal=SIGTERM
 TimeoutStopSec=10
 LimitNOFILE=65536
-Environment=PYTHONUNBUFFERED=1
-Environment=AAVIN_VERSION=2.0.0
-Environment=PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
+Environment=AAVIN_BACKEND=rust
 Environment=AAVIN_USE_SOCKET=1
+Environment=AAVIN_SOCKET_PATH=/run/aavin-vision/gunicorn.sock
+Environment=AAVIN_CAMERA_SOURCE=cctv
+Environment=AAVIN_DATA_DIR=/home/aavin/Projects/Aavin-RFDETR/web_dashboard
+# Instant rollback to legacy Python Gunicorn (retain for 1 week post-cutover):
+# Environment=AAVIN_BACKEND=python
 
 [Install]
 WantedBy=multi-user.target

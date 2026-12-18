@@ -1,0 +1,895 @@
+use std::convert::Infallible;
+use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+use aavin_core::CameraOption;
+use aavin_store::{
+    build_logs_hierarchy, read_shift_folder_records, resolve_shift_csv_path,
+};
+use aavin_video::{SubscriberGuard, check_cctv_online, default_cctv_rtsp, detect_hardware_cameras};
+use axum::Router;
+use axum::body::Body;
+use axum::extract::{DefaultBodyLimit, Multipart, Path as AxumPath, Query, State};
+use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, Uri, header};
+use axum::response::sse::{Event, KeepAlive, Sse};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use bytes::Bytes;
+use chrono::Local;
+use futures_util::stream;
+use serde::Deserialize;
+use tokio::io::AsyncWriteExt;
+use tokio::sync::broadcast::error::RecvError;
+use tower_http::cors::{Any, CorsLayer};
+
+use crate::config::MAX_UPLOAD_BYTES;
+use crate::state::{AppState, PipelineCmd, SseEvent};
+
+pub fn build_router(state: Arc<AppState>) -> Router {
+    let cors = CorsLayer::new()
+        .allow_origin(Any)
+        .allow_methods([Method::GET, Method::POST, Method::OPTIONS])
+        .allow_headers([header::CONTENT_TYPE, header::AUTHORIZATION]);
+
+    Router::new()
+        .route("/", get(serve_index))
+        .route("/monitor", get(serve_monitor))
+        .route("/assets/{*filename}", get(serve_asset))
+        .route("/snapshots/{filename}", get(serve_snapshot))
+        .route("/video_feed", get(video_feed))
+        .route("/healthz", get(healthz))
+        .route("/api/v1/diagnostics", get(diagnostics))
+        .route("/api/v1/stream", get(sse_stream))
+        .route("/api/stats", get(get_stats))
+        .route("/api/crates", get(get_crates))
+        .route("/api/alerts", get(get_alerts))
+        .route("/api/cameras", get(get_cameras))
+        .route(
+            "/api/upload_video",
+            post(upload_video).layer(DefaultBodyLimit::max(MAX_UPLOAD_BYTES)),
+        )
+        .route("/api/trigger_crate", post(trigger_crate))
+        .route("/api/reset_shift", post(reset_shift))
+        .route("/api/settings", post(update_settings))
+        .route("/api/logs/hierarchy", get(logs_hierarchy))
+        .route("/api/logs/records", get(logs_records))
+        .route("/api/logs/export", get(logs_export))
+        .route("/api/export_csv", get(export_csv))
+        .fallback(spa_fallback)
+        .layer(cors)
+        .with_state(state)
+}
+
+fn safe_join(root: &Path, raw_rel: &str) -> Option<PathBuf> {
+    if raw_rel.is_empty() || raw_rel.contains('\0') {
+        return None;
+    }
+    let rel = Path::new(raw_rel);
+    if rel
+        .components()
+        .any(|c| !matches!(c, Component::Normal(_)))
+    {
+        return None;
+    }
+    let root_canon = std::fs::canonicalize(root).ok()?;
+    let target = std::fs::canonicalize(root_canon.join(rel)).ok()?;
+    if !target.starts_with(&root_canon) || !target.is_file() {
+        return None;
+    }
+    Some(target)
+}
+
+async fn serve_file_with_cache(path: PathBuf, cache_control: &'static str) -> Response {
+    match tokio::fs::read(&path).await {
+        Ok(bytes) => {
+            let mime = mime_guess::from_path(&path).first_or_octet_stream();
+            let mut headers = HeaderMap::new();
+            if let Ok(v) = HeaderValue::from_str(mime.as_ref()) {
+                headers.insert(header::CONTENT_TYPE, v);
+            }
+            headers.insert(header::CACHE_CONTROL, HeaderValue::from_static(cache_control));
+            (StatusCode::OK, headers, bytes).into_response()
+        }
+        Err(_) => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
+async fn serve_index(State(state): State<Arc<AppState>>) -> Response {
+    let p = state.cfg.frontend_dist.join("index.html");
+    if p.is_file() {
+        serve_file_with_cache(p, "no-cache").await
+    } else {
+        (StatusCode::NOT_FOUND, "frontend dist index.html not found").into_response()
+    }
+}
+
+async fn serve_monitor(State(state): State<Arc<AppState>>) -> Response {
+    let p = state.cfg.frontend_dist.join("monitor.html");
+    if p.is_file() {
+        serve_file_with_cache(p, "no-cache").await
+    } else {
+        (StatusCode::NOT_FOUND, "frontend dist monitor.html not found").into_response()
+    }
+}
+
+async fn serve_asset(
+    State(state): State<Arc<AppState>>,
+    AxumPath(filename): AxumPath<String>,
+) -> Response {
+    let assets_dir = state.cfg.frontend_dist.join("assets");
+    match safe_join(&assets_dir, &filename) {
+        Some(p) => serve_file_with_cache(p, "public, max-age=31536000, immutable").await,
+        None => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
+async fn serve_snapshot(
+    State(state): State<Arc<AppState>>,
+    AxumPath(filename): AxumPath<String>,
+) -> Response {
+    if filename.contains('/') || filename.contains('\\') {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    match safe_join(&state.cfg.snapshot_dir, &filename) {
+        Some(p) => serve_file_with_cache(p, "public, max-age=86400").await,
+        None => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
+async fn spa_fallback(State(state): State<Arc<AppState>>, uri: Uri) -> Response {
+    let rel = uri.path().trim_start_matches('/');
+    if rel.starts_with("api/")
+        || rel == "api"
+        || rel.starts_with("snapshots/")
+        || rel.starts_with("assets/")
+        || rel.starts_with("stream/")
+    {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    if !rel.is_empty()
+        && let Some(p) = safe_join(&state.cfg.frontend_dist, rel)
+    {
+        let cache = if p.extension().and_then(|e| e.to_str()) == Some("html") {
+            "no-cache"
+        } else {
+            "public, max-age=3600"
+        };
+        return serve_file_with_cache(p, cache).await;
+    }
+    let idx = state.cfg.frontend_dist.join("index.html");
+    if idx.is_file() {
+        serve_file_with_cache(idx, "no-cache").await
+    } else {
+        StatusCode::NOT_FOUND.into_response()
+    }
+}
+
+async fn video_feed(State(state): State<Arc<AppState>>) -> Response {
+    let hub = Arc::clone(&state.jpeg_hub);
+    let guard = hub.subscribe();
+    let stream = stream::unfold(
+        (hub, guard, 0u64, true),
+        |(hub, guard, after_seq, first)| async move {
+            let mut next_frame = if first {
+                hub.latest().filter(|f| f.seq > after_seq)
+            } else {
+                None
+            };
+            if next_frame.is_none() {
+                let h = Arc::clone(&hub);
+                next_frame = tokio::task::spawn_blocking(move || {
+                    h.wait_next(after_seq, Duration::from_millis(500))
+                })
+                .await
+                .ok()
+                .flatten();
+            }
+            if let Some(frame) = next_frame {
+                let mut part = Vec::with_capacity(96 + frame.bytes.len());
+                let header_bytes = format!(
+                    "--frame\r\nContent-Type: image/jpeg\r\nContent-Length: {}\r\n\r\n",
+                    frame.bytes.len()
+                );
+                part.extend_from_slice(header_bytes.as_bytes());
+                part.extend_from_slice(&frame.bytes);
+                part.extend_from_slice(b"\r\n");
+                return Some((
+                    Ok::<Bytes, Infallible>(Bytes::from(part)),
+                    (hub, guard, frame.seq, false),
+                ));
+            }
+            // Keep polling until closed; returning None closes stream when server shuts down.
+            if hub.is_closed() {
+                return None;
+            }
+            let _keep: &SubscriberGuard = &guard;
+            Some((
+                Ok::<Bytes, Infallible>(Bytes::new()),
+                (hub, guard, after_seq, false),
+            ))
+        },
+    );
+
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("multipart/x-mixed-replace; boundary=frame"),
+    );
+    headers.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("no-cache, no-store, must-revalidate"),
+    );
+    headers.insert(header::PRAGMA, HeaderValue::from_static("no-cache"));
+    headers.insert(header::EXPIRES, HeaderValue::from_static("0"));
+    headers.insert("x-accel-buffering", HeaderValue::from_static("no"));
+    (StatusCode::OK, headers, Body::from_stream(stream)).into_response()
+}
+
+async fn sse_stream(
+    State(state): State<Arc<AppState>>,
+) -> Response {
+    let rx = state.sse_tx.subscribe();
+    let initial_json = serde_json::to_string(&state.build_stats_payload()).unwrap_or_default();
+    let init_evt = Event::default().event("tick").data(initial_json);
+
+    let body_stream = stream::unfold((rx, Some(init_evt)), |(mut rx, pending)| async move {
+        if let Some(evt) = pending {
+            return Some((Ok::<Event, Infallible>(evt), (rx, None)));
+        }
+        loop {
+            match rx.recv().await {
+                Ok(SseEvent::Tick(data)) => {
+                    return Some((Ok(Event::default().event("tick").data(data)), (rx, None)));
+                }
+                Ok(SseEvent::Crate(data)) => {
+                    return Some((Ok(Event::default().event("crate").data(data)), (rx, None)));
+                }
+                Ok(SseEvent::Alert(data)) => {
+                    return Some((Ok(Event::default().event("alert").data(data)), (rx, None)));
+                }
+                Ok(SseEvent::Reset) => {
+                    return Some((Ok(Event::default().event("reset").data("{}")), (rx, None)));
+                }
+                Err(RecvError::Lagged(_)) => continue,
+                Err(RecvError::Closed) => return None,
+            }
+        }
+    });
+
+    let mut resp = Sse::new(body_stream)
+        .keep_alive(KeepAlive::new().interval(Duration::from_secs(15)).text("ping"))
+        .into_response();
+    let h = resp.headers_mut();
+    h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+    h.insert("x-accel-buffering", HeaderValue::from_static("no"));
+    h.insert(header::CONNECTION, HeaderValue::from_static("keep-alive"));
+    resp
+}
+
+async fn healthz(State(state): State<Arc<AppState>>) -> Response {
+    let (healthy, payload) = state.build_health_payload();
+    let code = if healthy {
+        StatusCode::OK
+    } else {
+        StatusCode::SERVICE_UNAVAILABLE
+    };
+    (code, axum::Json(payload)).into_response()
+}
+
+async fn diagnostics(State(state): State<Arc<AppState>>) -> Response {
+    let data = tokio::task::spawn_blocking(move || state.build_diagnostics_payload())
+        .await
+        .expect("diagnostics task");
+    axum::Json(data).into_response()
+}
+
+async fn get_stats(State(state): State<Arc<AppState>>) -> Response {
+    axum::Json(state.build_stats_payload()).into_response()
+}
+
+async fn get_crates(State(state): State<Arc<AppState>>) -> Response {
+    let crates: Vec<_> = {
+        let rt = state.runtime.lock().unwrap_or_else(|e| e.into_inner());
+        rt.recent_crates.iter().cloned().collect()
+    };
+    axum::Json(crates).into_response()
+}
+
+async fn get_alerts(State(state): State<Arc<AppState>>) -> Response {
+    let alerts: Vec<_> = {
+        let rt = state.runtime.lock().unwrap_or_else(|e| e.into_inner());
+        rt.alerts.iter().cloned().collect()
+    };
+    axum::Json(alerts).into_response()
+}
+
+async fn get_cameras(State(state): State<Arc<AppState>>) -> Response {
+    let active_cam = {
+        let rt = state.runtime.lock().unwrap_or_else(|e| e.into_inner());
+        rt.camera_index.clone()
+    };
+    let upload_dir = state.cfg.upload_dir.clone();
+    let cameras = tokio::task::spawn_blocking(move || {
+        let rtsp_url = default_cctv_rtsp();
+        let is_cctv_live = check_cctv_online(&rtsp_url, Duration::from_millis(300));
+        let lower = active_cam.to_ascii_lowercase();
+        let is_cctv_active = matches!(lower.as_str(), "cctv" | "rtsp" | "network" | "hipc")
+            || lower.starts_with("rtsp://");
+
+        let mut list = vec![
+            CameraOption {
+                id: "cctv".to_string(),
+                name: format!(
+                    "Hi-Focus CCTV Camera (HIPC-T4515-ADLS-I2 @ 192.168.1.2) {}",
+                    if is_cctv_live {
+                        "[ONLINE - 25 FPS]"
+                    } else {
+                        "[OFFLINE]"
+                    }
+                ),
+                active: is_cctv_active,
+                source_type: "cctv".to_string(),
+                online: Some(is_cctv_live),
+            },
+            CameraOption {
+                id: "0".to_string(),
+                name: "Camera 0 (Default USB / Integrated Webcam)".to_string(),
+                active: active_cam == "0",
+                source_type: "hardware".to_string(),
+                online: None,
+            },
+            CameraOption {
+                id: "1".to_string(),
+                name: "Camera 1 (External HD Industrial Camera)".to_string(),
+                active: active_cam == "1",
+                source_type: "hardware".to_string(),
+                online: None,
+            },
+            CameraOption {
+                id: "2".to_string(),
+                name: "Camera 2 (OBS Virtual Camera)".to_string(),
+                active: active_cam == "2",
+                source_type: "hardware".to_string(),
+                online: None,
+            },
+            CameraOption {
+                id: "-1".to_string(),
+                name: "Simulation (Continuous Conveyor Dataset Stream)".to_string(),
+                active: matches!(lower.as_str(), "-1" | "simulation" | "sim"),
+                source_type: "sim".to_string(),
+                online: None,
+            },
+        ];
+
+        if let Ok(rd) = std::fs::read_dir(&upload_dir) {
+            let mut vids: Vec<PathBuf> = rd
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| {
+                    p.is_file()
+                        && matches!(
+                            p.extension()
+                                .and_then(|e| e.to_str())
+                                .map(|s| s.to_ascii_lowercase())
+                                .as_deref(),
+                            Some("mp4" | "avi" | "mov" | "mkv" | "ts" | "m4v")
+                        )
+                })
+                .collect();
+            vids.sort();
+            for vid in vids {
+                let fname = vid
+                    .file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .to_string();
+                let stem = vid
+                    .file_stem()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .replace('_', " ");
+                let val = format!("file:{fname}");
+                list.push(CameraOption {
+                    id: val.clone(),
+                    name: format!("Video Loop: {stem} ({fname})"),
+                    active: active_cam == val,
+                    source_type: "video".to_string(),
+                    online: None,
+                });
+            }
+        }
+
+        let existing: std::collections::BTreeSet<String> =
+            list.iter().map(|c| c.id.clone()).collect();
+        for (cam_id, cam_label) in detect_hardware_cameras() {
+            if !existing.contains(&cam_id) {
+                list.push(CameraOption {
+                    id: cam_id.clone(),
+                    name: cam_label,
+                    active: active_cam == cam_id,
+                    source_type: "hardware".to_string(),
+                    online: None,
+                });
+            }
+        }
+        list
+    })
+    .await
+    .expect("cameras task");
+    axum::Json(cameras).into_response()
+}
+
+fn sanitize_upload_filename(raw: &str) -> String {
+    let base = Path::new(raw)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("");
+    base.chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+        .collect::<String>()
+        .trim_matches('.')
+        .to_string()
+}
+
+async fn upload_video(State(state): State<Arc<AppState>>, mut multipart: Multipart) -> Response {
+    let mut saved_name: Option<String> = None;
+
+    while let Ok(Some(mut field)) = multipart.next_field().await {
+        if field.name() != Some("video") {
+            continue;
+        }
+        let raw_name = field.file_name().unwrap_or("").to_string();
+        let clean = sanitize_upload_filename(&raw_name);
+        if clean.is_empty() {
+            return (
+                StatusCode::BAD_REQUEST,
+                axum::Json(serde_json::json!({
+                    "success": false,
+                    "message": "No file selected or invalid filename",
+                })),
+            )
+                .into_response();
+        }
+        let ext = Path::new(&clean)
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|s| s.to_ascii_lowercase())
+            .unwrap_or_default();
+        if !matches!(ext.as_str(), "mp4" | "avi" | "mov" | "mkv" | "ts" | "m4v") {
+            return (
+                StatusCode::BAD_REQUEST,
+                axum::Json(serde_json::json!({
+                    "success": false,
+                    "message": format!("Unsupported video extension '.{ext}'"),
+                })),
+            )
+                .into_response();
+        }
+
+        if let Err(e) = tokio::fs::create_dir_all(&state.cfg.upload_dir).await {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                axum::Json(serde_json::json!({ "success": false, "message": format!("mkdir failed: {e}") })),
+            )
+                .into_response();
+        }
+
+        let target = state.cfg.upload_dir.join(&clean);
+        let tmp = state.cfg.upload_dir.join(format!(".{clean}.part"));
+        let mut file = match tokio::fs::File::create(&tmp).await {
+            Ok(f) => f,
+            Err(e) => {
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    axum::Json(serde_json::json!({ "success": false, "message": format!("create failed: {e}") })),
+                )
+                    .into_response();
+            }
+        };
+
+        let mut total = 0usize;
+        loop {
+            match field.chunk().await {
+                Ok(Some(chunk)) => {
+                    total += chunk.len();
+                    if total > MAX_UPLOAD_BYTES {
+                        let _ = tokio::fs::remove_file(&tmp).await;
+                        return (
+                            StatusCode::PAYLOAD_TOO_LARGE,
+                            axum::Json(serde_json::json!({
+                                "success": false,
+                                "message": "Uploaded video exceeds 512 MiB limit",
+                            })),
+                        )
+                            .into_response();
+                    }
+                    if let Err(e) = file.write_all(&chunk).await {
+                        let _ = tokio::fs::remove_file(&tmp).await;
+                        return (
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            axum::Json(serde_json::json!({ "success": false, "message": format!("write failed: {e}") })),
+                        )
+                            .into_response();
+                    }
+                }
+                Ok(None) => break,
+                Err(e) => {
+                    let _ = tokio::fs::remove_file(&tmp).await;
+                    return (
+                        StatusCode::BAD_REQUEST,
+                        axum::Json(serde_json::json!({ "success": false, "message": format!("upload stream error: {e}") })),
+                    )
+                        .into_response();
+                }
+            }
+        }
+        if let Err(e) = file.flush().await {
+            let _ = tokio::fs::remove_file(&tmp).await;
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                axum::Json(serde_json::json!({ "success": false, "message": format!("flush failed: {e}") })),
+            )
+                .into_response();
+        }
+        drop(file);
+
+        if let Err(e) = tokio::fs::rename(&tmp, &target).await {
+            let _ = tokio::fs::remove_file(&tmp).await;
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                axum::Json(serde_json::json!({ "success": false, "message": format!("rename failed: {e}") })),
+            )
+                .into_response();
+        }
+        saved_name = Some(clean);
+        break;
+    }
+
+    let Some(clean_name) = saved_name else {
+        return (
+            StatusCode::BAD_REQUEST,
+            axum::Json(serde_json::json!({
+                "success": false,
+                "message": "No video file provided",
+            })),
+        )
+            .into_response();
+    };
+
+    let val = format!("file:{clean_name}");
+    let (ok, msg) = send_switch_source(&state, val.clone()).await;
+    let code = if ok {
+        StatusCode::OK
+    } else {
+        StatusCode::BAD_REQUEST
+    };
+    (
+        code,
+        axum::Json(serde_json::json!({
+            "success": ok,
+            "message": format!("Conveyor video '{clean_name}' uploaded: {msg}"),
+            "id": val,
+            "filename": clean_name,
+        })),
+    )
+        .into_response()
+}
+
+async fn send_switch_source(state: &AppState, source: String) -> (bool, String) {
+    let (rtx, rrx) = crossbeam_channel::bounded(1);
+    if state
+        .cmd_tx
+        .send(PipelineCmd::SwitchSource { source, reply: rtx })
+        .is_err()
+    {
+        return (false, "Vision pipeline is not running".to_string());
+    }
+    match tokio::task::spawn_blocking(move || rrx.recv_timeout(Duration::from_secs(5))).await {
+        Ok(Ok(Ok(msg))) => (true, msg),
+        Ok(Ok(Err(msg))) => (false, msg),
+        _ => (false, "Timed out switching camera source".to_string()),
+    }
+}
+
+async fn trigger_crate(State(state): State<Arc<AppState>>) -> Response {
+    let snap = {
+        let rt = state.runtime.lock().unwrap_or_else(|e| e.into_inner());
+        if !rt.current_frame.has_crate || rt.annotated_frame.is_none() {
+            return (
+                StatusCode::BAD_REQUEST,
+                axum::Json(serde_json::json!({
+                    "success": false,
+                    "message": "No crate detected in camera view",
+                })),
+            )
+                .into_response();
+        }
+        (
+            rt.annotated_frame.clone(),
+            rt.current_frame.dominant_id.clone(),
+            rt.current_frame.dominant_name.clone(),
+            rt.current_frame.raw_optical_packets,
+            rt.current_frame.verified_packets,
+            rt.current_frame.expected_packets,
+            rt.current_frame.total_liters,
+            rt.current_frame.total_value_rs,
+            rt.current_frame.is_compensated,
+            rt.current_frame.overlap_note.clone(),
+            rt.current_frame.verdict.clone(),
+            rt.current_frame.verdict_level.clone(),
+            rt.current_frame.breakdown.clone(),
+        )
+    };
+
+    match state.persist_crate_and_emit(
+        None, snap.1, snap.2, snap.3, snap.4, snap.5, snap.6, snap.7, snap.8, snap.9, snap.10,
+        snap.11, snap.12, snap.0,
+    ) {
+        Ok(rec) => (
+            StatusCode::OK,
+            axum::Json(serde_json::json!({ "success": true, "crate": rec })),
+        )
+            .into_response(),
+        Err(e) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            axum::Json(serde_json::json!({
+                "success": false,
+                "message": format!("Could not save crate inspection: {e}"),
+            })),
+        )
+            .into_response(),
+    }
+}
+
+async fn reset_shift(State(state): State<Arc<AppState>>) -> Response {
+    match state.reset_shift() {
+        Ok(()) => (
+            StatusCode::OK,
+            axum::Json(serde_json::json!({
+                "success": true,
+                "message": "Shift statistics reset successfully",
+            })),
+        )
+            .into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            axum::Json(serde_json::json!({
+                "success": false,
+                "message": format!("Shift reset failed: {e}"),
+            })),
+        )
+            .into_response(),
+    }
+}
+
+#[derive(Deserialize, Default)]
+struct SettingsPatch {
+    confidence_threshold: Option<f64>,
+    auto_log_enabled: Option<bool>,
+    strict_counting: Option<bool>,
+    error_correction_enabled: Option<bool>,
+    roi_margin: Option<f64>,
+    camera_index: Option<serde_json::Value>,
+}
+
+async fn update_settings(
+    State(state): State<Arc<AppState>>,
+    body: Option<axum::Json<SettingsPatch>>,
+) -> Response {
+    let data = body.map(|b| b.0).unwrap_or_default();
+    let mut ec_toggled_off = false;
+    let mut ec_to_persist: Option<bool> = None;
+
+    {
+        let mut rt = state.runtime.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(c) = data.confidence_threshold
+            && c.is_finite()
+        {
+            rt.confidence_threshold = c.clamp(0.05, 0.95);
+        }
+        if let Some(al) = data.auto_log_enabled {
+            rt.auto_log_enabled = al;
+        }
+        if let Some(sc) = data.strict_counting {
+            rt.strict_counting = sc;
+        }
+        if let Some(ec) = data.error_correction_enabled {
+            ec_toggled_off = !ec && rt.error_correction_enabled;
+            rt.error_correction_enabled = ec;
+            ec_to_persist = Some(ec);
+        }
+        if let Some(m) = data.roi_margin
+            && m.is_finite()
+        {
+            rt.roi_margin = m.clamp(0.08, 0.35);
+        }
+    }
+
+    if let Some(ec) = ec_to_persist
+        && let Err(e) = state
+            .db
+            .set_setting("error_correction_enabled", if ec { "1" } else { "0" })
+    {
+        eprintln!("[Settings DB Persist Note]: {e}");
+    }
+    if ec_toggled_off {
+        let _ = state.cmd_tx.try_send(PipelineCmd::UnlockToleranceTracks);
+    }
+
+    let mut success = true;
+    let mut msg = "Settings updated successfully".to_string();
+    if let Some(cam_val) = data.camera_index {
+        let cam_str = match cam_val {
+            serde_json::Value::String(s) => s,
+            serde_json::Value::Number(n) => n.to_string(),
+            other => other.to_string(),
+        };
+        let (ok, m) = send_switch_source(&state, cam_str).await;
+        success = ok;
+        msg = m;
+    }
+
+    let settings_out = {
+        let rt = state.runtime.lock().unwrap_or_else(|e| e.into_inner());
+        serde_json::json!({
+            "confidence_threshold": rt.confidence_threshold,
+            "auto_log_enabled": rt.auto_log_enabled,
+            "strict_counting": rt.strict_counting,
+            "error_correction_enabled": rt.error_correction_enabled,
+            "roi_margin": rt.roi_margin,
+            "camera_index": rt.camera_index,
+        })
+    };
+
+    let code = if success {
+        StatusCode::OK
+    } else {
+        StatusCode::BAD_REQUEST
+    };
+    (
+        code,
+        axum::Json(serde_json::json!({
+            "success": success,
+            "message": msg,
+            "settings": settings_out,
+        })),
+    )
+        .into_response()
+}
+
+async fn logs_hierarchy(State(state): State<Arc<AppState>>) -> Response {
+    let logs_dir = state.cfg.logs_dir.clone();
+    let tree = tokio::task::spawn_blocking(move || {
+        build_logs_hierarchy(&logs_dir, Local::now().naive_local())
+    })
+    .await
+    .expect("logs hierarchy task");
+    axum::Json(tree).into_response()
+}
+
+#[derive(Deserialize)]
+struct LogFolderQuery {
+    #[serde(default)]
+    month: String,
+    #[serde(default)]
+    week: String,
+    #[serde(default)]
+    day: String,
+    #[serde(default)]
+    shift: String,
+    limit: Option<usize>,
+}
+
+async fn logs_records(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<LogFolderQuery>,
+) -> Response {
+    let limit = q.limit.unwrap_or(500).clamp(1, 2000);
+    let logs_dir = state.cfg.logs_dir.clone();
+    let db = state.db.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        read_shift_folder_records(&logs_dir, &q.month, &q.week, &q.day, &q.shift, Some(&db), limit)
+    })
+    .await
+    .expect("logs records task");
+
+    match res {
+        Some(rows) => axum::Json(rows).into_response(),
+        None => (
+            StatusCode::NOT_FOUND,
+            axum::Json(serde_json::json!({
+                "success": false,
+                "message": "Shift log folder not found",
+            })),
+        )
+            .into_response(),
+    }
+}
+
+async fn logs_export(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<LogFolderQuery>,
+) -> Response {
+    let Some(csv_path) =
+        resolve_shift_csv_path(&state.cfg.logs_dir, &q.month, &q.week, &q.day, &q.shift)
+    else {
+        return (
+            StatusCode::NOT_FOUND,
+            "No audit logs available for this shift folder.",
+        )
+            .into_response();
+    };
+    let Ok(content) = tokio::fs::read(&csv_path).await else {
+        return (
+            StatusCode::NOT_FOUND,
+            "No audit logs available for this shift folder.",
+        )
+            .into_response();
+    };
+    let filename = format!("aavin_audit_{}_{}.csv", q.day, q.shift);
+    csv_download_response(content, &filename)
+}
+
+async fn export_csv(State(state): State<Arc<AppState>>) -> Response {
+    let shift_id = state
+        .runtime
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .shift_id;
+    let db = state.db.clone();
+    let built = tokio::task::spawn_blocking(move || -> anyhow::Result<Option<Vec<u8>>> {
+        let rows = db.iter_shift_crates_for_csv(Some(shift_id))?;
+        if rows.is_empty() {
+            return Ok(None);
+        }
+        let mut wtr = csv::Writer::from_writer(Vec::new());
+        wtr.write_record([
+            "Timestamp",
+            "Crate_ID",
+            "Verdict",
+            "Total_Packets",
+            "Liters",
+            "Value_Rs",
+            "Breakdown",
+        ])?;
+        for r in rows {
+            wtr.write_record([
+                r.created_at,
+                r.crate_id,
+                r.verdict,
+                r.verified_packets.to_string(),
+                r.total_liters.to_string(),
+                r.total_value_rs.to_string(),
+                r.breakdown_json,
+            ])?;
+        }
+        Ok(Some(wtr.into_inner()?))
+    })
+    .await
+    .ok()
+    .and_then(|r| r.ok())
+    .flatten();
+
+    let filename = format!("aavin_audit_{}.csv", Local::now().format("%Y%m%d"));
+    if let Some(bytes) = built {
+        return csv_download_response(bytes, &filename);
+    }
+    let flat_csv = state.cfg.logs_dir.join("audit_log.csv");
+    if let Ok(bytes) = tokio::fs::read(&flat_csv).await {
+        return csv_download_response(bytes, &filename);
+    }
+    (StatusCode::NOT_FOUND, "No audit logs available yet.").into_response()
+}
+
+fn csv_download_response(body: Vec<u8>, filename: &str) -> Response {
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("text/csv; charset=utf-8"),
+    );
+    if let Ok(disp) = HeaderValue::from_str(&format!("attachment; filename=\"{filename}\"")) {
+        headers.insert(header::CONTENT_DISPOSITION, disp);
+    }
+    (StatusCode::OK, headers, body).into_response()
+}
