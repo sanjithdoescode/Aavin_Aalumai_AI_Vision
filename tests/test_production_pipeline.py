@@ -445,6 +445,7 @@ def test_exit_only_logging_waits_for_full_pass_and_ramp_up(monkeypatch):
 
     logged = []
     monkeypatch.setattr(app.state, "auto_log_enabled", True)
+    monkeypatch.setattr(app.state, "error_correction_enabled", False)
     monkeypatch.setattr(app.state, "last_logged_time", 0.0)
     monkeypatch.setattr(stream, "log_crate", lambda s, f: logged.append((s, f.copy())))
 
@@ -506,6 +507,7 @@ def test_sustained_peak_rejects_single_frame_spike_on_underfill(monkeypatch):
     stream.source_type = "cctv"
     logged = []
     monkeypatch.setattr(app.state, "auto_log_enabled", True)
+    monkeypatch.setattr(app.state, "error_correction_enabled", False)
     monkeypatch.setattr(app.state, "last_logged_time", 0.0)
     monkeypatch.setattr(stream, "log_crate", lambda s, f: logged.append(s))
 
@@ -540,6 +542,7 @@ def test_two_simultaneous_trays_both_log_on_exit_without_dropping(monkeypatch):
     stream.source_type = "cctv"
     logged = []
     monkeypatch.setattr(app.state, "auto_log_enabled", True)
+    monkeypatch.setattr(app.state, "error_correction_enabled", False)
     monkeypatch.setattr(app.state, "last_logged_time", 0.0)
     monkeypatch.setattr(stream, "log_crate", lambda s, f: logged.append(s))
 
@@ -674,13 +677,25 @@ def test_two_stage_crate_crop_refinement_and_upper_cluster_consensus():
     )
     assert len(stub.calls) == 1
     assert stub.calls[0][0] == (544, 544, 3)
-    assert stub.calls[0][1] == pytest.approx(0.25)
+    assert stub.calls[0][1] == pytest.approx(0.36)
     assert int(np.sum(out_c == 1)) == 1
     assert int(np.sum(out_c == 6)) == 24
     assert int(np.sum(out_c == 4)) == 0
-    # Mapped coordinates must fall inside the full-frame crate region
+    # Mapped coordinates must fall strictly inside the full-frame crate region
     pkt_b = out_b[out_c == 6]
-    assert float(pkt_b[:, 0].min()) >= 480.0 and float(pkt_b[:, 2].max()) <= 860.0
+    assert float(pkt_b[:, 0].min()) >= 500.0 and float(pkt_b[:, 2].max()) <= 840.0
+
+    # Edge-clipped crates and clean 1L (Red_Packet >= 10) crates must skip Pass 2
+    stub_skip = StubEngine()
+    edge_b = np.array([[5, 140, 345, 460]], dtype=np.float32)
+    app.VideoCameraStream._refine_small_crates(
+        frame, edge_b, np.array([0.85], dtype=np.float32), np.array([1], dtype=int), 0.40, engine=stub_skip
+    )
+    assert stub_skip.calls == []
+
+    r1l_b, r1l_s, r1l_c = _make_teammate_frame_detections(450, 790, n_pkts=12, y1=140, y2=460)
+    app.VideoCameraStream._refine_small_crates(frame, r1l_b, r1l_s, r1l_c, 0.40, engine=stub_skip)
+    assert stub_skip.calls == []
 
     # Close-up full-frame crate (>= 65% width & height) must skip Pass 2
     stub_full = StubEngine()
@@ -706,6 +721,109 @@ def test_two_stage_crate_crop_refinement_and_upper_cluster_consensus():
     res = reg._compute_pass_consensus(tr)
     assert res["dominant_id"] == "gold_500"
     assert res["verified_packets"] in (22, 23)
+
+
+def test_consensus_mode_rejects_v3_transient_overfill_spikes():
+    import app
+
+    app.camera_stream.stop()
+    app.snapshot_writer.stop()
+
+    reg = app.CrateAccuracyRegulator()
+    reg.motion_axis = "horizontal"
+    tr = app.CrateTrackRecord(track_id=2, bbox=[420, 150, 820, 520], center=(620.0, 335.0))
+    # 10 clean frames of 24 vs 3 frames of 25 and 3 frames of 26 -> mode must select 24
+    for i, cnt in enumerate([24] * 10 + [25] * 3 + [26] * 3):
+        tr.roi_observations.append({
+            "raw_count": cnt,
+            "variant_counts_weighted": {"blue_500": float(cnt) * 0.72},
+            "variant_counts": {"blue_500": cnt},
+            "cx_norm": 0.30 + (i % 8) * 0.05,
+            "cy_norm": 0.46,
+            "conf_sum": float(cnt) * 0.72,
+        })
+    res = reg._compute_pass_consensus(tr)
+    assert res["dominant_id"] == "blue_500"
+    assert res["verified_packets"] == 24
+    assert res["compensation_type"] == "EXACT_OPTICAL"
+
+    # Genuine sustained overfill (>= 25% of frames) must still report OVERFILLED
+    tr_real_over = app.CrateTrackRecord(track_id=20, bbox=[420, 150, 820, 520], center=(620.0, 335.0))
+    for i, cnt in enumerate([25] * 12 + [24] * 4):
+        tr_real_over.roi_observations.append({
+            "raw_count": cnt,
+            "variant_counts_weighted": {"blue_500": float(cnt) * 0.72},
+            "variant_counts": {"blue_500": cnt},
+            "cx_norm": 0.30 + (i % 8) * 0.05,
+            "cy_norm": 0.46,
+            "conf_sum": float(cnt) * 0.72,
+        })
+    res_over = reg._compute_pass_consensus(tr_real_over)
+    assert res_over["dominant_id"] == "blue_500"
+    assert res_over["verified_packets"] == 25
+    assert res_over["compensation_type"] == "OVERFILLED"
+
+
+def test_blue_200_stray_detections_do_not_hijack_other_crates():
+    import app
+
+    app.camera_stream.stop()
+    app.snapshot_writer.stop()
+
+    reg = app.CrateAccuracyRegulator()
+    reg.motion_axis = "horizontal"
+
+    # Case 1: 12-packet Red 1L crate with 1 stray blue_200 box in 3 frames must stay red_1000 (12 pkts)
+    tr_red = app.CrateTrackRecord(track_id=3, bbox=[420, 150, 820, 520], center=(620.0, 335.0))
+    for i in range(10):
+        vc = {"red_1000": 11, "blue_200": 1} if i < 3 else {"red_1000": 12}
+        vw = {"red_1000": 10.5, "blue_200": 0.4} if i < 3 else {"red_1000": 11.4}
+        tr_red.roi_observations.append({
+            "raw_count": 12,
+            "variant_counts_weighted": vw,
+            "variant_counts": vc,
+            "cx_norm": 0.30 + i * 0.04,
+            "cy_norm": 0.46,
+            "conf_sum": float(sum(vw.values())),
+        })
+    res_red = reg._compute_pass_consensus(tr_red)
+    assert res_red["dominant_id"] == "red_1000"
+    assert res_red["verified_packets"] == 12
+
+    # Case 2: 24-packet blue_500 crate with 2 stray blue_200 boxes in 2 frames must stay blue_500 (24 pkts)
+    tr_b500 = app.CrateTrackRecord(track_id=4, bbox=[420, 150, 820, 520], center=(620.0, 335.0))
+    for i in range(10):
+        vc = {"blue_500": 22, "blue_200": 2} if i < 2 else {"blue_500": 24}
+        vw = {"blue_500": 17.6, "blue_200": 0.85} if i < 2 else {"blue_500": 19.2}
+        tr_b500.roi_observations.append({
+            "raw_count": 24,
+            "variant_counts_weighted": vw,
+            "variant_counts": vc,
+            "cx_norm": 0.30 + i * 0.04,
+            "cy_norm": 0.46,
+            "conf_sum": float(sum(vw.values())),
+        })
+    res_b500 = reg._compute_pass_consensus(tr_b500)
+    assert res_b500["dominant_id"] == "blue_500"
+    assert res_b500["verified_packets"] == 24
+
+    # Case 3: Genuine blue_200 crate (even with partial blue_500 confusion) resolves to 60 packets
+    tr_b200 = app.CrateTrackRecord(track_id=5, bbox=[420, 150, 820, 520], center=(620.0, 335.0))
+    for i in range(10):
+        vc = {"blue_200": 16, "blue_500": 6}
+        vw = {"blue_200": 12.8, "blue_500": 3.6}
+        tr_b200.roi_observations.append({
+            "raw_count": 22,
+            "variant_counts_weighted": vw,
+            "variant_counts": vc,
+            "cx_norm": 0.30 + i * 0.04,
+            "cy_norm": 0.46,
+            "conf_sum": float(sum(vw.values())),
+        })
+    res_b200 = reg._compute_pass_consensus(tr_b200)
+    assert res_b200["dominant_id"] == "blue_200"
+    assert res_b200["verified_packets"] == 60
+    assert res_b200["variant_counts"] == {"blue_200": 60}
 
 
 def test_cuda_nv12_to_bgr_and_headless_process_detections():
@@ -742,5 +860,305 @@ def test_cuda_nv12_to_bgr_and_headless_process_detections():
     assert out_frame is frame
     assert np.all(frame == 42)
     assert summary["has_crate"] is False
+
+
+def test_smart_dedup_preserves_shingled_and_suppresses_duplicates():
+    import app
+
+    # Two tightly shingled 500ml packets overlapping by IoU ~ 0.50 (both valid!)
+    p1 = [100.0, 100.0, 170.0, 160.0]  # 70x60 = 4200
+    p2 = [115.0, 100.0, 185.0, 160.0]  # inter = 55x60 = 3300; union = 5100 -> IoU = 0.647 too close!
+    # Use shift=22 => inter = 48x60 = 2880; union = 4200+4200-2880 = 5520 -> IoU = 0.5217 (< 0.58)
+    p2 = [122.0, 100.0, 192.0, 160.0]
+    # True duplicate on p1 (IoU ~ 0.78 >= 0.58)
+    p1_dup = [103.0, 102.0, 172.0, 162.0]
+    # Nested fragment inside p2 (IoMin >= 0.80)
+    p2_frag = [132.0, 110.0, 168.0, 148.0]
+    # Oversized hallucination spanning ~2.5x normal area with low score < 0.72
+    p_huge = [240.0, 100.0, 355.0, 190.0]  # 115x90 = 10350 (> 2.4x median 4200)
+    # Normal separate packet
+    p3 = [200.0, 100.0, 270.0, 160.0]
+
+    boxes = np.array([p1, p2, p1_dup, p2_frag, p_huge, p3], dtype=np.float32)
+    scores = np.array([0.85, 0.82, 0.52, 0.45, 0.55, 0.88], dtype=np.float32)
+    classes = np.array([2, 2, 2, 2, 2, 2], dtype=int)
+
+    kb, ks, kc = app.AIModelEngine._dedup_packets(boxes, scores, classes)
+    assert len(kb) == 3
+    kept_x1 = sorted(kb[:, 0].tolist())
+    assert kept_x1 == [100.0, 122.0, 200.0]
+
+
+def test_consensus_overfill_dominance_guard():
+    import app
+
+    reg = app.CrateAccuracyRegulator()
+    tr_mode24 = app.CrateTrackRecord(
+        track_id=1,
+        kf=app.KalmanBoxTracker([400, 150, 840, 570]),
+        bbox=[400, 150, 840, 570],
+        center=(620.0, 360.0),
+    )
+    # Dominant exact 24 (40 frames) vs spurious 25 (18 frames ~ 31%): must stay 24
+    for i in range(58):
+        cnt = 25 if i < 18 else 24
+        tr_mode24.roi_observations.append({
+            "raw_count": cnt,
+            "variant_counts_weighted": {"blue_500": float(cnt) * 0.9},
+            "variant_counts": {"blue_500": cnt},
+            "cx_norm": 0.5,
+            "cy_norm": 0.5,
+            "conf_sum": float(cnt) * 0.85,
+        })
+    res = reg._compute_pass_consensus(tr_mode24, error_correction=False)
+    assert res["verified_packets"] == 24
+    assert res["compensation_type"] == "EXACT_OPTICAL"
+
+
+def test_horizontal_axis_hysteresis_and_clipped_crate_roi():
+    import app
+
+    reg = app.CrateAccuracyRegulator()
+    img_w, img_h = 1280, 720
+
+    # Establish horizontal conveyor motion and reference crate width (~440px)
+    for step in range(25):
+        cx = 220.0 + step * 35.0
+        obs = [{
+            "bbox": [cx - 220.0, 160.0, cx + 220.0, 560.0],
+            "raw_bbox": [cx - 220.0, 160.0, cx + 220.0, 560.0],
+            "center": (cx, 360.0),
+            "variant_counts": {"blue_500": 24},
+            "weighted_variants": {"blue_500": 22.0},
+            "total_optical_packets": 24,
+            "is_explicit_box": True,
+        }]
+        reg.update_and_regulate(obs, img_w, img_h, axis_hint="horizontal")
+
+    assert reg.motion_axis == "horizontal"
+    assert reg.ref_crate_w is not None and 420.0 <= reg.ref_crate_w <= 460.0
+
+    # Brief vertical manual nudge (6 frames of larger dy than dx) must NOT flip to vertical
+    for step in range(6):
+        obs = [{
+            "bbox": [400.0, 140.0 + step * 18.0, 840.0, 540.0 + step * 18.0],
+            "raw_bbox": [400.0, 140.0 + step * 18.0, 840.0, 540.0 + step * 18.0],
+            "center": (620.0, 340.0 + step * 18.0),
+            "variant_counts": {"blue_500": 24},
+            "weighted_variants": {"blue_500": 22.0},
+            "total_optical_packets": 24,
+            "is_explicit_box": True,
+        }]
+        reg.update_and_regulate(obs, img_w, img_h, axis_hint="auto")
+
+    assert reg.motion_axis == "horizontal"
+
+    # Let the earlier horizontal crate disappear before a NEW partial clipped crate enters at the left edge
+    for _ in range(reg.max_disappeared + 2):
+        reg.update_and_regulate([], img_w, img_h, axis_hint="auto")
+
+    # Clipped entering crate near left border with small width must stay out of ROI & stay SCANNING
+    clipped = [{
+        "bbox": [10.0, 160.0, 200.0, 560.0],
+        "raw_bbox": [10.0, 160.0, 200.0, 560.0],
+        "center": (105.0, 360.0),
+        "variant_counts": {"blue_500": 0},
+        "weighted_variants": {},
+        "total_optical_packets": 0,
+        "is_explicit_box": True,
+    }]
+    out, _, _ = reg.update_and_regulate(clipped, img_w, img_h, axis_hint="auto")
+    assert out[0]["in_roi"] is False
+    assert out[0]["is_scanning"] is True
+
+
+def test_red_1000_pass2_guard_and_tta_fusion():
+    import app
+
+    os.environ["AAVIN_DISABLE_CAPTURE_START"] = "1"
+    stream = app.VideoCameraStream(start_capture=False)
+
+    # Stub engine that tries to misclassify 1L red_1000 packets as 20 x red_500 in Pass-2 crop
+    class FlipTo500Stub:
+        in_w = 544
+        in_h = 544
+        def __init__(self):
+            self.calls = 0
+        def predict_bgr(self, crop, conf):
+            self.calls += 1
+            h, w = crop.shape[:2]
+            boxes = []
+            for i in range(20):
+                px = 20 + (i % 5) * 80
+                py = 20 + (i // 5) * 110
+                boxes.append([px, py, px + 65, py + 85])
+            return (
+                np.array(boxes, dtype=np.float32),
+                np.full((20,), 0.72, dtype=np.float32),
+                np.full((20,), 5, dtype=int),  # 5 = red_500
+            )
+
+    crate_box = np.array([[420.0, 140.0, 860.0, 560.0]], dtype=np.float32)
+    pkt_boxes = []
+    for i in range(12):
+        col = i % 2
+        row = i // 2
+        pkt_boxes.append([440 + col * 190, 155 + row * 62, 610 + col * 190, 210 + row * 62])
+    boxes = np.vstack([crate_box, np.array(pkt_boxes, dtype=np.float32)])
+    scores = np.array([0.92] + [0.88] * 12, dtype=np.float32)
+    classes = np.array([1] + [4] * 12, dtype=int)  # 4 = red_1000
+
+    blank = np.full((720, 1280, 3), 120, dtype=np.uint8)
+    stub = FlipTo500Stub()
+    out_b, out_s, out_c = stream._refine_small_crates(blank, boxes, scores, classes, stub)
+    # 1L crate already has 12 red_1000 packets and must NOT be split into 20 red_500 packets
+    assert int(np.sum(out_c == 4)) == 12
+    assert int(np.sum(out_c == 5)) == 0
+
+    # Test TTA fusion helper rescues a weak flipped packet matched with a weak orig packet
+    ob = np.array([[100.0, 100.0, 170.0, 160.0], [200.0, 100.0, 270.0, 160.0]], dtype=np.float32)
+    os_ = np.array([0.85, 0.25], dtype=np.float32)
+    oc = np.array([2, 2], dtype=int)
+    # In flipped image of width 544, [200..270] becomes [544-270..544-200] = [274..344]
+    fb = np.array([[274.0, 100.0, 344.0, 160.0]], dtype=np.float32)
+    fs = np.array([0.55], dtype=np.float32)
+    fc = np.array([2], dtype=int)
+    rb, rs, rc = app.fuse_tta_packet_views(ob, os_, oc, fb, fs, fc, img_w=544, high_conf=0.34, rescue_conf=0.22)
+    assert len(rb) == 2
+
+
+def test_error_correction_tolerance_pass_and_pure_vision_toggle(monkeypatch, tmp_path):
+    import app
+
+    # Direct capacity resolution in Pure Vision vs +-1 Precision
+    p, exp, comp, desc = app.resolve_crate_capacity("blue_500", 23, error_correction=False)
+    assert (p, exp, comp) == (23, 24, False)
+
+    p, exp, comp, desc = app.resolve_crate_capacity("blue_500", 23, error_correction=True)
+    assert (p, exp, comp) == (24, 24, True)
+
+    p, exp, comp, _ = app.resolve_crate_capacity("blue_500", 25, error_correction=True)
+    assert (p, exp, comp) == (24, 24, True)
+
+    p, exp, comp, _ = app.resolve_crate_capacity("red_1000", 11, error_correction=True)
+    assert (p, exp, comp) == (12, 12, True)
+
+    p, exp, comp, _ = app.resolve_crate_capacity("red_1000", 13, error_correction=True)
+    assert (p, exp, comp) == (12, 12, True)
+
+    # +-2 and 0 must NEVER pass via error correction
+    p, exp, comp, _ = app.resolve_crate_capacity("blue_500", 22, error_correction=True)
+    assert (p, exp, comp) == (22, 24, False)
+    p, exp, comp, _ = app.resolve_crate_capacity("blue_500", 26, error_correction=True)
+    assert (p, exp, comp) == (26, 24, False)
+    p, exp, comp, _ = app.resolve_crate_capacity("red_1000", 10, error_correction=True)
+    assert (p, exp, comp) == (10, 12, False)
+    p, exp, comp, _ = app.resolve_crate_capacity("blue_500", 0, error_correction=True)
+    assert (p, exp, comp) == (0, 24, False)
+
+    # End-to-end 11/12 crate with error_correction_enabled = True passes as 12 (raw=11)
+    app.camera_stream.stop()
+    app.snapshot_writer.stop()
+    stream = app.VideoCameraStream(start_capture=False)
+    stream.source_type = "cctv"
+    logged = []
+    monkeypatch.setattr(app.state, "auto_log_enabled", True)
+    monkeypatch.setattr(app.state, "error_correction_enabled", True)
+    monkeypatch.setattr(app.state, "last_logged_time", 0.0)
+    monkeypatch.setattr(stream, "log_crate", lambda s, f: logged.append(s))
+
+    blank = np.full((720, 1280, 3), 120, dtype=np.uint8)
+    for step in range(12):
+        x1 = 180 + step * 55
+        boxes, scores, classes = _make_teammate_frame_detections(x1, x1 + 340, n_pkts=11)
+        ann, res = stream._process_detections(blank.copy(), boxes, scores, classes, 30.0, 5.0, raw_frame_bgr=blank)
+        stream._handle_crate_lifecycle(res, ann, now=30.0 + step * 0.03)
+
+    empty_b = np.empty((0, 4), dtype=np.float32)
+    empty_s = np.empty((0,), dtype=np.float32)
+    empty_c = np.empty((0,), dtype=int)
+    for step in range(4):
+        ann, res = stream._process_detections(blank.copy(), empty_b, empty_s, empty_c, 30.0, 5.0, raw_frame_bgr=blank)
+        stream._handle_crate_lifecycle(res, ann, now=31.0 + step * 0.03)
+
+    assert len(logged) == 1
+    assert logged[0]["verdict_level"] == "pass"
+    assert logged[0]["verified_packets"] == 12
+    assert logged[0]["raw_optical_packets"] == 11
+    assert logged[0]["is_compensated"] is True
+    assert logged[0]["compensation_type"] == "TOLERANCE_PASS"
+    assert logged[0]["breakdown"] == {"red_1000": 12}
+
+    # Verify /api/settings toggles error_correction_enabled and persists in DB
+    client = app.app.test_client()
+    r1 = client.post("/api/settings", json={"error_correction_enabled": False})
+    assert r1.status_code == 200
+    assert r1.get_json()["settings"]["error_correction_enabled"] is False
+    assert app.state.error_correction_enabled is False
+    assert app.db.get_setting("error_correction_enabled") == "0"
+    assert client.get("/api/stats").get_json()["error_correction_enabled"] is False
+
+    r2 = client.post("/api/settings", json={"error_correction_enabled": True})
+    assert r2.status_code == 200
+    assert r2.get_json()["settings"]["error_correction_enabled"] is True
+    assert app.state.error_correction_enabled is True
+    assert app.db.get_setting("error_correction_enabled") == "1"
+
+
+def test_pass_once_and_move_on_locks_passed_and_shifts_focus(monkeypatch):
+    import app
+
+    app.camera_stream.stop()
+    app.snapshot_writer.stop()
+    stream = app.VideoCameraStream(start_capture=False)
+    stream.source_type = "cctv"
+    logged = []
+    monkeypatch.setattr(app.state, "auto_log_enabled", True)
+    monkeypatch.setattr(app.state, "error_correction_enabled", False)
+    monkeypatch.setattr(app.state, "last_logged_time", 0.0)
+    monkeypatch.setattr(stream, "log_crate", lambda s, f: logged.append(s))
+
+    blank = np.full((720, 1280, 3), 120, dtype=np.uint8)
+
+    # First crate passes cleanly with 12 red_1000 packets for 7 centered frames -> locks as PASSED
+    for step in range(7):
+        x1 = 360 + step * 35
+        boxes, scores, classes = _make_teammate_frame_detections(x1, x1 + 340, n_pkts=12)
+        ann, res = stream._process_detections(blank.copy(), boxes, scores, classes, 30.0, 5.0, raw_frame_bgr=blank)
+        stream._handle_crate_lifecycle(res, ann, now=40.0 + step * 0.04)
+
+    locked_boxes = stream.accuracy_regulator.get_passed_locked_boxes()
+    assert len(locked_boxes) == 1
+    assert res["verdict_level"] == "pass"
+
+    # Now worker hand blocks packets (only 4 detected) for 6 frames before exit:
+    # crate MUST stay PASSED (verified=12) AND second crate entering ROI gets active focus!
+    for step in range(6):
+        x1_first = 605 + step * 35
+        b1, s1, c1 = _make_teammate_frame_detections(x1_first, x1_first + 340, n_pkts=4)
+        x1_second = 220 + step * 35
+        b2, s2, c2 = _make_teammate_frame_detections(x1_second, x1_second + 340, n_pkts=10)
+        boxes = np.vstack([b1, b2])
+        scores = np.concatenate([s1, s2])
+        classes = np.concatenate([c1, c2])
+        ann, res = stream._process_detections(blank.copy(), boxes, scores, classes, 30.0, 5.0, raw_frame_bgr=blank)
+        stream._handle_crate_lifecycle(res, ann, now=41.0 + step * 0.04)
+
+    # Active focus should have shifted to the second (un-passed) crate (10 pkts / defect)
+    assert res["verified_packets"] == 10
+    assert res["verdict_level"] == "defect"
+    assert len(logged) == 0  # Neither crate exited yet
+
+    # Let first crate exit while second keeps moving inside ROI, then let second exit
+    for step in range(6):
+        x1_second = 440 + step * 45
+        b2, s2, c2 = _make_teammate_frame_detections(x1_second, x1_second + 340, n_pkts=10)
+        ann, res = stream._process_detections(blank.copy(), b2, s2, c2, 30.0, 5.0, raw_frame_bgr=blank)
+        stream._handle_crate_lifecycle(res, ann, now=42.0 + step * 0.04)
+
+    assert len(logged) == 1
+    assert logged[0]["verified_packets"] == 12
+    assert logged[0]["verdict_level"] == "pass"
+
 
 

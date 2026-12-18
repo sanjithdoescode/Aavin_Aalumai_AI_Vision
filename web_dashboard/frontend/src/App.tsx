@@ -43,7 +43,7 @@ export function App() {
     if (result.ok) retry();
   }
 
-  async function updateSettings(settings: { confidence_threshold?: number; auto_log_enabled?: boolean; camera_index?: string | number }) {
+  async function updateSettings(settings: { confidence_threshold?: number; auto_log_enabled?: boolean; error_correction_enabled?: boolean; camera_index?: string | number }) {
     const result = await mutate(postJson('/api/settings', settings), 'Saving settings…', 'Settings saved.');
     if (result.ok) retry();
     return result;
@@ -69,7 +69,13 @@ export function App() {
       )}
       <Suspense fallback={<p role="status" className="rounded-xl border border-slate-200 bg-white p-5">Loading view…</p>}>
         {path === '/' && <>
-          <LiveOperations stats={stats} live={live} onTriggerInspection={inspect} onResetShift={resetShift} />
+          <LiveOperations
+            stats={stats}
+            live={live}
+            onTriggerInspection={inspect}
+            onResetShift={resetShift}
+            onTogglePrecision={(enabled) => updateSettings({ error_correction_enabled: enabled })}
+          />
           <section aria-labelledby="shift-summary">
             <h2 id="shift-summary" className="mb-3 text-lg font-bold">{live ? 'Shift summary' : 'Last reported shift summary'}</h2>
             <KpiStrip stats={stats} />

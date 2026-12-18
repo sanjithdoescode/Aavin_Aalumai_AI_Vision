@@ -13,7 +13,7 @@ import { toast } from '@/components/ui/toast';
 import { getJson, postForm, type MutationResult } from '../lib/api';
 import type { CameraOption, DiagnosticsData, ProductionStats } from '../types';
 
-type Settings = { confidence_threshold?: number; auto_log_enabled?: boolean; camera_index?: string | number };
+type Settings = { confidence_threshold?: number; auto_log_enabled?: boolean; error_correction_enabled?: boolean; camera_index?: string | number };
 
 export function SettingsView({ stats, live, onUpdateSettings }: {
   stats: ProductionStats | null;
@@ -32,11 +32,13 @@ export function SettingsView({ stats, live, onUpdateSettings }: {
   const [selectedCamera, setSelectedCamera] = useState<string>();
   const [confidence, setConfidence] = useState<number>();
   const [autoLog, setAutoLog] = useState<boolean>();
+  const [errorCorrection, setErrorCorrection] = useState<boolean>();
   const activeCamera = cameras.find((camera) => camera.active)?.id ?? stats?.camera_index;
   const currentCameraId = selectedCamera ?? (activeCamera !== undefined ? String(activeCamera) : '');
   const currentCamera = cameras.find((camera) => camera.id === currentCameraId);
   const confidenceValue = confidence ?? stats?.confidence_threshold;
   const autoLogValue = autoLog ?? stats?.auto_log_enabled;
+  const errorCorrectionValue = errorCorrection ?? (stats?.error_correction_enabled ?? true);
   const frame = live ? stats?.current_frame : undefined;
 
   async function fetchCameras(signal?: AbortSignal) {
@@ -75,7 +77,8 @@ export function SettingsView({ stats, live, onUpdateSettings }: {
   useEffect(() => {
     if (confidence !== undefined && confidence === stats?.confidence_threshold) setConfidence(undefined);
     if (autoLog !== undefined && autoLog === stats?.auto_log_enabled) setAutoLog(undefined);
-  }, [confidence, autoLog, stats?.confidence_threshold, stats?.auto_log_enabled]);
+    if (errorCorrection !== undefined && errorCorrection === stats?.error_correction_enabled) setErrorCorrection(undefined);
+  }, [confidence, autoLog, errorCorrection, stats?.confidence_threshold, stats?.auto_log_enabled, stats?.error_correction_enabled]);
 
   async function changeSource(event: FormEvent) {
     event.preventDefault();
@@ -98,7 +101,11 @@ export function SettingsView({ stats, live, onUpdateSettings }: {
     if (pending || confidenceValue == null || autoLogValue == null) return;
     setPending('inspection');
     setSettingsError('');
-    const result = await onUpdateSettings({ confidence_threshold: confidence, auto_log_enabled: autoLog });
+    const result = await onUpdateSettings({
+      confidence_threshold: confidence,
+      auto_log_enabled: autoLog,
+      error_correction_enabled: errorCorrectionValue,
+    });
     if (!result.ok) setSettingsError(result.message);
     setPending(null);
   }
@@ -214,8 +221,22 @@ export function SettingsView({ stats, live, onUpdateSettings }: {
               <input className="mt-1 size-4 accent-blue-700" type="checkbox" checked={autoLogValue ?? false} onChange={(event) => setAutoLog(event.target.checked)} />
               <span><span className="block font-bold">Automatically log inspected crates</span>Record each crate as it passes the inspection boundary.</span>
             </label>
+            <label className="flex items-start gap-3 rounded-lg border border-slate-200 bg-slate-50 p-3 text-sm">
+              <input className="mt-1 size-4 accent-blue-700" type="checkbox" checked={errorCorrectionValue} onChange={(event) => setErrorCorrection(event.target.checked)} />
+              <span><span className="block font-bold">±1 Precision error correction</span>Pass crates within ±1 packet of target and lock passed crates early; uncheck for strict Pure Vision counting.</span>
+            </label>
             {settingsError && <p role="alert" className="text-sm font-medium text-rose-800">{settingsError}</p>}
-            <Button type="submit" variant="primary" size="md" disabled={confidenceValue === stats?.confidence_threshold && autoLogValue === stats?.auto_log_enabled && !settingsError}>
+            <Button
+              type="submit"
+              variant="primary"
+              size="md"
+              disabled={
+                confidenceValue === stats?.confidence_threshold
+                && autoLogValue === stats?.auto_log_enabled
+                && errorCorrectionValue === (stats?.error_correction_enabled ?? true)
+                && !settingsError
+              }
+            >
               <Save aria-hidden="true" className="size-4" />{pending === 'inspection' ? 'Saving…' : 'Save inspection settings'}
             </Button>
           </fieldset>

@@ -1,5 +1,5 @@
 import { useRef, useState } from 'react';
-import { AlertOctagon, AlertTriangle, Camera, CameraOff, CheckCircle2, PlayCircle, RotateCcw, ScanLine } from 'lucide-react';
+import { AlertOctagon, AlertTriangle, Camera, CameraOff, CheckCircle2, Eye, Lock, PlayCircle, RotateCcw, ScanLine, Sparkles } from 'lucide-react';
 import { DashboardConfirmDialog } from '@/components/block/dashboard-shell';
 import { Button } from '@/components/motion/button/base';
 import { AnimatedCounter } from '@/components/ui/animated-counter';
@@ -14,15 +14,25 @@ const verdictStyles = {
   normal: { icon: ScanLine, style: 'border-slate-200 bg-white text-slate-900', label: 'Crate inspection' },
 };
 
-export function LiveOperations({ stats, live, onTriggerInspection, onResetShift }: {
+export function LiveOperations({ stats, live, onTriggerInspection, onResetShift, onTogglePrecision }: {
   stats: ProductionStats | null;
   live: boolean;
   onTriggerInspection: () => Promise<void>;
   onResetShift: () => Promise<void>;
+  onTogglePrecision?: (enabled: boolean) => Promise<unknown>;
 }) {
   const [triggering, setTriggering] = useState(false);
   const [resetting, setResetting] = useState(false);
+  const [togglingPrecision, setTogglingPrecision] = useState(false);
   const [confirmReset, setConfirmReset] = useState(false);
+  const errorCorrection = stats?.error_correction_enabled ?? true;
+
+  async function setPrecisionMode(enabled: boolean) {
+    if (!onTogglePrecision || togglingPrecision || enabled === errorCorrection) return;
+    setTogglingPrecision(true);
+    try { await onTogglePrecision(enabled); }
+    finally { setTogglingPrecision(false); }
+  }
   const resetButton = useRef<HTMLButtonElement>(null);
   const camera = useCameraFeed();
   const frame = live ? stats?.current_frame : undefined;
@@ -69,20 +79,54 @@ export function LiveOperations({ stats, live, onTriggerInspection, onResetShift 
             )}
           </div>
           <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-3 sm:px-5">
-            <span className="text-sm font-medium text-slate-700">{stats ? (stats.auto_log_enabled ? 'Automatic inspection enabled' : 'Automatic inspection disabled') : 'Inspection settings unavailable'}</span>
+            <div className="flex flex-wrap items-center gap-3">
+              <div role="group" aria-label="Counting precision mode" className="inline-flex rounded-lg border border-slate-200 bg-slate-100 p-0.5 text-xs font-semibold">
+                <button
+                  type="button"
+                  aria-pressed={!errorCorrection}
+                  disabled={!stats || togglingPrecision || !onTogglePrecision}
+                  onClick={() => void setPrecisionMode(false)}
+                  className={`inline-flex items-center gap-1.5 rounded-md px-2.5 py-1.5 transition ${!errorCorrection ? 'bg-white text-slate-900 shadow-xs' : 'text-slate-600 hover:text-slate-900'} disabled:opacity-60`}
+                >
+                  <Eye aria-hidden="true" className="size-3.5" />Pure Vision
+                </button>
+                <button
+                  type="button"
+                  aria-pressed={errorCorrection}
+                  disabled={!stats || togglingPrecision || !onTogglePrecision}
+                  onClick={() => void setPrecisionMode(true)}
+                  className={`inline-flex items-center gap-1.5 rounded-md px-2.5 py-1.5 transition ${errorCorrection ? 'bg-blue-700 text-white shadow-xs' : 'text-slate-600 hover:text-slate-900'} disabled:opacity-60`}
+                >
+                  <Sparkles aria-hidden="true" className="size-3.5" />±1 Precision
+                </button>
+              </div>
+              <span className="text-xs font-medium text-slate-600">{stats ? (stats.auto_log_enabled ? 'Auto-log ON' : 'Auto-log OFF') : 'Settings unavailable'}</span>
+            </div>
             <Button variant="primary" size="md" onClick={inspect} disabled={triggering || !inspection}>
               <PlayCircle aria-hidden="true" className="size-4" />{triggering ? 'Inspecting…' : 'Inspect crate'}
             </Button>
           </div>
         </section>
         <section aria-labelledby="live-verdict" className={`console-panel min-w-0 p-5 sm:p-6 ${verdict.style}`}>
-          <h2 id="live-verdict" className="flex items-center gap-2 text-sm font-bold">
-            <verdict.icon aria-hidden="true" className="size-5 shrink-0" />{inspection ? verdict.label : 'Crate inspection'}
-          </h2>
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <h2 id="live-verdict" className="flex items-center gap-2 text-sm font-bold">
+              <verdict.icon aria-hidden="true" className="size-5 shrink-0" />{inspection ? verdict.label : 'Crate inspection'}
+            </h2>
+            <div className="flex flex-wrap items-center gap-1.5">
+              {inspection?.active_is_passed_locked && (
+                <span className="inline-flex items-center gap-1 rounded-full bg-emerald-700 px-2.5 py-0.5 text-xs font-bold text-white">
+                  <Lock aria-hidden="true" className="size-3" />Pass Locked
+                </span>
+              )}
+              <span className={`rounded-full border px-2 py-0.5 text-xs font-semibold ${errorCorrection ? 'border-blue-300 bg-blue-100/80 text-blue-900' : 'border-slate-300 bg-white/80 text-slate-700'}`}>
+                {errorCorrection ? '±1 Precision' : 'Pure Vision'}
+              </span>
+            </div>
+          </div>
           <p role="status" className="mt-3 wrap-break-word text-2xl font-bold leading-tight tracking-tight xl:text-3xl">{verdictText}</p>
           <dl className="mt-5 grid grid-cols-2 gap-3">
             <div className="min-w-0 rounded-lg border border-current/15 bg-white/70 p-3">
-              <dt className="text-sm font-semibold">Verified pouches</dt>
+              <dt className="text-sm font-semibold">{errorCorrection ? 'Verified pouches' : 'Optical pouches'}</dt>
               <dd className="mt-1 text-2xl font-bold">
                 {inspection && (inspection.verified_packets ?? inspection.total_packets) != null
                   ? <AnimatedCounter value={inspection.verified_packets ?? inspection.total_packets} grouping="indian" />
@@ -93,6 +137,11 @@ export function LiveOperations({ stats, live, onTriggerInspection, onResetShift 
                   </span>
                 )}
               </dd>
+              {inspection && inspection.raw_optical_packets !== inspection.verified_packets && (
+                <dd className="mt-1 text-xs font-semibold opacity-80">
+                  Pure Vision: {inspection.raw_optical_packets} pkts
+                </dd>
+              )}
             </div>
             <div className="min-w-0 rounded-lg border border-current/15 bg-white/70 p-3">
               <dt className="text-sm font-semibold">Crate volume</dt>

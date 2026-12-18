@@ -130,10 +130,20 @@ export function KioskApp() {
 
           <section aria-labelledby="inspection-title" className="grid min-w-0 gap-4 lg:grid-rows-[1fr_auto] lg:gap-5">
             <div className={`flex min-w-0 flex-col justify-center rounded-xl border p-5 shadow-xs sm:p-6 xl:p-8 ${verdictStyle.classes}`}>
-              <h2 id="inspection-title" className="flex items-center gap-2 text-sm font-bold tracking-wide uppercase xl:text-lg">
-                <VerdictIcon aria-hidden="true" className="size-6 xl:size-8" />
-                Crate inspection
-              </h2>
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <h2 id="inspection-title" className="flex items-center gap-2 text-sm font-bold tracking-wide uppercase xl:text-lg">
+                  <VerdictIcon aria-hidden="true" className="size-6 xl:size-8" />
+                  Crate inspection
+                </h2>
+                <div className="flex flex-wrap items-center gap-2">
+                  {hasCrate && frame?.active_is_passed_locked && (
+                    <span className="rounded-full bg-emerald-700 px-3 py-0.5 text-xs font-bold tracking-wide text-white uppercase xl:text-sm">Pass Locked</span>
+                  )}
+                  <span className="rounded-full border border-current/20 bg-white/75 px-3 py-0.5 text-xs font-bold tracking-wide uppercase xl:text-sm">
+                    {stats?.error_correction_enabled === false ? 'Pure Vision' : '±1 Precision'}
+                  </span>
+                </div>
+              </div>
               <p role="status" className="mt-3 text-[clamp(1.75rem,3vw,4.5rem)] leading-[1.08] font-black tracking-tight wrap-break-word">{verdict}</p>
               {hasCrate && frame?.overlap_note && (
                 <p className="mt-3 text-base leading-snug font-medium wrap-break-word xl:text-xl">{frame.overlap_note}</p>
@@ -156,6 +166,9 @@ export function KioskApp() {
                     </span>
                   )}
                 </dd>
+                {hasCrate && frame && frame.raw_optical_packets !== frame.verified_packets && (
+                  <dd className="mt-1 text-sm font-semibold text-blue-800 xl:text-base">Optical count: {frame.raw_optical_packets}</dd>
+                )}
                 {hasCrate && frame?.dominant_name && <dd className="mt-2 text-sm font-medium wrap-break-word text-slate-600 xl:text-base">{frame.dominant_name}</dd>}
               </div>
               <div className="min-w-0 rounded-xl border border-sky-100 bg-white p-3 shadow-xs sm:p-5">
