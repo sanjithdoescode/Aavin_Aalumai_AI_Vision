@@ -1,11 +1,12 @@
 # தமிழ்நாடு அரசு — ஆவின் ஆளுமை (AAVIN AALUMAAI)
 # Aavin Vision AI — Real-Time Milk Packet & Crate Inspection System
 
-[![Model Architecture](https://img.shields.io/badge/Model-RF--DETR--Nano--544-orange.svg)](file:///home/aavin/Downloads/Aavin-RFDETR/AAVIN_TRAINED_MODEL_CORE)
-[![Runtime](https://img.shields.io/badge/Runtime-PyTorch%20%7C%20ONNX%20Runtime-blue.svg)](file:///home/aavin/Downloads/Aavin-RFDETR)
-[![Python](https://img.shields.io/badge/Python-3.11-green.svg)](file:///home/aavin/Downloads/Aavin-RFDETR)
-[![Platform](https://img.shields.io/badge/Platform-Ubuntu%20Linux%20%7C%20Windows%2010%2F11-blueviolet.svg)](file:///home/aavin/Downloads/Aavin-RFDETR)
-[![Production Status](https://img.shields.io/badge/Status-Production%20Grade-success.svg)](file:///home/aavin/Downloads/Aavin-RFDETR)
+[![Model on Hugging Face](https://img.shields.io/badge/%F0%9F%A4%97%20Hugging%20Face-aavin--detr--nano--544-yellow.svg)](https://huggingface.co/sanjithkarthik/aavin-detr-nano-544)
+[![Model Architecture](https://img.shields.io/badge/Model-RF--DETR--Nano--544-orange.svg)](https://huggingface.co/sanjithkarthik/aavin-detr-nano-544)
+[![Runtime](https://img.shields.io/badge/Runtime-PyTorch%20%7C%20ONNX%20Runtime-blue.svg)](#3-standalone-minimal-onnx-inference-zero-heavy-dependencies)
+[![Python](https://img.shields.io/badge/Python-3.11-green.svg)](#quick-start-fast-track)
+[![Platform](https://img.shields.io/badge/Platform-Ubuntu%20Linux%20%7C%20Windows%2010%2F11-blueviolet.svg)](#quick-start-fast-track)
+[![Production Status](https://img.shields.io/badge/Status-Production%20Grade-success.svg)](#-model--weights-hugging-face)
 
 Industrial-grade Computer Vision Quality Control and Automated Conveyor Audit system developed for **Tamil Nadu Co-operative Milk Producers' Federation Limited (AAVIN)**. 
 
@@ -14,18 +15,78 @@ The system leverages a fine-tuned **RF-DETR Nano** (Real-Time DEtection TRansfor
 ---
 
 ## 📋 Table of Contents
-1. [Core Features](#-core-features)
-2. [Class Definitions & 12L Crate Rules](#-class-definitions--12l-crate-rules)
-3. [Quick Start (Fast Track)](#-quick-start-fast-track)
-4. [Running the Application](#-running-the-application)
+1. [Model & Weights (Hugging Face)](#-model--weights-hugging-face)
+2. [Core Features](#-core-features)
+3. [Class Definitions & 12L Crate Rules](#-class-definitions--12l-crate-rules)
+4. [Quick Start (Fast Track)](#-quick-start-fast-track)
+5. [Running the Application](#-running-the-application)
    - [1. Production Web Dashboard](#1-production-web-dashboard-recommended)
    - [2. Live Webcam & CCTV RTSP Tester](#2-live-webcam--cctv-rtsp-tester)
    - [3. Standalone Minimal ONNX Inference](#3-standalone-minimal-onnx-inference-zero-heavy-dependencies)
    - [4. Ultra-Compact Portable Distribution](#4-ultra-compact-portable-distribution)
-5. [Model Training, Evaluation & Export](#-model-training-evaluation--export)
-6. [Repository Architecture](#-repository-architecture)
-7. [Hardware Requirements & Performance](#-hardware-requirements--performance)
-8. [Troubleshooting & System Doctor](#-troubleshooting--system-doctor)
+6. [Model Training, Evaluation & Export](#-model-training-evaluation--export)
+7. [Repository Architecture](#-repository-architecture)
+8. [Hardware Requirements & Performance](#-hardware-requirements--performance)
+9. [Troubleshooting & System Doctor](#-troubleshooting--system-doctor)
+
+---
+
+## 🤖 Model & Weights (Hugging Face)
+
+Because trained weight files (`.onnx`, `.pth`) exceed GitHub's standard file limits and are excluded via `.gitignore`, the official production weights are published publicly on Hugging Face:
+
+- **Hugging Face Model Hub:** [`sanjithkarthik/aavin-detr-nano-544`](https://huggingface.co/sanjithkarthik/aavin-detr-nano-544)
+- **Model Version:** `Aavin_RFDETR_Nano_544_CCTV_V3` (trained 2026-12-17 on 5MP CCTV footage using an NVIDIA RTX 5060 Ti 16GB)
+- **Architecture:** RF-DETR Nano (DINOv2 backbone + multi-scale deformable attention + DETR decoder)
+- **Input / Output Spec:**
+  - **Input:** `input.1` — `[1, 3, 544, 544]` (`float32`, NCHW, RGB scaled `[0.0, 1.0]`, ImageNet mean/std normalized)
+  - **Outputs:** `dets` `[1, 300, 4]` (normalized `[cx, cy, w, h]`) and `labels` `[1, 300, 8]` (raw logits for 7 classes + background at index `7`)
+
+### Published Model Artifacts
+
+| File | Format | Size | Purpose |
+| :--- | :--- | :---: | :--- |
+| `model/rfdetr-nano-544.onnx` | ONNX (Opset 17) | ~109 MB | Universal CPU/GPU/DirectML inference (no PyTorch required) |
+| `model/checkpoint_best_total.pth` | PyTorch `.pth` | ~117 MB | PyTorch GPU inference & fine-tuning |
+| `model/checkpoint_best_ema.pth` | PyTorch `.pth` | ~117 MB | Exponential Moving Average (EMA) weights |
+| `metadata/model_metadata.json` | JSON | ~3.4 KB | Tensor shapes, SKU pricing & V3 evaluation benchmarks |
+| `metadata/class_labels.yaml` | YAML | ~1 KB | Class index mapping & 12L crate capacity rules |
+
+### Download & Access the Model
+
+**Option 1 — Hugging Face CLI (`hf`, recommended after cloning this repo):**
+```bash
+pip install -U huggingface_hub
+hf download sanjithkarthik/aavin-detr-nano-544 --local-dir ./AAVIN_TRAINED_MODEL_CORE
+```
+`web_dashboard/app.py`, `scripts/aavin_inspector.py`, and the standalone ONNX runner automatically detect the weights in `AAVIN_TRAINED_MODEL_CORE/model/` (or `model/`).
+
+**Option 2 — Python (`huggingface_hub`):**
+```python
+from huggingface_hub import hf_hub_download
+import onnxruntime as ort
+
+onnx_path = hf_hub_download(
+    repo_id="sanjithkarthik/aavin-detr-nano-544",
+    filename="model/rfdetr-nano-544.onnx",
+)
+session = ort.InferenceSession(onnx_path, providers=["CPUExecutionProvider"])
+```
+
+**Option 3 — Direct Download URLs:**
+- ONNX model: `https://huggingface.co/sanjithkarthik/aavin-detr-nano-544/resolve/main/model/rfdetr-nano-544.onnx`
+- PyTorch checkpoint: `https://huggingface.co/sanjithkarthik/aavin-detr-nano-544/resolve/main/model/checkpoint_best_total.pth`
+
+### V3 Evaluation Benchmarks (158-Image Unseen Test Split)
+
+| Metric | Score |
+| :--- | :---: |
+| **mAP @ 50** | **89.26%** (`0.8926`) |
+| **mAP @ 50:95** | **65.34%** (`0.6534`) |
+| **mAP @ 75** | **69.37%** (`0.6937`) |
+| **Precision / Recall / F1** | **86.37%** / **86.62%** / **86.31%** |
+| **Crate Exact Frame Rate** | **97.32%** (0 empty false positives) |
+| **ONNX DirectML Latency** | **20.57 ms (~48.6 FPS)** |
 
 ---
 
@@ -66,32 +127,42 @@ The production model inspects 7 classes corresponding to official Aavin SKUs:
 ### On Linux (Ubuntu 20.04 / 22.04 / 24.04)
 
 ```bash
-# 1. Enter the project root
-cd /home/aavin/Downloads/Aavin-RFDETR
+# 1. Clone and enter the project root
+git clone https://github.com/sanjithdoescode/Aavin_Aalumai_AI_Vision.git
+cd Aavin_Aalumai_AI_Vision
 
-# 2. Grant executable permissions to all scripts
+# 2. Download the trained model weights from Hugging Face
+pip install -U huggingface_hub
+hf download sanjithkarthik/aavin-detr-nano-544 --local-dir ./AAVIN_TRAINED_MODEL_CORE
+
+# 3. Grant executable permissions to all scripts
 chmod +x *.sh scripts/*.py
 
-# 3. Run automated pre-flight diagnostics
+# 4. Run automated pre-flight diagnostics
 ./system_doctor.sh
 
-# 4. Install dependencies (Automated Python 3.11 + PyTorch/ONNX setup via uv)
+# 5. Install dependencies (Automated Python 3.11 + PyTorch/ONNX setup via uv)
 ./install_dependencies.sh
 
-# 5. Launch the Web Dashboard
+# 6. Launch the Web Dashboard
 ./launch_dashboard.sh
 ```
 
 ### On Windows 10 / 11
 
 ```bat
-:: 1. Open Command Prompt or PowerShell in the project directory
-cd Aavin-RFDETR
+:: 1. Clone and enter the project directory
+git clone https://github.com/sanjithdoescode/Aavin_Aalumai_AI_Vision.git
+cd Aavin_Aalumai_AI_Vision
 
-:: 2. Run the 1-click automated installer
+:: 2. Download the trained model weights from Hugging Face
+pip install -U huggingface_hub
+hf download sanjithkarthik/aavin-detr-nano-544 --local-dir .\AAVIN_TRAINED_MODEL_CORE
+
+:: 3. Run the 1-click automated installer
 install_dependencies.bat
 
-:: 3. Launch the Web Dashboard
+:: 4. Launch the Web Dashboard
 launch_dashboard.bat
 ```
 
@@ -218,9 +289,10 @@ The repository includes complete workflows to retrain, validate, and export the 
 ```text
 Aavin-RFDETR/
 │
-├── AAVIN_TRAINED_MODEL_CORE/        # Self-contained core production model & metadata
-│   ├── model/
-│   │   ├── checkpoint_best_total.pth # PyTorch state dict (~116 MB)
+├── AAVIN_TRAINED_MODEL_CORE/        # Core production model bundle (weights downloaded from HF)
+│   ├── model/                       # Gitignored; populated via `hf download sanjithkarthik/aavin-detr-nano-544`
+│   │   ├── checkpoint_best_total.pth # PyTorch state dict (~117 MB)
+│   │   ├── checkpoint_best_ema.pth   # PyTorch EMA weights (~117 MB)
 │   │   └── rfdetr-nano-544.onnx      # Universal ONNX Model (~109 MB, Opset 17)
 │   ├── metadata/
 │   │   ├── model_metadata.json       # Input/Output tensor specs & benchmark records
