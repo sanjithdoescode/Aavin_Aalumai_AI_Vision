@@ -92,6 +92,12 @@ class ProductionDB:
                         loaded_json TEXT NOT NULL,
                         updated_at TEXT NOT NULL
                     );
+
+                    CREATE TABLE IF NOT EXISTS app_settings (
+                        key TEXT PRIMARY KEY,
+                        value TEXT NOT NULL,
+                        updated_at TEXT NOT NULL
+                    );
                     """
                 )
 
@@ -410,3 +416,19 @@ class ProductionDB:
                 else:
                     rows = conn.execute("SELECT * FROM crates ORDER BY id ASC").fetchall()
                 return [dict(r) for r in rows]
+
+    def get_setting(self, key: str, default: Optional[str] = None) -> Optional[str]:
+        with self._lock:
+            with self._connect() as conn:
+                row = conn.execute("SELECT value FROM app_settings WHERE key = ?", (str(key),)).fetchone()
+                return str(row["value"]) if row is not None else default
+
+    def set_setting(self, key: str, value: str) -> None:
+        with self._lock, closing(self._connect()) as conn, conn:
+            conn.execute(
+                """
+                INSERT INTO app_settings (key, value, updated_at) VALUES (?, ?, ?)
+                ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at
+                """,
+                (str(key), str(value), datetime.now().isoformat()),
+            )

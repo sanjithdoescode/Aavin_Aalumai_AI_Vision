@@ -4,6 +4,7 @@ from collections import defaultdict, deque
 from dataclasses import dataclass
 from threading import Condition, Lock
 import time
+from typing import Optional
 
 import cv2
 import numpy as np
@@ -16,6 +17,7 @@ class CapturedFrame:
     captured_at: float
     sequence: int
     epoch: int = 0
+    hq_image: Optional[np.ndarray] = None
 
 
 def read_bgr_frame(stream, width, height):
@@ -41,12 +43,12 @@ class LatestFrame:
         self._epoch = 0
         self._closed = False
 
-    def publish(self, image, captured_at):
+    def publish(self, image, captured_at, hq_image: Optional[np.ndarray] = None):
         with self._condition:
             if self._closed:
                 return
             self._sequence += 1
-            self._frame = CapturedFrame(image, captured_at, self._sequence, self._epoch)
+            self._frame = CapturedFrame(image, captured_at, self._sequence, self._epoch, hq_image=hq_image)
             self._condition.notify_all()
 
     def reconnect(self):

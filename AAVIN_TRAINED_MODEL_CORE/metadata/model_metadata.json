@@ -1,7 +1,7 @@
 {
-  "model_name": "Aavin_RFDETR_Nano_544",
+  "model_name": "Aavin_RFDETR_Nano_544_CCTV_V3",
   "framework": "RF-DETR (Roboflow) / ONNX Runtime",
-  "date_trained": "2026-10-18",
+  "date_trained": "2026-12-17",
   "training_hardware": "NVIDIA GeForce RTX 5060 Ti (16GB VRAM, sm_120)",
   "primary_single_file_deployment": "model/rfdetr-nano-544.onnx",
   "pytorch_checkpoint_file": "model/checkpoint_best_total.pth",
@@ -93,16 +93,18 @@
     "drag_stutter_compensation": "Multi-frame median voting inside tracked crate boundary"
   },
   "evaluation_benchmarks": {
-    "status": "Production Ready (100 Epochs Completed)",
-    "test_split_images": 53,
-    "test_mAP_50": 0.9423,
-    "test_mAP_50_95": 0.7571,
-    "test_mAP_75": 0.8179,
-    "test_mAR_500": 0.8231,
-    "test_precision": 0.9160,
-    "test_recall": 0.9007,
-    "test_f1_score": 0.9078,
-    "inference_speed_gpu_fp16_ms": 16.5,
-    "inference_speed_cpu_onnx_ms": 185.0
+    "status": "Production Ready (V3 5MP CCTV 2-Pass Self-Trained)",
+    "test_split_images": 158,
+    "test_mAP_50": 0.8926,
+    "test_mAP_50_95": 0.6534,
+    "test_mAP_75": 0.6937,
+    "test_mAR_500": 0.7532,
+    "test_precision": 0.8637,
+    "test_recall": 0.8662,
+    "test_f1_score": 0.8631,
+    "crate_exact_frame_rate": 0.9732,
+    "empty_false_positives": 0,
+    "inference_speed_onnx_directml_ms": 20.57,
+    "inference_speed_onnx_directml_fps": 48.6
   }
 }

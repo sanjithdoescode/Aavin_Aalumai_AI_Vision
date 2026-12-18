@@ -32,6 +32,7 @@ export interface FrameStatus {
   pipeline_status: string;
   decode_mode: string;
   stream_subscribers: number;
+  active_is_passed_locked?: boolean;
 }
 
 export interface ShiftInfo {
@@ -107,6 +108,7 @@ export interface ProductionStats {
   camera_index: string | number;
   confidence_threshold: number;
   auto_log_enabled: boolean;
+  error_correction_enabled?: boolean;
   app_version: string;
 }
 

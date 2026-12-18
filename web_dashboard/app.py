@@ -462,14 +462,18 @@ class ProductionState:
         self.crate_target_liters = 12.0
         self.auto_log_enabled = True
         self.strict_counting = os.environ.get("AAVIN_STRICT_COUNTING", "0") == "1"
+        self.error_correction_enabled = os.environ.get("AAVIN_ERROR_CORRECTION", "1") != "0"
         self.roi_margin = float(os.environ.get("AAVIN_ROI_MARGIN", "0.20"))
         cfg_axis = os.environ.get("AAVIN_CONVEYOR_AXIS", "auto").strip().lower()
         self.conveyor_axis = cfg_axis if cfg_axis in ("horizontal", "vertical", "auto") else "auto"
         cfg_dir = os.environ.get("AAVIN_BELT_DIRECTION", "auto").strip().lower()
         self.belt_direction = cfg_dir if cfg_dir in ("auto", "ltr", "rtl", "ttb", "btt") else "auto"
 
-        # Hydrate persisted shift, recent crates, alerts, and booth state from SQLite WAL
+        # Hydrate persisted shift, recent crates, alerts, booth state, and toggles from SQLite WAL
         try:
+            saved_ec = db.get_setting("error_correction_enabled")
+            if saved_ec is not None:
+                self.error_correction_enabled = (saved_ec == "1")
             saved_shift = db.get_or_create_active_shift(self.crate_variant_counts, self.variant_counts)
             self.shift_id = int(saved_shift["shift_id"])
             self.shift_start = datetime.fromisoformat(saved_shift["started_at"])
@@ -634,6 +638,7 @@ def build_stats_payload() -> Dict[str, Any]:
             "camera_index": state.camera_index,
             "confidence_threshold": float(state.confidence_threshold),
             "auto_log_enabled": bool(state.auto_log_enabled),
+            "error_correction_enabled": bool(state.error_correction_enabled),
             "app_version": APP_VERSION,
         }
     return payload
@@ -867,6 +872,22 @@ class AIModelEngine:
                 keep[i + 1:] &= ~suppress[i, i + 1:]
         return order[keep]
 
+    @staticmethod
+    def _dedup_packets(
+        boxes: np.ndarray,
+        scores: np.ndarray,
+        classes: np.ndarray,
+        iou_thr: float = 0.58,
+        iomin_thr: float = 0.80,
+    ) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """Deduplicate packet detections without merging tightly shingled neighboring pouches.
+
+        - Suppresses oversized multi-packet hallucinations relative to median pouch area.
+        - Allows natural shingle overlaps (IoU < 0.58) while suppressing true duplicates
+          (IoU >= 0.58) and nested partial-crop fragments (IoMin >= 0.80).
+        """
+        return dedup_packet_detections(boxes, scores, classes, iou_thr=iou_thr, iomin_thr=iomin_thr)
+
     def _postprocess_detections(
         self,
         boxes: np.ndarray,
@@ -877,7 +898,7 @@ class AIModelEngine:
         conf_thresh: float,
         crate_thresh: float,
     ) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
-        """Filter degenerate boxes, apply per-role thresholds, and run class-agnostic NMS."""
+        """Filter degenerate boxes, apply per-role thresholds, and run smart deduplication."""
         if len(boxes) == 0:
             return np.empty((0, 4), dtype=np.float32), np.empty((0,), dtype=np.float32), np.empty((0,), dtype=int)
 
@@ -902,16 +923,21 @@ class AIModelEngine:
         is_crate = is_crate[mask]
 
         kept_boxes, kept_scores, kept_classes = [], [], []
-        # Run NMS separately for outer crates vs inner packets so crates never suppress packets
-        for group_mask, iou_thr in ((is_crate, 0.55), (~is_crate, 0.45)):
-            if np.any(group_mask):
-                gb = boxes[group_mask]
-                gs = scores[group_mask]
-                gc = classes[group_mask]
-                idx = self._nms_indices(gb, gs, iou_thr)
-                kept_boxes.append(gb[idx])
-                kept_scores.append(gs[idx])
-                kept_classes.append(gc[idx])
+        if np.any(is_crate):
+            cb, cs, cc = boxes[is_crate], scores[is_crate], classes[is_crate]
+            idx = self._nms_indices(cb, cs, 0.55)
+            kept_boxes.append(cb[idx])
+            kept_scores.append(cs[idx])
+            kept_classes.append(cc[idx])
+        if np.any(~is_crate):
+            pb, ps, pc = self._dedup_packets(boxes[~is_crate], scores[~is_crate], classes[~is_crate])
+            if len(pb) > 0:
+                kept_boxes.append(pb)
+                kept_scores.append(ps)
+                kept_classes.append(pc)
+
+        if not kept_boxes:
+            return np.empty((0, 4), dtype=np.float32), np.empty((0,), dtype=np.float32), np.empty((0,), dtype=int)
 
         out_boxes = np.concatenate(kept_boxes, axis=0).astype(np.float32)
         out_scores = np.concatenate(kept_scores, axis=0).astype(np.float32)
@@ -919,15 +945,14 @@ class AIModelEngine:
         order = np.argsort(-out_scores, kind="mergesort")
         return out_boxes[order], out_scores[order], out_classes[order]
 
-    def predict_bgr(self, frame: np.ndarray, conf_thresh: float):
-        if self.bound_inference is not None:
-            return self.predict(frame, conf_thresh, bgr=True)
-        return self.predict(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB), conf_thresh)
-
-    def predict(self, image_input: Any, conf_thresh: float, *, bgr=False) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
-        crate_thresh = min(float(conf_thresh), max(0.28, float(conf_thresh) * 0.72))
-        query_thresh = min(float(conf_thresh), crate_thresh)
-
+    def _infer_raw(
+        self,
+        image_input: Any,
+        query_thresh: float,
+        *,
+        bgr: bool = False,
+    ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, int, int]:
+        """Run model forward pass and return raw pre-NMS (boxes, scores, classes, orig_w, orig_h)."""
         if self.is_pytorch and self.pt_model is not None:
             if isinstance(image_input, Image.Image):
                 orig_w, orig_h = image_input.size
@@ -936,15 +961,19 @@ class AIModelEngine:
             with torch.inference_mode():
                 dets = self.pt_model.predict(image_input, threshold=query_thresh, include_source_image=False)
             if len(dets) == 0:
-                return np.empty((0, 4), dtype=np.float32), np.empty((0,), dtype=np.float32), np.empty((0,), dtype=int)
-            return self._postprocess_detections(
+                return (
+                    np.empty((0, 4), dtype=np.float32),
+                    np.empty((0,), dtype=np.float32),
+                    np.empty((0,), dtype=int),
+                    orig_w,
+                    orig_h,
+                )
+            return (
                 np.asarray(dets.xyxy, dtype=np.float32),
                 np.asarray(dets.confidence, dtype=np.float32),
                 np.asarray(dets.class_id, dtype=int),
                 orig_w,
                 orig_h,
-                float(conf_thresh),
-                crate_thresh,
             )
 
         if self.ort_session is not None:
@@ -990,47 +1019,211 @@ class AIModelEngine:
 
             dets = raw_outputs[self.boxes_index][0]
             logits = raw_outputs[self.logits_index][0]
-
             scores = 1.0 / (1.0 + np.exp(-np.clip(logits, -88, 88)))
-            # Exclude last background class index dynamically (works for both 4 and 7 classes)
             fg_scores = scores[:, :-1]
-
-            # Per-query argmax prevents one DETR query from emitting duplicate classes
             best_classes = np.argmax(fg_scores, axis=1)
             best_scores = fg_scores[np.arange(fg_scores.shape[0]), best_classes]
             keep = best_scores > query_thresh
-
             kept_scores = best_scores[keep]
             kept_classes = best_classes[keep]
             cwh = dets[keep]
-
             if len(kept_scores) == 0:
-                return np.empty((0, 4), dtype=np.float32), np.empty((0,), dtype=np.float32), np.empty((0,), dtype=int)
-
+                return (
+                    np.empty((0, 4), dtype=np.float32),
+                    np.empty((0,), dtype=np.float32),
+                    np.empty((0,), dtype=int),
+                    orig_w,
+                    orig_h,
+                )
             cx, cy, bw, bh = cwh[:, 0], cwh[:, 1], cwh[:, 2], cwh[:, 3]
             x1 = np.clip((cx - bw / 2.0) * orig_w, 0, orig_w)
             y1 = np.clip((cy - bh / 2.0) * orig_h, 0, orig_h)
             x2 = np.clip((cx + bw / 2.0) * orig_w, 0, orig_w)
             y2 = np.clip((cy + bh / 2.0) * orig_h, 0, orig_h)
             boxes_xyxy = np.stack([x1, y1, x2, y2], axis=1).astype(np.float32)
-            return self._postprocess_detections(
-                boxes_xyxy,
-                kept_scores.astype(np.float32),
-                kept_classes.astype(int),
-                orig_w,
-                orig_h,
-                float(conf_thresh),
-                crate_thresh,
-            )
+            return boxes_xyxy, kept_scores.astype(np.float32), kept_classes.astype(int), orig_w, orig_h
 
-        return np.empty((0, 4), dtype=np.float32), np.empty((0,), dtype=np.float32), np.empty((0,), dtype=int)
+        return np.empty((0, 4), dtype=np.float32), np.empty((0,), dtype=np.float32), np.empty((0,), dtype=int), 0, 0
+
+    def predict_bgr(self, frame: np.ndarray, conf_thresh: float):
+        if self.bound_inference is not None:
+            return self.predict(frame, conf_thresh, bgr=True)
+        return self.predict(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB), conf_thresh)
+
+    def predict_bgr_raw(self, frame: np.ndarray, conf_thresh: float) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """Return pre-NMS packet predictions for multi-view Pass-2 crop fusion."""
+        if self.bound_inference is not None:
+            b, s, c, w, h = self._infer_raw(frame, float(conf_thresh), bgr=True)
+        else:
+            b, s, c, w, h = self._infer_raw(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB), float(conf_thresh))
+        if len(b) == 0:
+            return b, s, c
+        bw = b[:, 2] - b[:, 0]
+        bh = b[:, 3] - b[:, 1]
+        area = bw * bh
+        is_crate = (c == 0) | (c == 1)
+        mask = (~is_crate) & (bw >= 8.0) & (bh >= 8.0) & (area <= 0.35 * float(max(1, w * h))) & (s >= float(conf_thresh))
+        return b[mask], s[mask], c[mask]
+
+    def predict(self, image_input: Any, conf_thresh: float, *, bgr=False) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+        crate_thresh = min(float(conf_thresh), max(0.28, float(conf_thresh) * 0.72))
+        query_thresh = min(float(conf_thresh), crate_thresh)
+        boxes_xyxy, kept_scores, kept_classes, orig_w, orig_h = self._infer_raw(
+            image_input, query_thresh, bgr=bgr,
+        )
+        if len(boxes_xyxy) == 0:
+            return np.empty((0, 4), dtype=np.float32), np.empty((0,), dtype=np.float32), np.empty((0,), dtype=int)
+        return self._postprocess_detections(
+            boxes_xyxy, kept_scores, kept_classes, orig_w, orig_h, float(conf_thresh), crate_thresh,
+        )
 
 
-def resolve_crate_capacity(dominant_id: str, raw_count: int, strict_mode: bool = False) -> Tuple[int, int, bool, str]:
+def dedup_packet_detections(
+    boxes: np.ndarray,
+    scores: np.ndarray,
+    classes: np.ndarray,
+    iou_thr: float = 0.58,
+    iomin_thr: float = 0.80,
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Deduplicate packet detections while preserving tightly shingled pouch overlaps."""
+    if len(boxes) == 0:
+        return (
+            np.empty((0, 4), dtype=np.float32),
+            np.empty((0,), dtype=np.float32),
+            np.empty((0,), dtype=int),
+        )
+
+    b = np.asarray(boxes, dtype=np.float32)
+    s = np.asarray(scores, dtype=np.float32)
+    c = np.asarray(classes, dtype=int)
+    areas = np.maximum(0.0, b[:, 2] - b[:, 0]) * np.maximum(0.0, b[:, 3] - b[:, 1])
+
+    if len(b) >= 6:
+        med_area = float(np.median(areas))
+        if med_area > 0.0:
+            # Suppress giant multi-packet false positives unless strong 1L classification
+            score_gate = np.where(c == 4, 0.55, 0.72)
+            valid = (areas <= 2.6 * med_area) & ((areas <= 2.0 * med_area) | (s >= score_gate))
+            if np.any(valid):
+                b, s, c, areas = b[valid], s[valid], c[valid], areas[valid]
+
+    if len(b) <= 1:
+        return b, s, c
+
+    order = np.argsort(-s, kind="mergesort")
+    b, s, c, areas = b[order], s[order], c[order], areas[order]
+    x1, y1, x2, y2 = b.T
+    overlap_w = np.maximum(0.0, np.minimum(x2[:, None], x2) - np.maximum(x1[:, None], x1))
+    overlap_h = np.maximum(0.0, np.minimum(y2[:, None], y2) - np.maximum(y1[:, None], y1))
+    inter = overlap_w * overlap_h
+    union = areas[:, None] + areas - inter
+    min_a = np.minimum(areas[:, None], areas)
+    iou = np.divide(inter, union, out=np.zeros_like(inter), where=union > 0)
+    iomin = np.divide(inter, min_a, out=np.zeros_like(inter), where=min_a > 0)
+    suppress = (iou >= iou_thr) | (iomin >= iomin_thr)
+
+    keep = np.ones(len(b), dtype=bool)
+    for i in range(len(b)):
+        if keep[i]:
+            keep[i + 1:] &= ~suppress[i, i + 1:]
+    return b[keep], s[keep], c[keep]
+
+
+def fuse_tta_packet_views(
+    orig_b: np.ndarray,
+    orig_s: np.ndarray,
+    orig_c: np.ndarray,
+    flip_b: np.ndarray,
+    flip_s: np.ndarray,
+    flip_c: np.ndarray,
+    img_w: int,
+    high_conf: float = 0.34,
+    rescue_conf: float = 0.22,
+    match_iou: float = 0.35,
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Fuse original and H-flipped Pass-2 packet predictions via IoU bipartite matching."""
+    ob = np.asarray(orig_b, dtype=np.float32) if len(orig_b) else np.empty((0, 4), dtype=np.float32)
+    os_ = np.asarray(orig_s, dtype=np.float32) if len(orig_s) else np.empty((0,), dtype=np.float32)
+    oc = np.asarray(orig_c, dtype=int) if len(orig_c) else np.empty((0,), dtype=int)
+    if len(ob):
+        om = os_ >= rescue_conf
+        ob, os_, oc = ob[om], os_[om], oc[om]
+
+    fb = np.asarray(flip_b, dtype=np.float32) if len(flip_b) else np.empty((0, 4), dtype=np.float32)
+    fs = np.asarray(flip_s, dtype=np.float32) if len(flip_s) else np.empty((0,), dtype=np.float32)
+    fc = np.asarray(flip_c, dtype=int) if len(flip_c) else np.empty((0,), dtype=int)
+    if len(fb):
+        fm = fs >= rescue_conf
+        fb, fs, fc = fb[fm], fs[fm], fc[fm]
+        if len(fb):
+            uf = fb.copy()
+            uf[:, 0] = float(img_w) - fb[:, 2]
+            uf[:, 2] = float(img_w) - fb[:, 0]
+            fb = uf
+
+    fused_b, fused_s, fused_c = [], [], []
+    matched_o, matched_f = set(), set()
+    if len(ob) and len(fb):
+        ix1 = np.maximum(ob[:, 0:1], fb[:, 0:1].T)
+        iy1 = np.maximum(ob[:, 1:2], fb[:, 1:2].T)
+        ix2 = np.minimum(ob[:, 2:3], fb[:, 2:3].T)
+        iy2 = np.minimum(ob[:, 3:4], fb[:, 3:4].T)
+        inter = np.maximum(0.0, ix2 - ix1) * np.maximum(0.0, iy2 - iy1)
+        oa = np.maximum(0.0, ob[:, 2] - ob[:, 0]) * np.maximum(0.0, ob[:, 3] - ob[:, 1])
+        fa = np.maximum(0.0, fb[:, 2] - fb[:, 0]) * np.maximum(0.0, fb[:, 3] - fb[:, 1])
+        union = oa[:, None] + fa[None, :] - inter
+        iou_mat = np.divide(inter, union, out=np.zeros_like(inter), where=union > 0)
+        rows, cols = linear_sum_assignment(-iou_mat)
+        for r, col in zip(rows, cols):
+            if iou_mat[r, col] >= match_iou:
+                matched_o.add(int(r))
+                matched_f.add(int(col))
+                s1, s2 = float(os_[r]), float(fs[col])
+                w_sum = max(1e-6, s1 + s2)
+                b_fused = (s1 * ob[r] + s2 * fb[col]) / w_sum
+                c_fused = int(oc[r]) if s1 >= s2 else int(fc[col])
+                s_fused = max(s1, s2) if max(s1, s2) >= high_conf else min(0.95, 0.5 * (s1 + s2) + 0.12)
+                fused_b.append(b_fused)
+                fused_s.append(s_fused)
+                fused_c.append(c_fused)
+
+    for i in range(len(ob)):
+        if i not in matched_o and float(os_[i]) >= high_conf:
+            fused_b.append(ob[i])
+            fused_s.append(float(os_[i]))
+            fused_c.append(int(oc[i]))
+
+    flip_solo_min = max(0.46, float(high_conf) + 0.10)
+    for j in range(len(fb)):
+        if j not in matched_f and float(fs[j]) >= flip_solo_min:
+            fused_b.append(fb[j])
+            fused_s.append(float(fs[j]))
+            fused_c.append(int(fc[j]))
+
+    if not fused_b:
+        return (
+            np.empty((0, 4), dtype=np.float32),
+            np.empty((0,), dtype=np.float32),
+            np.empty((0,), dtype=int),
+        )
+    return dedup_packet_detections(
+        np.asarray(fused_b, dtype=np.float32),
+        np.asarray(fused_s, dtype=np.float32),
+        np.asarray(fused_c, dtype=int),
+    )
+
+
+def resolve_crate_capacity(
+    dominant_id: str,
+    raw_count: int,
+    strict_mode: bool = False,
+    error_correction: bool = False,
+) -> Tuple[int, int, bool, str]:
     """
     Crate capacity resolver.
     For 200ml packets (blue_200), once detected (>0), automatically counts as 60 packets (standard multi-layer crate).
-    For all other SKUs, reports exact optical detections without approximation.
+    In +-1 Precision mode (error_correction=True), counts off by +-1 from target (raw > 0) pass as expected target.
+    In Pure Vision mode (error_correction=False), reports exact optical detections without tolerance adjustment.
     """
     expected_map = {
         "blue_200": 60,
@@ -1052,6 +1245,8 @@ def resolve_crate_capacity(dominant_id: str, raw_count: int, strict_mode: bool =
 
     if raw_count == expected:
         return raw_count, expected, False, f"Exact {expected} Packets (Direct Optical)"
+    if error_correction and not strict_mode and raw_count > 0 and abs(raw_count - expected) == 1:
+        return expected, expected, True, f"±1 Precision Pass: {raw_count} optical -> {expected} Packets"
     elif raw_count > expected:
         return raw_count, expected, False, f"Overfilled (+{raw_count - expected} extra pkts)"
     else:
@@ -1184,6 +1379,8 @@ class CrateTrackRecord:
     entered_center_gate: bool = False
     is_edge_clipped: bool = False
     is_logged: bool = False
+    is_passed_locked: bool = False
+    pass_confirm_frames: int = 0
 
     # Error regulation states
     raw_optical_packets: int = 0
@@ -1248,8 +1445,50 @@ class CrateAccuracyRegulator:
                 self.tracks[track_id].is_logged = True
                 self.tracks[track_id].best_snapshot_frame = None
 
-    def _compute_pass_consensus(self, track: CrateTrackRecord, fallback_dom_id: str = "blue_500") -> Dict[str, Any]:
-        """Compute full-transit sustained-peak consensus across clean unclipped ROI observations."""
+    def get_locked_and_dom_hints(self) -> Tuple[List[List[int]], Dict[Tuple[int, int], str]]:
+        """Return predicted bboxes for passed-locked tracks and active SKU hints for Pass-2 crops."""
+        locked_boxes: List[List[int]] = []
+        dom_hints: Dict[Tuple[int, int], str] = {}
+        for tr in self.tracks.values():
+            if tr.frames_since_seen > 2:
+                continue
+            box = [int(v) for v in (tr.kf.get_bbox() if tr.kf is not None else tr.bbox)]
+            cx = int((box[0] + box[2]) * 0.5)
+            cy = int((box[1] + box[3]) * 0.5)
+            if tr.is_passed_locked:
+                locked_boxes.append(box)
+            if tr.locked_result and tr.locked_result.get("dominant_id") not in (None, "none", "empty_crate"):
+                dom_hints[(cx, cy)] = str(tr.locked_result["dominant_id"])
+            elif tr.roi_variant_history:
+                agg: Counter = Counter()
+                for vh in list(tr.roi_variant_history)[-5:]:
+                    for k, v in vh.items():
+                        agg[k] += float(v)
+                if agg:
+                    dom_hints[(cx, cy)] = max(agg.items(), key=lambda x: x[1])[0]
+        return locked_boxes, dom_hints
+
+    def get_passed_locked_boxes(self) -> List[List[int]]:
+        locked_boxes, _ = self.get_locked_and_dom_hints()
+        return locked_boxes
+
+    def unlock_tolerance_tracks(self) -> None:
+        """Clear unlogged TOLERANCE_PASS locks when switching back to Pure Vision."""
+        for tr in self.tracks.values():
+            if tr.is_logged:
+                continue
+            if tr.is_passed_locked and tr.compensation_type == "TOLERANCE_PASS":
+                tr.is_passed_locked = False
+                tr.pass_confirm_frames = 0
+                tr.locked_result = None
+
+    def _compute_pass_consensus(
+        self,
+        track: CrateTrackRecord,
+        fallback_dom_id: str = "blue_500",
+        error_correction: bool = False,
+    ) -> Dict[str, Any]:
+        """Compute full-transit mode consensus across clean unclipped ROI observations."""
         all_obs = list(track.roi_observations)
         if not all_obs:
             return {
@@ -1268,66 +1507,135 @@ class CrateAccuracyRegulator:
 
         axis = self.motion_axis
         if axis == "horizontal":
-            core_obs = [o for o in all_obs if 0.18 <= o["cx_norm"] <= 0.82]
+            core_obs = [o for o in all_obs if 0.22 <= o["cx_norm"] <= 0.78]
         elif axis == "vertical":
-            core_obs = [o for o in all_obs if 0.18 <= o["cy_norm"] <= 0.82]
+            core_obs = [o for o in all_obs if 0.22 <= o["cy_norm"] <= 0.78]
         else:
             core_obs = all_obs
 
-        target_obs = core_obs if len(core_obs) >= 3 else all_obs
-        counts = [int(o["raw_count"]) for o in target_obs]
-        hist_counts = Counter(counts)
-
-        # Sustained-peak consensus: pick the highest count consistently observed across >= min_sustain
-        # clean frames so ramp-up frames don't drag down the count while 1-frame glitches are rejected.
+        target_obs = core_obs if len(core_obs) >= 4 else all_obs
         n_obs = len(target_obs)
         min_sustain = 3 if n_obs >= 5 else (2 if n_obs >= 2 else 1)
-        sustained = [cnt for cnt, freq in hist_counts.items() if freq >= min_sustain]
-        if sustained:
-            stabilized_pkts = max(sustained)
-            # Promote a distinct higher-count cluster (>= stabilized_pkts + 2) spanning >= min_sustain
-            # frames when clean downstream frames split across adjacent counts after a glare zone.
-            high_counts = [c for c in counts if c >= stabilized_pkts + 2]
-            if len(high_counts) >= min_sustain:
-                high_hist = Counter(high_counts)
-                stabilized_pkts = max(high_hist.items(), key=lambda kv: (kv[1], kv[0]))[0]
-        else:
-            stabilized_pkts = max(hist_counts.items(), key=lambda kv: (kv[1], kv[0]))[0]
 
-        blue_200_frames = sum(1 for o in target_obs if o["variant_counts"].get("blue_200", 0) > 0)
-        if stabilized_pkts > 0 and blue_200_frames >= (2 if n_obs >= 3 else 1):
+        # Reject catastrophic glare/occlusion drop frames when a coherent upper cluster exists
+        raw_counts = [int(o["raw_count"]) for o in target_obs]
+        max_raw = max(raw_counts)
+        clean_obs = target_obs
+        if max_raw >= 16:
+            upper_counts = [c for c in raw_counts if c >= max_raw * 0.65]
+            if len(upper_counts) >= min_sustain:
+                upper_med = float(np.median(upper_counts))
+                if min(raw_counts) < 0.55 * upper_med:
+                    filtered = [o for o in target_obs if int(o["raw_count"]) >= 0.55 * upper_med]
+                    if filtered:
+                        clean_obs = filtered
+
+        counts = [int(o["raw_count"]) for o in clean_obs]
+        hist_counts = Counter(counts)
+        conf_by_count: Dict[int, float] = {}
+        for o in clean_obs:
+            rc = int(o["raw_count"])
+            conf_by_count[rc] = conf_by_count.get(rc, 0.0) + float(o.get("conf_sum", 0.0))
+
+        # Proportional sustained-peak consensus: require >= 12% of clean ROI frames (min 3)
+        # so ramp-up/angle drops don't undercount while brief false-positive spikes are rejected.
+        n_clean = len(clean_obs)
+        sustain_req = max(3, int(round(0.12 * n_clean))) if n_clean >= 5 else (2 if n_clean >= 2 else 1)
+        mode_pkts = max(
+            hist_counts.keys(),
+            key=lambda cnt: (hist_counts[cnt], conf_by_count.get(cnt, 0.0), cnt),
+        )
+        sustained = [cnt for cnt, freq in hist_counts.items() if freq >= sustain_req]
+        stabilized_pkts = max(sustained) if sustained else mode_pkts
+
+        # Determine dominant variant across matching observations (or full clean pool)
+        matching_obs = [o for o in clean_obs if int(o["raw_count"]) == stabilized_pkts]
+        score_pool = matching_obs if matching_obs else clean_obs
+        combined_variants = Counter()
+        for o in score_pool:
+            for k, v in o["variant_counts_weighted"].items():
+                combined_variants[k] += float(v)
+
+        weighted_dom = (
+            max(combined_variants.items(), key=lambda x: x[1])[0]
+            if combined_variants
+            else (fallback_dom_id if fallback_dom_id != "none" else "blue_500")
+        )
+
+        # Guard against transient >expected overfill spikes:
+        # for n_clean >= 6, overfilling above expected_cap requires >= 42% frame support
+        # AND strictly more frames than expected_cap itself so mode-24 crates aren't flipped by glare duplicates.
+        expected_cap = next((v.get("expected_crate_pkts", 24) for v in VARIANTS.values() if v["id"] == weighted_dom), 24)
+        if weighted_dom != "blue_200" and stabilized_pkts > expected_cap:
+            overfill_req = (
+                max(sustain_req + 1, int(np.ceil(0.42 * n_clean)))
+                if n_clean >= 6
+                else (max(sustain_req + 1, int(round(0.25 * n_clean))) if n_clean >= 5 else sustain_req)
+            )
+            exp_freq = hist_counts.get(expected_cap, 0)
+            overfill_sustained = [
+                cnt for cnt, freq in hist_counts.items()
+                if freq >= overfill_req and (cnt <= expected_cap or freq > exp_freq or n_clean < 6)
+            ]
+            if hist_counts.get(stabilized_pkts, 0) < overfill_req or (n_clean >= 6 and hist_counts.get(stabilized_pkts, 0) <= exp_freq):
+                stabilized_pkts = max(overfill_sustained) if overfill_sustained else mode_pkts
+                matching_obs = [o for o in clean_obs if int(o["raw_count"]) == stabilized_pkts]
+                score_pool = matching_obs if matching_obs else clean_obs
+                combined_variants = Counter()
+                for o in score_pool:
+                    for k, v in o["variant_counts_weighted"].items():
+                        combined_variants[k] += float(v)
+                weighted_dom = (
+                    max(combined_variants.items(), key=lambda x: x[1])[0]
+                    if combined_variants
+                    else (fallback_dom_id if fallback_dom_id != "none" else "blue_500")
+                )
+
+        # Require blue_200 to be dominant or have strong multi-packet share across multiple frames
+        # so 1-2 stray misclassified blue_500/red/gold packets never hijack a full crate to 60.
+        total_weight = float(sum(combined_variants.values()))
+        b200_weight = float(combined_variants.get("blue_200", 0.0))
+        b200_share = (b200_weight / total_weight) if total_weight > 0.0 else 0.0
+        b200_strong_frames = sum(1 for o in clean_obs if o["variant_counts"].get("blue_200", 0) >= 3)
+        b200_min_frames = 2 if len(clean_obs) >= 3 else 1
+
+        if stabilized_pkts > 0 and (
+            weighted_dom == "blue_200"
+            or (b200_share >= 0.40 and b200_strong_frames >= b200_min_frames)
+        ):
             dom_id = "blue_200"
         elif stabilized_pkts == 0:
             dom_id = "empty_crate"
         else:
-            matching_obs = [o for o in target_obs if int(o["raw_count"]) == stabilized_pkts]
-            score_pool = matching_obs if matching_obs else target_obs
-            combined_variants = Counter()
-            for o in score_pool:
-                for k, v in o["variant_counts_weighted"].items():
-                    combined_variants[k] += float(v)
-            dom_id = (
-                max(combined_variants.items(), key=lambda x: x[1])[0]
-                if combined_variants
-                else (fallback_dom_id if fallback_dom_id != "none" else "blue_500")
-            )
+            dom_id = weighted_dom
 
         if dom_id == "empty_crate":
             verif_pkts, exp_pkts, is_comp, overlap_note = 0, 24, False, "Empty Container"
             v_counts_locked: Dict[str, int] = {}
         else:
-            verif_pkts, exp_pkts, is_comp, overlap_note = resolve_crate_capacity(dom_id, stabilized_pkts)
-            matching_obs = [o for o in target_obs if int(o["raw_count"]) == stabilized_pkts]
             best_obs = max(
-                matching_obs if matching_obs else target_obs,
+                score_pool,
                 key=lambda o: (o["variant_counts"].get(dom_id, 0), o["conf_sum"]),
             )
             v_counts_locked = dict(best_obs["variant_counts"])
+            sig_vars = {k: v for k, v in v_counts_locked.items() if v >= 2 or k == dom_id}
+            is_pure_obs = len(sig_vars) <= 1
+            verif_pkts, exp_pkts, is_comp, overlap_note = resolve_crate_capacity(
+                dom_id,
+                stabilized_pkts,
+                error_correction=(error_correction and is_pure_obs),
+            )
             if dom_id == "blue_200" and verif_pkts == 60:
+                # Keep only genuine non-blue_500 co-occurring SKUs (>= 4 pkts); ignore stray overlaps on 200ml crates
+                v_counts_locked = {
+                    k: v for k, v in v_counts_locked.items() if k != "blue_500" and v >= 4
+                }
                 v_counts_locked["blue_200"] = 60
+            elif is_comp and dom_id != "blue_200":
+                v_counts_locked = {dom_id: verif_pkts}
 
         if is_comp:
-            comp_type = "OCCLUSION_RESOLVED"
+            comp_type = "TOLERANCE_PASS" if (dom_id != "blue_200" and verif_pkts != stabilized_pkts) else "OCCLUSION_RESOLVED"
         elif verif_pkts == exp_pkts:
             comp_type = "EXACT_OPTICAL"
         elif verif_pkts < exp_pkts:
@@ -1355,8 +1663,8 @@ class CrateAccuracyRegulator:
     def _is_track_qualified_for_exit(self, track: CrateTrackRecord, min_clean_frames: int = 6) -> bool:
         return (
             not track.is_logged
-            and track.entered_center_gate
-            and track.frames_in_roi >= min_clean_frames
+            and (track.entered_center_gate or track.is_passed_locked)
+            and (track.frames_in_roi >= min_clean_frames or track.is_passed_locked)
             and track.locked_result is not None
         )
 
@@ -1510,6 +1818,10 @@ class CrateAccuracyRegulator:
             min_span_ok = is_explicit_box or (bh >= 0.25 * img_h)
             if self.ref_crate_h is not None and bh < 0.78 * self.ref_crate_h:
                 min_span_ok = False
+            if self.ref_crate_w is not None and bw < 0.78 * self.ref_crate_w:
+                min_span_ok = False
+                if clipped_x:
+                    is_clipped = True
             return (in_band and not is_clipped and min_span_ok), is_clipped
 
         # Axis unknown / static photo: allow full-frame centered photos only when explicit box
@@ -1542,6 +1854,7 @@ class CrateAccuracyRegulator:
         axis_hint: str = "auto",
         strict_mode: bool = False,
         roi_margin: float = 0.20,
+        error_correction_enabled: bool = False,
     ) -> Tuple[List[Dict[str, Any]], List[float], List[Tuple[float, float]]]:
         if axis_hint in ("horizontal", "vertical"):
             self.motion_axis = axis_hint
@@ -1625,7 +1938,15 @@ class CrateAccuracyRegulator:
                         mean_vx = float(np.mean([v[0] for v in self._axis_votes]))
                         mean_vy = float(np.mean([v[1] for v in self._axis_votes]))
                         if max(mean_vx, mean_vy) >= 1.5:
-                            self.motion_axis = "horizontal" if mean_vx >= mean_vy * 1.2 else "vertical"
+                            if self.motion_axis == "auto":
+                                self.motion_axis = "horizontal" if mean_vx >= mean_vy * 1.2 else "vertical"
+                            elif self.motion_axis == "horizontal":
+                                # Hysteresis: require strong sustained >= 2.2x vertical motion across >= 25 votes before flipping
+                                if len(self._axis_votes) >= 25 and mean_vy >= mean_vx * 2.2 and mean_vy >= 2.5:
+                                    self.motion_axis = "vertical"
+                            elif self.motion_axis == "vertical":
+                                if len(self._axis_votes) >= 25 and mean_vx >= mean_vy * 2.2 and mean_vx >= 2.5:
+                                    self.motion_axis = "horizontal"
 
                 track.bbox = c_box
                 track.center = (cx, cy)
@@ -1669,16 +1990,17 @@ class CrateAccuracyRegulator:
             if in_roi:
                 track.frames_in_roi += 1
                 track.consecutive_roi_frames += 1
-                track.roi_history.append(raw_pkt_count)
-                track.roi_variant_history.append(weighted_variants)
-                track.roi_observations.append({
-                    "raw_count": raw_pkt_count,
-                    "variant_counts_weighted": dict(weighted_variants),
-                    "variant_counts": dict(crate["variant_counts"]),
-                    "cx_norm": float(cx) / max(1.0, float(img_w)),
-                    "cy_norm": float(cy) / max(1.0, float(img_h)),
-                    "conf_sum": float(sum(weighted_variants.values())),
-                })
+                if not (track.is_passed_locked and track.locked_result is not None):
+                    track.roi_history.append(raw_pkt_count)
+                    track.roi_variant_history.append(weighted_variants)
+                    track.roi_observations.append({
+                        "raw_count": raw_pkt_count,
+                        "variant_counts_weighted": dict(weighted_variants),
+                        "variant_counts": dict(crate["variant_counts"]),
+                        "cx_norm": float(cx) / max(1.0, float(img_w)),
+                        "cy_norm": float(cy) / max(1.0, float(img_h)),
+                        "conf_sum": float(sum(weighted_variants.values())),
+                    })
 
                 # Learn single-crate reference dimensions from clean, unclipped detections
                 bw_c = max(1, roi_box[2] - roi_box[0])
@@ -1693,19 +2015,37 @@ class CrateAccuracyRegulator:
             else:
                 track.consecutive_roi_frames = 0
                 # If crate flickered at entry edge before ever reaching center gate, clear partial ROI history
-                if not track.entered_center_gate:
+                if not track.entered_center_gate and not track.is_passed_locked:
                     track.frames_in_roi = 0
                     track.roi_history.clear()
                     track.roi_variant_history.clear()
                     track.roi_observations.clear()
                     track.locked_result = None
+                    track.pass_confirm_frames = 0
                     track.best_snapshot_frame = None
                     track.best_snapshot_score = (-1, -1, -1, -1, -1e9)
 
-            # Use ROI-clean observations when available; otherwise fall back to locked ROI result or scanning state
-            if len(track.roi_observations) > 0 and (in_roi or track.locked_result is None):
+            # Pass-Once-and-Move-On: once a crate passes cleanly, freeze its PASSED verdict and stop re-counting
+            if track.is_passed_locked and track.locked_result is not None:
+                lr = track.locked_result
+                track.raw_optical_packets = int(lr.get("raw_optical_packets", track.raw_optical_packets))
+                track.temporal_smoothed_packets = lr["temporal_smoothed_packets"]
+                track.verified_packets = lr["verified_packets"]
+                track.expected_packets = lr["expected_packets"]
+                track.is_compensated = lr.get("is_compensated", False)
+                track.compensation_type = lr["compensation_type"]
+                track.regulation_note = lr["regulation_note"]
+                track.regulation_confidence = lr["regulation_confidence"]
+                crate["is_scanning"] = False
+                crate["dominant_id"] = lr["dominant_id"]
+                crate["variant_counts"] = dict(lr["variant_counts"])
+            elif len(track.roi_observations) > 0 and (in_roi or track.locked_result is None):
                 fallback_dom = crate.get("dominant_id") or "blue_500"
-                consensus = self._compute_pass_consensus(track, fallback_dom_id=fallback_dom)
+                consensus = self._compute_pass_consensus(
+                    track,
+                    fallback_dom_id=fallback_dom,
+                    error_correction=error_correction_enabled,
+                )
                 dom_id = consensus["dominant_id"]
                 verif_pkts = consensus["verified_packets"]
                 exp_pkts = consensus["expected_packets"]
@@ -1719,7 +2059,35 @@ class CrateAccuracyRegulator:
                 track.regulation_confidence = consensus["regulation_confidence"]
                 track.compensation_type = consensus["compensation_type"]
 
-                if track.consecutive_roi_frames >= 6 or (track.entered_center_gate and track.frames_in_roi >= 6):
+                sig_cons = {k: v for k, v in consensus["variant_counts"].items() if v >= 2 or k == dom_id}
+                is_pure_cons = len(sig_cons) <= 1
+                frame_agrees_pass = (
+                    in_roi
+                    and dom_id != "empty_crate"
+                    and is_pure_cons
+                    and verif_pkts == exp_pkts
+                    and (
+                        (dom_id == "blue_200" and raw_pkt_count > 0)
+                        or raw_pkt_count == exp_pkts
+                        or (error_correction_enabled and raw_pkt_count > 0 and abs(raw_pkt_count - exp_pkts) == 1)
+                    )
+                )
+                if frame_agrees_pass:
+                    track.pass_confirm_frames += 1
+                elif in_roi:
+                    track.pass_confirm_frames = max(0, track.pass_confirm_frames - 1)
+
+                lock_ready = (track.consecutive_roi_frames >= 6 or (track.entered_center_gate and track.frames_in_roi >= 6))
+                pass_lock_ready = (
+                    in_roi
+                    and dom_id != "empty_crate"
+                    and is_pure_cons
+                    and verif_pkts == exp_pkts
+                    and track.pass_confirm_frames >= 5
+                    and (track.entered_center_gate or track.frames_in_roi >= 5)
+                )
+
+                if lock_ready or pass_lock_ready:
                     track.locked_result = {
                         "dominant_id": dom_id,
                         "raw_optical_packets": consensus["raw_optical_packets"],
@@ -1732,6 +2100,9 @@ class CrateAccuracyRegulator:
                         "regulation_confidence": track.regulation_confidence,
                         "variant_counts": dict(consensus["variant_counts"]),
                     }
+                    if pass_lock_ready:
+                        track.is_passed_locked = True
+                        track.entered_center_gate = True
 
                 crate["is_scanning"] = False
                 crate["dominant_id"] = dom_id
@@ -1757,16 +2128,21 @@ class CrateAccuracyRegulator:
                 for v_dict in track.variant_history:
                     for k, v in v_dict.items():
                         combined_variants[k] += float(v)
+                cur_vc = crate.get("variant_counts", {})
+                cur_total = sum(cur_vc.values())
+                cur_b200 = cur_vc.get("blue_200", 0)
+                weighted_lead = (
+                    max(combined_variants.items(), key=lambda x: x[1])[0]
+                    if combined_variants
+                    else crate.get("dominant_id", "blue_500")
+                )
                 dom_id = (
-                    "blue_200" if crate.get("variant_counts", {}).get("blue_200", 0) > 0
-                    else (
-                        max(combined_variants.items(), key=lambda x: x[1])[0]
-                        if combined_variants
-                        else crate.get("dominant_id", "blue_500")
-                    )
+                    "blue_200"
+                    if (weighted_lead == "blue_200" or (cur_b200 >= 3 and cur_total > 0 and (cur_b200 / cur_total) >= 0.40))
+                    else weighted_lead
                 )
                 verif_pkts, exp_pkts, is_comp, overlap_note = resolve_crate_capacity(
-                    dom_id, raw_pkt_count
+                    dom_id, raw_pkt_count, error_correction=False
                 )
                 track.temporal_smoothed_packets = verif_pkts if dom_id == "blue_200" else raw_pkt_count
                 track.verified_packets = verif_pkts
@@ -1794,6 +2170,7 @@ class CrateAccuracyRegulator:
             crate["in_roi"] = track.in_roi
             crate["is_edge_clipped"] = track.is_edge_clipped
             crate["is_logged"] = track.is_logged
+            crate["is_passed_locked"] = track.is_passed_locked
             crate["velocity"] = track.velocity
 
             # Center-gate readiness: on moving belts wait until well centered with consecutive clean ROI frames
@@ -1931,27 +2308,44 @@ class CameraThreadReader:
                 ret, frame = self.cap.read()
                 if ret and frame is not None:
                     captured_at = time.perf_counter()
-                    self.frames.publish(self._normalize_frame(frame), captured_at)
+                    norm_f = self._normalize_frame(frame)
+                    hq = frame if frame.shape[1] > norm_f.shape[1] else None
+                    self.frames.publish(norm_f, captured_at, hq_image=hq)
                 else:
                     time.sleep(0.015)
             except Exception:
                 time.sleep(0.02)
 
     def _ffmpeg_cuda_video_worker(self) -> bool:
-        """Decode and resize video files on GPU via NVDEC + scale_cuda. Returns True if it ran frames."""
+        """Decode video files on GPU via NVDEC (preserving full-res hq_image when oversized). Returns True if it ran frames."""
         import subprocess
-        out_w = min(self.MAX_WORK_WIDTH, self._orig_w)
-        out_h = max(2, int(round(self._orig_h * (out_w / float(max(1, self._orig_w))))))
-        if out_h % 2 != 0:
-            out_h -= 1
-        frame_bytes = out_w * out_h * 3
+        want_fullres = os.environ.get("AAVIN_VIDEO_FULLRES_PASS2", "1") == "1"
+        fullres_nv12 = (
+            want_fullres
+            and self._orig_w > self.MAX_WORK_WIDTH
+            and (self._orig_w % 2 == 0)
+            and (self._orig_h % 2 == 0)
+        )
+        if fullres_nv12:
+            dec_w, dec_h = self._orig_w, self._orig_h
+            vf = "hwdownload,format=nv12"
+            pix_fmt = "nv12"
+            frame_bytes = dec_w * dec_h * 3 // 2
+        else:
+            dec_w = min(self.MAX_WORK_WIDTH, self._orig_w)
+            dec_h = max(2, int(round(self._orig_h * (dec_w / float(max(1, self._orig_w))))))
+            if dec_h % 2 != 0:
+                dec_h -= 1
+            vf = f"scale_cuda={dec_w}:{dec_h},hwdownload,format=nv12"
+            pix_fmt = "bgr24"
+            frame_bytes = dec_w * dec_h * 3
         cmd = [
             "ffmpeg", "-hide_banner", "-loglevel", "error",
             "-stream_loop", "-1",
             "-hwaccel", "cuda", "-hwaccel_output_format", "cuda",
             "-i", str(self.video_path),
-            "-vf", f"scale_cuda={out_w}:{out_h},hwdownload,format=nv12",
-            "-f", "rawvideo", "-pix_fmt", "bgr24", "pipe:1",
+            "-vf", vf,
+            "-f", "rawvideo", "-pix_fmt", pix_fmt, "pipe:1",
         ]
         try:
             proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=frame_bytes * 2)
@@ -1964,9 +2358,18 @@ class CameraThreadReader:
         produced = 0
         try:
             while self.running and proc.poll() is None:
-                frame = read_bgr_frame(proc.stdout, out_w, out_h)
-                if frame is None:
-                    break
+                if fullres_nv12:
+                    raw_buf = proc.stdout.read(frame_bytes)
+                    if not raw_buf or len(raw_buf) < frame_bytes:
+                        break
+                    nv12 = np.frombuffer(raw_buf, dtype=np.uint8).reshape((dec_h * 3 // 2, dec_w))
+                    hq_frame = cv2.cvtColor(nv12, cv2.COLOR_YUV2BGR_NV12)
+                    frame = self._normalize_frame(hq_frame)
+                else:
+                    frame = read_bgr_frame(proc.stdout, dec_w, dec_h)
+                    hq_frame = None
+                    if frame is None:
+                        break
                 self.decode_mode = "NVDEC"
                 produced += 1
                 looped = (self._total_frames > 0 and produced > 1 and (produced % self._total_frames) == 1)
@@ -1977,7 +2380,7 @@ class CameraThreadReader:
                     time.sleep(min(wait_s, 0.05))
                 next_emit = max(time.perf_counter(), next_emit + frame_interval)
 
-                self._queue_video_frame(frame, looped)
+                self._queue_video_frame(frame, looped, hq_image=hq_frame)
         except Exception:
             pass
         finally:
@@ -2015,21 +2418,22 @@ class CameraThreadReader:
                     continue
 
                 norm_f = self._normalize_frame(frame)
+                hq = frame if frame.shape[1] > norm_f.shape[1] else None
                 now = time.perf_counter()
                 wait_s = next_emit - now
                 if wait_s > 0.001:
                     time.sleep(min(wait_s, 0.05))
                 next_emit = max(time.perf_counter(), next_emit + frame_interval)
 
-                self._queue_video_frame(norm_f, looped)
+                self._queue_video_frame(norm_f, looped, hq_image=hq)
             except Exception:
                 time.sleep(0.02)
 
-    def _queue_video_frame(self, image, looped):
+    def _queue_video_frame(self, image, looped, hq_image: Optional[np.ndarray] = None):
         if looped:
             self.loop_epoch += 1
         self.frame_id += 1
-        frame = CapturedFrame(image, time.perf_counter(), self.frame_id, self.loop_epoch)
+        frame = CapturedFrame(image, time.perf_counter(), self.frame_id, self.loop_epoch, hq_image=hq_image)
         while self.running:
             try:
                 self._video_queue.put(frame, timeout=0.1)
@@ -2627,6 +3031,7 @@ class VideoCameraStream:
             motion_dt = 1.0 / 30.0
 
             try:
+                hq_frame = None
                 with self.switch_lock:
                     reader, source_type = self.reader, self.source_type
                 if reader is not last_reader or source_type != last_source_type:
@@ -2672,6 +3077,7 @@ class VideoCameraStream:
                     last_processed_frame_id = sample.sequence
                     last_source_timestamp = captured_at
                     frame = sample.image
+                    hq_frame = getattr(sample, "hq_image", None)
                     decode_mode = reader.decode_mode
                     if source_type == "video":
                         motion_dt = 1.0 / reader.video_fps
@@ -2748,6 +3154,7 @@ class VideoCameraStream:
                                 "regulation_note": "Awaiting physical camera or OBS virtual stream connection",
                                 "compensation_type": "DIRECT",
                                 "is_compensated": False,
+                                "active_is_passed_locked": False,
                             }
                         now_tick = time.perf_counter()
                         if (now_tick - last_sse_tick) >= 0.25:
@@ -2793,9 +3200,19 @@ class VideoCameraStream:
 
                 # 3. Run AI Model Inference directly on GPU (working resolution <= 1280px wide)
                 t0 = time.perf_counter()
+                locked_pass_boxes, track_dom_hints = self.accuracy_regulator.get_locked_and_dom_hints()
                 boxes, scores, classes = ai_engine.predict_bgr(frame, state.confidence_threshold)
                 boxes, scores, classes = self._refine_small_crates(
-                    frame, boxes, scores, classes, state.confidence_threshold
+                    frame,
+                    boxes,
+                    scores,
+                    classes,
+                    state.confidence_threshold,
+                    max_crops=1,
+                    hq_frame_bgr=hq_frame,
+                    locked_pass_boxes=locked_pass_boxes,
+                    track_dom_hints=track_dom_hints,
+                    allow_tta=(last_processed_frame_id % 2 == 0),
                 )
                 latency_ms = (time.perf_counter() - t0) * 1000.0
                 ai_engine.record_latency(latency_ms)
@@ -2899,9 +3316,13 @@ class VideoCameraStream:
         classes: np.ndarray,
         conf_thresh: float,
         engine: Optional[AIModelEngine] = None,
-        max_crops: int = 2,
+        max_crops: int = 1,
+        hq_frame_bgr: Optional[np.ndarray] = None,
+        locked_pass_boxes: Optional[List[List[int]]] = None,
+        track_dom_hints: Optional[Dict[Tuple[int, int], str]] = None,
+        allow_tta: bool = True,
     ) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
-        """Run high-res crate-crop Pass 2 on distant/small crates with glare recovery."""
+        """Run high-res crate-crop Pass 2 on active un-passed ROI crates with glare/TTA recovery."""
         if (
             os.environ.get("AAVIN_DISABLE_CRATE_REFINE", "0") == "1"
             or frame_bgr is None
@@ -2912,6 +3333,15 @@ class VideoCameraStream:
 
         eng = engine if engine is not None else ai_engine
         img_h, img_w = frame_bgr.shape[:2]
+        use_hq = (
+            hq_frame_bgr is not None
+            and hq_frame_bgr.size > 0
+            and hq_frame_bgr.shape[1] > img_w
+            and hq_frame_bgr.shape[0] > img_h
+        )
+        hq_h, hq_w = hq_frame_bgr.shape[:2] if use_hq else (img_h, img_w)
+        scale_x = hq_w / float(max(1, img_w)) if use_hq else 1.0
+        scale_y = hq_h / float(max(1, img_h)) if use_hq else 1.0
 
         crate_indices = [i for i, cid in enumerate(classes) if int(cid) in (0, 1)]
         if not crate_indices:
@@ -2948,8 +3378,45 @@ class VideoCameraStream:
                     pkt_assigned_crate[pi] = best_ci
                     crate_p1_pkts[best_ci].append(pi)
 
-        # Select distant/small crates for high-resolution Pass-2 crop inference
+        # Match crate boxes to locked/already-passed tracks to skip unnecessary GPU crop passes
+        def _is_crate_passed_locked(cb: np.ndarray) -> bool:
+            if not locked_pass_boxes:
+                return False
+            cx1, cy1, cx2, cy2 = float(cb[0]), float(cb[1]), float(cb[2]), float(cb[3])
+            ca = max(1.0, (cx2 - cx1) * (cy2 - cy1))
+            for lb in locked_pass_boxes:
+                ix1 = max(cx1, float(lb[0]))
+                iy1 = max(cy1, float(lb[1]))
+                ix2 = min(cx2, float(lb[2]))
+                iy2 = min(cy2, float(lb[3]))
+                inter = max(0.0, ix2 - ix1) * max(0.0, iy2 - iy1)
+                if inter <= 0.0:
+                    continue
+                la = max(1.0, float(lb[2] - lb[0]) * float(lb[3] - lb[1]))
+                if (inter / max(1e-6, ca + la - inter)) >= 0.35:
+                    return True
+            return False
+
+        def _get_dom_hint(cb: np.ndarray) -> Optional[str]:
+            if not track_dom_hints:
+                return None
+            cpx = (float(cb[0]) + float(cb[2])) * 0.5
+            cpy = (float(cb[1]) + float(cb[3])) * 0.5
+            cw = max(1.0, float(cb[2] - cb[0]))
+            best_d = cw * 0.45
+            best_dom = None
+            for (hx, hy), h_dom in track_dom_hints.items():
+                d = float(np.hypot(cpx - hx, cpy - hy))
+                if d < best_d:
+                    best_d = d
+                    best_dom = h_dom
+            return best_dom
+
+        # Select unclipped active ROI crates for high-resolution Pass-2 crop inference
+        edge_x = max(16.0, img_w * 0.03)
+        edge_y = max(16.0, img_h * 0.03)
         candidates: List[Tuple[int, float, int]] = []
+        crate_dom_hints: Dict[int, Optional[str]] = {}
         for ci in crate_indices:
             cb = boxes[ci]
             cw = float(cb[2] - cb[0])
@@ -2960,9 +3427,18 @@ class VideoCameraStream:
                 continue
             if cw < 0.10 * img_w or ch < 0.10 * img_h:
                 continue
-            is_edge = 1 if (cb[0] <= 8.0 or cb[2] >= img_w - 8.0) else 0
+            if cb[0] <= edge_x or cb[2] >= img_w - edge_x or cb[1] <= edge_y or cb[3] >= img_h - edge_y:
+                continue
+            if _is_crate_passed_locked(cb):
+                continue
+            p1_cls = [int(classes[pi]) for pi in crate_p1_pkts.get(ci, [])]
+            n_r1l = sum(1 for c in p1_cls if c == 4)
+            dom_hint = _get_dom_hint(cb)
+            crate_dom_hints[ci] = dom_hint
+            if (n_r1l >= 8 and n_r1l >= 0.65 * max(1, len(p1_cls))) or (dom_hint == "red_1000" and n_r1l >= 4):
+                continue
             dist_center = abs((cb[0] + cb[2]) * 0.5 - img_w * 0.5)
-            candidates.append((is_edge, dist_center, ci))
+            candidates.append((0, dist_center, ci))
 
         if not candidates and not dropped_p1_pkts:
             return boxes, scores, classes
@@ -2977,58 +3453,117 @@ class VideoCameraStream:
 
         in_w = max(64, int(getattr(eng, "in_w", 544)))
         in_h = max(64, int(getattr(eng, "in_h", 544)))
+        enable_crop_enh = os.environ.get("AAVIN_ENABLE_CROP_ENHANCE", "0") == "1"
+        enable_tta = os.environ.get("AAVIN_ENABLE_TTA", "1") == "1"
+        has_raw_api = hasattr(eng, "predict_bgr_raw")
 
-        for ci in selected:
+        for rank_idx, ci in enumerate(selected):
             cb = boxes[ci]
             bx1, by1, bx2, by2 = float(cb[0]), float(cb[1]), float(cb[2]), float(cb[3])
             cw = max(1.0, bx2 - bx1)
             ch = max(1.0, by2 - by1)
             pad_x = cw * 0.05
             pad_y = ch * 0.05
-            cx1 = max(0, int(np.floor(bx1 - pad_x)))
-            cy1 = max(0, int(np.floor(by1 - pad_y)))
-            cx2 = min(img_w, int(np.ceil(bx2 + pad_x)))
-            cy2 = min(img_h, int(np.ceil(by2 + pad_y)))
-            crop_w = cx2 - cx1
-            crop_h = cy2 - cy1
-            if crop_w < 32 or crop_h < 32:
+            cx1 = max(0.0, bx1 - pad_x)
+            cy1 = max(0.0, by1 - pad_y)
+            cx2 = min(float(img_w), bx2 + pad_x)
+            cy2 = min(float(img_h), by2 + pad_y)
+
+            src_img = hq_frame_bgr if use_hq else frame_bgr
+            sx1 = max(0, int(np.floor(cx1 * scale_x)))
+            sy1 = max(0, int(np.floor(cy1 * scale_y)))
+            sx2 = min(hq_w if use_hq else img_w, int(np.ceil(cx2 * scale_x)))
+            sy2 = min(hq_h if use_hq else img_h, int(np.ceil(cy2 * scale_y)))
+            src_cw = sx2 - sx1
+            src_ch = sy2 - sy1
+            if src_cw < 32 or src_ch < 32:
                 continue
 
-            crop = frame_bgr[cy1:cy2, cx1:cx2]
-            crop_enh, did_enh = enhance_crate_crop_for_inference(crop)
+            crop = src_img[sy1:sy2, sx1:sx2]
+            if enable_crop_enh:
+                crop_enh, did_enh = enhance_crate_crop_for_inference(crop)
+            else:
+                crop_enh, did_enh = crop, False
             if crop_enh.shape[1] != in_w or crop_enh.shape[0] != in_h:
-                infer_img = cv2.resize(crop_enh, (in_w, in_h), interpolation=cv2.INTER_LINEAR)
+                interp = cv2.INTER_AREA if (crop_enh.shape[1] > in_w and crop_enh.shape[0] > in_h) else cv2.INTER_LINEAR
+                infer_img = cv2.resize(crop_enh, (in_w, in_h), interpolation=interp)
             else:
                 infer_img = crop_enh
 
             crop_conf = (
-                max(0.25, float(conf_thresh) * 0.625)
+                max(0.32, float(conf_thresh) * 0.85)
                 if did_enh
-                else max(0.32, float(conf_thresh) * 0.85)
+                else max(0.36, float(conf_thresh) * 0.90)
             )
-            r_boxes, r_scores, r_classes = eng.predict_bgr(infer_img, crop_conf)
+            rescue_conf = max(0.22, crop_conf - 0.14)
 
-            sx = crop_w / float(in_w)
-            sy = crop_h / float(in_h)
-            valid_p2: List[Tuple[np.ndarray, float, int]] = []
-            for rb, rs, rc in zip(r_boxes, r_scores, r_classes):
-                rc_int = int(rc)
-                if rc_int not in VARIANTS or VARIANTS[rc_int].get("is_crate", False):
-                    continue
-                mx1 = float(rb[0]) * sx + cx1
-                my1 = float(rb[1]) * sy + cy1
-                mx2 = float(rb[2]) * sx + cx1
-                my2 = float(rb[3]) * sy + cy1
-                mapped = np.array([mx1, my1, mx2, my2], dtype=np.float32)
-                mpx = (mx1 + mx2) * 0.5
-                mpy = (my1 + my2) * 0.5
-                if not ((bx1 - 0.02 * cw <= mpx <= bx2 + 0.02 * cw) and (by1 - 0.02 * ch <= mpy <= by2 + 0.02 * ch)):
-                    continue
-                if is_crate_sized_packet_box(mapped, cb):
-                    continue
-                valid_p2.append((mapped, float(rs), rc_int))
+            if has_raw_api:
+                raw_b, raw_s, raw_c = eng.predict_bgr_raw(infer_img, rescue_conf)
+                hi_mask = raw_s >= crop_conf
+                r_boxes, r_scores, r_classes = dedup_packet_detections(raw_b[hi_mask], raw_s[hi_mask], raw_c[hi_mask])
+            else:
+                r_boxes, r_scores, r_classes = eng.predict_bgr(infer_img, crop_conf)
+                raw_b, raw_s, raw_c = r_boxes, r_scores, r_classes
 
+            def _map_and_filter(rb_arr: np.ndarray, rs_arr: np.ndarray, rc_arr: np.ndarray) -> List[Tuple[np.ndarray, float, int]]:
+                mapped_out: List[Tuple[np.ndarray, float, int]] = []
+                map_sx = (src_cw / float(in_w)) / scale_x
+                map_sy = (src_ch / float(in_h)) / scale_y
+                off_x = sx1 / scale_x
+                off_y = sy1 / scale_y
+                for rb, rs, rc in zip(rb_arr, rs_arr, rc_arr):
+                    rc_int = int(rc)
+                    if rc_int not in VARIANTS or VARIANTS[rc_int].get("is_crate", False):
+                        continue
+                    mx1 = float(rb[0]) * map_sx + off_x
+                    my1 = float(rb[1]) * map_sy + off_y
+                    mx2 = float(rb[2]) * map_sx + off_x
+                    my2 = float(rb[3]) * map_sy + off_y
+                    mapped = np.array([mx1, my1, mx2, my2], dtype=np.float32)
+                    mpx = (mx1 + mx2) * 0.5
+                    mpy = (my1 + my2) * 0.5
+                    if not ((bx1 <= mpx <= bx2) and (by1 <= mpy <= by2)):
+                        continue
+                    if is_crate_sized_packet_box(mapped, cb):
+                        continue
+                    mapped_out.append((mapped, float(rs), rc_int))
+                return mapped_out
+
+            valid_p2 = _map_and_filter(r_boxes, r_scores, r_classes)
+
+            # Conditional H-Flip TTA on priority un-passed 500ml crate when single view misses target (15..23)
+            p2_r1l_pre = sum(1 for _, _, c_ in valid_p2 if c_ == 4)
+            p2_b200_pre = sum(1 for _, _, c_ in valid_p2 if c_ == 3)
             p1_count = len(crate_p1_pkts.get(ci, []))
+            if (
+                enable_tta
+                and allow_tta
+                and rank_idx == 0
+                and crate_dom_hints.get(ci) not in ("red_1000", "blue_200")
+                and p2_r1l_pre < 6
+                and p2_b200_pre < 6
+                and 15 <= len(valid_p2) < 24
+            ):
+                flip_img = np.ascontiguousarray(cv2.flip(infer_img, 1))
+                if has_raw_api:
+                    fb, fs, fc = eng.predict_bgr_raw(flip_img, rescue_conf)
+                else:
+                    fb, fs, fc = eng.predict_bgr(flip_img, crop_conf)
+                fused_b, fused_s, fused_c = fuse_tta_packet_views(
+                    raw_b, raw_s, raw_c, fb, fs, fc,
+                    img_w=in_w, high_conf=crop_conf, rescue_conf=rescue_conf,
+                )
+                valid_tta = _map_and_filter(fused_b, fused_s, fused_c)
+                if len(valid_tta) >= len(valid_p2):
+                    valid_p2 = valid_tta
+
+            # 1L Red_Packet protection: never replace coherent 1L detections with 500ml splits
+            p1_r1l = sum(1 for pi in crate_p1_pkts.get(ci, []) if int(classes[pi]) == 4)
+            p2_r1l = sum(1 for _, _, c_ in valid_p2 if c_ == 4)
+            p2_r500 = sum(1 for _, _, c_ in valid_p2 if c_ == 5)
+            if (p1_r1l >= 3 or crate_dom_hints.get(ci) == "red_1000") and p2_r500 > p2_r1l:
+                continue
+
             if valid_p2 and (len(valid_p2) >= p1_count or (did_enh and len(valid_p2) >= max(2, p1_count - 1))):
                 replaced_crates.add(ci)
                 for mb, ms, mc in valid_p2:
@@ -3064,8 +3599,7 @@ class VideoCameraStream:
             pb_arr = np.asarray(kept_pkt_boxes, dtype=np.float32)
             ps_arr = np.asarray(kept_pkt_scores, dtype=np.float32)
             pc_arr = np.asarray(kept_pkt_classes, dtype=int)
-            nms_idx = AIModelEngine._nms_indices(pb_arr, ps_arr, 0.45)
-            pb_arr, ps_arr, pc_arr = pb_arr[nms_idx], ps_arr[nms_idx], pc_arr[nms_idx]
+            pb_arr, ps_arr, pc_arr = AIModelEngine._dedup_packets(pb_arr, ps_arr, pc_arr)
         else:
             pb_arr = np.empty((0, 4), dtype=np.float32)
             ps_arr = np.empty((0,), dtype=np.float32)
@@ -3578,7 +4112,7 @@ class VideoCameraStream:
         prev_thumb = getattr(self, "_prev_scene_thumb", None)
         if prev_thumb is not None and prev_thumb.shape == thumb.shape:
             mad = float(np.mean(np.abs(thumb.astype(np.int16) - prev_thumb.astype(np.int16))))
-            if (self.source_type in ("sim", "video") and mad >= 24.0) or (mad >= 55.0):
+            if (self.source_type == "sim" and mad >= 24.0) or (self.source_type == "video" and mad >= 42.0) or (mad >= 55.0):
                 self._reset_motion_detector()
         self._prev_scene_thumb = thumb
 
@@ -3625,6 +4159,7 @@ class VideoCameraStream:
             axis_hint=axis_hint,
             strict_mode=bool(getattr(state, "strict_counting", False)),
             roi_margin=float(getattr(state, "roi_margin", 0.20)),
+            error_correction_enabled=bool(getattr(state, "error_correction_enabled", True)),
         )
 
         # 3. Update Conveyor Belt Motion State using real tracked displacements + dt normalization
@@ -3652,7 +4187,14 @@ class VideoCameraStream:
         gate_y = h * 0.52
         if crates_data:
             def _gate_rank(c: Dict[str, Any]) -> Tuple[int, float]:
-                in_roi_rank = 0 if c.get("in_roi", False) else (1 if not c.get("is_scanning", False) else 2)
+                if c.get("in_roi", False) and not c.get("is_passed_locked", False):
+                    in_roi_rank = 0
+                elif c.get("in_roi", False):
+                    in_roi_rank = 1
+                elif not c.get("is_scanning", False):
+                    in_roi_rank = 2
+                else:
+                    in_roi_rank = 3
                 if axis == "horizontal":
                     dist = abs(c["center"][0] - gate_x)
                 elif axis == "vertical":
@@ -3664,11 +4206,13 @@ class VideoCameraStream:
             crates_data.sort(key=_gate_rank)
             active_crate = crates_data[0]
             active_crate["is_active"] = True
-            active_crate["gate_status"] = "INSPECTION GATE"
+            active_crate["gate_status"] = "PASS LOCKED" if active_crate.get("is_passed_locked", False) else "INSPECTION GATE"
 
             for c in crates_data[1:]:
                 c["is_active"] = False
-                if c.get("is_scanning", False):
+                if c.get("is_passed_locked", False):
+                    c["gate_status"] = "PASS LOCKED"
+                elif c.get("is_scanning", False):
                     c["gate_status"] = "QUEUE [APPROACHING]"
                 elif c.get("frames_in_roi", 0) > 0 and not c.get("in_roi", False):
                     c["gate_status"] = "QUEUE [EXITING]"
@@ -3715,7 +4259,8 @@ class VideoCameraStream:
                     dom_name = c.get("dominant_name", "Crate")
                     pkts_num = c.get("verified_packets", c["total_optical_packets"])
                     tid_str = f"#{c['track_id']} " if c.get("track_id") else ""
-                    c_lbl = f"[ACTIVE {tid_str}] {dom_name}: {pkts_num} Pkts | {c.get('verdict', '')}"
+                    act_prefix = f"PASS LOCKED {tid_str}" if c.get("is_passed_locked", False) else f"ACTIVE {tid_str}"
+                    c_lbl = f"[{act_prefix}] {dom_name}: {pkts_num} Pkts | {c.get('verdict', '')}"
                     (lw, lh), _ = cv2.getTextSize(c_lbl, cv2.FONT_HERSHEY_SIMPLEX, 0.44, 1)
                     lbl_y = max(hud_height + lh + 4, by1 - 6)
                     cv2.rectangle(cv_frame, (bx1, lbl_y - lh - 4), (bx1 + lw + 8, lbl_y + 4), color, -1)
@@ -3737,8 +4282,10 @@ class VideoCameraStream:
                     q_lbl = f"[{c['gate_status']}] {q_dom}: {c.get('verified_packets', c['total_optical_packets'])} Pkts"
                     (lw, lh), _ = cv2.getTextSize(q_lbl, cv2.FONT_HERSHEY_SIMPLEX, 0.40, 1)
                     lbl_y = max(hud_height + lh + 4, by1 - 6)
-                    cv2.rectangle(cv_frame, (bx1, lbl_y - lh - 4), (bx1 + lw + 6, lbl_y + 4), (51, 65, 85), -1)
-                    cv2.putText(cv_frame, q_lbl, (bx1 + 3, lbl_y), cv2.FONT_HERSHEY_SIMPLEX, 0.40, (226, 232, 240), 1, cv2.LINE_AA)
+                    q_bg = (16, 160, 24) if c.get("is_passed_locked", False) else (51, 65, 85)
+                    q_fg = (255, 255, 255) if c.get("is_passed_locked", False) else (226, 232, 240)
+                    cv2.rectangle(cv_frame, (bx1, lbl_y - lh - 4), (bx1 + lw + 6, lbl_y + 4), q_bg, -1)
+                    cv2.putText(cv_frame, q_lbl, (bx1 + 3, lbl_y), cv2.FONT_HERSHEY_SIMPLEX, 0.40, q_fg, 1, cv2.LINE_AA)
 
                     for p_box, p_score, p_cid in c["packets"]:
                         px1, py1, px2, py2 = [int(v) for v in p_box]
@@ -3771,6 +4318,7 @@ class VideoCameraStream:
             active_frames_in_roi = int(active_crate.get("frames_in_roi", 0))
             active_is_logged = bool(active_crate.get("is_logged", False))
             active_is_scanning = bool(active_crate.get("is_scanning", False))
+            active_is_passed_locked = bool(active_crate.get("is_passed_locked", False))
         else:
             has_crate = False
             dominant_name = "None"
@@ -3797,6 +4345,7 @@ class VideoCameraStream:
             active_frames_in_roi = 0
             active_is_logged = False
             active_is_scanning = False
+            active_is_passed_locked = False
 
         # Top Banner (blend only the top hud_height strip instead of copying the whole frame)
         if draw_overlay:
@@ -3925,6 +4474,7 @@ class VideoCameraStream:
             "active_frames_in_roi": active_frames_in_roi,
             "active_is_logged": active_is_logged,
             "active_is_scanning": active_is_scanning,
+            "active_is_passed_locked": active_is_passed_locked,
             "exited_crates": exited_crates,
             "fps": round(float(fps), 1),
             "latency_ms": round(float(latency_ms), 1),
@@ -4223,6 +4773,7 @@ def healthz():
         "snapshot_queue_depth": snapshot_writer.queue.qsize(),
         "db_write_ms": db.last_write_ms,
         "strict_counting": bool(state.strict_counting),
+        "error_correction_enabled": bool(state.error_correction_enabled),
         "roi_margin": float(state.roi_margin),
         "gpu_vram_mb": vram_mb,
         "gpu_total_mb": 8192,
@@ -4483,8 +5034,9 @@ def reset_shift():
 
 @app.route("/api/settings", methods=["POST"])
 def update_settings():
-    """Update confidence threshold, camera source, ROI margin, strict mode, or auto-log state."""
+    """Update confidence threshold, camera source, ROI margin, strict/error-correction mode, or auto-log state."""
     data = request.json or {}
+    ec_toggled_off = False
     with state.lock:
         if "confidence_threshold" in data:
             state.confidence_threshold = float(data["confidence_threshold"])
@@ -4492,8 +5044,20 @@ def update_settings():
             state.auto_log_enabled = bool(data["auto_log_enabled"])
         if "strict_counting" in data:
             state.strict_counting = bool(data["strict_counting"])
+        if "error_correction_enabled" in data:
+            new_ec = bool(data["error_correction_enabled"])
+            ec_toggled_off = (not new_ec) and bool(state.error_correction_enabled)
+            state.error_correction_enabled = new_ec
+            try:
+                db.set_setting("error_correction_enabled", "1" if new_ec else "0")
+            except Exception as e:
+                print(f"[Settings DB Persist Note]: {e}")
         if "roi_margin" in data:
             state.roi_margin = max(0.08, min(0.35, float(data["roi_margin"])))
+
+    if ec_toggled_off:
+        with camera_stream.switch_lock:
+            camera_stream.accuracy_regulator.unlock_tolerance_tracks()
 
     success = True
     msg = "Settings updated successfully"
@@ -4507,6 +5071,7 @@ def update_settings():
             "confidence_threshold": state.confidence_threshold,
             "auto_log_enabled": state.auto_log_enabled,
             "strict_counting": state.strict_counting,
+            "error_correction_enabled": state.error_correction_enabled,
             "roi_margin": state.roi_margin,
             "camera_index": state.camera_index,
         }

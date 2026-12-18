@@ -33,5 +33,7 @@ onnxruntime_profile__*.json
 
 # Build / media outputs
 *.mp4
+*.mkv
+recordings/
 aavin_launch_video/out/
 .DS_Store
