@@ -36,4 +36,6 @@ onnxruntime_profile__*.json
 *.mkv
 recordings/
 aavin_launch_video/out/
+rust_backend/target/
+backups/
 .DS_Store

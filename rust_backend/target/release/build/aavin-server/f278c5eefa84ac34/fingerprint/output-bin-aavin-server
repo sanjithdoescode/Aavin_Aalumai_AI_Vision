@@ -1,1 +1,0 @@
-{"$message_type":"unused_extern","lint_level":"force-warn","unused_extern_names":["aavin_core","aavin_infer","aavin_store","aavin_track","bytes","chrono","csv","futures_util","hdrhistogram","mime_guess","nvml_wrapper","serde","tower_http"]}
