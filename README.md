@@ -1,23 +1,56 @@
+<p align="left">
+  <img src="Aavin_dairy_logo.svg" alt="Aavin Logo" height="64" />
+</p>
+
 # Aavin Vision AI
 
 Real-time milk packet and crate inspection system built for the Tamil Nadu Co-operative Milk Producers' Federation Limited (AAVIN).
 
 It uses a fine-tuned **RF-DETR Nano** (544x544) object detector to classify milk packets and plastic crates on a conveyor line, enforce 12-liter crate capacity rules, flag shortages/overfills/mismatches, and record dispatch audits through a web dashboard and overhead kiosk display.
 
+### Project Resources
+
+| Resource | Location |
+| :--- | :--- |
+| **Source Code (GitHub)** | [sanjithdoescode/Aavin_Aalumai_AI_Vision](https://github.com/sanjithdoescode/Aavin_Aalumai_AI_Vision) |
+| **Trained Model Weights (Hugging Face)** | [sanjithkarthik/aavin-detr-nano-544](https://huggingface.co/sanjithkarthik/aavin-detr-nano-544) |
+| **Dataset (Hugging Face)** | [sanjithkarthik/aavin-detr-nano-544-dataset](https://huggingface.co/datasets/sanjithkarthik/aavin-detr-nano-544-dataset) |
+
+### Tech Stack
+
+<p align="left">
+  <img src="https://cdn.simpleicons.org/rust/CE422B" alt="Rust" title="Rust" height="32" />&nbsp;&nbsp;
+  <img src="https://cdn.jsdelivr.net/gh/devicons/devicon@latest/icons/python/python-original.svg" alt="Python" title="Python" height="32" />&nbsp;&nbsp;
+  <img src="https://cdn.jsdelivr.net/gh/devicons/devicon@latest/icons/pytorch/pytorch-original.svg" alt="PyTorch" title="PyTorch" height="32" />&nbsp;&nbsp;
+  <img src="https://cdn.simpleicons.org/onnx/005CED" alt="ONNX Runtime" title="ONNX Runtime" height="32" />&nbsp;&nbsp;
+  <img src="https://cdn.simpleicons.org/nvidia/76B900" alt="NVIDIA CUDA / TensorRT" title="NVIDIA CUDA / TensorRT" height="32" />&nbsp;&nbsp;
+  <img src="https://cdn.jsdelivr.net/gh/devicons/devicon@latest/icons/opencv/opencv-original.svg" alt="OpenCV" title="OpenCV" height="32" />&nbsp;&nbsp;
+  <img src="https://cdn.simpleicons.org/gstreamer/2C6EB5" alt="GStreamer" title="GStreamer" height="32" />&nbsp;&nbsp;
+  <img src="https://cdn.jsdelivr.net/gh/devicons/devicon@latest/icons/typescript/typescript-original.svg" alt="TypeScript" title="TypeScript" height="32" />&nbsp;&nbsp;
+  <img src="https://cdn.jsdelivr.net/gh/devicons/devicon@latest/icons/react/react-original.svg" alt="React" title="React" height="32" />&nbsp;&nbsp;
+  <img src="https://cdn.jsdelivr.net/gh/devicons/devicon@latest/icons/vitejs/vitejs-original.svg" alt="Vite" title="Vite" height="32" />&nbsp;&nbsp;
+  <img src="https://cdn.jsdelivr.net/gh/devicons/devicon@latest/icons/tailwindcss/tailwindcss-original.svg" alt="Tailwind CSS" title="Tailwind CSS" height="32" />&nbsp;&nbsp;
+  <img src="https://cdn.simpleicons.org/flask/3BABC3" alt="Flask" title="Flask" height="32" />&nbsp;&nbsp;
+  <img src="https://cdn.jsdelivr.net/gh/devicons/devicon@latest/icons/sqlite/sqlite-original.svg" alt="SQLite" title="SQLite" height="32" />&nbsp;&nbsp;
+  <img src="https://cdn.simpleicons.org/huggingface/FFD21E" alt="Hugging Face" title="Hugging Face" height="32" />&nbsp;&nbsp;
+  <img src="https://cdn.jsdelivr.net/gh/devicons/devicon@latest/icons/linux/linux-original.svg" alt="Linux" title="Linux" height="32" />
+</p>
+
 ## Table of Contents
 
 1. [Model & Weights](#model--weights)
-2. [Class Definitions & 12L Crate Rules](#class-definitions--12l-crate-rules)
-3. [Prerequisites](#prerequisites)
-4. [Setup Instructions (Linux)](#setup-instructions-linux)
-5. [Setup Instructions (Windows)](#setup-instructions-windows)
-6. [Running the Application](#running-the-application)
-7. [Configuration & Environment Variables](#configuration--environment-variables)
-8. [Training, Evaluation & Export](#training-evaluation--export)
-9. [Repository Layout](#repository-layout)
-10. [Hardware Requirements & Benchmarking](#hardware-requirements--benchmarking)
-11. [Troubleshooting](#troubleshooting)
-12. [License & Compliance](#license--compliance)
+2. [Dataset](#dataset)
+3. [Class Definitions & 12L Crate Rules](#class-definitions--12l-crate-rules)
+4. [Dependencies & Requirements](#dependencies--requirements)
+5. [Setup Instructions (Linux)](#setup-instructions-linux)
+6. [Setup Instructions (Windows)](#setup-instructions-windows)
+7. [Running the Application](#running-the-application)
+8. [Configuration & Environment Variables](#configuration--environment-variables)
+9. [Training, Evaluation & Export](#training-evaluation--export)
+10. [Repository Layout](#repository-layout)
+11. [Hardware Requirements & Benchmarking](#hardware-requirements--benchmarking)
+12. [Troubleshooting](#troubleshooting)
+13. [License & Compliance](#license--compliance)
 
 ---
 
@@ -55,6 +88,32 @@ Trained weights (`.onnx`, `.pth`) are not committed to Git. The production model
 
 ---
 
+## Dataset
+
+The annotated milk packet and crate dataset is hosted on Hugging Face:
+
+- **Repository:** [sanjithkarthik/aavin-detr-nano-544-dataset](https://huggingface.co/datasets/sanjithkarthik/aavin-detr-nano-544-dataset)
+- **Format:** YOLO detection format (`images/` + `labels/` splits with `data.yaml`)
+- **Classes:** 7 (matching the model class table below)
+- **Local split counts (`dataset/`):**
+  - `train`: 1,371 images
+  - `valid`: 103 images
+  - `test`: 53 images
+- **License (upstream export):** CC BY 4.0
+
+### Downloading the Dataset
+
+Required only for training, fine-tuning, or evaluation (not needed to run inference with the pre-trained model):
+
+```bash
+pip install -U huggingface_hub
+hf download sanjithkarthik/aavin-detr-nano-544-dataset \
+    --repo-type dataset \
+    --local-dir ./dataset
+```
+
+---
+
 ## Class Definitions & 12L Crate Rules
 
 | Class ID | Model Label | Commercial Name | Volume | MRP | 12L Standard Crate Capacity |
@@ -71,14 +130,52 @@ Each crate passing through the virtual conveyor gate is evaluated against these 
 
 ---
 
-## Prerequisites
+## Dependencies & Requirements
+
+### System Prerequisites
 
 - **OS:** Ubuntu 20.04 / 22.04 / 24.04 LTS (primary production target) or Windows 10/11
-- **Python:** 3.11 (installed automatically on Linux via `uv` by `install_dependencies.sh`)
-- **Node.js & npm:** Required to build the React + Vite frontend in `web_dashboard/frontend`
-- **Rust toolchain (optional, recommended on Linux):** Required to compile the default `aavin-server` production backend (`rust_backend/`). Without it, `launch_dashboard.sh` falls back to the legacy Python Gunicorn server.
+- **Python:** 3.11 (managed automatically on Linux via `uv` in `./install_dependencies.sh`)
+- **Node.js & npm:** Required to build the React + Vite frontend (`web_dashboard/frontend/`)
+- **Rust toolchain (optional, recommended on Linux):** Rust edition 2024 (`cargo`, `rustc`) to compile `aavin-server` (`rust_backend/`). Without it, `launch_dashboard.sh` falls back to the legacy Python Gunicorn server.
 - **NVIDIA GPU (optional, recommended):** CUDA-capable GPU with current drivers for real-time FP16/TensorRT inference. CPU-only ONNX Runtime is supported at lower FPS.
-- **System libraries (Linux):** `libgl1`, `libglib2.0-0` (for OpenCV). For building the Rust backend, GStreamer and TurboJPEG development libraries with `pkg-config` are also required.
+- **System libraries (Linux):**
+  - OpenCV / GUI: `libgl1`, `libglib2.0-0`, `libsm6`, `libxext6`, `libxrender-dev`
+  - Rust backend build: `pkg-config`, GStreamer development libraries (`gstreamer`, `gstreamer-app`, `gstreamer-video`), and `turbojpeg` development libraries
+  - Utilities: `curl` (or `wget`) for installing `uv`
+
+### Python Packages
+
+Installed by `./install_dependencies.sh` into `.venv_linux/`:
+
+- `torch`, `torchvision` (CUDA `cu130` index for GPU mode, or CPU index for CPU mode)
+- `onnxruntime-gpu` (GPU mode) or `onnxruntime` (CPU mode)
+- `rfdetr`
+- `flask>=3.0.0`
+- `gunicorn>=21.0.0`
+- `opencv-python>=4.8.0`
+- `pillow>=10.0.0`
+- `numpy>=1.24.0,<2.0.0`
+- `huggingface_hub` (for downloading the model and dataset)
+
+### Rust Backend Crates
+
+Key workspace dependencies in `rust_backend/Cargo.toml` (edition 2024):
+
+- Web & async runtime: `axum 0.8`, `tokio 1`, `tower-http 0.6`, `futures-util 0.3`
+- Inference & GPU: `ort 2.0.0-rc.15` (CUDA + TensorRT, dynamic loading), `cudarc 0.19` (`cuda-13000`), `nvml-wrapper 0.11`
+- Video & imaging: `gstreamer 0.25`, `gstreamer-app 0.25`, `gstreamer-video 0.25`, `turbojpeg 1.6`, `fast_image_resize 5`, `image 0.25`, `imageproc 0.25`
+- Tracking & storage: `nalgebra 0.33`, `rusqlite 0.32` (bundled SQLite), `csv 1`, `serde 1`, `serde_json 1`
+
+### Frontend Packages
+
+Key packages in `web_dashboard/frontend/package.json`:
+
+- `react 19`, `react-dom 19`
+- `typescript 7`
+- `vite 8`, `@vitejs/plugin-react`
+- `tailwindcss 4`, `@tailwindcss/vite`
+- `@radix-ui/*`, `lucide-react`, `motion`, `sonner`
 
 ---
 
@@ -92,9 +189,9 @@ cd Aavin_Aalumai_AI_Vision
 chmod +x *.sh scripts/*.sh
 ```
 
-### 2. Download the model weights
+### 2. Download the model weights (and optional dataset)
 
-Download the published artifacts from Hugging Face into `AAVIN_TRAINED_MODEL_CORE/`:
+Download the published model artifacts from Hugging Face into `AAVIN_TRAINED_MODEL_CORE/`:
 
 ```bash
 pip install -U huggingface_hub
@@ -103,16 +200,24 @@ hf download sanjithkarthik/aavin-detr-nano-544 --local-dir ./AAVIN_TRAINED_MODEL
 
 The Python scripts automatically find weights in `AAVIN_TRAINED_MODEL_CORE/model/`.
 
-The Rust backend looks for `model/rfdetr-nano-544.onnx` by default. Either symlink/copy the ONNX file into `model/` or set `AAVIN_MODEL_PATH`:
+The Rust backend looks for `model/rfdetr-nano-544.onnx` by default. Symlink or copy the ONNX file into `model/` (or set `AAVIN_MODEL_PATH`):
 
 ```bash
 mkdir -p model
 ln -s "$(pwd)/AAVIN_TRAINED_MODEL_CORE/model/rfdetr-nano-544.onnx" model/rfdetr-nano-544.onnx
 ```
 
-Alternatively, download the files directly:
+Direct download URLs:
 - ONNX: `https://huggingface.co/sanjithkarthik/aavin-detr-nano-544/resolve/main/model/rfdetr-nano-544.onnx`
 - PyTorch: `https://huggingface.co/sanjithkarthik/aavin-detr-nano-544/resolve/main/model/checkpoint_best_total.pth`
+
+If you plan to train or evaluate the model, also download the dataset:
+
+```bash
+hf download sanjithkarthik/aavin-detr-nano-544-dataset \
+    --repo-type dataset \
+    --local-dir ./dataset
+```
 
 ### 3. Install Python dependencies
 
@@ -313,6 +418,8 @@ CLI flags accepted by `aavin-server`: `--host`, `--port`, `--socket [path]`, `--
 
 ## Training, Evaluation & Export
 
+Ensure the dataset is downloaded into `dataset/` before running training or evaluation.
+
 ### Train RF-DETR Nano V2
 
 ```bash
@@ -372,7 +479,7 @@ Aavin-RFDETR/
 │   ├── model/                     # Gitignored; populated via Hugging Face download
 │   ├── metadata/                  # model_metadata.json, class_labels.yaml
 │   └── minimal_inference_example/ # Minimal standalone ONNX inference script
-├── dataset/                       # Annotated dataset (YOLO format)
+├── dataset/                       # Annotated dataset (YOLO format; also on Hugging Face)
 ├── aavin_deployment_package/      # Packaged deployment utilities and test samples
 ├── Aavin_Vision_Portable/         # Self-contained portable distribution (~230 MB)
 ├── install_dependencies.sh        # Automated Linux Python/ML environment installer
