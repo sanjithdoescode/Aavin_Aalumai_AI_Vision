@@ -136,6 +136,68 @@ fn oversized_or_stationary_wide_crate_cannot_poison_ref_size_and_deadlock_roi() 
 }
 
 #[test]
+fn nested_half_crate_does_not_steal_packets_or_split_subsequent_full_crates() {
+    let mut reg = CrateAccuracyRegulator::new(12, 0.25, 3);
+    let img_w = 1280;
+    let img_h = 720;
+
+    // 1. Nested low-score half-crate inside full crate (IoU ~ 0.54 < 0.55, IoMin ~ 0.97)
+    // must be suppressed in postprocess_detections instead of stealing packets/poisoning ref_crate_w.
+    let (mut b, mut s, mut c) = make_explicit_crate(464, 143, 916, 502, 24, 2);
+    s[0] = 0.779;
+    c[0] = 0;
+    b.push([459.0, 147.0, 714.0, 506.0]);
+    s.push(0.298);
+    c.push(0);
+    let pp = aavin_track::postprocess_detections(&b, &s, &c, img_w, img_h, 0.40, 0.288);
+    let pp_crates: Vec<[f32; 4]> = pp
+        .boxes
+        .iter()
+        .zip(pp.classes.iter())
+        .filter(|(_, cl)| **cl == 0 || **cl == 1)
+        .map(|(bx, _)| *bx)
+        .collect();
+    assert_eq!(pp_crates.len(), 1, "nested half-crate must be suppressed: {pp_crates:?}");
+
+    // 2. Even if narrow boxes (255x359) appear repeatedly in ROI, ref_crate_w must not shrink below
+    // plausible crate width or split a subsequent compact 24-packet crate (420x355, dark center divider).
+    for _ in 0..8 {
+        let (nb, ns, nc) = make_explicit_crate(459, 147, 714, 506, 10, 2);
+        let (rw, rh) = reg.get_reference_crate_size();
+        let pred = reg.get_predicted_crate_centers();
+        let mut crates = segment_crates_and_packets(
+            &nb, &ns, &nc, img_w, img_h, 56, "horizontal", rw, rh, None, Some(&pred),
+        );
+        reg.update_and_regulate(&mut crates, img_w, img_h, "horizontal", 0.20, true);
+    }
+
+    let mut frame_with_divider = BgrImage::new(img_w, img_h, 190);
+    for y in 145..500 {
+        for x in 635..645 {
+            frame_with_divider.set_pixel(x, y, [20, 20, 20]);
+        }
+    }
+    let (fb, fs, fc) = make_explicit_crate(430, 145, 850, 500, 24, 2);
+    let (rw, rh) = reg.get_reference_crate_size();
+    let pred = reg.get_predicted_crate_centers();
+    let full_segs = segment_crates_and_packets(
+        &fb,
+        &fs,
+        &fc,
+        img_w,
+        img_h,
+        56,
+        "horizontal",
+        rw,
+        rh,
+        Some(&frame_with_divider),
+        Some(&pred),
+    );
+    assert_eq!(full_segs.len(), 1, "single 24-packet full crate must never be split in half");
+    assert_eq!(full_segs[0].total_optical_packets, 24);
+}
+
+#[test]
 fn poisoned_ref_crate_w_self_heals_when_normal_crates_traverse_center() {
     let mut reg = CrateAccuracyRegulator::new(12, 0.25, 3);
     reg.motion_axis = "horizontal".to_string();

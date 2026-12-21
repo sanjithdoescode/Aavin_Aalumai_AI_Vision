@@ -373,21 +373,14 @@ pub fn refine_small_crates_bgr(
             && p2_b200_pre < 6
             && (15..24).contains(&valid_p2.len())
         {
-            let flip = {
-                let c_orig = active_img.crop(
-                    ax1.max(0) as usize,
-                    ay1.max(0) as usize,
-                    (ax1 + aw).max(0) as usize,
-                    (ay1 + ah).max(0) as usize,
-                );
-                let mut f = BgrImage::new(c_orig.width, c_orig.height, 0);
-                for y in 0..c_orig.height {
-                    for x in 0..c_orig.width {
-                        f.set_pixel(c_orig.width - 1 - x, y, c_orig.pixel(x, y));
-                    }
-                }
-                engine.predict_bgr_crop_raw(&f, 0, 0, f.width as i32, f.height as i32, rescue_conf)?
-            };
+            let flip = engine.predict_bgr_crop_flipped_raw(
+                active_img,
+                ax1,
+                ay1,
+                aw,
+                ah,
+                rescue_conf,
+            )?;
             let fused = fuse_tta_packet_views(&raw, &flip, MODEL_IN_W as f32, crop_conf, rescue_conf, 0.35);
             let valid_tta = map_and_filter(&fused, src_cw, src_ch, sx1, sy1, scale_x, scale_y, cb);
             if valid_tta.len() >= valid_p2.len() {
@@ -514,13 +507,13 @@ pub fn refine_small_crates_nv12(
             let flip = if let Some(precomputed) = tta_flip_opt {
                 precomputed
             } else {
-                let (_o, f) = engine.predict_nv12_crop_tta_pair_raw(
+                // Flip after resizing directly from NV12 CUDA memory without host roundtrips.
+                engine.predict_nv12_crop_flipped_raw(
                     y_ptr, y_stride, uv_ptr, uv_stride,
                     src_w as i32, src_h as i32,
                     sx1 as i32, sy1 as i32, src_cw as i32, src_ch as i32,
                     color, rescue_conf,
-                )?;
-                f
+                )?
             };
             let fused = fuse_tta_packet_views(&raw, &flip, MODEL_IN_W as f32, crop_conf, rescue_conf, 0.35);
             let valid_tta = map_and_filter(&fused, src_cw, src_ch, sx1, sy1, scale_x, scale_y, cb);

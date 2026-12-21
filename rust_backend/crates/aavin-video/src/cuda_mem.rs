@@ -16,9 +16,6 @@ struct GstCudaApi {
     memory_sync: GstCudaMemSyncFn,
 }
 
-unsafe impl Send for GstCudaApi {}
-unsafe impl Sync for GstCudaApi {}
-
 static GST_CUDA_API: OnceLock<Result<GstCudaApi, String>> = OnceLock::new();
 
 fn gst_cuda_api() -> Result<&'static GstCudaApi> {
@@ -61,19 +58,32 @@ pub struct MappedCudaNv12 {
 }
 
 impl MappedCudaNv12 {
-    pub fn map(sample: &gst::Sample, info: &gst_video::VideoInfo, color: Nv12ColorSpec) -> Result<Self> {
+    pub fn map(
+        sample: &gst::Sample,
+        info: &gst_video::VideoInfo,
+        color: Nv12ColorSpec,
+    ) -> Result<Self> {
+        if info.format() != gst_video::VideoFormat::Nv12 || info.width() < 2 || info.height() < 2 {
+            bail!("expected NV12 video with two nonempty planes");
+        }
         let buffer = sample.buffer().context("sample missing buffer")?;
         let api = gst_cuda_api()?;
         let mut vframe = MaybeUninit::<gst_video::ffi::GstVideoFrame>::uninit();
 
-        let (y_ptr, uv_ptr, y_stride, uv_stride, width, height) = unsafe {
+        // Sample ownership keeps the GstBuffer alive until Drop. Only device
+        // allocations may be passed as pointers to CUDA kernels.
+        let vf = unsafe {
             let buf_ptr = buffer.as_mut_ptr();
             let n_mem = gst::ffi::gst_buffer_n_memory(buf_ptr);
+            if n_mem == 0 {
+                bail!("empty NV12 buffer");
+            }
             for i in 0..n_mem {
                 let mem = gst::ffi::gst_buffer_peek_memory(buf_ptr, i);
-                if !mem.is_null() && (api.is_cuda_memory)(mem) != 0 {
-                    (api.memory_sync)(mem);
+                if mem.is_null() || (api.is_cuda_memory)(mem) == 0 {
+                    bail!("NV12 buffer contains non-CUDA memory");
                 }
+                (api.memory_sync)(mem);
             }
             let ok = gst_video::ffi::gst_video_frame_map(
                 vframe.as_mut_ptr(),
@@ -84,28 +94,35 @@ impl MappedCudaNv12 {
             if ok == 0 {
                 bail!("gst_video_frame_map(GST_MAP_CUDA_READ) failed");
             }
-            let vf = vframe.assume_init();
-            (
-                vf.data[0] as usize as u64,
-                vf.data[1] as usize as u64,
-                vf.info.stride[0],
-                vf.info.stride[1],
-                vf.info.width,
-                vf.info.height,
-            )
+            vframe.assume_init()
         };
-
-        Ok(Self {
-            vframe: unsafe { vframe.assume_init() },
-            _sample: sample.clone(),
-            y_ptr,
-            uv_ptr,
-            y_stride,
-            uv_stride,
-            width,
-            height,
+        // Construct the guard before validating the mapped layout so every
+        // successful map has exactly one unmap, including rejected frames.
+        let mapped = Self {
+            y_ptr: vf.data[0] as usize as u64,
+            uv_ptr: vf.data[1] as usize as u64,
+            y_stride: vf.info.stride[0],
+            uv_stride: vf.info.stride[1],
+            width: vf.info.width,
+            height: vf.info.height,
             color,
-        })
+            vframe: vf,
+            _sample: sample.clone(),
+        };
+        if mapped.width < 2
+            || mapped.height < 2
+            || mapped.width as u32 != info.width()
+            || mapped.height as u32 != info.height()
+            || mapped.y_ptr == 0
+            || mapped.uv_ptr == 0
+            || mapped.y_stride < mapped.width
+            || mapped.uv_stride < mapped.width
+            || mapped.y_stride.checked_mul(mapped.height).is_none()
+            || mapped.uv_stride.checked_mul(mapped.height).is_none()
+        {
+            bail!("invalid NV12 plane layout");
+        }
+        Ok(mapped)
     }
 }
 

@@ -3,7 +3,8 @@
 # into segmented Matroska (.mkv) files without re-encoding, enforcing a
 # single recorder lock, cumulative size cap, and free disk reserve.
 
-set -u
+set -eu
+umask 007
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
@@ -36,11 +37,9 @@ else
     exit 1
 fi
 
-MASKED_RTSP="$(printf '%s' "${RTSP_URL}" | sed -E 's#(rtsp://[^:/@]+:)[^@]+@#\1****@#')"
-
 # Segment duration in seconds (default: 300s = 5 minutes)
 SEGMENT_SECONDS="${1:-${AAVIN_RECORD_SEGMENT_SEC:-300}}"
-MAX_SIZE_TIME_NS=$((SEGMENT_SECONDS * 1000000000))
+
 
 OUT_BASE="${AAVIN_RECORD_DIR:-${PROJECT_ROOT}/recordings}"
 mkdir -p "${OUT_BASE}"
@@ -53,35 +52,16 @@ if ! flock -n 9; then
 fi
 
 MAX_GIB="${AAVIN_MAX_RECORD_GIB:-50}"
-MAX_BYTES=$((MAX_GIB * 1024 * 1024 * 1024))
+
 MIN_FREE_BYTES="${AAVIN_MIN_FREE_DISK_BYTES:-$((5 * 1024 * 1024 * 1024))}"
 
-free_disk_bytes() {
-    df -PB1 "${OUT_BASE}" | awk 'NR==2 {print $4}'
-}
+if ! [[ "$SEGMENT_SECONDS" =~ ^[1-9][0-9]{0,5}$ && "$MAX_GIB" =~ ^[1-9][0-9]{0,7}$ && "$MIN_FREE_BYTES" =~ ^(0|[1-9][0-9]{0,17})$ ]]; then
+    echo "[ERROR] Invalid recording duration or disk limits" >&2
+    exit 1
+fi
+MAX_BYTES=$((MAX_GIB * 1024 * 1024 * 1024))
 
-prune_oldest_recordings() {
-    local current_bytes free_bytes victim parent_dir
-    while true; do
-        current_bytes="$(du -sb "${OUT_BASE}" 2>/dev/null | awk '{print $1}')"
-        free_bytes="$(free_disk_bytes)"
-        if [[ "${current_bytes:-0}" -le "${MAX_BYTES}" && "${free_bytes:-0}" -ge "${MIN_FREE_BYTES}" ]]; then
-            return 0
-        fi
-        victim="$(find "${OUT_BASE}" -type f -name '*.mkv' -printf '%T@ %p\n' 2>/dev/null | sort -n | head -n 1 | cut -d' ' -f2-)"
-        if [[ -z "${victim}" ]]; then
-            if [[ "${free_bytes:-0}" -lt "${MIN_FREE_BYTES}" ]]; then
-                return 1
-            fi
-            return 0
-        fi
-        rm -f "${victim}"
-        parent_dir="$(dirname "${victim}")"
-        rmdir "${parent_dir}" 2>/dev/null || true
-    done
-}
-
-SESSION_DIR="${OUT_BASE}/session_$(date +%Y-%m-%d_%H-%M-%S)"
+SESSION_DIR="${OUT_BASE}/session_$(date +%Y-%m-%d_%H-%M-%S)_$$"
 mkdir -p "${SESSION_DIR}"
 
 LOG_FILE="${SESSION_DIR}/recorder.log"
@@ -95,8 +75,8 @@ cleanup() {
     STOP_REQUESTED=1
     echo "[$(date '+%Y-%m-%d %H:%M:%S')] Stop requested, finalizing active segment..." | tee -a "${LOG_FILE}"
     if [[ -n "${GST_PID}" ]] && kill -0 "${GST_PID}" 2>/dev/null; then
-        # SIGINT triggers EOS in gst-launch-1.0 -e so the MKV header is finalized cleanly
-        kill -INT "${GST_PID}" 2>/dev/null || true
+        # Let the recorder finalize the active fragment before closing it.
+        kill -TERM "${GST_PID}" 2>/dev/null || true
         wait "${GST_PID}" 2>/dev/null || true
     fi
     rm -f "${PID_FILE}"
@@ -106,33 +86,28 @@ cleanup() {
 
 trap cleanup INT TERM
 
-echo "[$(date '+%Y-%m-%d %H:%M:%S')] Recording started -> ${SESSION_DIR} (source=${MASKED_RTSP}, segment=${SEGMENT_SECONDS}s, cap=${MAX_GIB}GiB)" | tee -a "${LOG_FILE}"
+echo "[$(date '+%Y-%m-%d %H:%M:%S')] Recording started -> ${SESSION_DIR} (segment=${SEGMENT_SECONDS}s, cap=${MAX_GIB}GiB)" | tee -a "${LOG_FILE}"
 
 PART=0
 while [[ "${STOP_REQUESTED}" -eq 0 ]]; do
-    if ! prune_oldest_recordings; then
-        echo "[$(date '+%Y-%m-%d %H:%M:%S')] [ERROR] Free disk below ${MIN_FREE_BYTES} bytes after pruning; stopping recorder." | tee -a "${LOG_FILE}" >&2
-        rm -f "${PID_FILE}"
-        exit 1
-    fi
-
     PART=$((PART + 1))
     PART_PREFIX="$(printf 'part%03d' "${PART}")_$(date +%H%M%S)"
     OUT_PATTERN="${SESSION_DIR}/${PART_PREFIX}_%05d.mkv"
 
     echo "[$(date '+%Y-%m-%d %H:%M:%S')] Launching GStreamer pipeline (part ${PART}) -> ${OUT_PATTERN}" | tee -a "${LOG_FILE}"
 
-    gst-launch-1.0 -e \
-        rtspsrc location="${RTSP_URL}" protocols=tcp latency=200 \
-        ! rtph265depay \
-        ! h265parse config-interval=-1 \
-        ! splitmuxsink muxer=matroskamux max-size-time="${MAX_SIZE_TIME_NS}" location="${OUT_PATTERN}" \
-        >> "${LOG_FILE}" 2>&1 &
+    env -u AAVIN_CCTV_PASS -u AAVIN_CCTV_RTSP GST_DEBUG=0 /usr/bin/python3 -I "${SCRIPT_DIR}/recorder.py" \
+        "${OUT_PATTERN}" "${SEGMENT_SECONDS}" "${MAX_BYTES}" "${MIN_FREE_BYTES}" \
+        <<< "${RTSP_URL}" >> "${LOG_FILE}" 2>&1 &
     GST_PID=$!
-
-    wait "${GST_PID}"
-    EXIT_CODE=$?
+    EXIT_CODE=0
+    wait "${GST_PID}" || EXIT_CODE=$?
     GST_PID=""
+    if [[ "${EXIT_CODE}" -eq 2 ]]; then
+        echo "[ERROR] Recorder setup or retention failed, stopping." | tee -a "${LOG_FILE}" >&2
+        rm -f "${PID_FILE}"
+        exit 1
+    fi
 
     if [[ "${STOP_REQUESTED}" -eq 1 ]]; then
         break

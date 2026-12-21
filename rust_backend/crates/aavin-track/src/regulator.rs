@@ -166,7 +166,6 @@ pub struct CrateAccuracyRegulator {
     pub next_id: i64,
     pub tracks: BTreeMap<i64, CrateTrackRecord>,
     pub pending_exits: BTreeMap<i64, ExitRecord>,
-    pending_order: VecDeque<i64>,
     pub max_disappeared: i64,
     pub exit_disappear_frames: i64,
     pub iou_thresh: f64,
@@ -191,7 +190,6 @@ impl CrateAccuracyRegulator {
             next_id: 1,
             tracks: BTreeMap::new(),
             pending_exits: BTreeMap::new(),
-            pending_order: VecDeque::new(),
             max_disappeared,
             exit_disappear_frames: exit_disappear_frames.max(1),
             iou_thresh,
@@ -209,7 +207,6 @@ impl CrateAccuracyRegulator {
         self.next_id = 1;
         self.tracks.clear();
         self.pending_exits.clear();
-        self.pending_order.clear();
         self.motion_axis = "auto".to_string();
         self.axis_votes.clear();
         self.ref_w_samples.clear();
@@ -241,7 +238,6 @@ impl CrateAccuracyRegulator {
     pub fn mark_logged(&mut self, track_id: Option<i64>) {
         if let Some(tid) = track_id {
             self.pending_exits.remove(&tid);
-            self.pending_order.retain(|&id| id != tid);
             if let Some(tr) = self.tracks.get_mut(&tid) {
                 tr.is_logged = true;
                 tr.best_snapshot_frame = None;
@@ -671,10 +667,7 @@ impl CrateAccuracyRegulator {
     }
 
     fn insert_pending_exit(&mut self, tid: i64, rec: ExitRecord) {
-        if !self.pending_exits.contains_key(&tid) {
-            self.pending_order.push_back(tid);
-            self.pending_exits.insert(tid, rec);
-        }
+        self.pending_exits.entry(tid).or_insert(rec);
     }
 
     pub fn collect_exited_crates(
@@ -1016,16 +1009,19 @@ impl CrateAccuracyRegulator {
                     let fw_c = img_w.max(1) as f64;
                     let fh_c = img_h.max(1) as f64;
                     let aspect_c = bw_c / bh_c;
-                    let plausible_single_crate = bw_c <= 0.58 * fw_c && bh_c <= 0.68 * fh_c;
+                    let plausible_single_crate = bw_c >= 0.24 * fw_c
+                        && bw_c <= 0.58 * fw_c
+                        && bh_c >= 0.25 * fh_c
+                        && bh_c <= 0.68 * fh_c;
                     let within_ref_band = self
                         .ref_crate_w
-                        .is_none_or(|rw| (0.65 * rw..=1.35 * rw).contains(&bw_c))
+                        .is_none_or(|rw| (0.74 * rw..=1.35 * rw).contains(&bw_c))
                         && self
                             .ref_crate_h
-                            .is_none_or(|rh| (0.65 * rh..=1.35 * rh).contains(&bh_c));
+                            .is_none_or(|rh| (0.74 * rh..=1.35 * rh).contains(&bh_c));
                     if cr.is_explicit_box
                         && !is_clipped
-                        && (0.50..=1.75).contains(&aspect_c)
+                        && (0.72..=1.75).contains(&aspect_c)
                         && (6..=32).contains(&raw_pkt_count)
                         && plausible_single_crate
                         && within_ref_band
@@ -1294,13 +1290,8 @@ impl CrateAccuracyRegulator {
             }
         }
 
-        while self.pending_exits.len() > 24 {
-            if let Some(oldest) = self.pending_order.pop_front() {
-                self.pending_exits.remove(&oldest);
-            } else {
-                break;
-            }
-        }
+        // The producer drains every frame and applies backpressure at the durable
+        // journal. Evicting here could drop a qualified exit before it is staged.
 
         (displacements, vectors)
     }

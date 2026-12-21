@@ -49,6 +49,15 @@ fn mergesort_desc_indices(scores: &[f32]) -> Vec<usize> {
 
 /// Exact port of `AIModelEngine._nms_indices`.
 pub fn nms_indices(boxes: &[[f32; 4]], scores: &[f32], iou_thresh: f32) -> Vec<usize> {
+    nms_indices_with_iomin(boxes, scores, iou_thresh, None)
+}
+
+fn nms_indices_with_iomin(
+    boxes: &[[f32; 4]],
+    scores: &[f32],
+    iou_thresh: f32,
+    iomin_thresh: Option<f32>,
+) -> Vec<usize> {
     let n = boxes.len();
     if n <= 1 {
         return (0..n).collect();
@@ -71,9 +80,12 @@ pub fn nms_indices(boxes: &[[f32; 4]], scores: &[f32], iou_thresh: f32) -> Vec<u
             let oj = order[j];
             let bj = boxes[oj];
             let inter = box_inter(bi, bj);
-            let union = ai + box_area(bj) - inter;
+            let aj = box_area(bj);
+            let union = ai + aj - inter;
+            let min_a = ai.min(aj);
             let iou = if union > 0.0 { inter / union } else { 0.0 };
-            if iou > iou_thresh {
+            let iomin = if min_a > 0.0 { inter / min_a } else { 0.0 };
+            if iou > iou_thresh || iomin_thresh.is_some_and(|thr| iomin >= thr) {
                 keep[j] = false;
             }
         }
@@ -226,7 +238,7 @@ pub fn postprocess_detections(
     let mut out_c = Vec::new();
 
     if !cb.is_empty() {
-        let idx = nms_indices(&cb, &cs, 0.55);
+        let idx = nms_indices_with_iomin(&cb, &cs, 0.55, Some(0.75));
         for i in idx {
             out_b.push(cb[i]);
             out_s.push(cs[i]);

@@ -34,6 +34,7 @@ export interface FrameStatus {
   stream_subscribers: number;
   active_is_passed_locked?: boolean;
   active_is_logged?: boolean;
+  inspection_ready?: boolean;
 }
 
 export interface ShiftInfo {

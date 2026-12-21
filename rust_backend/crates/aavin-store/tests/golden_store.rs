@@ -115,7 +115,10 @@ fn snapshot_writer_writes_full_and_thumb() {
     let thumb = tmp.join("thumb_TEST.jpg");
     {
         let writer = AsyncSnapshotWriter::start(&tmp, 7, 5 * 1024 * 1024 * 1024);
-        writer.enqueue(snap.clone(), thumb.clone(), BgrImage::new(320, 240, 120));
+        writer.write(snap.clone(), thumb.clone(), BgrImage::new(320, 240, 120)).unwrap();
+        assert!(writer.write(tmp.join("missing/fail.jpg"), thumb.clone(), BgrImage::new(32, 24, 0)).is_err());
+        assert_eq!(writer.failure_count(), 1);
+        assert_eq!(writer.queue_depth(), 0);
     } // drop joins writer thread
     assert!(snap.exists() && std::fs::metadata(&snap).unwrap().len() > 100);
     assert!(thumb.exists() && std::fs::metadata(&thumb).unwrap().len() > 100);

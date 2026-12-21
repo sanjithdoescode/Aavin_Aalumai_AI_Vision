@@ -9,16 +9,15 @@ use aavin_infer::{
     refine_small_crates_nv12,
 };
 use aavin_track::{
-    ConveyorMotionDetector, CrateAccuracyRegulator, Detections, segment_crates_and_packets,
+    ConveyorMotionDetector, CrateAccuracyRegulator, Detections,
 };
 use anyhow::{Context, Result, bail};
 use gstreamer as gst;
-use gstreamer::glib::translate::ToGlibPtr;
 use gstreamer::prelude::*;
 use gstreamer_app as gst_app;
 use gstreamer_video as gst_video;
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
+use aavin_video::MappedCudaNv12;
 
 #[derive(Deserialize)]
 struct ReplayOracle {
@@ -31,9 +30,7 @@ struct ClipOracle {
     video_rel: String,
     fps: f64,
     frames_count: usize,
-    result_checksum: String,
     logged_crates: Vec<LoggedCrateOracle>,
-    log_checksum: String,
     frames: Vec<FrameOracle>,
 }
 
@@ -126,7 +123,8 @@ fn read_frames_ffmpeg(video: &Path, width: usize, height: usize, max_frames: usi
             Err(e) => return Err(e.into()),
         }
     }
-    let _ = child.wait();
+    anyhow::ensure!(child.wait()?.success(), "ffmpeg failed");
+    anyhow::ensure!(frames.len() == max_frames, "truncated clip: decoded {} of {max_frames}", frames.len());
     Ok(frames)
 }
 
@@ -214,58 +212,11 @@ fn step_pipeline(
     raw_frame: Option<&BgrImage>,
     gray_160: Option<Vec<u8>>,
 ) -> (Outcome, Vec<LoggedCrateOracle>) {
-    let (ref_w, ref_h) = reg.get_reference_crate_size();
-    let pred = reg.get_predicted_crate_centers();
-    let mut crates = segment_crates_and_packets(
-        &dets.boxes,
-        &dets.scores,
-        &dets.classes,
-        img_w,
-        img_h,
-        56,
-        "auto",
-        ref_w,
-        ref_h,
-        raw_frame,
-        Some(&pred),
+    let (crates, active_idx, _, _, _) = aavin_server::step_tracking_for_frame(
+        dets, img_w, img_h, raw_frame, gray_160, reg, motion, 0.20, false, 1.0 / fps,
     );
-    let (disps, vecs) = reg.update_and_regulate(&mut crates, img_w, img_h, "auto", 0.20, false);
-
-    if let Some(frame) = raw_frame {
-        let _ = motion.update(frame, &disps, Some(1.0 / fps), Some(&vecs));
-    } else if let Some(g) = gray_160 {
-        let _ = motion.update_gray_160x120(g, img_w, img_h, &disps, Some(1.0 / fps), Some(&vecs));
-    }
-
     let crates_in_view = crates.len();
-    let axis = reg.motion_axis.clone();
-    let gate_x = img_w as f64 * 0.50;
-    let gate_y = img_h as f64 * 0.52;
-    let gate_rank = |c: &aavin_track::SegmentedCrate| -> (u8, f64) {
-        let rank = if c.in_roi && !c.is_passed_locked {
-            0
-        } else if c.in_roi {
-            1
-        } else if !c.is_scanning {
-            2
-        } else {
-            3
-        };
-        let dist = if axis == "horizontal" {
-            (c.center.0 - gate_x).abs()
-        } else if axis == "vertical" {
-            (c.center.1 - gate_y).abs()
-        } else {
-            (c.center.0 - gate_x).hypot(c.center.1 - gate_y)
-        };
-        (rank, dist)
-    };
-
-    let outcome = if let Some(active) = crates.iter().min_by(|a, b| {
-        let ra = gate_rank(a);
-        let rb = gate_rank(b);
-        ra.0.cmp(&rb.0).then_with(|| ra.1.total_cmp(&rb.1))
-    }) {
+    let outcome = if let Some(active) = active_idx.map(|idx| &crates[idx]) {
         let ev = evaluate_crate_fields(
             &active.variant_counts,
             if active.dominant_id.is_empty() { None } else { Some(&active.dominant_id) },
@@ -322,19 +273,26 @@ fn step_pipeline(
     (outcome, logged)
 }
 
-fn sha256_hex(data: &[u8]) -> String {
-    let mut h = Sha256::new();
-    h.update(data);
-    format!("{:x}", h.finalize())
+fn validate_clip(clip: &ClipOracle) -> Result<()> {
+    anyhow::ensure!(clip.frames_count > 0 && clip.frames_count == clip.frames.len(), "invalid frame count");
+    for (idx, frame) in clip.frames.iter().enumerate() {
+        anyhow::ensure!(frame.frame_idx == idx, "out of sequence at frame {idx}");
+        for dets in [&frame.pass1, &frame.pass2] {
+            anyhow::ensure!(dets.classes.len() == dets.boxes.len() && dets.scores.len() == dets.boxes.len(),
+                            "invalid detection lengths at frame {idx}");
+        }
+    }
+    Ok(())
 }
 
-fn run_oracle_clip(engine: &mut InferenceEngine, root: &Path, name: &str, clip: &ClipOracle) -> Result<()> {
+fn run_oracle_clip(engine: Option<&mut InferenceEngine>, root: &Path, name: &str, clip: &ClipOracle) -> Result<bool> {
+    validate_clip(clip)?;
     let video_path = root.join(&clip.video_rel);
     let (vw, vh) = probe_video_size(&video_path)?;
     let raw_frames = read_frames_ffmpeg(&video_path, vw, vh, clip.frames_count)?;
     println!("\n=== ORACLE REPLAY [{name}]: {} ({vw}x{vh}, {} frames) ===", clip.video_rel, raw_frames.len());
 
-    // A) Pure Rust pipeline parity against Python's EXACT recorded pass2 detections (checksum gate!)
+    // A) Pure Rust pipeline parity against Python's EXACT recorded pass2 detections (compare all fields)
     let mut reg_det = CrateAccuracyRegulator::new(12, 0.25, 3);
     let mut mot_det = ConveyorMotionDetector::new(1.2, 10);
     let mut outcomes_exact = 0usize;
@@ -363,6 +321,10 @@ fn run_oracle_clip(engine: &mut InferenceEngine, root: &Path, name: &str, clip: 
         clip.logged_crates.len()
     );
 
+    anyhow::ensure!(outcomes_exact == clip.frames_count && logged_det == clip.logged_crates,
+                    "{name}: recorded detection replay changed, logs={logged_det:?}");
+    let Some(engine) = engine else { return Ok(true) };
+
     // B) Full end-to-end Rust TensorRT FP16 Pass-1 + Pass-2 + Track/Eval parity & latency
     let mut reg = CrateAccuracyRegulator::new(12, 0.25, 3);
     let mut mot = ConveyorMotionDetector::new(1.2, 10);
@@ -378,13 +340,11 @@ fn run_oracle_clip(engine: &mut InferenceEngine, root: &Path, name: &str, clip: 
     let mut t_p2 = Vec::new();
     let mut t_track = Vec::new();
     let mut t_tot = Vec::new();
-    let mut hasher = Sha256::new();
 
     for (i, frame_raw) in raw_frames.iter().enumerate() {
         let norm = if vw > 1280 { downscale_bgr_area(frame_raw, 1280, 720) } else { frame_raw.clone() };
         let hq = if vw > 1280 { Some(frame_raw) } else { None };
         let fo = &clip.frames[i];
-        let _ = fo.frame_idx;
 
         let t0 = Instant::now();
         let p1 = engine.predict_bgr(&norm, 0.40)?;
@@ -432,16 +392,12 @@ fn run_oracle_clip(engine: &mut InferenceEngine, root: &Path, name: &str, clip: 
 
         if out.dominant_id == fo.outcome.dominant_id { outcome_dom_match += 1; }
         if out == fo.outcome { outcome_exact += 1; }
-        hasher.update(serde_json::to_vec(&out)?);
         logged_rt.extend(l);
     }
 
     let n = raw_frames.len().max(1);
     let mae = |v: &[isize]| v.iter().sum::<isize>() as f64 / n as f64;
     let mx = |v: &[isize]| v.iter().copied().max().unwrap_or(0);
-    let res_sum = format!("{:x}", hasher.finalize());
-    let log_sum = sha256_hex(&serde_json::to_vec(&logged_rt)?);
-
     println!(
         "  [B] Rust E2E TRT FP16: P1 crates={p1_crate_match}/{n} pkt_diff(mean={:.2}, max={}) | P2 crates={p2_crate_match}/{n} pkt_diff(mean={:.2}, max={})",
         mae(&p1_pkt_diffs), mx(&p1_pkt_diffs), mae(&p2_pkt_diffs), mx(&p2_pkt_diffs)
@@ -449,10 +405,6 @@ fn run_oracle_clip(engine: &mut InferenceEngine, root: &Path, name: &str, clip: 
     println!(
         "      outcome dom={outcome_dom_match}/{n} exact={outcome_exact}/{n} | logged={} (exp {})",
         logged_rt.len(), clip.logged_crates.len()
-    );
-    println!(
-        "      checksums: result={} (exp {}) | log={} (exp {})",
-        &res_sum[..12], &clip.result_checksum[..12], &log_sum[..12], &clip.log_checksum[..12]
     );
     if logged_rt != clip.logged_crates {
         println!("      logged diff: got={logged_rt:?} exp={:?}", clip.logged_crates);
@@ -465,40 +417,39 @@ fn run_oracle_clip(engine: &mut InferenceEngine, root: &Path, name: &str, clip: 
         percentile(&mut t_tot, 0.50), percentile(&mut t_tot, 0.95),
         1000.0 / percentile(&mut t_tot, 0.50).max(0.01),
     );
-    Ok(())
+    anyhow::ensure!(logged_rt == clip.logged_crates, "{name}: GPU crate log mismatch");
+    Ok(outcome_exact == n)
 }
 
-fn run_nvdec_5mp_bench(engine: &mut InferenceEngine, root: &Path, clip: &ClipOracle) -> Result<()> {
+struct StopOnDrop(gst::Pipeline);
+impl Drop for StopOnDrop {
+    fn drop(&mut self) {
+        let _ = self.0.set_state(gst::State::Null);
+    }
+}
+
+fn run_nvdec_5mp_bench(engine: &mut InferenceEngine, root: &Path, clip: &ClipOracle) -> Result<bool> {
+    validate_clip(clip)?;
     gst::init()?;
     let video_path = root.join(&clip.video_rel);
-    let pipe_str = format!(
-        "filesrc location=\"{}\" ! matroskademux ! h265parse ! nvh265dec ! video/x-raw(memory:CUDAMemory),format=NV12 ! appsink name=sink sync=false max-buffers=4 drop=false",
-        video_path.display()
-    );
-    let pipeline = gst::parse::launch(&pipe_str)?
+    let pipe_str = "filesrc name=input ! matroskademux ! h265parse ! nvh265dec ! video/x-raw(memory:CUDAMemory),format=NV12 ! appsink name=sink sync=false max-buffers=4 drop=false";
+    let pipeline = gst::parse::launch(pipe_str)?
         .downcast::<gst::Pipeline>()
         .map_err(|_| anyhow::anyhow!("not a pipeline"))?;
+    pipeline.by_name("input").context("missing file source")?
+        .set_property("location", video_path.to_str().context("invalid filename")?);
     let appsink = pipeline
         .by_name("sink")
         .context("missing appsink")?
         .downcast::<gst_app::AppSink>()
         .map_err(|_| anyhow::anyhow!("not an appsink"))?;
+    let _stop = StopOnDrop(pipeline.clone());
     pipeline.set_state(gst::State::Playing)?;
 
     println!(
         "\n=== ZERO-COPY 5MP NVDEC BENCH (batched_tta={}) ===",
         engine.has_batched_tta()
     );
-    // Load libgstcuda-1.0.so.0::gst_cuda_memory_sync & gst_is_cuda_memory (required on GStreamer >= 1.24)
-    type GstIsCudaMemFn = unsafe extern "C" fn(*mut gst::ffi::GstMemory) -> i32;
-    type GstCudaMemSyncFn = unsafe extern "C" fn(*mut gst::ffi::GstMemory);
-    let _gstcuda_lib = unsafe { libloading::Library::new("libgstcuda-1.0.so.0") }
-        .context("dlopen libgstcuda-1.0.so.0")?;
-    let gst_is_cuda_memory: GstIsCudaMemFn = unsafe { *_gstcuda_lib.get(b"gst_is_cuda_memory\0")? };
-    let gst_cuda_memory_sync: GstCudaMemSyncFn =
-        unsafe { *_gstcuda_lib.get(b"gst_cuda_memory_sync\0")? };
-
-    const GST_MAP_CUDA_READ: u32 = gst::ffi::GST_MAP_READ | (1 << 17);
     let color = Nv12ColorSpec::default(); // Studio-range BT.601 matching OpenCV untagged MKV parity
 
     let mut reg = CrateAccuracyRegulator::new(12, 0.25, 3);
@@ -514,6 +465,8 @@ fn run_nvdec_5mp_bench(engine: &mut InferenceEngine, root: &Path, clip: &ClipOra
     let mut p1_pkt_diffs = Vec::new();
     let mut p2_pkt_diffs = Vec::new();
     let mut frame_idx = 0usize;
+    let mut exact = 0usize;
+    let mut logged = Vec::new();
 
     while frame_idx < clip.frames_count {
         let Some(sample) = appsink.try_pull_sample(gst::ClockTime::from_seconds(3)) else {
@@ -521,36 +474,13 @@ fn run_nvdec_5mp_bench(engine: &mut InferenceEngine, root: &Path, clip: &ClipOra
         };
         let caps = sample.caps().context("missing caps")?;
         let info = gst_video::VideoInfo::from_caps(caps)?;
-        let buffer = sample.buffer().context("missing buffer")?;
         let fo = &clip.frames[frame_idx];
 
         let t0 = Instant::now();
-        let (p1, p2, gray_160, dt_p1, dt_p2, did_crop) = unsafe {
-            let n_mem = gst::ffi::gst_buffer_n_memory(buffer.as_mut_ptr());
-            for mi in 0..n_mem {
-                let mem = gst::ffi::gst_buffer_peek_memory(buffer.as_mut_ptr(), mi);
-                if !mem.is_null() && gst_is_cuda_memory(mem) != 0 {
-                    gst_cuda_memory_sync(mem);
-                }
-            }
-            let mut vframe = std::mem::MaybeUninit::<gst_video::ffi::GstVideoFrame>::uninit();
-            let ok = gstreamer_video::ffi::gst_video_frame_map(
-                vframe.as_mut_ptr(),
-                info.to_glib_none().0 as *mut _,
-                buffer.as_mut_ptr(),
-                GST_MAP_CUDA_READ,
-            );
-            if ok == 0 {
-                bail!("gst_video_frame_map GST_MAP_CUDA failed at frame {frame_idx}");
-            }
-            let mut vframe = vframe.assume_init();
-            let y_p = vframe.data[0] as usize as u64;
-            let uv_p = vframe.data[1] as usize as u64;
-            let ys = vframe.info.stride[0];
-            let uvs = vframe.info.stride[1];
-            let w = vframe.info.width;
-            let h = vframe.info.height;
-
+        let (p1, p2, gray_160, bgr, dt_p1, dt_p2, did_crop) = {
+            let mapped = MappedCudaNv12::map(&sample, &info, color)?;
+            let (y_p, ys, uv_p, uvs) = (mapped.y_ptr, mapped.y_stride, mapped.uv_ptr, mapped.uv_stride);
+            let (w, h) = (mapped.width, mapped.height);
             let p1 = engine.predict_nv12_device(y_p, ys, uv_p, uvs, w, h, 1280, 720, color, 0.40)?;
             let dt_p1 = t0.elapsed().as_secs_f64() * 1000.0;
 
@@ -570,19 +500,26 @@ fn run_nvdec_5mp_bench(engine: &mut InferenceEngine, root: &Path, clip: &ClipOra
                     max_crops: 1,
                     enable_crop_enhance: false,
                     enable_tta: true,
-                    allow_tta: frame_idx % 2 == 0,
+                    allow_tta: frame_idx.is_multiple_of(2),
                     disable_refine: false,
                 },
             )?;
             let dt_p2 = t1.elapsed().as_secs_f64() * 1000.0;
             let gray_160 = engine.extract_nv12_motion_gray_160x120(y_p, ys, w, h, color.full_range)?;
 
-            gstreamer_video::ffi::gst_video_frame_unmap(&mut vframe);
-            (p1, p2, gray_160, dt_p1, dt_p2, did_crop)
+            let bgr = if p2.is_empty() { None } else {
+                match engine.take_nv12_work_bgr(1280, 720)? {
+                    Some(img) => Some(img),
+                    None => Some(engine.extract_nv12_bgr_crop(y_p, ys, uv_p, uvs, w, h, 0, 0, w, h, 1280, 720, color)?),
+                }
+            };
+            (p1, p2, gray_160, bgr, dt_p1, dt_p2, did_crop)
         };
 
         let t2 = Instant::now();
-        let (_out, _logged) = step_pipeline(&mut reg, &mut mot, &p2, 1280, 720, clip.fps, None, Some(gray_160));
+        let (out, events) = step_pipeline(&mut reg, &mut mot, &p2, 1280, 720, clip.fps, bgr.as_ref(), Some(gray_160));
+        exact += usize::from(out == fo.outcome);
+        logged.extend(events);
         let dt_m = t2.elapsed().as_secs_f64() * 1000.0;
         let dt_all = t0.elapsed().as_secs_f64() * 1000.0;
 
@@ -606,7 +543,9 @@ fn run_nvdec_5mp_bench(engine: &mut InferenceEngine, root: &Path, clip: &ClipOra
     }
 
     pipeline.set_state(gst::State::Null)?;
-    let n = frame_idx.max(1);
+    anyhow::ensure!(frame_idx == clip.frames_count, "NVDEC stopped after {frame_idx} frames");
+    let n = frame_idx;
+    println!("  NVDEC outcomes exact={exact}/{n}, logged={logged:?}");
     let mae = |v: &[isize]| v.iter().sum::<isize>() as f64 / n as f64;
     let mx = |v: &[isize]| v.iter().copied().max().unwrap_or(0);
     println!(
@@ -624,7 +563,8 @@ fn run_nvdec_5mp_bench(engine: &mut InferenceEngine, root: &Path, clip: &ClipOra
         percentile(&mut t_tot, 0.50), percentile(&mut t_tot, 0.95),
         1000.0 / percentile(&mut t_tot, 0.50).max(0.01),
     );
-    Ok(())
+    anyhow::ensure!(logged == clip.logged_crates, "NVDEC crate log mismatch");
+    Ok(exact == n)
 }
 
 fn main() -> Result<()> {
@@ -650,6 +590,17 @@ fn main() -> Result<()> {
         },
         device_id: 0,
     };
+    let oracle: ReplayOracle = serde_json::from_str(&std::fs::read_to_string(
+        root.join("rust_backend/fixtures/video_replay_oracle.json"),
+    )?)?;
+
+    if mode == "replay" {
+        run_oracle_clip(None, &root, "demo_720p", &oracle.demo_720p)?;
+        run_oracle_clip(None, &root, "cctv_5mp_mkv", &oracle.cctv_5mp_mkv)?;
+        return Ok(());
+    }
+    anyhow::ensure!(matches!(mode, "oracle" | "all" | "nvdec"), "expected replay, oracle, nvdec or all");
+    let mut exact = true;
     let mut engine = InferenceEngine::new(&cfg)?;
     println!(
         "Engine initialized: {} | batched_tta={} | init={:.3}s",
@@ -658,16 +609,18 @@ fn main() -> Result<()> {
         t_init.elapsed().as_secs_f64()
     );
 
-    let oracle: ReplayOracle = serde_json::from_str(&std::fs::read_to_string(
-        root.join("rust_backend/fixtures/video_replay_oracle.json"),
-    )?)?;
-
     if mode == "oracle" || mode == "all" {
-        run_oracle_clip(&mut engine, &root, "demo_720p", &oracle.demo_720p)?;
-        run_oracle_clip(&mut engine, &root, "cctv_5mp_mkv", &oracle.cctv_5mp_mkv)?;
+        exact &= run_oracle_clip(Some(&mut engine), &root, "demo_720p", &oracle.demo_720p)?;
+        exact &= run_oracle_clip(Some(&mut engine), &root, "cctv_5mp_mkv", &oracle.cctv_5mp_mkv)?;
     }
     if mode == "nvdec" || mode == "all" {
-        run_nvdec_5mp_bench(&mut engine, &root, &oracle.cctv_5mp_mkv)?;
+        exact &= run_nvdec_5mp_bench(&mut engine, &root, &oracle.cctv_5mp_mkv)?;
+    }
+    if !exact {
+        eprintln!("GPU frame outcomes differ from Python fixtures");
+        if args.iter().any(|arg| arg == "--strict") {
+            bail!("strict GPU parity failed");
+        }
     }
     Ok(())
 }

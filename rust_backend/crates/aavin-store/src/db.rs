@@ -58,9 +58,11 @@ impl ProductionDB {
         }
         let conn = Connection::open(&db_path)
             .with_context(|| format!("open SQLite DB {}", db_path.display()))?;
+        // The worker may delete its journal entry immediately after commit.
+        // Flush the production WAL before acknowledging the separate outbox.
         conn.execute_batch(
             "PRAGMA journal_mode=WAL;
-             PRAGMA synchronous=NORMAL;
+             PRAGMA synchronous=FULL;
              PRAGMA busy_timeout=5000;",
         )?;
         let db = Self {
@@ -270,8 +272,8 @@ impl ProductionDB {
         })
     }
 
-    fn insert_crate_tx(tx: &rusqlite::Transaction<'_>, shift_id: i64, cr: &CrateRecord) -> Result<()> {
-        let now_str = Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
+    fn insert_crate_tx(tx: &rusqlite::Transaction<'_>, shift_id: i64, cr: &CrateRecord, observed: chrono::DateTime<Local>) -> Result<()> {
+        let now_str = observed.format("%Y-%m-%d %H:%M:%S").to_string();
         tx.execute(
             "INSERT INTO crates (
                 shift_id, crate_id, created_at, timestamp_str,
@@ -374,10 +376,22 @@ impl ProductionDB {
         booth: &BoothState,
         alert: Option<&AlertRecord>,
     ) -> Result<()> {
+        self.persist_inspection_at(shift_id, crate_rec, totals, booth, alert, Local::now())
+    }
+
+    pub fn persist_inspection_at(
+        &self,
+        shift_id: i64,
+        crate_rec: &CrateRecord,
+        totals: &ShiftTotalsUpdate,
+        booth: &BoothState,
+        alert: Option<&AlertRecord>,
+        observed: chrono::DateTime<Local>,
+    ) -> Result<()> {
         let started = Instant::now();
         let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let tx = conn.transaction()?;
-        Self::insert_crate_tx(&tx, shift_id, crate_rec)?;
+        Self::insert_crate_tx(&tx, shift_id, crate_rec, observed)?;
         if Self::update_shift_totals_tx(&tx, shift_id, totals)? != 1 {
             anyhow::bail!("Shift {shift_id} no longer exists");
         }

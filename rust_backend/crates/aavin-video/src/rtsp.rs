@@ -229,7 +229,7 @@ fn run_rtsp_session(
         ("rtph265depay", "h265parse", "nvh265dec")
     };
     let pipe_desc = format!(
-        "rtspsrc location=\"{rtsp_url}\" protocols=tcp latency=50 drop-on-latency=true \
+        "rtspsrc name=camera protocols=tcp latency=50 drop-on-latency=true \
          tcp-timeout=5000000 retry=10 ! {depay} ! {parse} ! {dec} ! \
          video/x-raw(memory:CUDAMemory),format=NV12 ! \
          appsink name=sink sync=false max-buffers=2 drop=true"
@@ -238,6 +238,8 @@ fn run_rtsp_session(
         .context("gst parse RTSP pipeline")?
         .downcast::<gst::Pipeline>()
         .map_err(|_| anyhow::anyhow!("parsed element is not a Pipeline"))?;
+    pipeline.by_name("camera").context("missing RTSP source")?
+        .set_property("location", rtsp_url);
     let appsink = pipeline
         .by_name("sink")
         .context("missing appsink")?
@@ -264,15 +266,13 @@ fn run_rtsp_session(
             match msg.view() {
                 gst::MessageView::Error(err) => {
                     record_gst_diagnostic(format!(
-                        "[gst-error] {} ({:?})",
-                        err.error(),
-                        err.debug()
+                        "[gst-error] {:?}", err.error().domain()
                     ));
                     let _ = pipeline.set_state(gst::State::Null);
                     return Ok(produced);
                 }
                 gst::MessageView::Warning(w) => {
-                    record_gst_diagnostic(format!("[gst-warn] {}", w.error()));
+                    record_gst_diagnostic(format!("[gst-warn] {:?}", w.error().domain()));
                 }
                 gst::MessageView::Eos(_) => {
                     record_gst_diagnostic("RTSP stream EOS received; reconnecting");

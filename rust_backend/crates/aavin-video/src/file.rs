@@ -137,7 +137,6 @@ fn downscale_bgr(src: &BgrImage, dst_w: usize, dst_h: usize) -> BgrImage {
 }
 
 fn build_file_pipeline_desc(path: &Path, codec: &str, use_nvdec: bool) -> (String, bool) {
-    let loc = path.to_string_lossy();
     let ext = path
         .extension()
         .and_then(|e| e.to_str())
@@ -156,7 +155,7 @@ fn build_file_pipeline_desc(path: &Path, codec: &str, use_nvdec: bool) -> (Strin
             if codec == "hevc" && caps.get("nvh265dec").copied().unwrap_or(false) {
                 return (
                     format!(
-                        "filesrc location=\"{loc}\" ! {dmx} ! h265parse ! nvh265dec ! \
+                        "filesrc name=input ! {dmx} ! h265parse ! nvh265dec ! \
                          video/x-raw(memory:CUDAMemory),format=NV12 ! appsink name=sink sync=false max-buffers=4 drop=false"
                     ),
                     true,
@@ -165,7 +164,7 @@ fn build_file_pipeline_desc(path: &Path, codec: &str, use_nvdec: bool) -> (Strin
             if codec == "h264" && caps.get("nvh264dec").copied().unwrap_or(false) {
                 return (
                     format!(
-                        "filesrc location=\"{loc}\" ! {dmx} ! h264parse ! nvh264dec ! \
+                        "filesrc name=input ! {dmx} ! h264parse ! nvh264dec ! \
                          video/x-raw(memory:CUDAMemory),format=NV12 ! appsink name=sink sync=false max-buffers=4 drop=false"
                     ),
                     true,
@@ -175,8 +174,8 @@ fn build_file_pipeline_desc(path: &Path, codec: &str, use_nvdec: bool) -> (Strin
     }
 
     (
-        format!(
-            "filesrc location=\"{loc}\" ! decodebin ! videoconvert ! \
+        String::from(
+            "filesrc name=input ! decodebin ! videoconvert ! \
              video/x-raw,format=BGR ! appsink name=sink sync=false max-buffers=4 drop=false"
         ),
         false,
@@ -218,6 +217,7 @@ impl VideoFileReader {
                     };
 
                     let produced = run_one_file_pass(
+                        &path,
                         &desc,
                         is_nvdec,
                         cfg.paced,
@@ -226,6 +226,7 @@ impl VideoFileReader {
                         &tx,
                         &r_fid,
                         &r_epoch,
+                        cfg.max_loops,
                     )
                     .unwrap_or_else(|e| {
                         record_gst_diagnostic(format!("VideoFileReader error: {e:#}"));
@@ -241,8 +242,7 @@ impl VideoFileReader {
                         thread::sleep(Duration::from_millis(50));
                         continue;
                     }
-                    loops_done += 1;
-                    r_epoch.fetch_add(1, Ordering::AcqRel);
+                    loops_done = r_epoch.fetch_add(1, Ordering::AcqRel) + 1;
                 }
             })
             .ok();
@@ -290,6 +290,7 @@ impl Drop for VideoFileReader {
 
 #[allow(clippy::too_many_arguments)]
 fn run_one_file_pass(
+    path: &Path,
     desc: &str,
     is_nvdec: bool,
     paced: bool,
@@ -298,12 +299,15 @@ fn run_one_file_pass(
     tx: &Sender<CapturedVideoFrame>,
     frame_id: &AtomicU64,
     loop_epoch: &AtomicU64,
+    max_loops: Option<u64>,
 ) -> Result<u64> {
     gst::init().context("gst::init failed")?;
     let pipeline = gst::parse::launch(desc)
         .with_context(|| format!("parse file pipeline: {desc}"))?
         .downcast::<gst::Pipeline>()
         .map_err(|_| anyhow::anyhow!("not a pipeline"))?;
+    pipeline.by_name("input").context("missing file source")?
+        .set_property("location", path.to_str().context("invalid filename")?);
     let appsink = pipeline
         .by_name("sink")
         .context("missing appsink")?
@@ -316,14 +320,10 @@ fn run_one_file_pass(
     let mut next_emit = Instant::now();
 
     while running.load(Ordering::Acquire) {
-        while let Some(msg) = bus.pop_filtered(&[gst::MessageType::Error, gst::MessageType::Eos]) {
+        while let Some(msg) = bus.pop_filtered(&[gst::MessageType::Error]) {
             match msg.view() {
                 gst::MessageView::Error(err) => {
                     record_gst_diagnostic(format!("[file-gst-error] {}", err.error()));
-                    let _ = pipeline.set_state(gst::State::Null);
-                    return Ok(produced);
-                }
-                gst::MessageView::Eos(_) => {
                     let _ = pipeline.set_state(gst::State::Null);
                     return Ok(produced);
                 }
@@ -333,7 +333,17 @@ fn run_one_file_pass(
 
         let Some(sample) = appsink.try_pull_sample(gst::ClockTime::from_mseconds(200)) else {
             if appsink.is_eos() {
-                break;
+                // Drain the sink before seeking. Reuse the decoder and its surface pool.
+                let next = loop_epoch.load(Ordering::Acquire) + 1;
+                if produced == 0 || max_loops.is_some_and(|limit| next >= limit)
+                    || pipeline.seek_simple(gst::SeekFlags::FLUSH | gst::SeekFlags::ACCURATE,
+                                            gst::ClockTime::ZERO).is_err()
+                {
+                    break;
+                }
+                loop_epoch.store(next, Ordering::Release);
+                next_emit = Instant::now();
+                produced = 0;
             }
             continue;
         };
@@ -358,22 +368,11 @@ fn run_one_file_pass(
             let Some((work_w, work_h)) = compute_work_dimensions(w, h) else {
                 continue;
             };
-            let stride = info.stride()[0].max(0) as usize;
-            let mut tight = vec![0u8; w * h * 3];
-            let src = map.as_slice();
-            for row in 0..h {
-                let s0 = row * stride;
-                let d0 = row * w * 3;
-                if s0 + w * 3 <= src.len() {
-                    tight[d0..d0 + w * 3].copy_from_slice(&src[s0..s0 + w * 3]);
-                }
-            }
-            drop(map);
-            let full = BgrImage {
-                width: w,
-                height: h,
-                data: tight,
+            let Some(full) = crate::source::unpack_bgr(map.as_slice(), w, h, info.stride()[0]) else {
+                record_gst_diagnostic("Invalid or truncated BGR frame");
+                continue;
             };
+            drop(map);
             if (work_w, work_h) != (w, h) {
                 let norm = downscale_bgr(&full, work_w, work_h);
                 FramePayload::HostBgr {
@@ -389,9 +388,8 @@ fn run_one_file_pass(
         };
 
         if paced {
-            let now = Instant::now();
-            if next_emit > now {
-                thread::sleep((next_emit - now).min(Duration::from_millis(50)));
+            while running.load(Ordering::Acquire) && Instant::now() < next_emit {
+                thread::sleep(next_emit.saturating_duration_since(Instant::now()).min(Duration::from_millis(50)));
             }
             next_emit = Instant::now().max(next_emit + frame_interval);
         }

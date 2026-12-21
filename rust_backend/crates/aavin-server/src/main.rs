@@ -1,4 +1,5 @@
-use std::os::unix::fs::PermissionsExt;
+use aavin_server::routes::LoginPeer;
+use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 use std::time::Duration;
 
 use aavin_server::{AppState, PipelineCmd, ServerConfig, SseEvent, VisionPipeline, build_router};
@@ -15,7 +16,44 @@ async fn main() -> Result<()> {
     let (cmd_tx, cmd_rx) = bounded::<PipelineCmd>(32);
 
     let state = AppState::init(cfg.clone(), jpeg_hub, cmd_tx.clone())?;
+    enum Endpoint {
+        Unix(UnixListener),
+        Tcp(TcpListener),
+    }
+    let endpoint = if cfg.use_socket {
+        if let Some(parent) = cfg.socket_path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        if let Ok(meta) = cfg.socket_path.symlink_metadata() {
+            anyhow::ensure!(
+                meta.file_type().is_socket(),
+                "refusing to unlink a non-socket"
+            );
+            match tokio::net::UnixStream::connect(&cfg.socket_path).await {
+                Err(e) if e.kind() == std::io::ErrorKind::ConnectionRefused => {
+                    std::fs::remove_file(&cfg.socket_path)?;
+                }
+                _ => anyhow::bail!("socket already in use or inaccessible"),
+            }
+        }
+        let listener = UnixListener::bind(&cfg.socket_path)
+            .with_context(|| format!("bind Unix socket {}", cfg.socket_path.display()))?;
+        std::fs::set_permissions(&cfg.socket_path, std::fs::Permissions::from_mode(0o660))?;
+        Endpoint::Unix(listener)
+    } else {
+        let addr = format!("{}:{}", cfg.host, cfg.port);
+        let listener = TcpListener::bind(&addr)
+            .await
+            .with_context(|| format!("bind TCP {addr}"))?;
+        Endpoint::Tcp(listener)
+    };
+
     let mut pipeline = VisionPipeline::start(state.clone(), cmd_rx, encoder)?;
+
+    let worker_state = state.clone();
+    let persistence = std::thread::Builder::new()
+        .name("InspectionWriter".into())
+        .spawn(move || worker_state.run_persistence_worker())?;
 
     // 4 Hz SSE telemetry tick publisher
     let tick_state = state.clone();
@@ -42,79 +80,79 @@ async fn main() -> Result<()> {
         println!("   Unix Socket:          {}", cfg.socket_path.display());
     } else {
         println!("   Localhost Dashboard:  http://{}:{}", cfg.host, cfg.port);
-        println!("   Overhead Kiosk View:  http://{}:{}/monitor", cfg.host, cfg.port);
+        println!(
+            "   Overhead Kiosk View:  http://{}:{}/monitor",
+            cfg.host, cfg.port
+        );
     }
     println!("   Data Directory:       {}", cfg.data_dir.display());
     println!("   Frontend Dist:        {}", cfg.frontend_dist.display());
-    println!("   Initial Source:       {}", aavin_video::mask_rtsp_url(&cfg.initial_camera_source));
+    println!(
+        "   Initial Source:       {}",
+        aavin_video::mask_rtsp_url(&cfg.initial_camera_source)
+    );
     println!(
         "   Operator Token File:  {}",
         cfg.data_dir.join(".aavin_api_token").display()
     );
     println!("======================================================================\n");
 
-    let shutdown_state = state.clone();
-    let shutdown_future = async move {
-        shutdown_signal().await;
-        shutdown_state.request_shutdown();
-    };
-
-    let serve_res = if cfg.use_socket {
-        if let Some(parent) = cfg.socket_path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        if cfg.socket_path.exists() {
-            let _ = std::fs::remove_file(&cfg.socket_path);
-        }
-        let listener = UnixListener::bind(&cfg.socket_path)
-            .with_context(|| format!("bind Unix socket {}", cfg.socket_path.display()))?;
-        let _ = std::fs::set_permissions(&cfg.socket_path, std::fs::Permissions::from_mode(0o660));
-        match tokio::time::timeout(
-            Duration::from_secs(5),
-            axum::serve(listener, app).with_graceful_shutdown(shutdown_future),
-        )
-        .await
-        {
-            Ok(res) => res,
-            Err(_) => {
-                eprintln!("[Server] Timed out draining HTTP connections after 5s; forcing exit");
-                Ok(())
-            }
-        }
-    } else {
-        let addr = format!("{}:{}", cfg.host, cfg.port);
-        let listener = TcpListener::bind(&addr)
-            .await
-            .with_context(|| format!("bind TCP {addr}"))?;
-        match tokio::time::timeout(
-            Duration::from_secs(5),
-            axum::serve(listener, app).with_graceful_shutdown(shutdown_future),
-        )
-        .await
-        {
-            Ok(res) => res,
-            Err(_) => {
-                eprintln!("[Server] Timed out draining HTTP connections after 5s; forcing exit");
-                Ok(())
-            }
-        }
+    let serve_res = match endpoint {
+        Endpoint::Unix(listener) => serve(listener, app, &state).await,
+        Endpoint::Tcp(listener) => serve(listener, app, &state).await,
     };
 
     tick_task.abort();
     state.request_shutdown();
     let join_res = tokio::time::timeout(
         Duration::from_secs(3),
-        tokio::task::spawn_blocking(move || pipeline.join()),
+        tokio::task::spawn_blocking(move || {
+            let result = pipeline.join();
+            persistence
+                .join()
+                .map_err(|_| anyhow::anyhow!("inspection writer panicked"))?;
+            result
+        }),
     )
     .await;
     if cfg.use_socket {
         let _ = std::fs::remove_file(&cfg.socket_path);
     }
     serve_res.context("axum::serve error")?;
-    if let Ok(Ok(Err(e))) = join_res {
-        return Err(e);
-    }
+    join_res
+        .context("pipeline shutdown deadline exceeded")?
+        .context("pipeline join task failed")??;
     Ok(())
+}
+
+async fn serve<L: axum::serve::Listener>(
+    listener: L,
+    app: axum::Router,
+    state: &AppState,
+) -> std::io::Result<()>
+where
+    L::Addr: std::fmt::Debug,
+    for<'a> LoginPeer: axum::extract::connect_info::Connected<axum::serve::IncomingStream<'a, L>>,
+{
+    use std::future::IntoFuture;
+    let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+    let server = axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<LoginPeer>(),
+    )
+    .with_graceful_shutdown(async {
+        let _ = rx.await;
+    })
+    .into_future();
+    tokio::pin!(server);
+    tokio::select! {
+        result = &mut server => return result,
+        _ = shutdown_signal() => state.request_shutdown(),
+    }
+    let _ = tx.send(());
+    tokio::time::timeout(Duration::from_secs(5), server)
+        .await
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "HTTP drain timed out"))?
 }
 
 async fn shutdown_signal() {
@@ -123,7 +161,8 @@ async fn shutdown_signal() {
     };
     #[cfg(unix)]
     let terminate = async {
-        if let Ok(mut sig) = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        if let Ok(mut sig) =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
         {
             sig.recv().await;
         }

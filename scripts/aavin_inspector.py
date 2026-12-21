@@ -14,7 +14,6 @@ import csv
 from datetime import datetime
 import math
 from pathlib import Path
-import re
 import sys
 import time
 from typing import Any, Tuple
@@ -391,8 +390,7 @@ def open_camera(source: str | int):
             sys.path.insert(0, str(Path(__file__).resolve().parent))
             from cctv_stream import GstRTSPReader, DEFAULT_CCTV_RTSP
         rtsp_url = DEFAULT_CCTV_RTSP if str_src.lower() in ("cctv", "rtsp", "network", "hipc") else str_src
-        masked_rtsp = re.sub(r"://([^:/@]+):[^@]+@", r"://\1:****@", rtsp_url)
-        print(f"[CCTV] Connecting to Hi-Focus RTSP stream: {masked_rtsp}")
+        print("[CCTV] Connecting to Hi-Focus RTSP stream")
         return GstRTSPReader(rtsp_url)
 
     if isinstance(source, int) or (isinstance(source, str) and source.isdigit()):

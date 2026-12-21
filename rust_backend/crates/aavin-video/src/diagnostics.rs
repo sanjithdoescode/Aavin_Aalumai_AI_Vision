@@ -20,6 +20,10 @@ pub fn record_gst_diagnostic(line: impl AsRef<str>) {
     if clean.is_empty() {
         return;
     }
+    // Media-library debug messages may include an entire URI or a query token.
+    let clean = if clean.to_ascii_lowercase().contains("rtsp://") {
+        "[RTSP source details redacted]"
+    } else { clean };
     let ts = Local::now().format("%H:%M:%S");
     let mut ring = log_ring().lock().unwrap_or_else(|e| e.into_inner());
     if ring.len() >= MAX_DIAG_LINES {
@@ -59,16 +63,13 @@ pub fn check_gstreamer_capabilities() -> BTreeMap<String, bool> {
 
 /// Mask credentials in `rtsp://user:pass@host:port/path` for logs and diagnostics.
 pub fn mask_rtsp_url(url: &str) -> String {
-    if let Some(at_pos) = url.rfind('@')
-        && let Some(scheme_end) = url.find("://")
-    {
-        let creds = &url[scheme_end + 3..at_pos];
-        if let Some(colon_pos) = creds.find(':') {
-            let user = &creds[..colon_pos];
-            return format!("{}{}:****{}", &url[..scheme_end + 3], user, &url[at_pos..]);
-        }
-    }
-    url.to_string()
+    let Some((scheme, rest)) = url.split_once("://") else { return url.to_owned() };
+    let base = rest.split(['?', '#']).next().unwrap_or_default();
+    let Some((userinfo, host)) = base.rsplit_once('@') else {
+        return format!("{scheme}://{base}");
+    };
+    let user = userinfo.split_once(':').map_or("", |(user, _)| user);
+    format!("{scheme}://{user}:****@{host}")
 }
 
 pub fn parse_rtsp_host_port(url: &str, default_host: &str, default_port: u16) -> (String, u16) {

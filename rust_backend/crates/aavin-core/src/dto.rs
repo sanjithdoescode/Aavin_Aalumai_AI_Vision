@@ -42,6 +42,8 @@ pub struct FrameStatus {
     pub active_track_id: Option<i64>,
     #[serde(default)]
     pub active_is_logged: bool,
+    #[serde(default)]
+    pub inspection_ready: bool,
 }
 
 impl Default for FrameStatus {
@@ -83,6 +85,7 @@ impl Default for FrameStatus {
             active_is_passed_locked: false,
             active_track_id: None,
             active_is_logged: false,
+            inspection_ready: false,
         }
     }
 }

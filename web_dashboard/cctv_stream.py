@@ -11,6 +11,7 @@ from __future__ import annotations
 import collections
 import logging
 import os
+from pathlib import Path
 import re
 import socket
 import subprocess
@@ -72,6 +73,8 @@ _GST_DIAGNOSTICS_LOCK = threading.Lock()
 def record_gst_diagnostic(line: str) -> None:
     """Record a timestamped GStreamer stderr/diagnostic line."""
     clean_line = line.strip()
+    if "rtsp://" in clean_line.lower() or "rtsps://" in clean_line.lower():
+        clean_line = "[RTSP source details redacted]"
     if clean_line:
         ts = time.strftime("%H:%M:%S")
         with _GST_DIAGNOSTICS_LOCK:
@@ -126,6 +129,8 @@ def check_gstreamer_capabilities(force_refresh: bool = False) -> Dict[str, bool]
 
 def mask_rtsp_url(url: str) -> str:
     """Mask password from RTSP URL for safe telemetry display and logging."""
+    if url and url.lower().startswith(("rtsp://", "rtsps://")):
+        url = re.split(r"[?#]", url, maxsplit=1)[0]
     if not url or "://" not in url or "@" not in url.split("://", 1)[1]:
         return url
     scheme, rest = url.split("://", 1)
@@ -133,7 +138,7 @@ def mask_rtsp_url(url: str) -> str:
     if ":" in userinfo:
         user, _ = userinfo.split(":", 1)
         return f"{scheme}://{user}:****@{host_part}"
-    return f"{scheme}://{userinfo}@{host_part}"
+    return f"{scheme}://****@{host_part}"
 
 
 def parse_rtsp_host_port(url: str) -> Tuple[str, int]:
@@ -299,7 +304,7 @@ class GstRTSPReader:
         return frame_count_session
 
     def _worker(self):
-        """Worker thread executing gst-launch-1.0 and publishing BGR frames."""
+        """Launch a GStreamer worker with a private pipe for the camera URI."""
         cuvid_failed_once = False
         while self.running:
             caps = check_gstreamer_capabilities()
@@ -316,8 +321,7 @@ class GstRTSPReader:
             if use_cuvid:
                 decoder_desc = "gst-h265+hevc_cuvid"
                 cmd = [
-                    "gst-launch-1.0", "-q",
-                    "rtspsrc", f"location={self.rtsp_url}", "protocols=tcp", "latency=50", "drop-on-latency=true",
+                    "rtspsrc", "name=camera", "protocols=tcp", "latency=50", "drop-on-latency=true",
                     "tcp-timeout=5000000", "retry=10",
                     "!", "rtph265depay",
                     "!", "h265parse", "config-interval=-1",
@@ -328,8 +332,7 @@ class GstRTSPReader:
             else:
                 decoder_desc = "nvh265dec"
                 cmd = [
-                    "gst-launch-1.0", "-q",
-                    "rtspsrc", f"location={self.rtsp_url}", "protocols=tcp", "latency=50", "drop-on-latency=true",
+                    "rtspsrc", "name=camera", "protocols=tcp", "latency=50", "drop-on-latency=true",
                     "tcp-timeout=5000000", "retry=10",
                     "!", "rtph265depay",
                     "!", "h265parse",
@@ -346,11 +349,16 @@ class GstRTSPReader:
 
             try:
                 self.proc = subprocess.Popen(
-                    cmd,
+                    ["/usr/bin/python3", "-I", str(Path(__file__).with_name("gst_worker.py")), " ".join(cmd)],
+                    stdin=subprocess.PIPE,
+                    env={**{k: v for k, v in os.environ.items()
+                            if not k.startswith("AAVIN_")}, "GST_DEBUG": "0"},
                     stdout=subprocess.PIPE,
                     stderr=subprocess.PIPE,
                     bufsize=bufsize,
                 )
+                with self.proc.stdin as control:
+                    control.write(self.rtsp_url.encode("utf-8"))
                 self._connected = True
 
                 # Start stderr reader

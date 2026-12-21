@@ -92,7 +92,7 @@ if [[ "$BACKEND" == "rust" ]]; then
     export AAVIN_PROJECT_ROOT="$SCRIPT_DIR"
     export AAVIN_DATA_DIR="${AAVIN_DATA_DIR:-$SCRIPT_DIR/web_dashboard}"
     export AAVIN_CAMERA_SOURCE="${AAVIN_CAMERA_SOURCE:-cctv}"
-    echo -e "${GREEN}${BOLD}[*] Launching Rust Production Backend (aavin-server, source=${AAVIN_CAMERA_SOURCE})...${NC}"
+    echo -e "${GREEN}${BOLD}[*] Launching Rust Production Backend (aavin-server)...${NC}"
     exec "$RUST_BIN" "$@"
 fi
 

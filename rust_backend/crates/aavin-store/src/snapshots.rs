@@ -15,12 +15,13 @@ pub struct SnapshotJob {
     pub snap_path: PathBuf,
     pub thumb_path: PathBuf,
     pub frame: BgrImage,
+    reply: Sender<anyhow::Result<()>>,
 }
 
 /// Background disk writer & retention pruner (7 days / 5 GiB) matching `AsyncSnapshotWriter`.
 pub struct AsyncSnapshotWriter {
     tx: Option<Sender<SnapshotJob>>,
-    pending: Arc<AtomicUsize>,
+    failures: Arc<AtomicUsize>,
     handle: Option<JoinHandle<()>>,
 }
 
@@ -75,7 +76,22 @@ fn prune_old_files(dir: &Path, max_age: Duration, max_bytes: u64) {
     }
 }
 
-fn write_snapshot_and_thumb(job: &SnapshotJob, comp_snap: &mut turbojpeg::Compressor, comp_thumb: &mut turbojpeg::Compressor) {
+fn publish(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
+    use std::io::Write;
+    let tmp = path.with_extension("jpg.partial");
+    let _ = fs::remove_file(&tmp);
+    let mut file = fs::File::create_new(&tmp)?;
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    fs::rename(tmp, path)?;
+    Ok(())
+}
+
+fn write_snapshot_and_thumb(
+    job: &mut SnapshotJob,
+    comp_snap: &mut turbojpeg::Compressor,
+    comp_thumb: &mut turbojpeg::Compressor,
+) -> anyhow::Result<()> {
     let full_img = turbojpeg::Image {
         pixels: job.frame.data.as_slice(),
         width: job.frame.width,
@@ -83,34 +99,30 @@ fn write_snapshot_and_thumb(job: &SnapshotJob, comp_snap: &mut turbojpeg::Compre
         height: job.frame.height,
         format: turbojpeg::PixelFormat::BGR,
     };
-    if let Ok(bytes) = comp_snap.compress_to_vec(full_img) {
-        let _ = fs::write(&job.snap_path, bytes);
-    }
-
+    publish(&job.snap_path, &comp_snap.compress_to_vec(full_img)?)?;
     let th_w = 160u32;
-    let th_h = ((job.frame.height as f64 * (th_w as f64 / job.frame.width.max(1) as f64)) as u32).max(1);
-    let mut src_copy = job.frame.data.clone();
-    if let Ok(src_img) = FirImage::from_slice_u8(
+    let th_h =
+        ((job.frame.height as f64 * (th_w as f64 / job.frame.width.max(1) as f64)) as u32).max(1);
+    let src_img = FirImage::from_slice_u8(
         job.frame.width as u32,
         job.frame.height as u32,
-        &mut src_copy,
+        &mut job.frame.data,
         PixelType::U8x3,
-    ) {
-        let mut dst_img = FirImage::new(th_w, th_h, PixelType::U8x3);
-        let mut resizer = Resizer::new();
-        if resizer.resize(&src_img, &mut dst_img, None).is_ok() {
-            let thumb = turbojpeg::Image {
-                pixels: dst_img.buffer(),
-                width: th_w as usize,
-                pitch: th_w as usize * 3,
-                height: th_h as usize,
-                format: turbojpeg::PixelFormat::BGR,
-            };
-            if let Ok(bytes) = comp_thumb.compress_to_vec(thumb) {
-                let _ = fs::write(&job.thumb_path, bytes);
-            }
-        }
+    )?;
+    let mut dst_img = FirImage::new(th_w, th_h, PixelType::U8x3);
+    Resizer::new().resize(&src_img, &mut dst_img, None)?;
+    let thumb = turbojpeg::Image {
+        pixels: dst_img.buffer(),
+        width: th_w as usize,
+        pitch: th_w as usize * 3,
+        height: th_h as usize,
+        format: turbojpeg::PixelFormat::BGR,
+    };
+    publish(&job.thumb_path, &comp_thumb.compress_to_vec(thumb)?)?;
+    if let Some(dir) = job.snap_path.parent() {
+        fs::File::open(dir)?.sync_all()?;
     }
+    Ok(())
 }
 
 impl AsyncSnapshotWriter {
@@ -119,8 +131,8 @@ impl AsyncSnapshotWriter {
         let _ = fs::create_dir_all(&dir);
         let max_age = Duration::from_secs(max_age_days * 86_400);
         let (tx, rx) = bounded::<SnapshotJob>(32);
-        let pending = Arc::new(AtomicUsize::new(0));
-        let pending_worker = Arc::clone(&pending);
+        let failures = Arc::new(AtomicUsize::new(0));
+        let failures_worker = Arc::clone(&failures);
 
         let handle = thread::Builder::new()
             .name("SnapshotWriter".to_string())
@@ -135,16 +147,19 @@ impl AsyncSnapshotWriter {
                 }
                 let mut writes_since_prune = 0u32;
 
-                while let Ok(job) = rx.recv() {
-                    pending_worker.fetch_sub(1, Ordering::AcqRel);
+                while let Ok(mut job) = rx.recv() {
                     let has_space = free_disk_bytes(&dir)
                         .map(|b| b >= 500 * 1024 * 1024)
                         .unwrap_or(true);
-                    if has_space
-                        && let (Some(cs), Some(ct)) = (comp_snap.as_mut(), comp_thumb.as_mut())
-                    {
-                        write_snapshot_and_thumb(&job, cs, ct);
+                    let result = match (has_space, comp_snap.as_mut(), comp_thumb.as_mut()) {
+                        (true, Some(cs), Some(ct)) => write_snapshot_and_thumb(&mut job, cs, ct),
+                        (false, _, _) => Err(anyhow::anyhow!("snapshot disk reserve reached")),
+                        _ => Err(anyhow::anyhow!("JPEG compressor unavailable")),
+                    };
+                    if result.is_err() {
+                        failures_worker.fetch_add(1, Ordering::Relaxed);
                     }
+                    let _ = job.reply.send(result);
                     writes_since_prune += 1;
                     if writes_since_prune >= 25 {
                         writes_since_prune = 0;
@@ -156,27 +171,38 @@ impl AsyncSnapshotWriter {
 
         Self {
             tx: Some(tx),
-            pending,
+            failures,
             handle,
         }
     }
 
     pub fn queue_depth(&self) -> usize {
-        self.pending.load(Ordering::Acquire)
+        self.tx.as_ref().map_or(0, Sender::len)
     }
 
-    pub fn enqueue(&self, snap_path: PathBuf, thumb_path: PathBuf, frame: BgrImage) {
-        if let Some(tx) = &self.tx
-            && tx
-                .try_send(SnapshotJob {
-                    snap_path,
-                    thumb_path,
-                    frame,
-                })
-                .is_ok()
-        {
-            self.pending.fetch_add(1, Ordering::AcqRel);
-        }
+    pub fn failure_count(&self) -> usize {
+        self.failures.load(Ordering::Relaxed)
+    }
+
+    /// Called on the persistence worker, never on the inference thread.
+    pub fn write(
+        &self,
+        snap_path: PathBuf,
+        thumb_path: PathBuf,
+        frame: BgrImage,
+    ) -> anyhow::Result<()> {
+        let (reply, done) = bounded(1);
+        self.tx
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("snapshot writer stopped"))?
+            .try_send(SnapshotJob {
+                snap_path,
+                thumb_path,
+                frame,
+                reply,
+            })
+            .map_err(|_| anyhow::anyhow!("snapshot writer unavailable or busy"))?;
+        done.recv()?
     }
 }
 

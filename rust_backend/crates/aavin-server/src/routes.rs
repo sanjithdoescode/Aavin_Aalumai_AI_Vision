@@ -100,18 +100,20 @@ fn require_operator_auth(state: &AppState, headers: &HeaderMap) -> Result<(), Re
         .into_response())
 }
 
-fn client_rate_key(headers: &HeaderMap) -> String {
-    if let Some(xff) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok())
-        && let Some(first) = xff.split(',').next().map(str::trim).filter(|s| !s.is_empty())
-    {
-        return first.to_string();
+/// Use the transport peer. An HTTP forwarding header is never an authenticated identity.
+#[derive(Clone)]
+pub struct LoginPeer(String);
+
+impl axum::extract::connect_info::Connected<axum::serve::IncomingStream<'_, tokio::net::TcpListener>> for LoginPeer {
+    fn connect_info(stream: axum::serve::IncomingStream<'_, tokio::net::TcpListener>) -> Self {
+        Self(stream.remote_addr().ip().to_string())
     }
-    if let Some(xri) = headers.get("x-real-ip").and_then(|v| v.to_str().ok())
-        && !xri.trim().is_empty()
-    {
-        return xri.trim().to_string();
+}
+
+impl axum::extract::connect_info::Connected<axum::serve::IncomingStream<'_, tokio::net::UnixListener>> for LoginPeer {
+    fn connect_info(_: axum::serve::IncomingStream<'_, tokio::net::UnixListener>) -> Self {
+        Self("unix".into())
     }
-    "direct".to_string()
 }
 
 async fn auth_status(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
@@ -130,10 +132,10 @@ struct AuthLoginBody {
 
 async fn auth_login(
     State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
+    peer: Option<axum::Extension<axum::extract::ConnectInfo<LoginPeer>>>,
     body: Option<axum::Json<AuthLoginBody>>,
 ) -> Response {
-    let key = client_rate_key(&headers);
+    let key = peer.map_or_else(|| "direct".to_string(), |axum::Extension(axum::extract::ConnectInfo(LoginPeer(ip)))| ip);
     if let Err(retry_secs) = state.auth.check_rate_limit(&key) {
         let mut resp = (
             StatusCode::TOO_MANY_REQUESTS,
@@ -414,7 +416,8 @@ async fn sse_stream(
                             Ok(SseEvent::Reset) => {
                                 return Some((Ok(Event::default().event("reset").data("{}")), (rx, shutdown_rx, None)));
                             }
-                            Err(RecvError::Lagged(_)) => continue,
+                            // EventSource reconnects and rehydrates histories, including missed resets.
+                            Err(RecvError::Lagged(_)) => return None,
                             Err(RecvError::Closed) => return None,
                         }
                     }
@@ -641,6 +644,14 @@ fn upload_dir_bytes_excluding(dir: &Path, target: &Path) -> u64 {
     sum
 }
 
+// Clean up a cancelled multipart stream as well as ordinary I/O failures.
+struct PartialUpload(PathBuf);
+impl Drop for PartialUpload {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
 async fn upload_video(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -649,6 +660,12 @@ async fn upload_video(
     if let Err(resp) = require_operator_auth(&state, &headers) {
         return resp;
     }
+    // Serialize quota accounting and rename, without queuing extra request bodies.
+    let Ok(upload_guard) = state.upload_lock.try_lock() else {
+        return (StatusCode::CONFLICT, axum::Json(serde_json::json!({
+            "success": false, "message": "Another upload is in progress"
+        }))).into_response();
+    };
     let mut saved_name: Option<String> = None;
 
     while let Ok(Some(mut field)) = multipart.next_field().await {
@@ -722,7 +739,7 @@ async fn upload_video(
             ".upload.{}.{tmp_seq}.{clean}.part",
             std::process::id()
         ));
-        let mut file = match tokio::fs::File::create(&tmp).await {
+        let mut file = match tokio::fs::File::create_new(&tmp).await {
             Ok(f) => f,
             Err(e) => {
                 return (
@@ -733,6 +750,9 @@ async fn upload_video(
             }
         };
 
+        let _partial = PartialUpload(tmp.clone());
+        let available = free_disk_bytes(&state.cfg.upload_dir).unwrap_or(0)
+            .saturating_sub(state.cfg.min_free_disk_bytes);
         let mut total = 0usize;
         loop {
             match field.chunk().await {
@@ -749,7 +769,7 @@ async fn upload_video(
                         )
                             .into_response();
                     }
-                    if base_dir_used.saturating_add(total as u64) > state.cfg.max_upload_dir_bytes {
+                    if total as u64 > available || base_dir_used.saturating_add(total as u64) > state.cfg.max_upload_dir_bytes {
                         let _ = tokio::fs::remove_file(&tmp).await;
                         return (
                             StatusCode::INSUFFICIENT_STORAGE,
@@ -816,6 +836,7 @@ async fn upload_video(
         break;
     }
 
+    drop(upload_guard);
     let Some(clean_name) = saved_name else {
         return (
             StatusCode::BAD_REQUEST,
@@ -866,7 +887,10 @@ async fn trigger_crate(State(state): State<Arc<AppState>>, headers: HeaderMap) -
     if let Err(resp) = require_operator_auth(&state, &headers) {
         return resp;
     }
-    match state.trigger_manual_inspection() {
+    let Ok(result) = tokio::task::spawn_blocking(move || state.trigger_manual_inspection()).await else {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    };
+    match result {
         Ok(rec) => (
             StatusCode::OK,
             axum::Json(serde_json::json!({ "success": true, "crate": rec })),
@@ -912,7 +936,10 @@ async fn reset_shift(State(state): State<Arc<AppState>>, headers: HeaderMap) -> 
     if let Err(resp) = require_operator_auth(&state, &headers) {
         return resp;
     }
-    match state.reset_shift() {
+    let Ok(result) = tokio::task::spawn_blocking(move || state.reset_shift()).await else {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    };
+    match result {
         Ok(()) => (
             StatusCode::OK,
             axum::Json(serde_json::json!({
