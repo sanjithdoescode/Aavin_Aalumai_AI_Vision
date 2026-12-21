@@ -102,7 +102,7 @@ export function LiveOperations({ stats, live, onTriggerInspection, onResetShift,
               </div>
               <span className="text-xs font-medium text-slate-600">{stats ? (stats.auto_log_enabled ? 'Auto-log ON' : 'Auto-log OFF') : 'Settings unavailable'}</span>
             </div>
-            <Button variant="primary" size="md" onClick={inspect} disabled={triggering || !inspection || Boolean(inspection.active_is_logged)}>
+            <Button variant="primary" size="md" onClick={inspect} disabled={triggering || !inspection?.inspection_ready || Boolean(inspection.active_is_logged)}>
               <PlayCircle aria-hidden="true" className="size-4" />{triggering ? 'Inspecting…' : inspection?.active_is_logged ? 'Already logged' : 'Inspect crate'}
             </Button>
           </div>
