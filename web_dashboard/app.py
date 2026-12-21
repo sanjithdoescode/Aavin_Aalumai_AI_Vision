@@ -48,15 +48,21 @@ from collections import Counter, deque
 import csv
 from dataclasses import dataclass, field
 from datetime import datetime
+from functools import wraps
 import glob
 import gzip
+import hashlib
+import hmac
 import io
+import itertools
 import json
 from pathlib import Path
 import queue
 import re
+import secrets
 import shutil
 import sqlite3
+import tempfile
 import threading
 import time
 from typing import Any, Dict, List, Optional, Tuple
@@ -127,16 +133,133 @@ except Exception as e:
 # Base Directory Paths
 BASE_DIR = Path(__file__).resolve().parent
 ROOT_DIR = BASE_DIR.parent
+_RUNNING_UNDER_PYTEST = (
+    "pytest" in sys.modules
+    or "PYTEST_CURRENT_TEST" in os.environ
+    or "PYTEST_VERSION" in os.environ
+)
+if _RUNNING_UNDER_PYTEST and "AAVIN_DATA_DIR" not in os.environ and os.environ.get("AAVIN_ALLOW_PROD_DB_IN_TESTS") != "1":
+    import atexit as _atexit
+    import tempfile as _tempfile
+
+    _pytest_data_dir = _tempfile.TemporaryDirectory(prefix="aavin_app_pytest_")
+    _atexit.register(_pytest_data_dir.cleanup)
+    os.environ["AAVIN_DATA_DIR"] = _pytest_data_dir.name
+    os.environ.setdefault("AAVIN_DISABLE_CAPTURE_START", "1")
+
 DATA_DIR = Path(os.environ.get("AAVIN_DATA_DIR", BASE_DIR))
 SNAPSHOT_DIR = DATA_DIR / "snapshots"
 SNAPSHOT_DIR.mkdir(parents=True, exist_ok=True)
-UPLOAD_DIR = BASE_DIR / "uploads"
+UPLOAD_DIR = DATA_DIR / "uploads"
 UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
 FRONTEND_DIST = Path(os.environ.get("AAVIN_FRONTEND_DIST", BASE_DIR / "frontend" / "dist"))
 AUDIT_LOG_CSV = DATA_DIR / "aavin_production_audit.csv"
 LOGS_DIR = DATA_DIR / "logs"
 LOGS_DIR.mkdir(parents=True, exist_ok=True)
 DB_PATH = DATA_DIR / "aavin_production.db"
+
+ALLOWED_VIDEO_EXTENSIONS = {".mp4", ".avi", ".mov", ".mkv", ".webm", ".ts", ".m4v"}
+MIN_FREE_DISK_BYTES = int(os.environ.get("AAVIN_MIN_FREE_DISK_BYTES", str(2 * 1024 * 1024 * 1024)))
+MAX_UPLOAD_DIR_BYTES = int(os.environ.get("AAVIN_MAX_UPLOAD_DIR_BYTES", str(4 * 1024 * 1024 * 1024)))
+_SESSION_COOKIE_NAME = "aavin_session"
+_SESSION_TTL_SECONDS = 12 * 3600
+_AUTH_FAILURES_LOCK = threading.Lock()
+_AUTH_FAILURES: Dict[str, List[float]] = {}
+
+
+def _load_or_init_api_token(data_dir: Path) -> str:
+    env_tok = os.environ.get("AAVIN_API_TOKEN", "").strip()
+    if env_tok:
+        return env_tok
+    token_path = data_dir / ".aavin_api_token"
+    try:
+        existing = token_path.read_text(encoding="utf-8").strip()
+        if existing:
+            return existing
+    except OSError:
+        pass
+    data_dir.mkdir(parents=True, exist_ok=True)
+    generated = secrets.token_hex(32)
+    fd = os.open(str(token_path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        os.write(fd, (generated + "\n").encode("utf-8"))
+    finally:
+        os.close(fd)
+    return generated
+
+
+API_TOKEN = _load_or_init_api_token(DATA_DIR)
+_SESSION_HMAC_KEY = hashlib.sha256(f"aavin-session:{API_TOKEN}".encode("utf-8")).digest()
+
+
+def _verify_operator_token(candidate: str) -> bool:
+    cand = (candidate or "").strip()
+    return bool(cand) and hmac.compare_digest(cand.encode("utf-8"), API_TOKEN.encode("utf-8"))
+
+
+def _verify_session_cookie(raw: str) -> bool:
+    if not raw or "." not in raw:
+        return False
+    exp_str, mac_hex = raw.split(".", 1)
+    try:
+        exp = int(exp_str)
+    except ValueError:
+        return False
+    if int(time.time()) >= exp:
+        return False
+    expected = hmac.new(_SESSION_HMAC_KEY, exp_str.encode("utf-8"), hashlib.sha256).hexdigest()
+    return hmac.compare_digest(mac_hex.strip(), expected)
+
+
+def _mint_session_cookie_value() -> str:
+    exp_str = str(int(time.time()) + _SESSION_TTL_SECONDS)
+    mac_hex = hmac.new(_SESSION_HMAC_KEY, exp_str.encode("utf-8"), hashlib.sha256).hexdigest()
+    return f"{exp_str}.{mac_hex}"
+
+
+def is_operator_authorized() -> bool:
+    auth_hdr = (request.headers.get("Authorization") or "").strip()
+    if len(auth_hdr) >= 7 and auth_hdr[:7].lower() == "bearer ":
+        if _verify_operator_token(auth_hdr[7:]):
+            return True
+    tok_hdr = request.headers.get("X-Aavin-Token") or ""
+    if _verify_operator_token(tok_hdr):
+        return True
+    sess = request.cookies.get(_SESSION_COOKIE_NAME) or ""
+    if _verify_session_cookie(sess):
+        return True
+    return False
+
+
+def require_operator_auth(fn):
+    @wraps(fn)
+    def wrapper(*args, **kwargs):
+        if not is_operator_authorized():
+            return jsonify({
+                "success": False,
+                "auth_required": True,
+                "message": "Operator authentication required",
+            }), 401
+        return fn(*args, **kwargs)
+    return wrapper
+
+
+def _resolve_upload_file(raw_name: str) -> Optional[Path]:
+    name = raw_name[5:] if raw_name.startswith("file:") else raw_name
+    name = name.strip()
+    if not name or "\x00" in name or "/" in name or "\\" in name or ".." in name:
+        return None
+    rel = Path(name)
+    if rel.parts != (name,) or rel.suffix.lower() not in ALLOWED_VIDEO_EXTENSIONS:
+        return None
+    try:
+        upload_root = UPLOAD_DIR.resolve()
+        candidate = (upload_root / rel).resolve()
+        if not candidate.is_relative_to(upload_root) or not candidate.is_file():
+            return None
+        return candidate
+    except OSError:
+        return None
 
 sys.path.insert(0, str(BASE_DIR))
 from db import ProductionDB
@@ -258,12 +381,16 @@ except Exception as e:
 # Import Hi-Focus CCTV RTSP Streaming Engine
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 try:
-    from cctv_stream import GstRTSPReader, check_cctv_online, DEFAULT_CCTV_RTSP
+    from cctv_stream import GstRTSPReader, check_cctv_online, DEFAULT_CCTV_RTSP, has_cctv_credentials, mask_rtsp_url
 except Exception as e:
     print(f"[CCTV Stream Import Note]: {e}")
     GstRTSPReader = None
     check_cctv_online = lambda *args, **kwargs: False
-    DEFAULT_CCTV_RTSP = "rtsp://admin:Aavinaalumai_12@192.168.1.2:554/live/ch0"
+    DEFAULT_CCTV_RTSP = ""
+    def has_cctv_credentials(url: str = "") -> bool:
+        return False
+    def mask_rtsp_url(url: str) -> str:
+        return re.sub(r"://([^:/@]+):[^@]+@", r"://\1:****@", url) if url else url
 
 # -----------------------------------------------------------------------------
 # Aavin Milk Variant & Crate Specifications (7-Class Final Model)
@@ -452,10 +579,13 @@ class ProductionState:
         # Configurable Settings (Prioritize live Hi-Focus CCTV if online, otherwise simulation)
         env_cam = os.environ.get("AAVIN_CAMERA_SOURCE")
         if env_cam:
-            self.camera_index = env_cam
+            self.raw_camera_source = env_cam
+            self.camera_index = mask_rtsp_url(env_cam)
         elif check_cctv_online():
+            self.raw_camera_source = "cctv"
             self.camera_index = "cctv"
         else:
+            self.raw_camera_source = -1
             self.camera_index = -1
         self.confidence_threshold = 0.40
         self.model_mode = "GPU"  # GPU or ONNX
@@ -497,25 +627,22 @@ class ProductionState:
 
     def reset_shift(self):
         with self.lock:
-            self.shift_start = datetime.now()
+            zero_cv = {k: 0 for k in self.crate_variant_counts}
+            zero_v = {k: 0 for k in self.variant_counts}
+            new_shift = db.start_new_shift(zero_cv, zero_v)
+            self.shift_id = int(new_shift["shift_id"])
+            self.shift_start = datetime.fromisoformat(new_shift["started_at"])
             self.total_crates = 0
             self.passed_crates = 0
             self.defect_crates = 0
             self.total_packets = 0
             self.total_liters = 0.0
             self.total_value_rs = 0.0
-            for k in self.variant_counts:
-                self.variant_counts[k] = 0
-            for k in self.crate_variant_counts:
-                self.crate_variant_counts[k] = 0
+            self.crate_variant_counts = zero_cv
+            self.variant_counts = zero_v
             self.recent_crates.clear()
             self.alerts.clear()
-            try:
-                new_shift = db.start_new_shift(self.crate_variant_counts, self.variant_counts)
-                self.shift_id = int(new_shift["shift_id"])
-            except Exception as e:
-                print(f"[DB Reset Shift Note]: {e}")
-            self.add_alert("Shift statistics have been reset.", "info")
+        self.add_alert("Shift statistics have been reset.", "info")
         try:
             sse_broker.publish("reset", {"timestamp": datetime.now().strftime("%H:%M:%S")})
         except Exception:
@@ -552,10 +679,14 @@ class SSEBroker:
     def __init__(self):
         self.clients: List[queue.Queue] = []
         self.lock = threading.Lock()
+        self._closed = False
 
     def subscribe(self) -> queue.Queue:
         q = queue.Queue(maxsize=32)
         with self.lock:
+            if self._closed:
+                q.put_nowait(None)
+                return q
             self.clients.append(q)
         return q
 
@@ -564,9 +695,29 @@ class SSEBroker:
             if q in self.clients:
                 self.clients.remove(q)
 
+    def close(self) -> None:
+        with self.lock:
+            self._closed = True
+            for q in list(self.clients):
+                while True:
+                    try:
+                        q.put_nowait(None)
+                        break
+                    except queue.Full:
+                        try:
+                            q.get_nowait()
+                        except queue.Empty:
+                            break
+
+    def reopen(self) -> None:
+        with self.lock:
+            self._closed = False
+
     def publish(self, event_type: str, data: Any) -> None:
         payload = f"event: {event_type}\ndata: {json.dumps(data)}\n\n"
         with self.lock:
+            if self._closed:
+                return
             for q in list(self.clients):
                 try:
                     q.put_nowait(payload)
@@ -2681,6 +2832,20 @@ class NVENCHLSStreamer:
 
 nvenc_hls = NVENCHLSStreamer(DATA_DIR / "static" / "hls")
 
+_CRATE_ID_INSTANCE_TAG = os.urandom(2).hex()
+_CRATE_ID_COUNTER = itertools.count(1)
+_CRATE_ID_LOCK = threading.Lock()
+
+
+def _generate_unique_crate_id(now_dt: datetime, tid: Optional[int]) -> str:
+    with _CRATE_ID_LOCK:
+        seq = next(_CRATE_ID_COUNTER)
+    tid_suffix = f"-T{int(tid)}" if tid is not None else ""
+    return (
+        f"CR-{now_dt.strftime('%Y%m%d-%H%M%S')}{now_dt.microsecond // 1000:03d}"
+        f"-{_CRATE_ID_INSTANCE_TAG}{seq:04x}{tid_suffix}"
+    )
+
 
 class VideoCameraStream:
     def __init__(self, start_capture=True):
@@ -2735,6 +2900,9 @@ class VideoCameraStream:
         # Standby & Connection Management
         self.standby_cam_id = 0
         self._last_standby_probe = 0.0
+        self.source_session_id = 1
+        self._logged_track_keys: set[Tuple[int, int]] = set()
+        self._logged_track_order: deque[Tuple[int, int]] = deque(maxlen=2048)
 
         # Initialize clean white placeholder frame
         self._init_placeholder_frame()
@@ -2897,12 +3065,17 @@ class VideoCameraStream:
     def switch_source(self, source) -> Tuple[bool, str]:
         """Synchronously switch and verify camera or video source without desyncing state."""
         str_source = str(source).strip()
-        print(f"[Camera] Source switch requested to: {str_source}")
+        masked_source = mask_rtsp_url(str_source) if str_source.lower().startswith("rtsp://") else str_source
+        print(f"[Camera] Source switch requested to: {masked_source}")
 
         # 1. Hi-Focus CCTV Network IP Camera (RTSP)
-        if str_source.lower() in ("cctv", "rtsp", "network", "hipc") or str_source.startswith("rtsp://"):
-            rtsp_url = DEFAULT_CCTV_RTSP if str_source.lower() in ("cctv", "rtsp", "network", "hipc") else str_source
-            print(f"[Camera] Connecting to Hi-Focus CCTV RTSP feed: {rtsp_url}")
+        if str_source.lower() in ("cctv", "rtsp", "network", "hipc") or str_source.lower().startswith("rtsp://"):
+            is_alias = str_source.lower() in ("cctv", "rtsp", "network", "hipc")
+            rtsp_url = (os.environ.get("AAVIN_CCTV_RTSP", "").strip() or DEFAULT_CCTV_RTSP) if is_alias else str_source
+            if is_alias and not has_cctv_credentials(rtsp_url):
+                return False, "CCTV credentials not configured: set AAVIN_CCTV_RTSP or AAVIN_CCTV_PASS"
+            masked_rtsp = mask_rtsp_url(rtsp_url)
+            print(f"[Camera] Connecting to Hi-Focus CCTV RTSP feed: {masked_rtsp}")
             with self.switch_lock:
                 if self.reader is not None:
                     self.reader.stop()
@@ -2914,11 +3087,12 @@ class VideoCameraStream:
                 self.source_type = "cctv"
                 self.standby_cam_id = None
                 self.current_video_path = None
-                self.active_source_label = "Hi-Focus CCTV Camera (192.168.1.2)"
-                state.camera_index = "cctv" if str_source.lower() in ("cctv", "rtsp", "network", "hipc") else str_source
-                state.add_alert("Connected to Hi-Focus CCTV Camera (HIPC-T4515-ADLS-I2 @ 192.168.1.2) - Live feed active", "pass")
+                self.active_source_label = f"CCTV RTSP ({masked_rtsp})"
+                state.raw_camera_source = "cctv" if is_alias else str_source
+                state.camera_index = "cctv" if is_alias else masked_rtsp
+                state.add_alert(f"Connected to CCTV RTSP ({masked_rtsp}) - Live feed active", "pass")
                 self._reset_source_frame()
-            return True, "Connected to Hi-Focus CCTV Camera (192.168.1.2)"
+            return True, f"Connected to CCTV RTSP ({masked_rtsp})"
 
         # 2. Simulation Mode
         if str_source.lower() in ("simulation", "-1", "sim"):
@@ -2929,26 +3103,21 @@ class VideoCameraStream:
                 self.source_type = "sim"
                 self.current_video_path = None
                 self.active_source_label = "Conveyor Test Loop Simulation"
+                state.raw_camera_source = -1
                 state.camera_index = -1
                 state.add_alert("Switched to Conveyor Test Loop Simulation", "info")
                 self._reset_source_frame()
             return True, "Switched to Continuous Conveyor Dataset Stream"
 
-        # 2. Video File (Uploaded or Prerecorded)
-        if str_source.startswith("file:") or str_source.lower().endswith((".mp4", ".avi", ".mov", ".mkv")):
-            file_name = str_source.replace("file:", "").strip()
-            video_path = UPLOAD_DIR / file_name if not Path(file_name).is_absolute() else Path(file_name)
-            if not video_path.exists():
-                alt_path = ROOT_DIR / file_name
-                if alt_path.exists():
-                    video_path = alt_path
-
-            if not video_path.exists():
-                return False, f"Video file not found: {file_name}"
+        # 2. Video File (Uploaded directory strictly confined)
+        if str_source.startswith("file:") or Path(str_source).suffix.lower() in ALLOWED_VIDEO_EXTENSIONS:
+            video_path = _resolve_upload_file(str_source)
+            if video_path is None:
+                return False, f"Video file not found or outside uploads directory: {str_source}"
 
             new_cap = cv2.VideoCapture(str(video_path))
             if not new_cap.isOpened():
-                return False, f"Could not decode video file: {file_name}"
+                return False, f"Could not decode video file: {video_path.name}"
 
             with self.switch_lock:
                 if self.reader is not None:
@@ -2958,7 +3127,8 @@ class VideoCameraStream:
                 self.source_type = "video"
                 self.current_video_path = str(video_path)
                 self.active_source_label = f"Video: {video_path.name}"
-                state.camera_index = str_source
+                state.raw_camera_source = f"file:{video_path.name}"
+                state.camera_index = f"file:{video_path.name}"
                 state.add_alert(f"Loaded conveyor test video: {video_path.name}", "info")
                 self._reset_source_frame()
             return True, f"Loaded conveyor test video: {video_path.name}"
@@ -3058,8 +3228,25 @@ class VideoCameraStream:
             except Exception:
                 pass
 
+    def _is_track_session_logged(self, session_id: int, track_id: Optional[int]) -> bool:
+        if track_id is None:
+            return False
+        return (int(session_id), int(track_id)) in self._logged_track_keys
+
+    def _mark_track_session_logged(self, session_id: int, track_id: Optional[int]) -> None:
+        if track_id is None:
+            return
+        key = (int(session_id), int(track_id))
+        if key not in self._logged_track_keys:
+            if len(self._logged_track_order) >= self._logged_track_order.maxlen:
+                oldest = self._logged_track_order.popleft()
+                self._logged_track_keys.discard(oldest)
+            self._logged_track_order.append(key)
+            self._logged_track_keys.add(key)
+
     def _reset_motion_detector(self):
         self._prev_scene_thumb = None
+        self.source_session_id += 1
         if self.motion_detector is not None:
             try:
                 self.motion_detector.prev_gray = None
@@ -3077,8 +3264,9 @@ class VideoCameraStream:
         self.last_logged_crate_center = None
 
     def _capture_loop(self):
+        initial_src = getattr(state, "raw_camera_source", state.camera_index)
         print(f"[Camera] Initializing capture loop on camera {state.camera_index}...")
-        self.switch_source(state.camera_index)
+        self.switch_source(initial_src)
 
         test_images = list((ROOT_DIR / "aavin_deployment_package" / "test_samples").glob("*.jpg"))
         if not test_images:
@@ -4511,16 +4699,20 @@ class VideoCameraStream:
                 "active_crate_center": list(ex["center"]) if ex.get("center") else None,
                 "active_crate_height": float(ex.get("crate_height", 100.0)),
                 "active_track_id": ex.get("track_id"),
+                "active_source_session_id": self.source_session_id,
                 "active_in_roi": False,
                 "active_in_gate": False,
                 "active_frames_in_roi": int(ex.get("frames_in_roi", 0)),
-                "active_is_logged": False,
+                "active_is_logged": self._is_track_session_logged(self.source_session_id, ex.get("track_id")),
                 "active_is_scanning": False,
                 "fps": round(float(fps), 1),
                 "latency_ms": round(float(latency_ms), 1),
                 "is_stalled": bool(is_stalled),
             })
 
+        active_logged_flag = bool(active_is_logged) or self._is_track_session_logged(
+            self.source_session_id, active_track_id
+        )
         summary = {
             "has_crate": bool(has_crate),
             "conveyor_state": str(self.conveyor_state),
@@ -4547,10 +4739,11 @@ class VideoCameraStream:
             "active_crate_center": [float(active_center[0]), float(active_center[1])] if active_center else None,
             "active_crate_height": float(active_h),
             "active_track_id": active_track_id,
+            "active_source_session_id": self.source_session_id,
             "active_in_roi": active_in_roi,
             "active_in_gate": active_in_gate,
             "active_frames_in_roi": active_frames_in_roi,
-            "active_is_logged": active_is_logged,
+            "active_is_logged": active_logged_flag,
             "active_is_scanning": active_is_scanning,
             "active_is_passed_locked": active_is_passed_locked,
             "exited_crates": exited_crates,
@@ -4577,7 +4770,8 @@ class VideoCameraStream:
 
         for exit_summary in exited_crates:
             track_id = exit_summary.get("active_track_id")
-            if exit_summary.get("active_is_logged", False):
+            session_id = int(exit_summary.get("active_source_session_id", self.source_session_id))
+            if exit_summary.get("active_is_logged", False) or self._is_track_session_logged(session_id, track_id):
                 self.accuracy_regulator.mark_logged(track_id)
                 continue
 
@@ -4593,14 +4787,14 @@ class VideoCameraStream:
             state.last_logged_time = now
             if exit_summary.get("active_crate_center") is not None:
                 self.last_logged_crate_center = exit_summary["active_crate_center"]
+            self._mark_track_session_logged(session_id, track_id)
             self.accuracy_regulator.mark_logged(track_id)
 
     def log_crate(self, summary: Dict[str, Any], frame_to_save: np.ndarray) -> Dict[str, Any]:
         """Record inspected crate, persist snapshot, update shift totals, and generate alerts."""
         now_dt = datetime.now()
         tid = summary.get("active_track_id")
-        tid_suffix = f"-{int(tid) % 1000:03d}" if tid is not None else f"-{int(now_dt.microsecond // 1000):03d}"
-        crate_id = f"CR-{now_dt.strftime('%H%M%S')}{tid_suffix}"
+        crate_id = _generate_unique_crate_id(now_dt, tid)
         snap_filename = f"crate_{crate_id}.jpg"
         snap_path = SNAPSHOT_DIR / snap_filename
         thumb_filename = f"thumb_{crate_id}.jpg"
@@ -4707,20 +4901,45 @@ camera_stream = VideoCameraStream(start_capture=os.environ.get("AAVIN_DISABLE_CA
 import atexit
 import signal
 
-def _graceful_cleanup(*args):
-    try:
-        if hasattr(camera_stream, "stop"):
-            camera_stream.stop()
-        if hasattr(nvenc_hls, "stop"):
-            nvenc_hls.stop()
-        if hasattr(snapshot_writer, "stop"):
-            snapshot_writer.stop()
-    except Exception:
-        pass
+_SHUTDOWN_EVENT = threading.Event()
+_cleanup_lock = threading.Lock()
+_cleanup_done = False
+_prev_sigterm = None
+
+
+def _graceful_cleanup(signum=None, frame=None):
+    global _cleanup_done
+    with _cleanup_lock:
+        if _cleanup_done:
+            pass
+        else:
+            _cleanup_done = True
+            _SHUTDOWN_EVENT.set()
+            try:
+                sse_broker.close()
+            except Exception:
+                pass
+            try:
+                if hasattr(camera_stream, "stop"):
+                    camera_stream.stop()
+                if hasattr(nvenc_hls, "stop"):
+                    nvenc_hls.stop()
+                if hasattr(snapshot_writer, "stop"):
+                    snapshot_writer.stop()
+            except Exception:
+                pass
+    if signum is not None:
+        prev = _prev_sigterm
+        if callable(prev) and prev is not _graceful_cleanup:
+            prev(signum, frame)
+        elif prev == signal.SIG_DFL:
+            raise SystemExit(0)
 
 atexit.register(_graceful_cleanup)
 try:
-    signal.signal(signal.SIGTERM, _graceful_cleanup)
+    if threading.current_thread() is threading.main_thread():
+        _prev_sigterm = signal.getsignal(signal.SIGTERM)
+        signal.signal(signal.SIGTERM, _graceful_cleanup)
 except (ValueError, AttributeError):
     pass
 
@@ -4732,13 +4951,16 @@ def generate_frames():
     camera_stream.add_stream_subscriber()
     last_seq = -1
     try:
-        while camera_stream.is_running:
+        while camera_stream.is_running and not _SHUTDOWN_EVENT.is_set():
             with camera_stream.frame_cond:
                 camera_stream.frame_cond.wait_for(
-                    lambda: not camera_stream.is_running
+                    lambda: _SHUTDOWN_EVENT.is_set()
+                    or not camera_stream.is_running
                     or (camera_stream.current_mjpeg_part is not None and camera_stream.current_jpeg_seq != last_seq),
                     timeout=1.0,
                 )
+                if _SHUTDOWN_EVENT.is_set() or not camera_stream.is_running:
+                    break
                 seq = camera_stream.current_jpeg_seq
                 part = camera_stream.current_mjpeg_part
             if part is None or seq == last_seq:
@@ -4863,7 +5085,79 @@ def healthz():
     }), (200 if healthy else 503)
 
 
+@app.route("/api/auth/status")
+def auth_status():
+    return jsonify({
+        "authenticated": is_operator_authorized(),
+        "auth_required": True,
+    })
+
+
+@app.route("/api/auth/login", methods=["POST"])
+def auth_login():
+    client_key = (request.headers.get("X-Forwarded-For") or request.remote_addr or "direct").split(",")[0].strip()
+    now = time.monotonic()
+    with _AUTH_FAILURES_LOCK:
+        hist = [ts for ts in _AUTH_FAILURES.get(client_key, []) if (now - ts) < 60.0]
+        _AUTH_FAILURES[client_key] = hist
+        if len(hist) >= 10:
+            retry_s = max(1, int(60.0 - (now - hist[0])))
+            resp = jsonify({
+                "success": False,
+                "message": f"Too many failed sign-in attempts; retry in {retry_s}s",
+            })
+            resp.status_code = 429
+            resp.headers["Retry-After"] = str(retry_s)
+            return resp
+
+    payload = request.get_json(silent=True) or {}
+    candidate = payload.get("token") if isinstance(payload.get("token"), str) else ""
+    if not _verify_operator_token(candidate):
+        with _AUTH_FAILURES_LOCK:
+            hist = [ts for ts in _AUTH_FAILURES.get(client_key, []) if (now - ts) < 60.0]
+            hist.append(now)
+            _AUTH_FAILURES[client_key] = hist
+        return jsonify({
+            "success": False,
+            "auth_required": True,
+            "message": "Invalid operator token",
+        }), 401
+
+    with _AUTH_FAILURES_LOCK:
+        _AUTH_FAILURES.pop(client_key, None)
+    resp = jsonify({
+        "success": True,
+        "authenticated": True,
+        "message": "Operator session unlocked",
+    })
+    resp.set_cookie(
+        _SESSION_COOKIE_NAME,
+        _mint_session_cookie_value(),
+        max_age=_SESSION_TTL_SECONDS,
+        httponly=True,
+        samesite="Strict",
+        secure=os.environ.get("AAVIN_COOKIE_SECURE", "0") == "1",
+        path="/",
+    )
+    return resp
+
+
+@app.route("/api/auth/logout", methods=["POST"])
+def auth_logout():
+    resp = jsonify({"success": True, "authenticated": False})
+    resp.set_cookie(
+        _SESSION_COOKIE_NAME,
+        "",
+        max_age=0,
+        httponly=True,
+        samesite="Strict",
+        path="/",
+    )
+    return resp
+
+
 @app.route("/api/v1/diagnostics")
+@require_operator_auth
 def get_diagnostics():
     """Detailed pipeline diagnostics including GStreamer ring buffer and GPU info."""
     from cctv_stream import get_gst_diagnostics, check_gstreamer_capabilities
@@ -4874,7 +5168,7 @@ def get_diagnostics():
         "gpu_total_mb": 8192,
         "gpu_name": "NVIDIA GeForce RTX 3050",
         "model_mode": state.model_mode,
-        "camera_source": state.camera_index,
+        "camera_source": mask_rtsp_url(str(state.camera_index)),
         "active_source_label": camera_stream.active_source_label,
         "pipeline_status": state.current_frame_status.get("pipeline_status", "UNKNOWN"),
         "decode_mode": state.current_frame_status.get("decode_mode", "UNKNOWN"),
@@ -4889,13 +5183,17 @@ def sse_stream():
     q = sse_broker.subscribe()
 
     def stream_gen():
+        if _SHUTDOWN_EVENT.is_set():
+            return
         initial_data = build_stats_payload()
         yield f"event: tick\ndata: {json.dumps(initial_data)}\n\n"
         last_heartbeat = time.time()
         try:
-            while True:
+            while not _SHUTDOWN_EVENT.is_set():
                 try:
                     msg = q.get(timeout=1.0)
+                    if msg is None:
+                        break
                     yield msg
                 except queue.Empty:
                     pass
@@ -4915,7 +5213,6 @@ def sse_stream():
             "Cache-Control": "no-cache",
             "X-Accel-Buffering": "no",
             "Connection": "keep-alive",
-            "Access-Control-Allow-Origin": "*",
         },
     )
 
@@ -4971,7 +5268,7 @@ def get_cameras():
     # Pre-recorded and uploaded conveyor video files
     if UPLOAD_DIR.exists():
         for vid in sorted(UPLOAD_DIR.glob("*.*")):
-            if vid.suffix.lower() in (".mp4", ".avi", ".mov", ".mkv"):
+            if vid.suffix.lower() in ALLOWED_VIDEO_EXTENSIONS:
                 val = f"file:{vid.name}"
                 cameras.append({
                     "id": val,
@@ -4995,20 +5292,76 @@ def get_cameras():
     return jsonify(cameras)
 
 
+def _upload_dir_used_excluding(target_path: Path) -> int:
+    total = 0
+    if not UPLOAD_DIR.exists():
+        return 0
+    for p in UPLOAD_DIR.iterdir():
+        if p == target_path or p.name.startswith(".") or not p.is_file():
+            continue
+        try:
+            total += p.stat().st_size
+        except OSError:
+            pass
+    return total
+
+
 @app.route("/api/upload_video", methods=["POST"])
+@require_operator_auth
 def upload_video():
     """Upload a factory conveyor video for instant inspection testing and looping."""
     if "video" not in request.files:
         return jsonify({"success": False, "message": "No video file provided"}), 400
     file = request.files["video"]
-    if not file or file.filename == "":
+    if not file or not file.filename:
         return jsonify({"success": False, "message": "No file selected"}), 400
 
-    clean_name = "".join(c for c in file.filename if c.isalnum() or c in (".", "_", "-")).strip()
-    target_path = UPLOAD_DIR / clean_name
-    file.save(str(target_path))
-    print(f"[Upload] Saved conveyor video to: {target_path}")
+    base_name = Path(file.filename).name
+    clean_name = "".join(c for c in base_name if c.isalnum() or c in (".", "_", "-")).strip(".")
+    if not clean_name:
+        return jsonify({"success": False, "message": "Invalid video filename"}), 400
+    if Path(clean_name).suffix.lower() not in ALLOWED_VIDEO_EXTENSIONS:
+        return jsonify({"success": False, "message": f"Unsupported video extension '{Path(clean_name).suffix}'"}), 400
 
+    UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
+    min_free = int(os.environ.get("AAVIN_MIN_FREE_DISK_BYTES", str(MIN_FREE_DISK_BYTES)))
+    max_dir = int(os.environ.get("AAVIN_MAX_UPLOAD_DIR_BYTES", str(MAX_UPLOAD_DIR_BYTES)))
+    if shutil.disk_usage(UPLOAD_DIR).free <= min_free:
+        return jsonify({"success": False, "message": "Insufficient free disk space to accept uploaded video"}), 507
+
+    target_path = (UPLOAD_DIR / clean_name).resolve()
+    if not target_path.is_relative_to(UPLOAD_DIR.resolve()):
+        return jsonify({"success": False, "message": "Invalid upload target path"}), 400
+
+    base_used = _upload_dir_used_excluding(target_path)
+    if base_used >= max_dir:
+        return jsonify({"success": False, "message": "Upload directory storage quota reached"}), 507
+
+    tmp_fd, tmp_str = tempfile.mkstemp(prefix=f".upload_{os.getpid()}_", suffix=".part", dir=str(UPLOAD_DIR))
+    tmp_path = Path(tmp_str)
+    written = 0
+    try:
+        with os.fdopen(tmp_fd, "wb") as out_f:
+            while True:
+                chunk = file.stream.read(1024 * 1024)
+                if not chunk:
+                    break
+                written += len(chunk)
+                if (base_used + written) > max_dir:
+                    tmp_path.unlink(missing_ok=True)
+                    return jsonify({"success": False, "message": "Upload directory storage quota exceeded"}), 507
+                out_f.write(chunk)
+            out_f.flush()
+            os.fsync(out_f.fileno())
+        if shutil.disk_usage(UPLOAD_DIR).free < min_free:
+            tmp_path.unlink(missing_ok=True)
+            return jsonify({"success": False, "message": "Insufficient free disk space after upload write"}), 507
+        os.replace(tmp_path, target_path)
+    except Exception:
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+    print(f"[Upload] Saved conveyor video to: {target_path}")
     val = f"file:{clean_name}"
     success, msg = camera_stream.switch_source(val)
     return jsonify({
@@ -5016,7 +5369,7 @@ def upload_video():
         "message": f"Conveyor video '{clean_name}' uploaded: {msg}",
         "id": val,
         "filename": clean_name,
-    })
+    }), (200 if success else 400)
 
 
 @app.route("/api/crates")
@@ -5084,33 +5437,54 @@ def get_alerts():
 
 
 @app.route("/api/trigger_crate", methods=["POST"])
+@require_operator_auth
 def trigger_crate():
     """Manual or hardware sensor trigger to log current crate."""
     with camera_stream.switch_lock:
         with camera_stream.frame_lock:
             frame = camera_stream.current_annotated_frame
         with state.lock:
-            summary = state.current_frame_status
+            summary = dict(state.current_frame_status)
         if frame is None or not summary.get("has_crate", False):
             return jsonify({"success": False, "message": "No crate detected in camera view"}), 400
+        if summary.get("is_stalled") or summary.get("pipeline_status") in ("STALE", "STANDBY", "ERROR") or float(summary.get("frame_age_ms") or 0.0) > 2500.0:
+            return jsonify({"success": False, "message": "Camera feed is stale or paused; cannot log outdated frame"}), 409
+        tid = summary.get("active_track_id")
+        session_id = int(summary.get("active_source_session_id", camera_stream.source_session_id))
+        tr = camera_stream.accuracy_regulator.tracks.get(tid) if tid is not None else None
+        if summary.get("active_is_logged") or camera_stream._is_track_session_logged(session_id, tid) or (tr is not None and tr.is_logged):
+            return jsonify({"success": False, "already_logged": True, "message": "This crate has already been logged"}), 409
         try:
             record = camera_stream.log_crate(summary, frame)
         except sqlite3.Error as e:
             print(f"[Manual crate persistence error]: {e}")
             return jsonify({"success": False, "message": "Could not save crate inspection"}), 503
+        camera_stream._mark_track_session_logged(session_id, tid)
+        camera_stream.accuracy_regulator.mark_logged(tid)
+        with state.lock:
+            state.current_frame_status["active_is_logged"] = True
     return jsonify({"success": True, "crate": record})
 
 
 @app.route("/api/reset_shift", methods=["POST"])
+@require_operator_auth
 def reset_shift():
     """Reset shift production counts."""
     with camera_stream.switch_lock:
-        state.reset_shift()
+        try:
+            state.reset_shift()
+        except sqlite3.Error as e:
+            print(f"[DB Reset Shift Error]: {e}")
+            return jsonify({"success": False, "message": "Could not reset shift in database"}), 503
+        except Exception as e:
+            print(f"[Reset Shift Error]: {e}")
+            return jsonify({"success": False, "message": "Shift reset failed"}), 500
         camera_stream._reset_motion_detector()
     return jsonify({"success": True, "message": "Shift statistics reset successfully"})
 
 
 @app.route("/api/settings", methods=["POST"])
+@require_operator_auth
 def update_settings():
     """Update confidence threshold, camera source, ROI margin, strict/error-correction mode, or auto-log state."""
     data = request.json or {}
@@ -5157,6 +5531,7 @@ def update_settings():
 
 
 @app.route("/api/booth", methods=["GET", "POST"])
+@require_operator_auth
 def manage_booth():
     """Get or update active vehicle booth loading requirements."""
     if request.method == "POST":
@@ -5220,10 +5595,16 @@ def export_csv():
 
 @app.after_request
 def add_cors_headers(response):
-    """Enable CORS for local frontend development and production assets."""
-    response.headers["Access-Control-Allow-Origin"] = "*"
-    response.headers["Access-Control-Allow-Methods"] = "GET, POST, OPTIONS"
-    response.headers["Access-Control-Allow-Headers"] = "Content-Type, Authorization"
+    """Apply explicit CORS allowlist headers when configured (never wildcard *)."""
+    origin = request.headers.get("Origin")
+    if origin:
+        allowed = {o.strip() for o in os.environ.get("AAVIN_CORS_ORIGINS", "").split(",") if o.strip()}
+        if origin in allowed:
+            response.headers["Access-Control-Allow-Origin"] = origin
+            response.headers["Vary"] = "Origin"
+            response.headers["Access-Control-Allow-Credentials"] = "true"
+            response.headers["Access-Control-Allow-Methods"] = "GET, POST, OPTIONS"
+            response.headers["Access-Control-Allow-Headers"] = "Content-Type, Authorization, X-Aavin-Token"
     return response
 
 
@@ -5245,10 +5626,12 @@ def catch_all_spa(path):
 # Main Application Entrypoint
 # -----------------------------------------------------------------------------
 if __name__ == "__main__":
-    port = 5000
+    host = os.environ.get("AAVIN_HOST", "127.0.0.1")
+    port = int(os.environ.get("AAVIN_PORT", "5000"))
     print("\n" + "=" * 70)
     print("   AAVIN DAIRY CONVEYOR PACKET INSPECTION & CRATE MONITOR")
-    print(f"   Localhost Dashboard:  http://localhost:{port}")
-    print(f"   Overhead Kiosk View:  http://localhost:{port}/monitor")
+    print(f"   Localhost Dashboard:  http://{host}:{port}")
+    print(f"   Overhead Kiosk View:  http://{host}:{port}/monitor")
+    print(f"   Operator Token File:  {DATA_DIR / '.aavin_api_token'}")
     print("=" * 70 + "\n")
-    app.run(host="0.0.0.0", port=port, debug=False, threaded=True)
+    app.run(host=host, port=port, debug=False, threaded=True)

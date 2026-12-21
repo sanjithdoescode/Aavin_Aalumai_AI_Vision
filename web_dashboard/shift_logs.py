@@ -421,6 +421,72 @@ def resolve_shift_csv_path(
     return target
 
 
+_VARIANT_DISPLAY_NAMES = {
+    "blue_500": "Aavin Delite 500ml",
+    "blue_200": "Aavin Delite 200ml",
+    "red_1000": "Aavin TeaMate 1000ml",
+    "red_500": "Aavin TeaMate 500ml",
+    "gold_500": "Aavin Gold 500ml",
+}
+_VARIANT_EXPECTED_PACKETS = {
+    "blue_200": 60,
+    "red_1000": 12,
+    "blue_500": 24,
+    "red_500": 24,
+    "gold_500": 24,
+}
+
+
+def _match_db_candidate(
+    candidates: List[Dict[str, Any]],
+    used_db_ids: set[int],
+    csv_dt: Optional[datetime],
+    day: str,
+    shift: str,
+    csv_packets: int,
+    csv_verdict: str,
+) -> Optional[Dict[str, Any]]:
+    best: Optional[tuple[int, float, Dict[str, Any]]] = None
+    for cand in candidates:
+        db_id = int(cand["db_id"])
+        if db_id in used_db_ids:
+            continue
+        cand_dt = _parse_timestamp(str(cand.get("created_at", "")))
+        if csv_dt is not None and cand_dt is not None:
+            delta = abs((csv_dt - cand_dt).total_seconds())
+            cand_shift = classify_shift(cand_dt)
+            same_context = (
+                cand_dt.date() == csv_dt.date()
+                or (cand_shift.day_folder == day and cand_shift.folder == shift)
+            )
+            date_ok = same_context or delta <= 5.0
+        elif cand_dt is not None:
+            delta = float("inf")
+            cand_shift = classify_shift(cand_dt)
+            date_ok = cand_shift.day_folder == day and cand_shift.folder == shift
+        else:
+            delta = float("inf")
+            date_ok = False
+        if not date_ok:
+            continue
+        rec = cand["record"]
+        if int(rec.get("verified_packets", -1)) != csv_packets:
+            continue
+        rank = 0
+        if delta <= 2.0:
+            rank += 4
+        elif delta <= 60.0:
+            rank += 2
+        if rec.get("verdict") == csv_verdict:
+            rank += 2
+        if best is None or rank > best[0] or (rank == best[0] and delta < best[1]):
+            best = (rank, delta, cand)
+    if best is None:
+        return None
+    used_db_ids.add(int(best[2]["db_id"]))
+    return best[2]["record"]
+
+
 def read_shift_folder_records(
     logs_dir: Path,
     month: str,
@@ -446,34 +512,51 @@ def read_shift_folder_records(
         rows = rows[:limit]
 
     crate_ids = [r.get("Crate_ID", "") for r in rows if r.get("Crate_ID")]
-    db_by_id: Dict[str, Dict[str, Any]] = {}
-    if db is not None and crate_ids and hasattr(db, "get_crates_by_ids"):
-        try:
-            db_by_id = db.get_crates_by_ids(crate_ids)
-        except Exception:
-            db_by_id = {}
+    db_grouped: Dict[str, List[Dict[str, Any]]] = {}
+    if db is not None and crate_ids:
+        if hasattr(db, "get_crates_by_ids_grouped"):
+            try:
+                db_grouped = db.get_crates_by_ids_grouped(crate_ids)
+            except Exception:
+                db_grouped = {}
+        elif hasattr(db, "get_crates_by_ids"):
+            try:
+                flat = db.get_crates_by_ids(crate_ids)
+                db_grouped = {
+                    k: [{"db_id": idx + 1, "created_at": "", "record": v}]
+                    for idx, (k, v) in enumerate(flat.items())
+                }
+            except Exception:
+                db_grouped = {}
 
+    used_db_ids: set[int] = set()
     records: List[Dict[str, Any]] = []
     for row in rows:
         cid = str(row.get("Crate_ID", ""))
-        if cid in db_by_id:
-            records.append(db_by_id[cid])
-            continue
         ts_raw = str(row.get("Timestamp", ""))
         dt = _parse_timestamp(ts_raw)
         verdict = str(row.get("Verdict", ""))
+        packets = int(float(row.get("Total_Packets") or 0))
+        if cid in db_grouped:
+            matched = _match_db_candidate(db_grouped[cid], used_db_ids, dt, day, shift, packets, verdict)
+            if matched is not None:
+                records.append(matched)
+                continue
         breakdown = _parse_breakdown(row.get("Breakdown"))
         dominant_id = max(breakdown, key=lambda k: breakdown[k]) if breakdown else "none"
-        packets = int(float(row.get("Total_Packets") or 0))
+        dominant_name = _VARIANT_DISPLAY_NAMES.get(
+            dominant_id,
+            dominant_id.replace("_", " ").title() if dominant_id != "none" else "Standard Crate",
+        )
         records.append({
             "crate_id": cid,
             "timestamp": dt.strftime("%H:%M:%S") if dt else ts_raw,
-            "dominant_name": dominant_id.replace("_", " ").title() if dominant_id != "none" else "Standard Crate",
+            "dominant_name": dominant_name,
             "dominant_id": dominant_id,
             "raw_optical_packets": packets,
             "verified_packets": packets,
             "total_packets": packets,
-            "expected_packets": 24,
+            "expected_packets": _VARIANT_EXPECTED_PACKETS.get(dominant_id, 24),
             "total_liters": float(row.get("Liters") or 0.0),
             "total_value_rs": float(row.get("Value_Rs") or 0.0),
             "verdict": verdict,

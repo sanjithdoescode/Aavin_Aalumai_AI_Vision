@@ -71,6 +71,13 @@ class ProductionDB:
                         thumbnail_url TEXT NOT NULL DEFAULT ''
                     );
                     CREATE INDEX IF NOT EXISTS idx_crates_shift_id ON crates(shift_id, id DESC);
+                    CREATE INDEX IF NOT EXISTS idx_crates_crate_id_created ON crates(crate_id, created_at);
+                    CREATE TRIGGER IF NOT EXISTS trg_crates_unique_new_id
+                    BEFORE INSERT ON crates
+                    WHEN EXISTS (SELECT 1 FROM crates WHERE crate_id = NEW.crate_id)
+                    BEGIN
+                        SELECT RAISE(ABORT, 'UNIQUE constraint failed: crates.crate_id');
+                    END;
 
                     CREATE TABLE IF NOT EXISTS alerts (
                         id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -152,10 +159,35 @@ class ProductionDB:
         default_crate_variants: Dict[str, int],
         default_variants: Dict[str, int],
     ) -> Dict[str, Any]:
-        with self._lock:
-            with self._connect() as conn:
+        with self._lock, closing(self._connect()) as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
                 conn.execute("UPDATE shifts SET is_active = 0 WHERE is_active = 1")
-            return self.get_or_create_active_shift(default_crate_variants, default_variants)
+                now_iso = datetime.now().isoformat()
+                cur = conn.execute(
+                    """
+                    INSERT INTO shifts (
+                        started_at, is_active, crate_variant_counts, variant_counts
+                    ) VALUES (?, 1, ?, ?)
+                    """,
+                    (now_iso, json.dumps(default_crate_variants), json.dumps(default_variants)),
+                )
+                conn.commit()
+            except Exception:
+                conn.rollback()
+                raise
+            return {
+                "shift_id": int(cur.lastrowid),
+                "started_at": now_iso,
+                "total_crates": 0,
+                "passed_crates": 0,
+                "defect_crates": 0,
+                "total_packets": 0,
+                "total_liters": 0.0,
+                "total_value_rs": 0.0,
+                "crate_variant_counts": dict(default_crate_variants),
+                "variant_counts": dict(default_variants),
+            }
 
     def update_shift_totals(
         self,
@@ -371,20 +403,26 @@ class ProductionDB:
 
     def get_crates_by_ids(self, crate_ids: List[str]) -> Dict[str, Dict[str, Any]]:
         """Look up full crate records by crate_id in chunks to stay below SQLite param limits."""
-        if not crate_ids:
+        grouped = self.get_crates_by_ids_grouped(crate_ids)
+        return {cid: items[-1]["record"] for cid, items in grouped.items() if items}
+
+    def get_crates_by_ids_grouped(self, crate_ids: List[str]) -> Dict[str, List[Dict[str, Any]]]:
+        """Look up all candidate crate records per crate_id (ordered oldest-first) for disambiguation."""
+        unique_ids = sorted({cid for cid in crate_ids if cid})
+        if not unique_ids:
             return {}
-        result: Dict[str, Dict[str, Any]] = {}
+        result: Dict[str, List[Dict[str, Any]]] = {}
         with self._lock:
             with self._connect() as conn:
-                for idx in range(0, len(crate_ids), 400):
-                    chunk = crate_ids[idx : idx + 400]
+                for idx in range(0, len(unique_ids), 400):
+                    chunk = unique_ids[idx : idx + 400]
                     placeholders = ",".join("?" for _ in chunk)
                     rows = conn.execute(
-                        f"SELECT * FROM crates WHERE crate_id IN ({placeholders})",
+                        f"SELECT * FROM crates WHERE crate_id IN ({placeholders}) ORDER BY id ASC",
                         chunk,
                     ).fetchall()
                     for r in rows:
-                        result[r["crate_id"]] = {
+                        rec = {
                             "crate_id": r["crate_id"],
                             "timestamp": r["timestamp_str"],
                             "dominant_name": r["dominant_name"],
@@ -403,6 +441,12 @@ class ProductionDB:
                             "snapshot_url": r["snapshot_url"],
                             "thumbnail_url": r["thumbnail_url"],
                         }
+                        result.setdefault(r["crate_id"], []).append({
+                            "db_id": int(r["id"]),
+                            "shift_id": int(r["shift_id"]),
+                            "created_at": str(r["created_at"]),
+                            "record": rec,
+                        })
         return result
 
     def iter_shift_crates_for_csv(self, shift_id: Optional[int] = None) -> List[Dict[str, Any]]:
