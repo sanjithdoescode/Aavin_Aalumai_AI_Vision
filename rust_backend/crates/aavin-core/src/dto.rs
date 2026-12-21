@@ -38,6 +38,10 @@ pub struct FrameStatus {
     pub decode_mode: String,
     pub stream_subscribers: usize,
     pub active_is_passed_locked: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_track_id: Option<i64>,
+    #[serde(default)]
+    pub active_is_logged: bool,
 }
 
 impl Default for FrameStatus {
@@ -77,6 +81,8 @@ impl Default for FrameStatus {
             decode_mode: "initializing".to_string(),
             stream_subscribers: 0,
             active_is_passed_locked: false,
+            active_track_id: None,
+            active_is_logged: false,
         }
     }
 }

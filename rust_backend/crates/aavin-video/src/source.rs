@@ -21,6 +21,7 @@ pub struct CapturedVideoFrame {
     pub captured_at: Instant,
     pub frame_id: u64,
     pub loop_epoch: u64,
+    pub reconnect_epoch: u64,
 }
 
 #[derive(Default)]
@@ -50,8 +51,9 @@ impl LatestFrameSlot {
         }
     }
 
-    pub fn publish(&self, frame: CapturedVideoFrame) {
+    pub fn publish(&self, mut frame: CapturedVideoFrame) {
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        frame.reconnect_epoch = g.reconnect_seq;
         g.latest = Some(frame);
         self.cv.notify_all();
     }

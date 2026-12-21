@@ -1,5 +1,7 @@
-use std::collections::{BTreeMap, VecDeque};
-use std::sync::{Arc, Mutex};
+use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use aavin_core::{
     APP_VERSION, AlertRecord, BgrImage, BoothState, CrateRecord, DiagnosticsData, FrameStatus,
@@ -8,15 +10,48 @@ use aavin_core::{
 use aavin_store::{
     AsyncSnapshotWriter, ProductionDB, append_crate_to_shift_log, classify_shift_now,
 };
-use aavin_video::{JpegStreamHub, check_gstreamer_capabilities, get_gst_diagnostics};
+use aavin_video::{JpegStreamHub, check_gstreamer_capabilities, get_gst_diagnostics, mask_rtsp_url};
 use anyhow::Result;
 use chrono::Local;
 use crossbeam_channel::Sender;
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, watch};
 
+use crate::auth::OperatorAuth;
 use crate::config::ServerConfig;
 use crate::telemetry::{GpuTelemetry, StageTimings};
 
+static CRATE_ID_SEQ: AtomicU64 = AtomicU64::new(1);
+static INSTANCE_TAG: OnceLock<String> = OnceLock::new();
+
+fn process_instance_tag() -> &'static str {
+    INSTANCE_TAG
+        .get_or_init(|| {
+            use std::io::Read;
+            let mut entropy = std::process::id() as u64;
+            if let Ok(d) = SystemTime::now().duration_since(UNIX_EPOCH) {
+                entropy ^= (d.as_nanos() as u64).rotate_left(17);
+            }
+            let mut buf = [0u8; 4];
+            if let Ok(mut f) = std::fs::File::open("/dev/urandom")
+                && f.read_exact(&mut buf).is_ok()
+            {
+                let rand_u32 = u32::from_le_bytes(buf) as u64;
+                entropy ^= rand_u32.rotate_left(7);
+            }
+            format!("{:04x}", (entropy & 0xFFFF))
+        })
+        .as_str()
+}
+
+pub fn generate_unique_crate_id(now_dt: chrono::DateTime<Local>, track_id: Option<i64>) -> String {
+    let seq = CRATE_ID_SEQ.fetch_add(1, Ordering::Relaxed);
+    let inst = process_instance_tag();
+    let tid_suffix = track_id.map(|t| format!("-T{t}")).unwrap_or_default();
+    format!(
+        "CR-{}-{inst}{seq:04x}{tid_suffix}",
+        now_dt.format("%Y%m%d-%H%M%S%3f")
+    )
+}
 pub const RECENT_CRATES_CAP: usize = 50;
 pub const RECENT_ALERTS_CAP: usize = 40;
 
@@ -36,7 +71,19 @@ pub enum PipelineCmd {
     },
     ResetShift,
     UnlockToleranceTracks,
+    MarkTrackLogged {
+        session_id: u64,
+        track_id: i64,
+    },
     Shutdown,
+}
+
+#[derive(Debug)]
+pub enum ManualTriggerError {
+    NoCrate,
+    StaleFrame(String),
+    AlreadyLogged,
+    DbError(anyhow::Error),
 }
 
 pub struct RuntimeState {
@@ -67,20 +114,35 @@ pub struct RuntimeState {
     pub gpu_pipeline: String,
     pub capture_errors: u64,
     pub audit_errors: u64,
+    pub consecutive_db_failures: u64,
+    pub last_persist_error: Option<String>,
     pub skipped_live_frames: u64,
     pub source_frame_id: Option<u64>,
     pub rtsp_reconnect_count: u64,
+    pub source_session_id: u64,
+    pub active_track_id: Option<i64>,
+    pub active_track_logged: bool,
+    pub logged_tracks: HashSet<(u64, i64)>,
+    pub logged_tracks_order: VecDeque<(u64, i64)>,
 }
 
 pub struct AppState {
     pub cfg: ServerConfig,
     pub db: ProductionDB,
+    pub auth: OperatorAuth,
     pub snapshot_writer: AsyncSnapshotWriter,
     pub jpeg_hub: Arc<JpegStreamHub>,
     pub sse_tx: broadcast::Sender<SseEvent>,
     pub gpu: GpuTelemetry,
     pub timings: StageTimings,
     pub runtime: Mutex<RuntimeState>,
+    pub persist_lock: Mutex<()>,
+    pub shift_epoch: AtomicU64,
+    pub pipeline_started: AtomicBool,
+    pub pipeline_exited: AtomicBool,
+    pub pipeline_error: Mutex<Option<String>>,
+    pub shutting_down: AtomicBool,
+    pub shutdown_tx: watch::Sender<bool>,
     pub cmd_tx: Sender<PipelineCmd>,
 }
 
@@ -96,6 +158,7 @@ impl AppState {
         std::fs::create_dir_all(&cfg.logs_dir)?;
 
         let db = ProductionDB::open(&cfg.db_path)?;
+        let auth = OperatorAuth::load_or_init(&cfg.data_dir)?;
         let (def_cv, def_v) = ProductionDB::default_crate_and_variant_maps();
         let shift = db.get_or_create_active_shift(&def_cv, &def_v)?;
         let booth = db.get_or_init_booth(&default_booth_state())?;
@@ -109,6 +172,7 @@ impl AppState {
         let snapshot_writer =
             AsyncSnapshotWriter::start(&cfg.snapshot_dir, 7, 5 * 1024 * 1024 * 1024);
         let (sse_tx, _) = broadcast::channel::<SseEvent>(256);
+        let (shutdown_tx, _) = watch::channel(false);
 
         let runtime = RuntimeState {
             shift_id: shift.shift_id,
@@ -126,7 +190,7 @@ impl AppState {
             alerts: recent_alerts_vec.into_iter().collect(),
             current_frame: FrameStatus::default(),
             annotated_frame: None,
-            camera_index: cfg.initial_camera_source.clone(),
+            camera_index: mask_rtsp_url(&cfg.initial_camera_source),
             active_source_label: "Initializing...".to_string(),
             confidence_threshold: 0.40,
             auto_log_enabled: true,
@@ -152,22 +216,49 @@ impl AppState {
             },
             capture_errors: 0,
             audit_errors: 0,
+            consecutive_db_failures: 0,
+            last_persist_error: None,
             skipped_live_frames: 0,
             source_frame_id: None,
             rtsp_reconnect_count: 0,
+            source_session_id: 1,
+            active_track_id: None,
+            active_track_logged: false,
+            logged_tracks: HashSet::new(),
+            logged_tracks_order: VecDeque::with_capacity(2048),
         };
 
         Ok(Arc::new(Self {
             cfg,
             db,
+            auth,
             snapshot_writer,
             jpeg_hub,
             sse_tx,
             gpu: GpuTelemetry::new(),
             timings: StageTimings::new(),
             runtime: Mutex::new(runtime),
+            persist_lock: Mutex::new(()),
+            shift_epoch: AtomicU64::new(0),
+            pipeline_started: AtomicBool::new(false),
+            pipeline_exited: AtomicBool::new(false),
+            pipeline_error: Mutex::new(None),
+            shutting_down: AtomicBool::new(false),
+            shutdown_tx,
             cmd_tx,
         }))
+    }
+
+    pub fn api_token(&self) -> &str {
+        self.auth.token()
+    }
+
+    /// Signal SSE/MJPEG streams and pipeline workers to terminate promptly.
+    pub fn request_shutdown(&self) {
+        self.shutting_down.store(true, Ordering::Release);
+        let _ = self.shutdown_tx.send(true);
+        self.jpeg_hub.close();
+        let _ = self.cmd_tx.try_send(PipelineCmd::Shutdown);
     }
 
     pub fn make_alert(message: String, level: &str, crate_id: Option<&str>) -> AlertRecord {
@@ -198,8 +289,10 @@ impl AppState {
     }
 
     pub fn reset_shift(&self) -> Result<()> {
+        let _persist_guard = self.persist_lock.lock().unwrap_or_else(|e| e.into_inner());
         let (def_cv, def_v) = ProductionDB::default_crate_and_variant_maps();
         let next = self.db.start_new_shift(&def_cv, &def_v)?;
+        self.shift_epoch.fetch_add(1, Ordering::AcqRel);
         {
             let mut rt = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
             rt.shift_id = next.shift_id;
@@ -214,12 +307,126 @@ impl AppState {
             rt.variant_counts = default_variant_counts();
             rt.recent_crates.clear();
             rt.alerts.clear();
+            rt.consecutive_db_failures = 0;
+            rt.last_persist_error = None;
+            rt.source_session_id = rt.source_session_id.saturating_add(1);
+            rt.active_track_id = None;
+            rt.active_track_logged = false;
+            rt.logged_tracks.clear();
+            rt.logged_tracks_order.clear();
         }
         self.timings.reset();
         let _ = self.cmd_tx.try_send(PipelineCmd::ResetShift);
         let _ = self.sse_tx.send(SseEvent::Reset);
         self.add_alert("Shift statistics have been reset.".to_string(), "info", None);
         Ok(())
+    }
+
+    pub fn record_logged_track(rt: &mut RuntimeState, session_id: u64, track_id: i64) {
+        let key = (session_id, track_id);
+        if rt.logged_tracks.insert(key) {
+            if rt.logged_tracks_order.len() >= 2048
+                && let Some(oldest) = rt.logged_tracks_order.pop_front()
+            {
+                rt.logged_tracks.remove(&oldest);
+            }
+            rt.logged_tracks_order.push_back(key);
+        }
+        if rt.source_session_id == session_id && rt.active_track_id == Some(track_id) {
+            rt.active_track_logged = true;
+            rt.current_frame.active_is_logged = true;
+        }
+    }
+
+    pub fn trigger_manual_inspection(&self) -> std::result::Result<CrateRecord, ManualTriggerError> {
+        let _persist_guard = self.persist_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let (
+            snap,
+            track_id,
+            session_id,
+            dom_id,
+            dom_name,
+            raw_pkts,
+            verif_pkts,
+            exp_pkts,
+            liters,
+            value_rs,
+            is_comp,
+            note,
+            verdict,
+            verdict_level,
+            breakdown,
+        ) = {
+            let rt = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
+            if !rt.current_frame.has_crate || rt.annotated_frame.is_none() {
+                return Err(ManualTriggerError::NoCrate);
+            }
+            if rt.current_frame.is_stalled
+                || matches!(
+                    rt.current_frame.pipeline_status.as_str(),
+                    "STALE" | "STANDBY" | "ERROR"
+                )
+                || rt.current_frame.frame_age_ms > 2500.0
+            {
+                return Err(ManualTriggerError::StaleFrame(
+                    "Camera feed is stale or paused; cannot log outdated frame".to_string(),
+                ));
+            }
+            if let Some(tid) = rt.active_track_id
+                && (rt.active_track_logged
+                    || rt.logged_tracks.contains(&(rt.source_session_id, tid)))
+            {
+                return Err(ManualTriggerError::AlreadyLogged);
+            }
+            (
+                rt.annotated_frame.clone(),
+                rt.active_track_id,
+                rt.source_session_id,
+                rt.current_frame.dominant_id.clone(),
+                rt.current_frame.dominant_name.clone(),
+                rt.current_frame.raw_optical_packets,
+                rt.current_frame.verified_packets,
+                rt.current_frame.expected_packets,
+                rt.current_frame.total_liters,
+                rt.current_frame.total_value_rs,
+                rt.current_frame.is_compensated,
+                rt.current_frame.overlap_note.clone(),
+                rt.current_frame.verdict.clone(),
+                rt.current_frame.verdict_level.clone(),
+                rt.current_frame.breakdown.clone(),
+            )
+        };
+
+        let track_key = track_id.map(|tid| (session_id, tid));
+        let rec = self
+            .persist_crate_locked(
+                None,
+                track_id,
+                track_key,
+                dom_id,
+                dom_name,
+                raw_pkts,
+                verif_pkts,
+                exp_pkts,
+                liters,
+                value_rs,
+                is_comp,
+                note,
+                verdict,
+                verdict_level,
+                breakdown,
+                snap,
+            )
+            .map_err(ManualTriggerError::DbError)?
+            .ok_or(ManualTriggerError::AlreadyLogged)?;
+
+        if let Some(tid) = track_id {
+            let _ = self.cmd_tx.try_send(PipelineCmd::MarkTrackLogged {
+                session_id,
+                track_id: tid,
+            });
+        }
+        Ok(rec)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -240,11 +447,102 @@ impl AppState {
         breakdown: BTreeMap<String, i64>,
         snapshot_frame: Option<BgrImage>,
     ) -> Result<CrateRecord> {
+        self.persist_crate_checked(
+            None,
+            track_id,
+            None,
+            dominant_id,
+            dominant_name,
+            raw_optical_packets,
+            verified_packets,
+            expected_packets,
+            total_liters,
+            total_value_rs,
+            is_compensated,
+            overlap_note,
+            verdict,
+            verdict_level,
+            breakdown,
+            snapshot_frame,
+        )?
+        .ok_or_else(|| anyhow::anyhow!("Shift changed during inspection persist"))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn persist_crate_checked(
+        &self,
+        expected_shift_epoch: Option<u64>,
+        track_id: Option<i64>,
+        track_session_key: Option<(u64, i64)>,
+        dominant_id: String,
+        dominant_name: String,
+        raw_optical_packets: i64,
+        verified_packets: i64,
+        expected_packets: i64,
+        total_liters: f64,
+        total_value_rs: f64,
+        is_compensated: bool,
+        overlap_note: String,
+        verdict: String,
+        verdict_level: String,
+        breakdown: BTreeMap<String, i64>,
+        snapshot_frame: Option<BgrImage>,
+    ) -> Result<Option<CrateRecord>> {
+        let _persist_guard = self.persist_lock.lock().unwrap_or_else(|e| e.into_inner());
+        self.persist_crate_locked(
+            expected_shift_epoch,
+            track_id,
+            track_session_key,
+            dominant_id,
+            dominant_name,
+            raw_optical_packets,
+            verified_packets,
+            expected_packets,
+            total_liters,
+            total_value_rs,
+            is_compensated,
+            overlap_note,
+            verdict,
+            verdict_level,
+            breakdown,
+            snapshot_frame,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn persist_crate_locked(
+        &self,
+        expected_shift_epoch: Option<u64>,
+        track_id: Option<i64>,
+        track_session_key: Option<(u64, i64)>,
+        dominant_id: String,
+        dominant_name: String,
+        raw_optical_packets: i64,
+        verified_packets: i64,
+        expected_packets: i64,
+        total_liters: f64,
+        total_value_rs: f64,
+        is_compensated: bool,
+        overlap_note: String,
+        verdict: String,
+        verdict_level: String,
+        breakdown: BTreeMap<String, i64>,
+        snapshot_frame: Option<BgrImage>,
+    ) -> Result<Option<CrateRecord>> {
+        if let Some(exp) = expected_shift_epoch
+            && self.shift_epoch.load(Ordering::Acquire) != exp
+        {
+            return Ok(None);
+        }
+        if let Some(key) = track_session_key {
+            let rt = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
+            if rt.logged_tracks.contains(&key) {
+                return Ok(None);
+            }
+        }
+
         let now_dt = Local::now();
-        let tid_suffix = track_id
-            .map(|t| format!("-T{t}"))
-            .unwrap_or_default();
-        let crate_id = format!("CR-{}{tid_suffix}", now_dt.format("%H%M%S"));
+        let crate_id = generate_unique_crate_id(now_dt, track_id);
         let snap_filename = format!("crate_{crate_id}.jpg");
         let thumb_filename = format!("thumb_{crate_id}.jpg");
         let snap_path = self.cfg.snapshot_dir.join(&snap_filename);
@@ -308,8 +606,16 @@ impl AppState {
             (rt.shift_id, totals, booth)
         };
 
-        self.db
-            .persist_inspection(shift_id, &rec, &totals, &booth_next, alert.as_ref())?;
+        if let Err(e) =
+            self.db
+                .persist_inspection(shift_id, &rec, &totals, &booth_next, alert.as_ref())
+        {
+            let mut rt = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
+            rt.audit_errors += 1;
+            rt.consecutive_db_failures += 1;
+            rt.last_persist_error = Some(e.to_string());
+            return Err(e);
+        }
 
         // Update in-memory snapshot only after atomic SQLite commit succeeds
         {
@@ -323,6 +629,11 @@ impl AppState {
             rt.crate_variant_counts = totals.crate_variant_counts;
             rt.variant_counts = totals.variant_counts;
             rt.booth = booth_next;
+            rt.consecutive_db_failures = 0;
+            rt.last_persist_error = None;
+            if let Some((sid, tid)) = track_session_key {
+                Self::record_logged_track(&mut rt, sid, tid);
+            }
             if rt.recent_crates.len() >= RECENT_CRATES_CAP {
                 rt.recent_crates.pop_back();
             }
@@ -354,7 +665,7 @@ impl AppState {
             let _ = self.sse_tx.send(SseEvent::Alert(json));
         }
 
-        Ok(rec)
+        Ok(Some(rec))
     }
 
     pub fn build_stats_payload(&self) -> ProductionStats {
@@ -409,12 +720,35 @@ impl AppState {
         let stages = self.timings.snapshot();
         let rt = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
         let pipeline_status = rt.current_frame.pipeline_status.clone();
-        let healthy = matches!(
-            pipeline_status.as_str(),
-            "LIVE" | "SIM" | "STANDBY" | "starting"
-        );
+        let pipeline_started = self.pipeline_started.load(Ordering::Acquire);
+        let pipeline_exited = self.pipeline_exited.load(Ordering::Acquire);
+        let shutting_down = self.shutting_down.load(Ordering::Acquire);
+        let infer_ok = self.cfg.no_infer
+            || matches!(
+                rt.inference_provider.as_str(),
+                "TensorRtFp16" | "Cuda" | "Cpu"
+            );
+        let persistence_ok = rt.consecutive_db_failures < 3;
+        let status_ok = matches!(pipeline_status.as_str(), "LIVE" | "SIM" | "STANDBY")
+            || (self.cfg.no_infer && !pipeline_started && pipeline_status == "starting");
+        let frame_fresh = !rt.current_frame.is_stalled
+            && (!matches!(pipeline_status.as_str(), "LIVE" | "SIM")
+                || rt.current_frame.frame_age_ms <= 5000.0);
+        let healthy = !shutting_down
+            && !pipeline_exited
+            && infer_ok
+            && persistence_ok
+            && status_ok
+            && frame_fresh;
+        let pipe_err = self
+            .pipeline_error
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
         let payload = serde_json::json!({
             "status": if healthy { "ok" } else { "degraded" },
+            "ready": healthy,
+            "live": !shutting_down && !pipeline_exited,
             "pipeline_status": pipeline_status,
             "decode_mode": rt.current_frame.decode_mode,
             "capture_fps": rt.current_frame.capture_fps,
@@ -423,6 +757,11 @@ impl AppState {
             "skipped_live_frames": rt.skipped_live_frames,
             "source_frame_id": rt.source_frame_id,
             "inference_provider": rt.inference_provider,
+            "inference_ready": infer_ok,
+            "persistence_ok": persistence_ok,
+            "consecutive_db_failures": rt.consecutive_db_failures,
+            "last_persist_error": rt.last_persist_error,
+            "pipeline_error": pipe_err,
             "gpu_pipeline": rt.gpu_pipeline,
             "stage_timings_ms": stages,
             "capture_errors": rt.capture_errors,
@@ -462,7 +801,7 @@ impl AppState {
             gpu_total_mb: gpu.total_mb,
             gpu_name: gpu.name,
             model_mode: rt.model_mode.clone(),
-            camera_source: serde_json::Value::String(rt.camera_index.clone()),
+            camera_source: serde_json::Value::String(mask_rtsp_url(&rt.camera_index)),
             active_source_label: rt.active_source_label.clone(),
             pipeline_status: rt.current_frame.pipeline_status.clone(),
             decode_mode: rt.current_frame.decode_mode.clone(),

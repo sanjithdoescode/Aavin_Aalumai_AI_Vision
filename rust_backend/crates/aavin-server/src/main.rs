@@ -15,7 +15,7 @@ async fn main() -> Result<()> {
     let (cmd_tx, cmd_rx) = bounded::<PipelineCmd>(32);
 
     let state = AppState::init(cfg.clone(), jpeg_hub, cmd_tx.clone())?;
-    let mut pipeline = VisionPipeline::start(state.clone(), cmd_rx, encoder);
+    let mut pipeline = VisionPipeline::start(state.clone(), cmd_rx, encoder)?;
 
     // 4 Hz SSE telemetry tick publisher
     let tick_state = state.clone();
@@ -46,8 +46,18 @@ async fn main() -> Result<()> {
     }
     println!("   Data Directory:       {}", cfg.data_dir.display());
     println!("   Frontend Dist:        {}", cfg.frontend_dist.display());
-    println!("   Initial Source:       {}", cfg.initial_camera_source);
+    println!("   Initial Source:       {}", aavin_video::mask_rtsp_url(&cfg.initial_camera_source));
+    println!(
+        "   Operator Token File:  {}",
+        cfg.data_dir.join(".aavin_api_token").display()
+    );
     println!("======================================================================\n");
+
+    let shutdown_state = state.clone();
+    let shutdown_future = async move {
+        shutdown_signal().await;
+        shutdown_state.request_shutdown();
+    };
 
     let serve_res = if cfg.use_socket {
         if let Some(parent) = cfg.socket_path.parent() {
@@ -59,27 +69,51 @@ async fn main() -> Result<()> {
         let listener = UnixListener::bind(&cfg.socket_path)
             .with_context(|| format!("bind Unix socket {}", cfg.socket_path.display()))?;
         let _ = std::fs::set_permissions(&cfg.socket_path, std::fs::Permissions::from_mode(0o660));
-        axum::serve(listener, app)
-            .with_graceful_shutdown(shutdown_signal())
-            .await
+        match tokio::time::timeout(
+            Duration::from_secs(5),
+            axum::serve(listener, app).with_graceful_shutdown(shutdown_future),
+        )
+        .await
+        {
+            Ok(res) => res,
+            Err(_) => {
+                eprintln!("[Server] Timed out draining HTTP connections after 5s; forcing exit");
+                Ok(())
+            }
+        }
     } else {
         let addr = format!("{}:{}", cfg.host, cfg.port);
         let listener = TcpListener::bind(&addr)
             .await
             .with_context(|| format!("bind TCP {addr}"))?;
-        axum::serve(listener, app)
-            .with_graceful_shutdown(shutdown_signal())
-            .await
+        match tokio::time::timeout(
+            Duration::from_secs(5),
+            axum::serve(listener, app).with_graceful_shutdown(shutdown_future),
+        )
+        .await
+        {
+            Ok(res) => res,
+            Err(_) => {
+                eprintln!("[Server] Timed out draining HTTP connections after 5s; forcing exit");
+                Ok(())
+            }
+        }
     };
 
     tick_task.abort();
-    let _ = cmd_tx.send(PipelineCmd::Shutdown);
-    state.jpeg_hub.close();
-    tokio::task::spawn_blocking(move || pipeline.join()).await.ok();
+    state.request_shutdown();
+    let join_res = tokio::time::timeout(
+        Duration::from_secs(3),
+        tokio::task::spawn_blocking(move || pipeline.join()),
+    )
+    .await;
     if cfg.use_socket {
         let _ = std::fs::remove_file(&cfg.socket_path);
     }
     serve_res.context("axum::serve error")?;
+    if let Ok(Ok(Err(e))) = join_res {
+        return Err(e);
+    }
     Ok(())
 }
 

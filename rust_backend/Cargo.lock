@@ -60,6 +60,7 @@ dependencies = [
  "hdrhistogram",
  "mime_guess",
  "nvml-wrapper",
+ "rusqlite",
  "serde",
  "serde_json",
  "tokio",

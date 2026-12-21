@@ -58,11 +58,32 @@ async fn http_get(port: u16, path: &str) -> (String, Vec<u8>) {
     .await
 }
 
+async fn http_get_auth(port: u16, path: &str, token: &str) -> (String, Vec<u8>) {
+    http_raw(
+        port,
+        &format!(
+            "GET {path} HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {token}\r\nConnection: close\r\n\r\n"
+        ),
+    )
+    .await
+}
+
 async fn http_post_json(port: u16, path: &str, json: &str) -> (String, Vec<u8>) {
     http_raw(
         port,
         &format!(
             "POST {path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{json}",
+            json.len()
+        ),
+    )
+    .await
+}
+
+async fn http_post_json_auth(port: u16, path: &str, json: &str, token: &str) -> (String, Vec<u8>) {
+    http_raw(
+        port,
+        &format!(
+            "POST {path} HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{json}",
             json.len()
         ),
     )
@@ -103,7 +124,9 @@ async fn full_react_api_contract_sse_mjpeg_and_unix_socket() {
                         let _ = reply.send(Ok(format!("Switched to {source}")));
                     }
                 }
-                PipelineCmd::ResetShift | PipelineCmd::UnlockToleranceTracks => {}
+                PipelineCmd::ResetShift
+                | PipelineCmd::UnlockToleranceTracks
+                | PipelineCmd::MarkTrackLogged { .. } => {}
                 PipelineCmd::Shutdown => break,
             }
         }
@@ -154,7 +177,8 @@ async fn full_react_api_contract_sse_mjpeg_and_unix_socket() {
         );
     }
 
-    // 2. /healthz, /api/v1/diagnostics, /api/stats, /api/cameras
+    // 2. /healthz, /api/v1/diagnostics (requires auth), /api/stats, /api/cameras
+    let token = state.api_token().to_string();
     let (h, b) = http_get(port, "/healthz").await;
     assert!(h.starts_with("HTTP/1.1 200 OK"), "{h}");
     let health: serde_json::Value = serde_json::from_slice(&b).unwrap();
@@ -162,7 +186,10 @@ async fn full_react_api_contract_sse_mjpeg_and_unix_socket() {
     assert!(health["stage_timings_ms"].is_object());
     assert!(health["gpu_total_mb"].as_i64().unwrap() > 0);
 
-    let (h, b) = http_get(port, "/api/v1/diagnostics").await;
+    let (unauth_diag_h, _) = http_get(port, "/api/v1/diagnostics").await;
+    assert!(unauth_diag_h.starts_with("HTTP/1.1 401"), "{unauth_diag_h}");
+
+    let (h, b) = http_get_auth(port, "/api/v1/diagnostics", &token).await;
     assert!(h.starts_with("HTTP/1.1 200 OK"), "{h}");
     let diag: serde_json::Value = serde_json::from_slice(&b).unwrap();
     assert!(diag["gstreamer_caps"]["gst_available"].as_bool().unwrap());
@@ -181,10 +208,14 @@ async fn full_react_api_contract_sse_mjpeg_and_unix_socket() {
     assert!(cams.iter().any(|c| c["id"] == "-1"));
 
     // 3. POST /api/settings + SQLite persistence + path traversal rejection
-    let (h, b) = http_post_json(
+    let (h, _) = http_post_json(port, "/api/settings", r#"{"confidence_threshold":0.52}"#).await;
+    assert!(h.starts_with("HTTP/1.1 401"), "{h}");
+
+    let (h, b) = http_post_json_auth(
         port,
         "/api/settings",
         r#"{"confidence_threshold":0.52,"error_correction_enabled":false,"roi_margin":0.99}"#,
+        &token,
     )
     .await;
     assert!(h.starts_with("HTTP/1.1 200 OK"), "{h}");
@@ -197,11 +228,17 @@ async fn full_react_api_contract_sse_mjpeg_and_unix_socket() {
         Some("0")
     );
 
-    let (h, _) = http_post_json(port, "/api/settings", r#"{"camera_index":"file:../../etc/passwd"}"#).await;
+    let (h, _) = http_post_json_auth(
+        port,
+        "/api/settings",
+        r#"{"camera_index":"file:../../etc/passwd"}"#,
+        &token,
+    )
+    .await;
     assert!(h.starts_with("HTTP/1.1 400"), "{h}");
 
     // 4. POST /api/trigger_crate (400 when empty, 200 with defect crate -> SQLite + CSV + snapshot + SSE)
-    let (h, _) = http_post_json(port, "/api/trigger_crate", "{}").await;
+    let (h, _) = http_post_json_auth(port, "/api/trigger_crate", "{}", &token).await;
     assert!(h.starts_with("HTTP/1.1 400"), "{h}");
 
     let mut sse_rx = state.sse_tx.subscribe();
@@ -221,7 +258,7 @@ async fn full_react_api_contract_sse_mjpeg_and_unix_socket() {
         rt.current_frame.breakdown.insert("gold_500".to_string(), 22);
     }
 
-    let (h, b) = http_post_json(port, "/api/trigger_crate", "{}").await;
+    let (h, b) = http_post_json_auth(port, "/api/trigger_crate", "{}", &token).await;
     assert!(h.starts_with("HTTP/1.1 200 OK"), "{h}");
     let trig: serde_json::Value = serde_json::from_slice(&b).unwrap();
     assert_eq!(trig["success"], true);
@@ -349,7 +386,7 @@ async fn full_react_api_contract_sse_mjpeg_and_unix_socket() {
     let (h, _) = http_raw(
         port,
         &format!(
-            "POST /api/upload_video HTTP/1.1\r\nHost: localhost\r\nContent-Type: multipart/form-data; boundary={boundary}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{bad_body}",
+            "POST /api/upload_video HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {token}\r\nContent-Type: multipart/form-data; boundary={boundary}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{bad_body}",
             bad_body.len()
         ),
     )
@@ -362,7 +399,7 @@ async fn full_react_api_contract_sse_mjpeg_and_unix_socket() {
     let (h, b) = http_raw(
         port,
         &format!(
-            "POST /api/upload_video HTTP/1.1\r\nHost: localhost\r\nContent-Type: multipart/form-data; boundary={boundary}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{ok_body}",
+            "POST /api/upload_video HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {token}\r\nContent-Type: multipart/form-data; boundary={boundary}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{ok_body}",
             ok_body.len()
         ),
     )
@@ -373,7 +410,7 @@ async fn full_react_api_contract_sse_mjpeg_and_unix_socket() {
     assert!(data_dir.join("uploads/test_clip.mp4").is_file());
 
     // 8. POST /api/reset_shift
-    let (h, _) = http_post_json(port, "/api/reset_shift", "{}").await;
+    let (h, _) = http_post_json_auth(port, "/api/reset_shift", "{}", &token).await;
     assert!(h.starts_with("HTTP/1.1 200 OK"), "{h}");
     let (_, b) = http_get(port, "/api/stats").await;
     let stats_after: serde_json::Value = serde_json::from_slice(&b).unwrap();

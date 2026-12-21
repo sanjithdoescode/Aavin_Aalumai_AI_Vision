@@ -24,7 +24,7 @@ pub struct AsyncSnapshotWriter {
     handle: Option<JoinHandle<()>>,
 }
 
-fn free_disk_bytes(path: &Path) -> Option<u64> {
+pub fn free_disk_bytes(path: &Path) -> Option<u64> {
     let c_path = CString::new(path.as_os_str().as_bytes()).ok()?;
     let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
     let rc = unsafe { libc::statvfs(c_path.as_ptr(), &mut stat) };

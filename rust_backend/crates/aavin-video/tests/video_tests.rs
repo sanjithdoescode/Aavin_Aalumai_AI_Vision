@@ -412,3 +412,17 @@ fn video_file_5mp_nvdec_multi_loop_soak() {
         "RSS drift {drift_pct:+.2}% exceeded 5% budget (loop1={rss_loop1} KB, loop3={rss_loop3} KB)"
     );
 }
+
+#[test]
+fn work_dimensions_preserve_small_and_scale_oversized_proportionally() {
+    use aavin_video::compute_work_dimensions;
+
+    assert_eq!(compute_work_dimensions(0, 480), None);
+    assert_eq!(compute_work_dimensions(640, 1), None);
+    assert_eq!(compute_work_dimensions(640, 480), Some((640, 480)));
+    assert_eq!(compute_work_dimensions(1280, 720), Some((1280, 720)));
+    assert_eq!(compute_work_dimensions(1920, 1080), Some((1280, 720)));
+    assert_eq!(compute_work_dimensions(2592, 1944), Some((960, 720)));
+    assert_eq!(compute_work_dimensions(1280, 960), Some((960, 720)));
+    assert_eq!(compute_work_dimensions(720, 1280), Some((405, 720)));
+}

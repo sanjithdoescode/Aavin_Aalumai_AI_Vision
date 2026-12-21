@@ -16,7 +16,23 @@ use gstreamer_video as gst_video;
 use crate::diagnostics::{check_gstreamer_capabilities, record_gst_diagnostic};
 use crate::source::{CapturedVideoFrame, FramePayload};
 
-const MAX_WORK_WIDTH: usize = 1280;
+pub const MAX_WORK_WIDTH: usize = 1280;
+pub const MAX_WORK_HEIGHT: usize = 720;
+
+/// Compute working resolution bounded by `1280x720`, preserving aspect ratio
+/// while leaving smaller frames at their native dimensions.
+pub fn compute_work_dimensions(src_w: usize, src_h: usize) -> Option<(usize, usize)> {
+    if src_w < 2 || src_h < 2 {
+        return None;
+    }
+    if src_w <= MAX_WORK_WIDTH && src_h <= MAX_WORK_HEIGHT {
+        return Some((src_w, src_h));
+    }
+    let scale = (MAX_WORK_WIDTH as f64 / src_w as f64).min(MAX_WORK_HEIGHT as f64 / src_h as f64);
+    let nw = ((src_w as f64 * scale).round() as usize).clamp(2, MAX_WORK_WIDTH);
+    let nh = ((src_h as f64 * scale).round() as usize).clamp(2, MAX_WORK_HEIGHT);
+    Some((nw, nh))
+}
 
 #[derive(Debug, Clone)]
 pub struct VideoFileConfig {
@@ -339,6 +355,9 @@ fn run_one_file_pass(
             };
             let w = info.width() as usize;
             let h = info.height() as usize;
+            let Some((work_w, work_h)) = compute_work_dimensions(w, h) else {
+                continue;
+            };
             let stride = info.stride()[0].max(0) as usize;
             let mut tight = vec![0u8; w * h * 3];
             let src = map.as_slice();
@@ -355,9 +374,8 @@ fn run_one_file_pass(
                 height: h,
                 data: tight,
             };
-            if w > MAX_WORK_WIDTH {
-                let nh = ((h as f64 * (MAX_WORK_WIDTH as f64 / w as f64)).round() as usize).max(1);
-                let norm = downscale_bgr(&full, MAX_WORK_WIDTH, nh);
+            if (work_w, work_h) != (w, h) {
+                let norm = downscale_bgr(&full, work_w, work_h);
                 FramePayload::HostBgr {
                     frame: norm,
                     hq_frame: Some(full),
@@ -385,6 +403,7 @@ fn run_one_file_pass(
             captured_at: Instant::now(),
             frame_id: fid,
             loop_epoch: epoch,
+            reconnect_epoch: 0,
         };
         while running.load(Ordering::Acquire) {
             match tx.send_timeout(msg, Duration::from_millis(100)) {

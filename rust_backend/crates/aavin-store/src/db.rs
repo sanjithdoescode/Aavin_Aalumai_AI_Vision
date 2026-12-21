@@ -41,6 +41,14 @@ pub struct ProductionDB {
     last_write_ms: Arc<Mutex<f64>>,
 }
 
+#[derive(Debug, Clone)]
+pub struct DbCrateCandidate {
+    pub db_id: i64,
+    pub shift_id: i64,
+    pub created_at: String,
+    pub record: CrateRecord,
+}
+
 impl ProductionDB {
     pub fn open(db_path: impl AsRef<Path>) -> Result<Self> {
         let db_path = db_path.as_ref().to_path_buf();
@@ -66,6 +74,12 @@ impl ProductionDB {
 
     pub fn db_path(&self) -> &Path {
         &self.db_path
+    }
+
+    pub fn set_busy_timeout_ms(&self, ms: u64) -> Result<()> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        conn.pragma_update(None, "busy_timeout", ms)?;
+        Ok(())
     }
 
     pub fn last_write_ms(&self) -> f64 {
@@ -116,6 +130,13 @@ impl ProductionDB {
                 thumbnail_url TEXT NOT NULL DEFAULT ''
             );
             CREATE INDEX IF NOT EXISTS idx_crates_shift_id ON crates(shift_id, id DESC);
+            CREATE INDEX IF NOT EXISTS idx_crates_crate_id_created ON crates(crate_id, created_at);
+            CREATE TRIGGER IF NOT EXISTS trg_crates_unique_new_id
+            BEFORE INSERT ON crates
+            WHEN EXISTS (SELECT 1 FROM crates WHERE crate_id = NEW.crate_id)
+            BEGIN
+                SELECT RAISE(ABORT, 'UNIQUE constraint failed: crates.crate_id');
+            END;
 
             CREATE TABLE IF NOT EXISTS alerts (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -220,11 +241,33 @@ impl ProductionDB {
         default_crate_variants: &BTreeMap<String, i64>,
         default_variants: &BTreeMap<String, i64>,
     ) -> Result<ActiveShiftState> {
-        {
-            let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-            conn.execute("UPDATE shifts SET is_active = 0 WHERE is_active = 1", [])?;
-        }
-        self.get_or_create_active_shift(default_crate_variants, default_variants)
+        let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let tx = conn.transaction()?;
+        tx.execute("UPDATE shifts SET is_active = 0 WHERE is_active = 1", [])?;
+        let now_iso = Local::now().format("%Y-%m-%dT%H:%M:%S%.6f").to_string();
+        tx.execute(
+            "INSERT INTO shifts (started_at, is_active, crate_variant_counts, variant_counts)
+             VALUES (?, 1, ?, ?)",
+            params![
+                now_iso,
+                serde_json::to_string(default_crate_variants)?,
+                serde_json::to_string(default_variants)?,
+            ],
+        )?;
+        let shift_id = tx.last_insert_rowid();
+        tx.commit()?;
+        Ok(ActiveShiftState {
+            shift_id,
+            started_at: now_iso,
+            total_crates: 0,
+            passed_crates: 0,
+            defect_crates: 0,
+            total_packets: 0,
+            total_liters: 0.0,
+            total_value_rs: 0.0,
+            crate_variant_counts: default_crate_variants.clone(),
+            variant_counts: default_variants.clone(),
+        })
     }
 
     fn insert_crate_tx(tx: &rusqlite::Transaction<'_>, shift_id: i64, cr: &CrateRecord) -> Result<()> {
@@ -272,7 +315,7 @@ impl ProductionDB {
              SET total_crates = ?, passed_crates = ?, defect_crates = ?,
                  total_packets = ?, total_liters = ?, total_value_rs = ?,
                  crate_variant_counts = ?, variant_counts = ?
-             WHERE id = ?",
+             WHERE id = ? AND is_active = 1",
             params![
                 totals.total_crates,
                 totals.passed_crates,
@@ -406,18 +449,53 @@ impl ProductionDB {
 
     pub fn get_crates_by_ids(&self, crate_ids: &[String]) -> Result<BTreeMap<String, CrateRecord>> {
         let mut result = BTreeMap::new();
+        for (cid, candidates) in self.get_crates_by_ids_grouped(crate_ids)? {
+            if let Some(last) = candidates.into_iter().last() {
+                result.insert(cid, last.record);
+            }
+        }
+        Ok(result)
+    }
+
+    pub fn get_crates_by_ids_grouped(
+        &self,
+        crate_ids: &[String],
+    ) -> Result<BTreeMap<String, Vec<DbCrateCandidate>>> {
+        let mut result: BTreeMap<String, Vec<DbCrateCandidate>> = BTreeMap::new();
         if crate_ids.is_empty() {
             return Ok(result);
         }
+        let mut unique_ids: Vec<String> = crate_ids
+            .iter()
+            .filter(|s| !s.is_empty())
+            .cloned()
+            .collect();
+        unique_ids.sort();
+        unique_ids.dedup();
+
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-        for chunk in crate_ids.chunks(400) {
+        for chunk in unique_ids.chunks(400) {
             let placeholders = std::iter::repeat_n("?", chunk.len()).collect::<Vec<_>>().join(",");
-            let sql = format!("SELECT * FROM crates WHERE crate_id IN ({placeholders})");
+            let sql = format!("SELECT * FROM crates WHERE crate_id IN ({placeholders}) ORDER BY id ASC");
             let mut stmt = conn.prepare(&sql)?;
-            let rows = stmt.query_map(params_from_iter(chunk.iter()), Self::map_crate_row)?;
+            let rows = stmt.query_map(params_from_iter(chunk.iter()), |r| {
+                let db_id: i64 = r.get("id")?;
+                let shift_id: i64 = r.get("shift_id")?;
+                let created_at: String = r.get("created_at")?;
+                let record = Self::map_crate_row(r)?;
+                Ok(DbCrateCandidate {
+                    db_id,
+                    shift_id,
+                    created_at,
+                    record,
+                })
+            })?;
             for r in rows {
-                let rec = r?;
-                result.insert(rec.crate_id.clone(), rec);
+                let cand = r?;
+                result
+                    .entry(cand.record.crate_id.clone())
+                    .or_default()
+                    .push(cand);
             }
         }
         Ok(result)

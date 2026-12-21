@@ -1,16 +1,18 @@
 use std::convert::Infallible;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use aavin_core::CameraOption;
 use aavin_store::{
-    build_logs_hierarchy, read_shift_folder_records, resolve_shift_csv_path,
+    build_logs_hierarchy, free_disk_bytes, read_shift_folder_records, resolve_shift_csv_path,
 };
 use aavin_video::{SubscriberGuard, check_cctv_online, default_cctv_rtsp, detect_hardware_cameras};
 use axum::Router;
 use axum::body::Body;
 use axum::extract::{DefaultBodyLimit, Multipart, Path as AxumPath, Query, State};
+use axum::http::header::HeaderName;
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, Uri, header};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
@@ -21,16 +23,32 @@ use futures_util::stream;
 use serde::Deserialize;
 use tokio::io::AsyncWriteExt;
 use tokio::sync::broadcast::error::RecvError;
-use tower_http::cors::{Any, CorsLayer};
+use tower_http::cors::{AllowOrigin, CorsLayer};
 
+use crate::auth::OperatorAuth;
 use crate::config::MAX_UPLOAD_BYTES;
-use crate::state::{AppState, PipelineCmd, SseEvent};
+use crate::state::{AppState, ManualTriggerError, PipelineCmd, SseEvent};
+
+static UPLOAD_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 pub fn build_router(state: Arc<AppState>) -> Router {
+    let allowed_origins: Vec<HeaderValue> = state
+        .cfg
+        .cors_allowed_origins
+        .iter()
+        .filter_map(|o| HeaderValue::from_str(o).ok())
+        .collect();
     let cors = CorsLayer::new()
-        .allow_origin(Any)
+        .allow_origin(AllowOrigin::predicate(move |origin, _parts| {
+            allowed_origins.iter().any(|allowed| allowed == origin)
+        }))
         .allow_methods([Method::GET, Method::POST, Method::OPTIONS])
-        .allow_headers([header::CONTENT_TYPE, header::AUTHORIZATION]);
+        .allow_headers([
+            header::CONTENT_TYPE,
+            header::AUTHORIZATION,
+            HeaderName::from_static("x-aavin-token"),
+        ])
+        .allow_credentials(true);
 
     Router::new()
         .route("/", get(serve_index))
@@ -38,7 +56,12 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/assets/{*filename}", get(serve_asset))
         .route("/snapshots/{filename}", get(serve_snapshot))
         .route("/video_feed", get(video_feed))
+        .route("/livez", get(livez))
+        .route("/readyz", get(healthz))
         .route("/healthz", get(healthz))
+        .route("/api/auth/status", get(auth_status))
+        .route("/api/auth/login", post(auth_login))
+        .route("/api/auth/logout", post(auth_logout))
         .route("/api/v1/diagnostics", get(diagnostics))
         .route("/api/v1/stream", get(sse_stream))
         .route("/api/stats", get(get_stats))
@@ -59,6 +82,118 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .fallback(spa_fallback)
         .layer(cors)
         .with_state(state)
+}
+
+#[allow(clippy::result_large_err)]
+fn require_operator_auth(state: &AppState, headers: &HeaderMap) -> Result<(), Response> {
+    if state.auth.is_authorized_headers(headers) {
+        return Ok(());
+    }
+    Err((
+        StatusCode::UNAUTHORIZED,
+        axum::Json(serde_json::json!({
+            "success": false,
+            "auth_required": true,
+            "message": "Operator authentication required",
+        })),
+    )
+        .into_response())
+}
+
+fn client_rate_key(headers: &HeaderMap) -> String {
+    if let Some(xff) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok())
+        && let Some(first) = xff.split(',').next().map(str::trim).filter(|s| !s.is_empty())
+    {
+        return first.to_string();
+    }
+    if let Some(xri) = headers.get("x-real-ip").and_then(|v| v.to_str().ok())
+        && !xri.trim().is_empty()
+    {
+        return xri.trim().to_string();
+    }
+    "direct".to_string()
+}
+
+async fn auth_status(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    let authed = state.auth.is_authorized_headers(&headers);
+    axum::Json(serde_json::json!({
+        "authenticated": authed,
+        "auth_required": true,
+    }))
+    .into_response()
+}
+
+#[derive(Deserialize, Default)]
+struct AuthLoginBody {
+    token: Option<String>,
+}
+
+async fn auth_login(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    body: Option<axum::Json<AuthLoginBody>>,
+) -> Response {
+    let key = client_rate_key(&headers);
+    if let Err(retry_secs) = state.auth.check_rate_limit(&key) {
+        let mut resp = (
+            StatusCode::TOO_MANY_REQUESTS,
+            axum::Json(serde_json::json!({
+                "success": false,
+                "message": format!("Too many failed sign-in attempts; retry in {retry_secs}s"),
+            })),
+        )
+            .into_response();
+        if let Ok(v) = HeaderValue::from_str(&retry_secs.to_string()) {
+            resp.headers_mut().insert(header::RETRY_AFTER, v);
+        }
+        return resp;
+    }
+
+    let token = body.and_then(|b| b.0.token).unwrap_or_default();
+    if !state.auth.verify_token(&token) {
+        state.auth.record_failure(&key);
+        return (
+            StatusCode::UNAUTHORIZED,
+            axum::Json(serde_json::json!({
+                "success": false,
+                "auth_required": true,
+                "message": "Invalid operator token",
+            })),
+        )
+            .into_response();
+    }
+
+    state.auth.clear_failures(&key);
+    let cookie = state.auth.mint_session_cookie();
+    let mut resp = (
+        StatusCode::OK,
+        axum::Json(serde_json::json!({
+            "success": true,
+            "authenticated": true,
+            "message": "Operator session unlocked",
+        })),
+    )
+        .into_response();
+    if let Ok(v) = HeaderValue::from_str(&cookie) {
+        resp.headers_mut().insert(header::SET_COOKIE, v);
+    }
+    resp
+}
+
+async fn auth_logout() -> Response {
+    let mut resp = (
+        StatusCode::OK,
+        axum::Json(serde_json::json!({
+            "success": true,
+            "authenticated": false,
+        })),
+    )
+        .into_response();
+    resp.headers_mut().insert(
+        header::SET_COOKIE,
+        HeaderValue::from_static(OperatorAuth::clear_session_cookie()),
+    );
+    resp
 }
 
 fn safe_join(root: &Path, raw_rel: &str) -> Option<PathBuf> {
@@ -168,9 +303,13 @@ async fn spa_fallback(State(state): State<Arc<AppState>>, uri: Uri) -> Response 
 async fn video_feed(State(state): State<Arc<AppState>>) -> Response {
     let hub = Arc::clone(&state.jpeg_hub);
     let guard = hub.subscribe();
+    let shutdown_rx = state.shutdown_tx.subscribe();
     let stream = stream::unfold(
-        (hub, guard, 0u64, true),
-        |(hub, guard, after_seq, first)| async move {
+        (hub, guard, shutdown_rx, 0u64, true),
+        |(hub, guard, mut shutdown_rx, after_seq, first)| async move {
+            if *shutdown_rx.borrow() || hub.is_closed() {
+                return None;
+            }
             let mut next_frame = if first {
                 hub.latest().filter(|f| f.seq > after_seq)
             } else {
@@ -178,12 +317,22 @@ async fn video_feed(State(state): State<Arc<AppState>>) -> Response {
             };
             if next_frame.is_none() {
                 let h = Arc::clone(&hub);
-                next_frame = tokio::task::spawn_blocking(move || {
+                let mut wait_fut = std::pin::pin!(tokio::task::spawn_blocking(move || {
                     h.wait_next(after_seq, Duration::from_millis(500))
-                })
-                .await
-                .ok()
-                .flatten();
+                }));
+                next_frame = tokio::select! {
+                    biased;
+                    changed = shutdown_rx.changed() => {
+                        if changed.is_err() || *shutdown_rx.borrow() {
+                            return None;
+                        }
+                        None
+                    }
+                    res = &mut wait_fut => res.ok().flatten(),
+                };
+            }
+            if *shutdown_rx.borrow() || hub.is_closed() {
+                return None;
             }
             if let Some(frame) = next_frame {
                 let mut part = Vec::with_capacity(96 + frame.bytes.len());
@@ -196,17 +345,17 @@ async fn video_feed(State(state): State<Arc<AppState>>) -> Response {
                 part.extend_from_slice(b"\r\n");
                 return Some((
                     Ok::<Bytes, Infallible>(Bytes::from(part)),
-                    (hub, guard, frame.seq, false),
+                    (hub, guard, shutdown_rx, frame.seq, false),
                 ));
             }
             // Keep polling until closed; returning None closes stream when server shuts down.
-            if hub.is_closed() {
+            if *shutdown_rx.borrow() || hub.is_closed() {
                 return None;
             }
             let _keep: &SubscriberGuard = &guard;
             Some((
                 Ok::<Bytes, Infallible>(Bytes::new()),
-                (hub, guard, after_seq, false),
+                (hub, guard, shutdown_rx, after_seq, false),
             ))
         },
     );
@@ -230,32 +379,49 @@ async fn sse_stream(
     State(state): State<Arc<AppState>>,
 ) -> Response {
     let rx = state.sse_tx.subscribe();
+    let shutdown_rx = state.shutdown_tx.subscribe();
     let initial_json = serde_json::to_string(&state.build_stats_payload()).unwrap_or_default();
     let init_evt = Event::default().event("tick").data(initial_json);
 
-    let body_stream = stream::unfold((rx, Some(init_evt)), |(mut rx, pending)| async move {
-        if let Some(evt) = pending {
-            return Some((Ok::<Event, Infallible>(evt), (rx, None)));
-        }
-        loop {
-            match rx.recv().await {
-                Ok(SseEvent::Tick(data)) => {
-                    return Some((Ok(Event::default().event("tick").data(data)), (rx, None)));
-                }
-                Ok(SseEvent::Crate(data)) => {
-                    return Some((Ok(Event::default().event("crate").data(data)), (rx, None)));
-                }
-                Ok(SseEvent::Alert(data)) => {
-                    return Some((Ok(Event::default().event("alert").data(data)), (rx, None)));
-                }
-                Ok(SseEvent::Reset) => {
-                    return Some((Ok(Event::default().event("reset").data("{}")), (rx, None)));
-                }
-                Err(RecvError::Lagged(_)) => continue,
-                Err(RecvError::Closed) => return None,
+    let body_stream = stream::unfold(
+        (rx, shutdown_rx, Some(init_evt)),
+        |(mut rx, mut shutdown_rx, pending)| async move {
+            if *shutdown_rx.borrow() {
+                return None;
             }
-        }
-    });
+            if let Some(evt) = pending {
+                return Some((Ok::<Event, Infallible>(evt), (rx, shutdown_rx, None)));
+            }
+            loop {
+                tokio::select! {
+                    biased;
+                    changed = shutdown_rx.changed() => {
+                        if changed.is_err() || *shutdown_rx.borrow() {
+                            return None;
+                        }
+                    }
+                    msg = rx.recv() => {
+                        match msg {
+                            Ok(SseEvent::Tick(data)) => {
+                                return Some((Ok(Event::default().event("tick").data(data)), (rx, shutdown_rx, None)));
+                            }
+                            Ok(SseEvent::Crate(data)) => {
+                                return Some((Ok(Event::default().event("crate").data(data)), (rx, shutdown_rx, None)));
+                            }
+                            Ok(SseEvent::Alert(data)) => {
+                                return Some((Ok(Event::default().event("alert").data(data)), (rx, shutdown_rx, None)));
+                            }
+                            Ok(SseEvent::Reset) => {
+                                return Some((Ok(Event::default().event("reset").data("{}")), (rx, shutdown_rx, None)));
+                            }
+                            Err(RecvError::Lagged(_)) => continue,
+                            Err(RecvError::Closed) => return None,
+                        }
+                    }
+                }
+            }
+        },
+    );
 
     let mut resp = Sse::new(body_stream)
         .keep_alive(KeepAlive::new().interval(Duration::from_secs(15)).text("ping"))
@@ -265,6 +431,22 @@ async fn sse_stream(
     h.insert("x-accel-buffering", HeaderValue::from_static("no"));
     h.insert(header::CONNECTION, HeaderValue::from_static("keep-alive"));
     resp
+}
+
+async fn livez(State(state): State<Arc<AppState>>) -> Response {
+    let shutting_down = state
+        .shutting_down
+        .load(std::sync::atomic::Ordering::Acquire);
+    let exited = state
+        .pipeline_exited
+        .load(std::sync::atomic::Ordering::Acquire);
+    let live = !shutting_down && !exited;
+    let code = if live {
+        StatusCode::OK
+    } else {
+        StatusCode::SERVICE_UNAVAILABLE
+    };
+    (code, axum::Json(serde_json::json!({ "status": if live { "alive" } else { "stopping" }, "live": live }))).into_response()
 }
 
 async fn healthz(State(state): State<Arc<AppState>>) -> Response {
@@ -277,7 +459,10 @@ async fn healthz(State(state): State<Arc<AppState>>) -> Response {
     (code, axum::Json(payload)).into_response()
 }
 
-async fn diagnostics(State(state): State<Arc<AppState>>) -> Response {
+async fn diagnostics(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    if let Err(resp) = require_operator_auth(&state, &headers) {
+        return resp;
+    }
     let data = tokio::task::spawn_blocking(move || state.build_diagnostics_payload())
         .await
         .expect("diagnostics task");
@@ -373,7 +558,7 @@ async fn get_cameras(State(state): State<Arc<AppState>>) -> Response {
                                 .and_then(|e| e.to_str())
                                 .map(|s| s.to_ascii_lowercase())
                                 .as_deref(),
-                            Some("mp4" | "avi" | "mov" | "mkv" | "ts" | "m4v")
+                            Some("mp4" | "avi" | "mov" | "mkv" | "webm" | "ts" | "m4v")
                         )
                 })
                 .collect();
@@ -432,7 +617,38 @@ fn sanitize_upload_filename(raw: &str) -> String {
         .to_string()
 }
 
-async fn upload_video(State(state): State<Arc<AppState>>, mut multipart: Multipart) -> Response {
+fn upload_dir_bytes_excluding(dir: &Path, target: &Path) -> u64 {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    let mut sum = 0u64;
+    for entry in rd.flatten() {
+        let p = entry.path();
+        if p == target {
+            continue;
+        }
+        if let Some(name) = p.file_name().and_then(|s| s.to_str())
+            && name.starts_with('.')
+        {
+            continue;
+        }
+        if let Ok(m) = entry.metadata()
+            && m.is_file()
+        {
+            sum = sum.saturating_add(m.len());
+        }
+    }
+    sum
+}
+
+async fn upload_video(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    mut multipart: Multipart,
+) -> Response {
+    if let Err(resp) = require_operator_auth(&state, &headers) {
+        return resp;
+    }
     let mut saved_name: Option<String> = None;
 
     while let Ok(Some(mut field)) = multipart.next_field().await {
@@ -456,7 +672,7 @@ async fn upload_video(State(state): State<Arc<AppState>>, mut multipart: Multipa
             .and_then(|e| e.to_str())
             .map(|s| s.to_ascii_lowercase())
             .unwrap_or_default();
-        if !matches!(ext.as_str(), "mp4" | "avi" | "mov" | "mkv" | "ts" | "m4v") {
+        if !matches!(ext.as_str(), "mp4" | "avi" | "mov" | "mkv" | "webm" | "ts" | "m4v") {
             return (
                 StatusCode::BAD_REQUEST,
                 axum::Json(serde_json::json!({
@@ -475,8 +691,37 @@ async fn upload_video(State(state): State<Arc<AppState>>, mut multipart: Multipa
                 .into_response();
         }
 
+        if let Some(free) = free_disk_bytes(&state.cfg.upload_dir)
+            && free <= state.cfg.min_free_disk_bytes
+        {
+            return (
+                StatusCode::INSUFFICIENT_STORAGE,
+                axum::Json(serde_json::json!({
+                    "success": false,
+                    "message": "Insufficient free disk space to accept uploaded video",
+                })),
+            )
+                .into_response();
+        }
+
         let target = state.cfg.upload_dir.join(&clean);
-        let tmp = state.cfg.upload_dir.join(format!(".{clean}.part"));
+        let base_dir_used = upload_dir_bytes_excluding(&state.cfg.upload_dir, &target);
+        if base_dir_used >= state.cfg.max_upload_dir_bytes {
+            return (
+                StatusCode::INSUFFICIENT_STORAGE,
+                axum::Json(serde_json::json!({
+                    "success": false,
+                    "message": "Upload directory storage quota reached",
+                })),
+            )
+                .into_response();
+        }
+
+        let tmp_seq = UPLOAD_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp = state.cfg.upload_dir.join(format!(
+            ".upload.{}.{tmp_seq}.{clean}.part",
+            std::process::id()
+        ));
         let mut file = match tokio::fs::File::create(&tmp).await {
             Ok(f) => f,
             Err(e) => {
@@ -504,6 +749,17 @@ async fn upload_video(State(state): State<Arc<AppState>>, mut multipart: Multipa
                         )
                             .into_response();
                     }
+                    if base_dir_used.saturating_add(total as u64) > state.cfg.max_upload_dir_bytes {
+                        let _ = tokio::fs::remove_file(&tmp).await;
+                        return (
+                            StatusCode::INSUFFICIENT_STORAGE,
+                            axum::Json(serde_json::json!({
+                                "success": false,
+                                "message": "Upload directory storage quota exceeded",
+                            })),
+                        )
+                            .into_response();
+                    }
                     if let Err(e) = file.write_all(&chunk).await {
                         let _ = tokio::fs::remove_file(&tmp).await;
                         return (
@@ -523,6 +779,20 @@ async fn upload_video(State(state): State<Arc<AppState>>, mut multipart: Multipa
                         .into_response();
                 }
             }
+        }
+        if let Some(free_after) = free_disk_bytes(&state.cfg.upload_dir)
+            && free_after < state.cfg.min_free_disk_bytes
+        {
+            drop(file);
+            let _ = tokio::fs::remove_file(&tmp).await;
+            return (
+                StatusCode::INSUFFICIENT_STORAGE,
+                axum::Json(serde_json::json!({
+                    "success": false,
+                    "message": "Insufficient free disk space after upload write",
+                })),
+            )
+                .into_response();
         }
         if let Err(e) = file.flush().await {
             let _ = tokio::fs::remove_file(&tmp).await;
@@ -592,46 +862,42 @@ async fn send_switch_source(state: &AppState, source: String) -> (bool, String) 
     }
 }
 
-async fn trigger_crate(State(state): State<Arc<AppState>>) -> Response {
-    let snap = {
-        let rt = state.runtime.lock().unwrap_or_else(|e| e.into_inner());
-        if !rt.current_frame.has_crate || rt.annotated_frame.is_none() {
-            return (
-                StatusCode::BAD_REQUEST,
-                axum::Json(serde_json::json!({
-                    "success": false,
-                    "message": "No crate detected in camera view",
-                })),
-            )
-                .into_response();
-        }
-        (
-            rt.annotated_frame.clone(),
-            rt.current_frame.dominant_id.clone(),
-            rt.current_frame.dominant_name.clone(),
-            rt.current_frame.raw_optical_packets,
-            rt.current_frame.verified_packets,
-            rt.current_frame.expected_packets,
-            rt.current_frame.total_liters,
-            rt.current_frame.total_value_rs,
-            rt.current_frame.is_compensated,
-            rt.current_frame.overlap_note.clone(),
-            rt.current_frame.verdict.clone(),
-            rt.current_frame.verdict_level.clone(),
-            rt.current_frame.breakdown.clone(),
-        )
-    };
-
-    match state.persist_crate_and_emit(
-        None, snap.1, snap.2, snap.3, snap.4, snap.5, snap.6, snap.7, snap.8, snap.9, snap.10,
-        snap.11, snap.12, snap.0,
-    ) {
+async fn trigger_crate(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    if let Err(resp) = require_operator_auth(&state, &headers) {
+        return resp;
+    }
+    match state.trigger_manual_inspection() {
         Ok(rec) => (
             StatusCode::OK,
             axum::Json(serde_json::json!({ "success": true, "crate": rec })),
         )
             .into_response(),
-        Err(e) => (
+        Err(ManualTriggerError::NoCrate) => (
+            StatusCode::BAD_REQUEST,
+            axum::Json(serde_json::json!({
+                "success": false,
+                "message": "No crate detected in camera view",
+            })),
+        )
+            .into_response(),
+        Err(ManualTriggerError::StaleFrame(msg)) => (
+            StatusCode::CONFLICT,
+            axum::Json(serde_json::json!({
+                "success": false,
+                "message": msg,
+            })),
+        )
+            .into_response(),
+        Err(ManualTriggerError::AlreadyLogged) => (
+            StatusCode::CONFLICT,
+            axum::Json(serde_json::json!({
+                "success": false,
+                "already_logged": true,
+                "message": "This crate has already been logged",
+            })),
+        )
+            .into_response(),
+        Err(ManualTriggerError::DbError(e)) => (
             StatusCode::SERVICE_UNAVAILABLE,
             axum::Json(serde_json::json!({
                 "success": false,
@@ -642,7 +908,10 @@ async fn trigger_crate(State(state): State<Arc<AppState>>) -> Response {
     }
 }
 
-async fn reset_shift(State(state): State<Arc<AppState>>) -> Response {
+async fn reset_shift(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    if let Err(resp) = require_operator_auth(&state, &headers) {
+        return resp;
+    }
     match state.reset_shift() {
         Ok(()) => (
             StatusCode::OK,
@@ -675,8 +944,12 @@ struct SettingsPatch {
 
 async fn update_settings(
     State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
     body: Option<axum::Json<SettingsPatch>>,
 ) -> Response {
+    if let Err(resp) = require_operator_auth(&state, &headers) {
+        return resp;
+    }
     let data = body.map(|b| b.0).unwrap_or_default();
     let mut ec_toggled_off = false;
     let mut ec_to_persist: Option<bool> = None;
