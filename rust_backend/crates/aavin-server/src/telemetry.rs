@@ -79,6 +79,7 @@ fn new_hist() -> Histogram<u64> {
 
 struct HistSet {
     decode: Histogram<u64>,
+    inference: Histogram<u64>,
     pass1: Histogram<u64>,
     pass2: Histogram<u64>,
     track: Histogram<u64>,
@@ -90,6 +91,7 @@ impl Default for HistSet {
     fn default() -> Self {
         Self {
             decode: new_hist(),
+            inference: new_hist(),
             pass1: new_hist(),
             pass2: new_hist(),
             track: new_hist(),
@@ -109,12 +111,13 @@ fn record_ms(h: &mut Histogram<u64>, ms: f64) {
 
 fn hist_summary(h: &Histogram<u64>) -> serde_json::Value {
     if h.is_empty() {
-        return serde_json::json!({ "p50": 0.0, "p95": 0.0, "count": 0 });
+        return serde_json::json!({ "p50": 0.0, "p95": 0.0, "p99": 0.0, "count": 0 });
     }
     let round2 = |us: u64| ((us as f64 / 1000.0) * 100.0).round() / 100.0;
     serde_json::json!({
         "p50": round2(h.value_at_quantile(0.50)),
         "p95": round2(h.value_at_quantile(0.95)),
+        "p99": round2(h.value_at_quantile(0.99)),
         "count": h.len(),
     })
 }
@@ -148,6 +151,7 @@ impl StageTimings {
     ) {
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         record_ms(&mut g.decode, decode_ms);
+        record_ms(&mut g.inference, pass1_ms + pass2_ms.unwrap_or(0.0));
         record_ms(&mut g.pass1, pass1_ms);
         if let Some(p2) = pass2_ms {
             record_ms(&mut g.pass2, p2);
@@ -163,6 +167,7 @@ impl StageTimings {
         let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let mut out = BTreeMap::new();
         out.insert("decode".to_string(), hist_summary(&g.decode));
+        out.insert("inference".to_string(), hist_summary(&g.inference));
         out.insert("pass1".to_string(), hist_summary(&g.pass1));
         out.insert("pass2".to_string(), hist_summary(&g.pass2));
         out.insert("track".to_string(), hist_summary(&g.track));
@@ -173,13 +178,13 @@ impl StageTimings {
 
     pub fn inference_p50_p95(&self) -> (f64, f64) {
         let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if g.pass1.is_empty() {
+        if g.inference.is_empty() {
             return (0.0, 0.0);
         }
         let round2 = |us: u64| ((us as f64 / 1000.0) * 100.0).round() / 100.0;
         (
-            round2(g.pass1.value_at_quantile(0.50)),
-            round2(g.pass1.value_at_quantile(0.95)),
+            round2(g.inference.value_at_quantile(0.50)),
+            round2(g.inference.value_at_quantile(0.95)),
         )
     }
 

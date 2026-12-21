@@ -138,10 +138,11 @@ Each crate passing through the virtual conveyor gate is evaluated against these 
 - **Python:** 3.11 (managed automatically on Linux via `uv` in `./install_dependencies.sh`)
 - **Node.js & npm:** Required to build the React + Vite frontend (`web_dashboard/frontend/`)
 - **Rust toolchain (optional, recommended on Linux):** Rust edition 2024 (`cargo`, `rustc`) to compile `aavin-server` (`rust_backend/`). Without it, `launch_dashboard.sh` falls back to the legacy Python Gunicorn server.
-- **NVIDIA GPU (optional, recommended):** CUDA-capable GPU with current drivers for real-time FP16/TensorRT inference. CPU-only ONNX Runtime is supported at lower FPS.
+- **NVIDIA GPU (optional, recommended):** CUDA-capable GPU with current drivers for real-time FP16/TensorRT inference. Rust inference requires CUDA. CPU-only ONNX Runtime is available through the Python backend.
 - **System libraries (Linux):**
   - OpenCV / GUI: `libgl1`, `libglib2.0-0`, `libsm6`, `libxext6`, `libxrender-dev`
   - Rust backend build: `pkg-config`, GStreamer development libraries (`gstreamer`, `gstreamer-app`, `gstreamer-video`), and `turbojpeg` development libraries
+  - The Linux recorder and Python CCTV worker use the system Python interpreter with Debian packages `python3-gi` and `gir1.2-gstreamer-1.0`.
   - Utilities: `curl` (or `wget`) for installing `uv`
 
 ### Python Packages
@@ -382,6 +383,33 @@ sudo systemctl enable --now aavin-vision.service
 
 ---
 
+## Inspection recovery and release checks
+
+Run one backend per data directory. Rust and Python share the inspection journal
+`pending_inspections.db` alongside the production database. Keep the two databases
+together across upgrades and rollbacks. For a consistent pair, take the SQLite
+online backups while the conveyor is idle and pending inspections are zero.
+
+The tracker releases an automatic exit after the journal stores its original
+time, shift, ID and available BGR evidence. A worker saves the JPEG pair, then
+commits the crate, totals, booth and alert in one SQLite transaction. Replaying
+a committed ID skips the count. Shift reset requires an empty journal. Check
+`pending_inspections` and `persistence_ok` on `/healthz`. If storage is unavailable
+or 128 records accumulate, stop the conveyor and restore storage. Tracking pauses
+when a new exit cannot be journaled. A camera can keep moving while tracking is
+paused. An exit still in memory at shutdown cannot be recovered.
+
+Build the frontend and server together. The manual inspection control needs the
+server's `inspection_ready` field. Login throttling uses transport peers, so clients
+behind one proxy or Unix socket share a bucket. The cutover script expects live CCTV
+by default. Set `AAVIN_VERIFY_SOURCE_KIND=video` for an explicit recorded-video test.
+It checks two health samples six seconds apart for advancing source frames.
+
+From `rust_backend`, run `cargo run --release -p aavin-bench -- replay` for the
+recorded Python detection gate with FFmpeg and the two reference clips. Use
+`all --strict` to additionally require frame-level inference parity on GPU.
+The regular GPU run reports frame differences and fails on changed logged crates.
+
 ## Configuration & Environment Variables
 
 ### Rust backend (`aavin-server`)
@@ -395,7 +423,7 @@ sudo systemctl enable --now aavin-vision.service
 | `AAVIN_MODEL_PATH` | `model/rfdetr-nano-544.onnx` | Path to ONNX model |
 | `AAVIN_TRT_CACHE` | `model/trt_cache` | TensorRT engine cache directory |
 | `AAVIN_ORT_LIB` | `.venv_linux/.../libonnxruntime.so.1.31.0` | Path to `libonnxruntime` shared library |
-| `AAVIN_HOST` | `0.0.0.0` | Bind host |
+| `AAVIN_HOST` | `127.0.0.1` | Bind host |
 | `AAVIN_PORT` | `5000` | HTTP port |
 | `AAVIN_USE_SOCKET` | `0` | Set `1` to listen on a Unix domain socket |
 | `AAVIN_SOCKET_PATH` | `/run/aavin-vision/gunicorn.sock` (or `<data_dir>/aavin_vision.sock`) | Unix socket path |

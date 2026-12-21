@@ -246,6 +246,8 @@ async fn full_react_api_contract_sse_mjpeg_and_unix_socket() {
         let mut rt = state.runtime.lock().unwrap();
         rt.annotated_frame = Some(BgrImage::new(320, 180, 96));
         rt.current_frame.has_crate = true;
+        rt.active_track_id = Some(1);
+        rt.current_frame.inspection_ready = true;
         rt.current_frame.dominant_id = "gold_500".to_string();
         rt.current_frame.dominant_name = "Aavin Gold 500ml".to_string();
         rt.current_frame.raw_optical_packets = 22;

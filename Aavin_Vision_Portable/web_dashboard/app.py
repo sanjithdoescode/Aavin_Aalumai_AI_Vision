@@ -556,7 +556,7 @@ def resolve_crate_capacity(dominant_id: str, raw_count: int) -> Tuple[int, int, 
         "red_500": 24,
         "red_1000": 12,
     }
-    expected = expected_map.get(dominant_id, 24)
+    expected = expected_map.get("blue_200" if dominant_id == "Purple_Packet_200" else dominant_id, 24)
 
     # 200ml multi-layer stacking: automatically count as 60 packets once detected
     if dominant_id in ("blue_200", "Purple_Packet_200"):

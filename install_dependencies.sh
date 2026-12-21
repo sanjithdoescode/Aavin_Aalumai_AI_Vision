@@ -148,6 +148,14 @@ fi
 # -----------------------------------------------------------------------------
 echo ""
 echo -e "${CYAN}[*] Validating System Shared Libraries...${NC}"
+# The Linux recorder and Gunicorn RTSP worker run with system GStreamer bindings.
+if ! /usr/bin/python3 -I -c 'import gi; gi.require_version("Gst", "1.0"); from gi.repository import Gst' >/dev/null 2>&1; then
+    echo "[WARNING] RTSP capture and recording require python3-gi and gir1.2-gstreamer-1.0."
+    if command -v apt-get >/dev/null && command -v sudo >/dev/null && sudo -n true 2>/dev/null; then
+        sudo apt-get install -y python3-gi gir1.2-gstreamer-1.0
+    fi
+fi
+
 MISSING_LIBS=false
 
 if ! $PYTHON_BIN -c "import cv2; import PIL" >/dev/null 2>&1; then

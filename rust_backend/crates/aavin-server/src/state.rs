@@ -8,7 +8,7 @@ use aavin_core::{
     ProductionStats, ShiftTotalsUpdate, default_booth_state, default_variant_counts, py_round,
 };
 use aavin_store::{
-    AsyncSnapshotWriter, ProductionDB, append_crate_to_shift_log, classify_shift_now,
+    AsyncSnapshotWriter, InspectionOutbox, PendingInspection, ProductionDB, append_crate_to_shift_log, classify_shift_now,
 };
 use aavin_video::{JpegStreamHub, check_gstreamer_capabilities, get_gst_diagnostics, mask_rtsp_url};
 use anyhow::Result;
@@ -118,6 +118,7 @@ pub struct RuntimeState {
     pub last_persist_error: Option<String>,
     pub skipped_live_frames: u64,
     pub source_frame_id: Option<u64>,
+    pub captured_at: Option<std::time::Instant>,
     pub rtsp_reconnect_count: u64,
     pub source_session_id: u64,
     pub active_track_id: Option<i64>,
@@ -129,6 +130,12 @@ pub struct RuntimeState {
 pub struct AppState {
     pub cfg: ServerConfig,
     pub db: ProductionDB,
+    pub outbox: InspectionOutbox,
+    // Admission serializes auto exits against manual logging and reset. The
+    // background worker only takes persist_lock, never admission.
+    admission: Mutex<()>,
+    pub journal_blocked: AtomicBool,
+    worker_failed: AtomicBool,
     pub auth: OperatorAuth,
     pub snapshot_writer: AsyncSnapshotWriter,
     pub jpeg_hub: Arc<JpegStreamHub>,
@@ -137,6 +144,7 @@ pub struct AppState {
     pub timings: StageTimings,
     pub runtime: Mutex<RuntimeState>,
     pub persist_lock: Mutex<()>,
+    pub(crate) upload_lock: tokio::sync::Mutex<()>,
     pub shift_epoch: AtomicU64,
     pub pipeline_started: AtomicBool,
     pub pipeline_exited: AtomicBool,
@@ -220,6 +228,7 @@ impl AppState {
             last_persist_error: None,
             skipped_live_frames: 0,
             source_frame_id: None,
+            captured_at: None,
             rtsp_reconnect_count: 0,
             source_session_id: 1,
             active_track_id: None,
@@ -229,6 +238,10 @@ impl AppState {
         };
 
         Ok(Arc::new(Self {
+            outbox: InspectionOutbox::open(&cfg.data_dir)?,
+            admission: Mutex::new(()),
+            journal_blocked: AtomicBool::new(false),
+            worker_failed: AtomicBool::new(false),
             cfg,
             db,
             auth,
@@ -239,6 +252,7 @@ impl AppState {
             timings: StageTimings::new(),
             runtime: Mutex::new(runtime),
             persist_lock: Mutex::new(()),
+            upload_lock: tokio::sync::Mutex::new(()),
             shift_epoch: AtomicU64::new(0),
             pipeline_started: AtomicBool::new(false),
             pipeline_exited: AtomicBool::new(false),
@@ -289,12 +303,19 @@ impl AppState {
     }
 
     pub fn reset_shift(&self) -> Result<()> {
+        let _admit = self.admission.lock().unwrap_or_else(|e| e.into_inner());
         let _persist_guard = self.persist_lock.lock().unwrap_or_else(|e| e.into_inner());
         let (def_cv, def_v) = ProductionDB::default_crate_and_variant_maps();
+        anyhow::ensure!(self.outbox.depth() == 0 && !self.journal_blocked.load(Ordering::Acquire),
+                        "waiting for pending inspections before shift reset");
         let next = self.db.start_new_shift(&def_cv, &def_v)?;
-        self.shift_epoch.fetch_add(1, Ordering::AcqRel);
         {
             let mut rt = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
+            self.shift_epoch.fetch_add(1, Ordering::AcqRel);
+            rt.current_frame = FrameStatus::default();
+            rt.annotated_frame = None;
+            rt.captured_at = None;
+            rt.source_frame_id = None;
             rt.shift_id = next.shift_id;
             rt.shift_start = next.started_at;
             rt.total_crates = 0;
@@ -335,10 +356,12 @@ impl AppState {
         if rt.source_session_id == session_id && rt.active_track_id == Some(track_id) {
             rt.active_track_logged = true;
             rt.current_frame.active_is_logged = true;
+            rt.current_frame.inspection_ready = false;
         }
     }
 
     pub fn trigger_manual_inspection(&self) -> std::result::Result<CrateRecord, ManualTriggerError> {
+        let _admit = self.admission.lock().unwrap_or_else(|e| e.into_inner());
         let _persist_guard = self.persist_lock.lock().unwrap_or_else(|e| e.into_inner());
         let (
             snap,
@@ -378,6 +401,11 @@ impl AppState {
             {
                 return Err(ManualTriggerError::AlreadyLogged);
             }
+            if rt.active_track_id.is_none() || !rt.current_frame.inspection_ready
+                || rt.captured_at.is_some_and(|t| t.elapsed().as_millis() > 2500)
+            {
+                return Err(ManualTriggerError::StaleFrame("Waiting for a stable crate in the inspection gate".into()));
+            }
             (
                 rt.annotated_frame.clone(),
                 rt.active_track_id,
@@ -400,6 +428,7 @@ impl AppState {
         let track_key = track_id.map(|tid| (session_id, tid));
         let rec = self
             .persist_crate_locked(
+                false,
                 None,
                 track_id,
                 track_key,
@@ -488,8 +517,10 @@ impl AppState {
         breakdown: BTreeMap<String, i64>,
         snapshot_frame: Option<BgrImage>,
     ) -> Result<Option<CrateRecord>> {
+        let _admit = self.admission.lock().unwrap_or_else(|e| e.into_inner());
         let _persist_guard = self.persist_lock.lock().unwrap_or_else(|e| e.into_inner());
         self.persist_crate_locked(
+            false,
             expected_shift_epoch,
             track_id,
             track_session_key,
@@ -509,9 +540,28 @@ impl AppState {
         )
     }
 
+    pub(crate) fn stage_exit(
+        &self, epoch: u64, session: u64, ex: aavin_track::ExitRecord, fallback: Option<&BgrImage>,
+    ) -> Result<()> {
+        let ev = aavin_core::evaluate_crate_fields(
+            &ex.variant_counts, Some(&ex.dominant_id), ex.verified_packets, ex.expected_packets,
+            ex.is_compensated, &ex.regulation_note, false,
+        );
+        let _admit = self.admission.lock().unwrap_or_else(|e| e.into_inner());
+        self.persist_crate_locked(
+            true, Some(epoch), Some(ex.track_id), Some((session, ex.track_id)),
+            ev.dominant_id, ev.dominant_name, ex.raw_optical_packets, ev.verified_packets,
+            ev.expected_packets, ev.total_liters, ev.total_value_rs, ev.is_compensated,
+            ev.overlap_note, ev.verdict, ev.verdict_level, ex.variant_counts,
+            ex.snapshot_frame.or_else(|| fallback.cloned()),
+        )?;
+        Ok(())
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn persist_crate_locked(
         &self,
+        defer: bool,
         expected_shift_epoch: Option<u64>,
         track_id: Option<i64>,
         track_session_key: Option<(u64, i64)>,
@@ -545,14 +595,11 @@ impl AppState {
         let crate_id = generate_unique_crate_id(now_dt, track_id);
         let snap_filename = format!("crate_{crate_id}.jpg");
         let thumb_filename = format!("thumb_{crate_id}.jpg");
-        let snap_path = self.cfg.snapshot_dir.join(&snap_filename);
-        let thumb_path = self.cfg.snapshot_dir.join(&thumb_filename);
-
         let rec = CrateRecord {
             crate_id: crate_id.clone(),
             timestamp: now_dt.format("%H:%M:%S").to_string(),
             dominant_name,
-            dominant_id: dominant_id.clone(),
+            dominant_id,
             raw_optical_packets,
             verified_packets,
             total_packets: verified_packets,
@@ -561,37 +608,124 @@ impl AppState {
             expected_packets,
             total_liters: py_round(total_liters, 2),
             total_value_rs: py_round(total_value_rs, 2),
-            verdict: verdict.clone(),
-            verdict_level: verdict_level.clone(),
-            breakdown: breakdown.clone(),
-            snapshot_url: format!("/snapshots/{snap_filename}"),
-            thumbnail_url: format!("/snapshots/{thumb_filename}"),
+            verdict,
+            verdict_level,
+            breakdown,
+            snapshot_url: snapshot_frame.as_ref().map_or_else(String::new, |_| format!("/snapshots/{snap_filename}")),
+            thumbnail_url: snapshot_frame.as_ref().map_or_else(String::new, |_| format!("/snapshots/{thumb_filename}")),
         };
 
+        if defer {
+            let shift_id = self.runtime.lock().unwrap_or_else(|e| e.into_inner()).shift_id;
+            let item = PendingInspection { shift_id, record: rec, observed: now_dt, frame: snapshot_frame };
+            if let Err(e) = self.outbox.push(&item) {
+                self.journal_blocked.store(true, Ordering::Release);
+                return Err(e);
+            }
+            self.journal_blocked.store(false, Ordering::Release);
+            if let Some((session, tid)) = track_session_key {
+                let mut rt = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
+                Self::record_logged_track(&mut rt, session, tid);
+            }
+            return Ok(Some(item.record));
+        }
+        self.write_evidence(&crate_id, snapshot_frame)?;
+        let result = self.commit_record(rec, now_dt, track_session_key);
+        // A manual retry gets a new ID. Do not retain unreferenced photos if
+        // the transaction failed. Automatic retries keep the same journal ID.
+        if result.is_err() {
+            for prefix in ["crate", "thumb"] {
+                let _ = std::fs::remove_file(self.cfg.snapshot_dir.join(format!("{prefix}_{crate_id}.jpg")));
+            }
+        }
+        result
+    }
+
+    fn write_evidence(&self, id: &str, frame: Option<BgrImage>) -> Result<()> {
+        if let Some(frame) = frame {
+            self.snapshot_writer.write(
+                self.cfg.snapshot_dir.join(format!("crate_{id}.jpg")),
+                self.cfg.snapshot_dir.join(format!("thumb_{id}.jpg")),
+                frame,
+            )?;
+        }
+        Ok(())
+    }
+
+    pub fn drain_one(&self) -> Result<bool> {
+        let _persist = self.persist_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(item) = self.outbox.front()? else { return Ok(false) };
+        let id = item.record.crate_id.clone();
+        // A crash may leave a committed row whose journal acknowledgement was lost.
+        if self.db.get_crates_by_ids(std::slice::from_ref(&id))?.is_empty() {
+            let shift = self.runtime.lock().unwrap_or_else(|e| e.into_inner()).shift_id;
+            anyhow::ensure!(shift == item.shift_id, "pending inspection belongs to a different shift");
+            self.write_evidence(&id, item.frame)?;
+            self.commit_record(item.record, item.observed, None)?;
+        }
+        self.outbox.acknowledge(&id)?;
+        Ok(true)
+    }
+
+    pub fn run_persistence_worker(&self) {
+        let mut backoff_ms = 50;
+        while !self.shutting_down.load(Ordering::Acquire) {
+            if self.outbox.depth() == 0 {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+                continue;
+            }
+            match self.drain_one() {
+                Ok(_) => {
+                    self.worker_failed.store(false, Ordering::Release);
+                    backoff_ms = 50;
+                }
+                Err(e) => {
+                    self.worker_failed.store(true, Ordering::Release);
+                    eprintln!("Pending inspection retained, retrying in {backoff_ms}ms: {e:#}");
+                    std::thread::sleep(std::time::Duration::from_millis(backoff_ms));
+                    backoff_ms = (backoff_ms * 2).min(1000);
+                }
+            }
+        }
+    }
+
+    fn commit_record(
+        &self, rec: CrateRecord, now_dt: chrono::DateTime<Local>, track_session_key: Option<(u64, i64)>,
+    ) -> Result<Option<CrateRecord>> {
+        let crate_id = &rec.crate_id;
+        let verdict = &rec.verdict;
+        let verdict_level = &rec.verdict_level;
+        let verified_packets = rec.verified_packets;
         let passed = verdict_level == "pass";
         let alert = if passed {
             None
         } else {
             Some(Self::make_alert(
                 format!("Defect on {crate_id}: {verdict}"),
-                &verdict_level,
-                Some(&crate_id),
+                verdict_level,
+                Some(crate_id),
             ))
         };
 
         let (shift_id, totals, booth_next) = {
             let rt = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
             let mut cv = rt.crate_variant_counts.clone();
-            if dominant_id != "none" && dominant_id != "empty_crate" {
-                *cv.entry(dominant_id).or_insert(0) += 1;
+            if rec.dominant_id != "none" && rec.dominant_id != "empty_crate" {
+                *cv.entry(rec.dominant_id.clone()).or_insert(0) += 1;
             }
             let mut v = rt.variant_counts.clone();
             let mut booth = rt.booth.clone();
-            for (k, cnt) in &breakdown {
-                if *cnt > 0 {
-                    *v.entry(k.clone()).or_insert(0) += *cnt;
-                    *booth.loaded.entry(k.clone()).or_insert(0) += *cnt;
+            // Match Python log_crate: verified inventory belongs to the dominant SKU.
+            // Preserve the optical breakdown on the record for mixed-crate diagnostics.
+            if let Some(count) = v.get_mut(&rec.dominant_id) {
+                *count += verified_packets;
+            } else {
+                for (sku, count) in &rec.breakdown {
+                    *v.entry(sku.clone()).or_default() += count;
                 }
+            }
+            if let Some(count) = booth.loaded.get_mut(&rec.dominant_id) {
+                *count += verified_packets;
             }
             let totals = ShiftTotalsUpdate {
                 total_crates: rt.total_crates + 1,
@@ -608,7 +742,7 @@ impl AppState {
 
         if let Err(e) =
             self.db
-                .persist_inspection(shift_id, &rec, &totals, &booth_next, alert.as_ref())
+                .persist_inspection_at(shift_id, &rec, &totals, &booth_next, alert.as_ref(), now_dt)
         {
             let mut rt = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
             rt.audit_errors += 1;
@@ -650,10 +784,6 @@ impl AppState {
             let mut rt = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
             rt.audit_errors += 1;
             eprintln!("[Shift CSV Log Note]: {e}");
-        }
-
-        if let Some(frame) = snapshot_frame {
-            self.snapshot_writer.enqueue(snap_path, thumb_path, frame);
         }
 
         if let Ok(json) = serde_json::to_string(&rec) {
@@ -726,14 +856,17 @@ impl AppState {
         let infer_ok = self.cfg.no_infer
             || matches!(
                 rt.inference_provider.as_str(),
-                "TensorRtFp16" | "Cuda" | "Cpu"
+                "TensorRtFp16" | "Cuda"
             );
-        let persistence_ok = rt.consecutive_db_failures < 3;
-        let status_ok = matches!(pipeline_status.as_str(), "LIVE" | "SIM" | "STANDBY")
+        let persistence_ok = rt.consecutive_db_failures < 3
+            && !self.journal_blocked.load(Ordering::Acquire)
+            && !self.worker_failed.load(Ordering::Acquire);
+        let status_ok = (matches!(pipeline_status.as_str(), "LIVE" | "SIM") && rt.source_frame_id.is_some())
             || (self.cfg.no_infer && !pipeline_started && pipeline_status == "starting");
+        let age_ms = rt.captured_at.map_or(rt.current_frame.frame_age_ms, |t| t.elapsed().as_secs_f64() * 1e3);
         let frame_fresh = !rt.current_frame.is_stalled
             && (!matches!(pipeline_status.as_str(), "LIVE" | "SIM")
-                || rt.current_frame.frame_age_ms <= 5000.0);
+                || age_ms <= 5000.0);
         let healthy = !shutting_down
             && !pipeline_exited
             && infer_ok
@@ -745,7 +878,7 @@ impl AppState {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone();
-        let payload = serde_json::json!({
+        let mut payload = serde_json::json!({
             "status": if healthy { "ok" } else { "degraded" },
             "ready": healthy,
             "live": !shutting_down && !pipeline_exited,
@@ -757,7 +890,7 @@ impl AppState {
             "skipped_live_frames": rt.skipped_live_frames,
             "source_frame_id": rt.source_frame_id,
             "inference_provider": rt.inference_provider,
-            "inference_ready": infer_ok,
+            "inference_ready": infer_ok && !self.cfg.no_infer,
             "persistence_ok": persistence_ok,
             "consecutive_db_failures": rt.consecutive_db_failures,
             "last_persist_error": rt.last_persist_error,
@@ -771,7 +904,7 @@ impl AppState {
             "inference_p95_ms": p95_ms,
             "encode_fps": enc_fps,
             "stream_fps": if subs > 0 { enc_fps } else { 0.0 },
-            "frame_age_ms": rt.current_frame.frame_age_ms,
+            "frame_age_ms": age_ms,
             "rtsp_reconnect_count": rt.rtsp_reconnect_count,
             "snapshot_queue_depth": self.snapshot_writer.queue_depth(),
             "db_write_ms": self.db.last_write_ms(),
@@ -783,9 +916,19 @@ impl AppState {
             "gpu_name": gpu.name,
             "model_mode": rt.model_mode,
             "subscribers": subs,
+            "source_kind": match rt.camera_index.as_str() {
+                "cctv" => "cctv",
+                "-1" => "sim",
+                s if s.starts_with("file:") => "video",
+                s if s.starts_with("rtsp://") => "cctv",
+                _ => "camera",
+            },
             "active_source": rt.active_source_label,
             "app_version": APP_VERSION,
         });
+        payload["pending_inspections"] = self.outbox.depth().into();
+        payload["journal_blocked"] = self.journal_blocked.load(Ordering::Acquire).into();
+        payload["snapshot_failures"] = self.snapshot_writer.failure_count().into();
         (healthy, payload)
     }
 

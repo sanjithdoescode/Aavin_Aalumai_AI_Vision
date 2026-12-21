@@ -95,3 +95,44 @@ impl LatestFrameSlot {
         }
     }
 }
+
+/// Reject truncated and invalid buffers before they can turn into black rows
+/// and advance the tracker with an artificial empty observation.
+pub(crate) fn unpack_bgr(src: &[u8], w: usize, h: usize, stride: i32) -> Option<BgrImage> {
+    let stride = usize::try_from(stride).ok()?;
+    let row = w.checked_mul(3)?;
+    let size = row.checked_mul(h)?;
+    if w < 2
+        || h < 2
+        || stride < row
+        || size > i32::MAX as usize
+        || (h - 1).checked_mul(stride)?.checked_add(row)? > src.len()
+    {
+        return None;
+    }
+    let mut data = Vec::with_capacity(size);
+    for line in src.chunks(stride).take(h) {
+        data.extend_from_slice(&line[..row]);
+    }
+    Some(BgrImage {
+        width: w,
+        height: h,
+        data,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn padded_and_truncated_bgr() {
+        let bytes: Vec<u8> = (0..14).collect();
+        let image = unpack_bgr(&bytes, 2, 2, 8).unwrap();
+        assert_eq!(image.data, [0, 1, 2, 3, 4, 5, 8, 9, 10, 11, 12, 13]);
+        assert!(unpack_bgr(&bytes[..13], 2, 2, 8).is_none());
+        assert!(unpack_bgr(&bytes, 2, 2, 5).is_none());
+        assert!(unpack_bgr(&bytes, 2, 2, -1).is_none());
+        assert!(unpack_bgr(&bytes, usize::MAX, 2, 8).is_none());
+    }
+}

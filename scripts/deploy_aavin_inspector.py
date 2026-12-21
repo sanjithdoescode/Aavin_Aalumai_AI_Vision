@@ -8,7 +8,6 @@ and annotates images with bounding boxes and counts.
 from __future__ import annotations
 
 import argparse
-from collections import Counter
 from pathlib import Path
 import sys
 from typing import Any
@@ -17,20 +16,10 @@ from PIL import Image
 import supervision as sv
 
 
-CLASS_NAMES = [
-    "Purple_Packet",
-    "Red_Packet",
-    "Red_Packet_500",
-    "Yellow_Packet",
-]
-
-# Standard crate expected counts
-CRATE_RULES = {
-    "Red_Packet": 12,       # 1 Liter packets (12 per crate)
-    "Red_Packet_500": 24,   # 500 ml packets (24 per crate)
-    "Purple_Packet": 40,    # standard crate
-    "Yellow_Packet": 24,
-}
+if __package__:
+    from .aavin_inspector import CLASS_NAMES, evaluate_crate_detections
+else:
+    from aavin_inspector import CLASS_NAMES, evaluate_crate_detections
 
 
 PROJECT_DIR = Path(__file__).resolve().parent.parent
@@ -90,16 +79,17 @@ class PacketInspector:
         if self.is_onnx:
             from rfdetr.export._onnx.inference import _run_inference
             detections, pil_img = _run_inference(self.session, str(image_path), threshold=self.confidence)
-            # Add class name labels
-            class_names = [CLASS_NAMES[cid] if 0 <= cid < len(CLASS_NAMES) else f"class_{cid}" for cid in detections.class_id]
-            detections.data["class_name"] = class_names
         else:
             pil_img = Image.open(image_path).convert("RGB")
             detections = self.model.predict(pil_img, threshold=self.confidence)
 
-        # Count packets per SKU
-        sku_counts = Counter(detections.data["class_name"])
-        total_packets = len(detections)
+        classes = detections.class_id
+        if classes is None or any(cid < 0 or cid >= len(CLASS_NAMES) for cid in classes):
+            raise ValueError("Expected Aavin seven-class detector output")
+        detections.data["class_name"] = [CLASS_NAMES[cid] for cid in classes]
+        sku_counts, dominant, verified, expected, _, _ = evaluate_crate_detections(
+            detections.xyxy, detections.confidence, classes, *pil_img.size,
+        )
 
         # Annotate image
         annotated_image = pil_img.copy()
@@ -109,7 +99,10 @@ class PacketInspector:
 
         return {
             "image_path": image_path,
-            "total_count": total_packets,
+            "total_count": verified,
+            "raw_optical_packets": sum(sku_counts.values()),
+            "expected_packets": expected,
+            "dominant_sku": dominant,
             "sku_counts": dict(sku_counts),
             "annotated_image": annotated_image,
         }

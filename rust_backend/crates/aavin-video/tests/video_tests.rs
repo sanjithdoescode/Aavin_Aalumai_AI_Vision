@@ -47,6 +47,10 @@ fn find_5mp_mkv() -> PathBuf {
 
 #[test]
 fn diagnostics_masking_parsing_and_ring_bound() {
+    assert_eq!(mask_rtsp_url("rtsp://user:pass@host/live?token=hidden"), "rtsp://user:****@host/live");
+    assert_eq!(mask_rtsp_url("file:abc@xyz://test"), "file:abc@xyz://test");
+    record_gst_diagnostic("connection failed rtsp://user:private@host/live?token=hidden");
+    assert!(!get_gst_diagnostics().iter().any(|l| l.contains("private") || l.contains("hidden")));
     assert_eq!(
         mask_rtsp_url("rtsp://admin:supersecret@192.168.1.2:554/live/ch0"),
         "rtsp://admin:****@192.168.1.2:554/live/ch0"

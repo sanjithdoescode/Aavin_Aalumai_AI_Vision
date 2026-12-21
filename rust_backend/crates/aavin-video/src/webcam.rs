@@ -4,7 +4,6 @@ use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use aavin_core::BgrImage;
 use gstreamer as gst;
 use gstreamer::prelude::*;
 use gstreamer_app as gst_app;
@@ -99,21 +98,16 @@ impl WebcamReader {
                         {
                             let w = info.width() as usize;
                             let h = info.height() as usize;
-                            let stride = info.stride()[0].max(0) as usize;
-                            let src = map.as_slice();
-                            let mut tight = vec![0u8; w * h * 3];
-                            for r in 0..h {
-                                let s0 = r * stride;
-                                let d0 = r * w * 3;
-                                if s0 + w * 3 <= src.len() {
-                                    tight[d0..d0 + w * 3].copy_from_slice(&src[s0..s0 + w * 3]);
-                                }
-                            }
+                            let Some(full) = crate::source::unpack_bgr(map.as_slice(), w, h, info.stride()[0]) else {
+                                record_gst_diagnostic("Invalid or truncated BGR frame");
+                                continue;
+                            };
+                            drop(map);
                             let fid = r_fid.fetch_add(1, Ordering::AcqRel) + 1;
                             last_ok = Instant::now();
                             r_slot.publish(CapturedVideoFrame {
                                 payload: FramePayload::HostBgr {
-                                    frame: BgrImage { width: w, height: h, data: tight },
+                                    frame: full,
                                     hq_frame: None,
                                 },
                                 captured_at: last_ok,

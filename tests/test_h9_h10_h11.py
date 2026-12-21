@@ -18,6 +18,7 @@ sys.path.insert(0, str(PROJECT_ROOT / "scripts"))
 
 def test_h9_standalone_inspector_excludes_containers_and_handles_empty_and_multi_crate():
     import aavin_inspector as ins
+    assert (PROJECT_ROOT / "Aavin_Vision_Portable/scripts/aavin_inspector.py").read_text() == Path(ins.__file__).read_text()
 
     assert "Blue_Crater" not in ins.CRATE_RULES
     assert "Orange_Crater" not in ins.CRATE_RULES
@@ -75,13 +76,14 @@ def test_h10_cutover_verify_detects_backend_mismatch_and_confirms_rust():
 
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self):
-            state["frame"] += 1
+            state["frame"] += state.get("advance", 1)
             body = json.dumps({
                 "status": "ok",
                 "app_version": state["app_version"],
                 "inference_provider": "TensorRtFp16",
                 "inference_ready": True,
-                "pipeline_status": "LIVE",
+                "pipeline_status": state.get("source", "LIVE"),
+                "source_kind": "cctv",
                 "source_frame_id": state["frame"],
                 "processed_fps": 25.0,
             }).encode()
@@ -124,6 +126,9 @@ def test_h10_cutover_verify_detects_backend_mismatch_and_confirms_rust():
         )
         assert good.returncode == 0, good.stdout + good.stderr
         assert "Verified rust backend" in good.stdout
+        for patch in [{"source": "SIM"}, {"source": "LIVE", "advance": 0}]:
+            state.update(patch)
+            assert subprocess.run(good.args, capture_output=True, env=env).returncode != 0
     finally:
         srv.shutdown()
         srv.server_close()
@@ -145,3 +150,39 @@ def test_h11_record_cctv_refuses_missing_credentials_without_hardcoded_default(t
     )
     assert proc.returncode != 0
     assert "credentials" in proc.stderr.lower()
+
+
+def test_live_recorder_prunes_only_closed_segments_and_preserves_reserve(tmp_path):
+    from recorder import enforce_limits
+
+    old = tmp_path / "part001_00001.mkv"
+    live = tmp_path / "part001_00002.mkv"
+    old.write_bytes(b"a" * 500)
+    live.write_bytes(b"b" * 500)
+    unrelated = tmp_path / "notes.txt"
+    unrelated.write_text("keep")
+    assert enforce_limits(tmp_path, 750, 0, live)
+    assert live.exists() and unrelated.exists() and not old.exists()
+    assert not enforce_limits(tmp_path, 100, 0, live)
+    assert not enforce_limits(tmp_path, 1000, 10**20, live)
+    assert live.exists()
+
+
+def test_deployment_inspector_counts_200ml_without_container(tmp_path):
+    from types import SimpleNamespace
+    from PIL import Image
+    from deploy_aavin_inspector import PacketInspector
+
+    image = tmp_path / "test.png"
+    Image.new("RGB", (200, 100)).save(image)
+    dets = SimpleNamespace(xyxy=np.array([[0, 0, 200, 100], [25, 25, 60, 60]]),
+                           class_id=np.array([0, 3]), confidence=np.array([.98, .95]), data={})
+    inspector = PacketInspector.__new__(PacketInspector)
+    inspector.is_onnx = False
+    inspector.confidence = .4
+    inspector.model = SimpleNamespace(predict=lambda *args, **kwargs: dets)
+    inspector.box_annotator = inspector.label_annotator = SimpleNamespace(annotate=lambda img, **kw: img)
+    result = inspector.inspect_image(image)
+    assert result["sku_counts"] == {"Purple_Packet_200": 1}
+    assert result["raw_optical_packets"] == 1
+    assert result["total_count"] == result["expected_packets"] == 60

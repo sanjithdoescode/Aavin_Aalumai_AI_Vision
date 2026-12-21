@@ -26,7 +26,8 @@ class ProductionDB:
         conn = sqlite3.connect(str(self.db_path), timeout=10.0, check_same_thread=False)
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA journal_mode=WAL;")
-        conn.execute("PRAGMA synchronous=NORMAL;")
+        # Commit the production WAL before acknowledging the separate outbox.
+        conn.execute("PRAGMA synchronous=FULL;")
         conn.execute("PRAGMA busy_timeout=5000;")
         return conn
 
@@ -242,8 +243,8 @@ class ProductionDB:
         self.last_write_ms = round((time.perf_counter() - started_at) * 1000, 2)
 
     @staticmethod
-    def _insert_crate(conn, shift_id, crate_record):
-        now_iso = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    def _insert_crate(conn, shift_id, crate_record, observed=None):
+        now_iso = (observed or datetime.now()).strftime("%Y-%m-%d %H:%M:%S")
         conn.execute(
             """
             INSERT INTO crates (
@@ -389,11 +390,11 @@ class ProductionDB:
             ),
         )
 
-    def persist_inspection(self, shift_id, crate, totals, booth, alert=None):
+    def persist_inspection(self, shift_id, crate, totals, booth, alert=None, *, observed=None):
         """Commit all database records for an accepted crate as one unit."""
         started_at = time.perf_counter()
         with self._lock, closing(self._connect()) as conn, conn:
-            self._insert_crate(conn, shift_id, crate)
+            self._insert_crate(conn, shift_id, crate, observed)
             if self._update_shift_totals(conn, shift_id, **totals) != 1:
                 raise sqlite3.IntegrityError(f"Shift {shift_id} no longer exists")
             self._save_booth(conn, booth)
@@ -476,3 +477,51 @@ class ProductionDB:
                 """,
                 (str(key), str(value), datetime.now().isoformat()),
             )
+
+
+class InspectionOutbox:
+    """Single-backend FIFO shared with aavin-store for restart and rollback."""
+
+    def __init__(self, directory):
+        self.path = Path(directory) / "pending_inspections.db"
+        self._lock = threading.Lock()
+        with closing(sqlite3.connect(self.path)) as conn:
+            conn.executescript("""
+                PRAGMA journal_mode=WAL;
+                CREATE TABLE IF NOT EXISTS pending (
+                    id INTEGER PRIMARY KEY, crate_id TEXT NOT NULL UNIQUE,
+                    shift_id INTEGER NOT NULL, observed TEXT NOT NULL, record TEXT NOT NULL,
+                    width INTEGER NOT NULL, height INTEGER NOT NULL, bgr BLOB
+                );
+            """)
+            self.depth = conn.execute("SELECT COUNT(*) FROM pending").fetchone()[0]
+
+    def push(self, shift_id, observed, record, frame):
+        h, w = frame.shape[:2]
+        if frame.shape != (h, w, 3) or frame.dtype != "uint8":
+            raise ValueError("Expected BGR24 evidence")
+        with self._lock, closing(sqlite3.connect(self.path)) as conn:
+            if self.depth >= 128:
+                raise sqlite3.OperationalError("inspection journal full")
+            conn.execute("PRAGMA synchronous=FULL")
+            with conn:
+                conn.execute(
+                    """INSERT INTO pending(crate_id, shift_id, observed, record, width, height, bgr)
+                       VALUES (?, ?, ?, ?, ?, ?, ?)""",
+                    (record["crate_id"], shift_id, observed.isoformat(), json.dumps(record),
+                     w, h, frame.tobytes()),
+                )
+            self.depth += 1
+
+    def front(self):
+        with self._lock, closing(sqlite3.connect(self.path)) as conn:
+            return conn.execute(
+                "SELECT crate_id, shift_id, observed, record, width, height, bgr FROM pending ORDER BY id LIMIT 1"
+            ).fetchone()
+
+    def acknowledge(self, crate_id):
+        with self._lock, closing(sqlite3.connect(self.path)) as conn:
+            with conn:
+                if conn.execute("DELETE FROM pending WHERE crate_id=?", (crate_id,)).rowcount != 1:
+                    raise sqlite3.IntegrityError("missing pending inspection")
+            self.depth -= 1

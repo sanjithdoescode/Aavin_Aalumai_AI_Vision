@@ -17,7 +17,8 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
-DB_SRC="$PROJECT_ROOT/web_dashboard/aavin_production.db"
+DATA_DIR="${AAVIN_DATA_DIR:-$PROJECT_ROOT/web_dashboard}"
+DB_SRC="$DATA_DIR/aavin_production.db"
 DIST_SRC="$PROJECT_ROOT/web_dashboard/frontend/dist"
 RUST_BIN="$PROJECT_ROOT/rust_backend/target/release/aavin-server"
 SERVICE_REPO="$PROJECT_ROOT/aavin-vision.service"
@@ -69,7 +70,19 @@ ok = dst.execute("PRAGMA quick_check").fetchone()[0]
 dst.close()
 src.close()
 print(f"    Backup verified: crates={cnt}, quick_check={ok}")
-assert ok == "ok", f"Backup quick_check failed: {ok}"
+if ok != "ok":
+    sys.exit("Production database backup verification failed")
+from pathlib import Path
+journal = Path(src_path).with_name("pending_inspections.db")
+if journal.is_file():
+    src = sqlite3.connect(f"file:{journal}?mode=ro", uri=True)
+    dst = sqlite3.connect(Path(dst_path).with_name(journal.name))
+    src.backup(dst)
+    if dst.execute("PRAGMA quick_check").fetchone()[0] != "ok":
+        sys.exit("Inspection journal backup verification failed")
+    print("    Pending inspections backed up:", dst.execute("SELECT COUNT(*) FROM pending").fetchone()[0])
+    dst.close()
+    src.close()
 PY
     echo "[*] Backing up frontend/dist -> $BACKUP_DIR/frontend_dist"
     cp -a "$DIST_SRC" "$BACKUP_DIR/frontend_dist"
@@ -92,62 +105,39 @@ fetch_health_json() {
 verify_backend_health() {
     local expected="$1"
     local attempts="${AAVIN_VERIFY_ATTEMPTS:-20}"
-    local sleep_s="${AAVIN_VERIFY_INTERVAL_SEC:-1}"
-    local first_json=""
-    local second_json=""
+    local sleep_s="${AAVIN_VERIFY_INTERVAL_SEC:-6}"
+    local source="${AAVIN_VERIFY_SOURCE_KIND:-cctv}"
+    local first_json="" second_json=""
 
     for ((i=1; i<=attempts; i++)); do
-        if first_json="$(fetch_health_json 2>/dev/null)"; then
-            if python3 - "$expected" "$first_json" <<'PY'
+        if first_json="$(fetch_health_json 2>/dev/null)" &&
+            sleep "$sleep_s" &&
+            second_json="$(fetch_health_json 2>/dev/null)" &&
+            python3 - "$expected" "$source" "$first_json" "$second_json" <<'VERIFY'
 import json, sys
-expected, raw = sys.argv[1], sys.argv[2]
-d = json.loads(raw)
-assert d.get("status") == "ok", f"status={d.get('status')}"
-ver = str(d.get("app_version", ""))
-prov = str(d.get("inference_provider", ""))
-pstat = str(d.get("pipeline_status", ""))
-if expected == "rust":
-    assert ver.endswith("-rs"), f"expected rust app_version, got {ver!r}"
-    assert prov in ("TensorRtFp16", "Cuda", "Cpu", "disabled"), f"unexpected provider={prov!r}"
-    if prov != "disabled":
-        assert d.get("inference_ready", True) is True, "inference_ready is false"
-else:
-    assert not ver.endswith("-rs"), f"expected python app_version, got {ver!r}"
-assert pstat in ("LIVE", "SIM", "STANDBY"), f"pipeline_status={pstat!r}"
-PY
-            then
-                sleep "$sleep_s"
-                second_json="$(fetch_health_json 2>/dev/null || true)"
-                python3 - "$expected" "$first_json" "$second_json" <<'PY'
-import json, sys
-expected, raw1, raw2 = sys.argv[1], sys.argv[2], sys.argv[3]
-d1 = json.loads(raw1)
-d2 = json.loads(raw2) if raw2 else d1
-pstat = str(d2.get("pipeline_status", ""))
-assert d2.get("status") == "ok", f"health dropped to {d2.get('status')}"
-if pstat in ("LIVE", "SIM"):
-    f1 = d1.get("source_frame_id")
-    f2 = d2.get("source_frame_id")
-    fps = float(d2.get("processed_fps") or 0.0)
-    assert (f1 is not None and f2 is not None and int(f2) > int(f1)) or fps > 0.0, (
-        f"no frame progress observed for {expected}: f1={f1}, f2={f2}, fps={fps}"
-    )
-print(
-    f"[OK] Verified {expected} backend: app_version={d2.get('app_version')}, "
-    f"provider={d2.get('inference_provider')}, status={pstat}, "
-    f"source_frame_id={d2.get('source_frame_id')}, processed_fps={d2.get('processed_fps')}"
-)
-PY
-                return 0
-            fi
+expected, source, *samples = sys.argv[1:]
+first, second = map(json.loads, samples)
+for sample in (first, second):
+    version = str(sample.get("app_version", ""))
+    provider = sample.get("inference_provider")
+    if (not version or version.endswith("-rs") != (expected == "rust")
+            or sample.get("status") != "ok" or sample.get("pipeline_status") != "LIVE"
+            or sample.get("source_kind") != source
+            or not isinstance(provider, str) or provider.lower() in ("", "none", "disabled", "initializing", "error", "unavailable")
+            or (expected == "rust" and provider not in ("TensorRtFp16", "Cuda"))
+            or not sample.get("inference_ready", False)
+            or type(sample.get("source_frame_id")) is not int):
+        sys.exit("Backend, source or inference is not ready")
+if second["source_frame_id"] <= first["source_frame_id"]:
+    sys.exit("No frame progress")
+print(f"[OK] Verified {expected} backend: {version}, {provider}, {source}, frame={second['source_frame_id']}")
+VERIFY
+        then
+            return 0
         fi
-        sleep "$sleep_s"
+        sleep 1
     done
-
     echo "[ERROR] Backend verification failed for expected='$expected' after $attempts attempts." >&2
-    if [[ -n "$first_json" ]]; then
-        echo "Last /healthz response: $first_json" >&2
-    fi
     return 1
 }
 

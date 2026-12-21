@@ -28,6 +28,7 @@ impl OperatorAuth {
             env_tok.trim().to_string()
         } else {
             let token_path = data_dir.join(".aavin_api_token");
+            anyhow::ensure!(!token_path.is_symlink(), "operator token must not be a symlink");
             if let Ok(existing) = fs::read_to_string(&token_path)
                 && !existing.trim().is_empty()
             {
@@ -37,8 +38,7 @@ impl OperatorAuth {
                 fs::create_dir_all(data_dir)?;
                 let mut f = OpenOptions::new()
                     .write(true)
-                    .create(true)
-                    .truncate(true)
+                    .create_new(true)
                     .mode(0o600)
                     .open(&token_path)
                     .with_context(|| format!("create {}", token_path.display()))?;

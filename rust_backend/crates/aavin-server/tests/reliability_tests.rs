@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 
 use aavin_core::BgrImage;
 use aavin_server::{
-    AppState, AutoLogRetryState, PipelineCmd, ServerConfig, VisionPipeline, build_router,
+    AppState, PipelineCmd, ServerConfig, VisionPipeline, build_router,
     compute_gate_coords, flush_auto_log_exits, step_tracking_for_frame,
 };
 use aavin_track::{
@@ -172,29 +172,39 @@ fn c1_auto_log_preserves_and_retries_pending_exit_on_sqlite_lock() {
     let locker = rusqlite::Connection::open(&cfg.db_path).unwrap();
     locker.execute_batch("BEGIN IMMEDIATE;").unwrap();
 
-    let mut retry_state = AutoLogRetryState::default();
     let epoch = state
         .shift_epoch
         .load(std::sync::atomic::Ordering::Acquire);
     let session_id = state.runtime.lock().unwrap().source_session_id;
     let snap = BgrImage::new(320, 180, 96);
 
-    flush_auto_log_exits(&state, &mut reg, Some(&snap), &mut retry_state, img_w, img_h, epoch, session_id);
+    flush_auto_log_exits(&state, &mut reg, Some(&snap), img_w, img_h, epoch, session_id).unwrap();
+    assert!(reg.pending_exits.is_empty());
+    assert_eq!(state.outbox.depth(), 1);
+    assert!(state.drain_one().is_err());
     assert_eq!(state.db.count_all_crates().unwrap(), 0);
     assert_eq!(state.runtime.lock().unwrap().audit_errors, 1);
     assert_eq!(state.runtime.lock().unwrap().consecutive_db_failures, 1);
-    assert_eq!(retry_state.pending_retry_count(), 1);
-    assert!(!reg.pending_exits.is_empty(), "pending_exit must NOT be discarded on SQLite error");
+    assert_eq!(state.outbox.depth(), 1);
+    assert!(state.reset_shift().is_err());
 
-    // Release lock and wait past initial 50ms backoff -> retry must persist the lost crate
+    // Simulate restart after losing all tracker and in-memory retry state.
+    drop(reg);
+    drop(state);
     locker.execute_batch("ROLLBACK;").unwrap();
     drop(locker);
-    std::thread::sleep(Duration::from_millis(65));
-
-    flush_auto_log_exits(&state, &mut reg, Some(&snap), &mut retry_state, img_w, img_h, epoch, session_id);
+    let (tx, _rx) = bounded::<PipelineCmd>(16);
+    let state = AppState::init(cfg.clone(), jpeg_hub.clone(), tx).unwrap();
+    assert_eq!(state.outbox.depth(), 1);
+    let staged = state.outbox.front().unwrap().unwrap();
+    assert!(state.drain_one().unwrap());
+    assert_eq!(state.outbox.depth(), 0);
+    assert!(cfg.snapshot_dir.join(format!("crate_{}.jpg", staged.record.crate_id)).exists());
+    // Crash after commit and before acknowledgement must not count twice.
+    state.outbox.push(&staged).unwrap();
+    assert!(state.drain_one().unwrap());
+    assert!(!state.drain_one().unwrap());
     assert_eq!(state.db.count_all_crates().unwrap(), 1);
-    assert!(reg.pending_exits.is_empty());
-    assert_eq!(retry_state.pending_retry_count(), 0);
     assert_eq!(state.runtime.lock().unwrap().total_crates, 1);
     assert_eq!(state.runtime.lock().unwrap().total_packets, 24);
     assert_eq!(state.runtime.lock().unwrap().consecutive_db_failures, 0);
@@ -370,6 +380,14 @@ async fn h2_h3_h4_reset_atomicity_manual_dedup_and_reconnect_stale_guard() {
     let (sh, _) = http_post_json_auth(port, "/api/trigger_crate", "{}", &token).await;
     assert!(sh.starts_with("HTTP/1.1 409"), "Stale frame trigger must fail with 409: {sh}");
 
+    {
+        let mut rt = state.runtime.lock().unwrap();
+        rt.current_frame.is_stalled = false;
+        rt.current_frame.pipeline_status = "LIVE".into();
+        rt.current_frame.frame_age_ms = 10.0;
+    }
+    let (scanning, _) = http_post_json_auth(port, "/api/trigger_crate", "{}", &token).await;
+    assert!(scanning.starts_with("HTTP/1.1 409"), "{scanning}");
     // Fresh frame with track 42 -> manual trigger succeeds once, second trigger returns 409,
     // and auto-exit flush with same (session_id, 42) skips duplicate persistence
     let session_id = {
@@ -377,6 +395,7 @@ async fn h2_h3_h4_reset_atomicity_manual_dedup_and_reconnect_stale_guard() {
         rt.current_frame.is_stalled = false;
         rt.current_frame.pipeline_status = "LIVE".to_string();
         rt.current_frame.frame_age_ms = 10.0;
+        rt.current_frame.inspection_ready = true;
         rt.current_frame.dominant_id = "blue_500".to_string();
         rt.current_frame.dominant_name = "Aavin Delite 500ml".to_string();
         rt.current_frame.verified_packets = 24;
@@ -445,6 +464,8 @@ async fn h2_h3_h4_reset_atomicity_manual_dedup_and_reconnect_stale_guard() {
     assert!(rh.starts_with("HTTP/1.1 200"), "{rh}");
     assert_eq!(state.runtime.lock().unwrap().total_crates, 0);
 
+    assert!(state.runtime.lock().unwrap().annotated_frame.is_none());
+    assert!(state.trigger_manual_inspection().is_err());
     let after_reset = state
         .persist_crate_checked(
             Some(pre_reset_epoch),
@@ -626,7 +647,6 @@ fn h8_non_720p_software_frame_uses_actual_dimensions_for_gate_roi_and_exit() {
 
     let mut reg = CrateAccuracyRegulator::new(12, 0.25, 3);
     let mut motion = ConveyorMotionDetector::new(1.2, 10);
-    let mut retry = AutoLogRetryState::default();
     let frame = BgrImage::new(640, 480, 120);
 
     // Move a crate across the center ROI of a 640x480 frame (with 6 packets inside) and exit right.
@@ -669,13 +689,13 @@ fn h8_non_720p_software_frame_uses_actual_dimensions_for_gate_roi_and_exit() {
             &state,
             &mut reg,
             Some(&frame),
-            &mut retry,
             640,
             480,
             frame_shift_epoch,
             1,
-        );
+        ).unwrap();
     }
+    while state.drain_one().unwrap() {}
 
     assert_eq!(
         state.db.count_all_crates().unwrap(),
@@ -793,6 +813,15 @@ async fn h6_h7_h11_auth_cors_rtsp_redaction_confinement_and_upload_quota() {
     .await;
     assert!(dh.starts_with("HTTP/1.1 200 OK"), "{dh}");
 
+    // Client-supplied forwarding metadata cannot change the rate-limit bucket.
+    for i in 0..11 {
+        let (header, _) = http_raw(port, &format!(
+            "POST /api/auth/login HTTP/1.1\r\nHost: localhost\r\nX-Forwarded-For: 192.0.2.{i}\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"
+        )).await;
+        let expected = if i == 10 { "HTTP/1.1 429" } else { "HTTP/1.1 401" };
+        assert!(header.starts_with(expected), "{header}");
+    }
+
     // Upload exceeding max_upload_dir_bytes (64 bytes, valid.mp4 is 3 bytes + 80 byte upload) -> 507 Insufficient Storage
     let boundary = "----QuotaBoundary";
     let payload_bytes = "A".repeat(80);
@@ -815,4 +844,45 @@ async fn h6_h7_h11_auth_cors_rtsp_redaction_confinement_and_upload_quota() {
     encoder.stop();
     drop(state);
     let _ = std::fs::remove_dir_all(&data_dir);
+}
+
+#[test]
+fn binary_lifetime_and_source_readiness() {
+    use std::{io::{Read, Write}, os::unix::net::UnixStream, process::Command};
+    for source in ["sim", "cctv"] {
+        let dir = temp_data_dir(source);
+        let socket = dir.join("test.sock");
+        let mut child = Command::new(env!("CARGO_BIN_EXE_aavin-server"))
+            .env_remove("AAVIN_CCTV_PASS")
+            .env_remove("AAVIN_CCTV_RTSP")
+            .env("AAVIN_DATA_DIR", &dir)
+            .args(["--no-infer", "--source", source, "--socket"])
+            .arg(&socket)
+            .spawn().unwrap();
+        let result = std::panic::catch_unwind(|| {
+            let start = Instant::now();
+            while !socket.exists() && start.elapsed() < Duration::from_secs(4) {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            std::thread::sleep(Duration::from_millis(if source == "sim" { 5500 } else { 300 }));
+            let mut conn = UnixStream::connect(&socket).unwrap();
+            conn.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            conn.write_all(b"GET /readyz HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n").unwrap();
+            let mut response = String::new();
+            conn.read_to_string(&mut response).unwrap();
+            if source == "sim" {
+                assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+            } else {
+                assert!(response.starts_with("HTTP/1.1 503"), "{response}");
+                assert!(!response.contains("\"pipeline_status\":\"SIM\""));
+            }
+        });
+        if child.try_wait().unwrap().is_none() {
+            Command::new("kill").arg("-TERM").arg(child.id().to_string()).status().unwrap();
+        }
+        let status = child.wait().unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+        result.unwrap();
+        assert!(status.success());
+    }
 }
