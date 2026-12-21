@@ -87,8 +87,11 @@ class ConveyorMotionDetector:
             if crate_vectors:
                 dx_med = float(np.median([abs(v[0]) for v in crate_vectors])) / dt_scale
                 dy_med = float(np.median([abs(v[1]) for v in crate_vectors])) / dt_scale
-        elif self.prev_gray is not None and self.prev_gray.shape == roi_curr.shape:
-            # Method B: Optical flow on conveyor belt texture
+        if (not crate_displacements or frame_speed < self.speed_threshold) and (
+            self.prev_gray is not None and self.prev_gray.shape == roi_curr.shape
+        ):
+            # Method B: Optical flow fallback on conveyor belt texture so stationary/edge crates
+            # yielding 0.0 displacement do not force false BELT: STOPPED while chains move.
             try:
                 p0 = cv2.goodFeaturesToTrack(self.prev_gray, maxCorners=30, qualityLevel=0.03, minDistance=8)
                 if p0 is not None and len(p0) > 4:
@@ -105,11 +108,13 @@ class ConveyorMotionDetector:
                                 axis=1,
                             )
                             displacements = np.linalg.norm(deltas_px, axis=1)
-                            frame_speed = float(np.median(displacements)) / dt_scale
-                            dx_med = float(np.median(np.abs(deltas_px[:, 0]))) / dt_scale
-                            dy_med = float(np.median(np.abs(deltas_px[:, 1]))) / dt_scale
+                            flow_speed = float(np.median(displacements)) / dt_scale
+                            if flow_speed > frame_speed:
+                                frame_speed = flow_speed
+                                dx_med = float(np.median(np.abs(deltas_px[:, 0]))) / dt_scale
+                                dy_med = float(np.median(np.abs(deltas_px[:, 1]))) / dt_scale
             except Exception:
-                frame_speed = 0.0
+                pass
 
         self.prev_gray = roi_curr
         self.history.append(frame_speed)
