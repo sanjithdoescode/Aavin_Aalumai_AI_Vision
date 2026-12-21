@@ -4,7 +4,7 @@ use std::sync::{Arc, OnceLock};
 use aavin_core::{BgrImage, is_crate_class};
 use aavin_track::{Detections, postprocess_detections};
 use anyhow::{Context, Result, bail};
-use cudarc::driver::{CudaContext, CudaSlice, CudaStream, DevicePtr, LaunchConfig, PushKernelArg};
+use cudarc::driver::{CudaContext, CudaSlice, CudaStream, DevicePtr, LaunchConfig, PinnedHostSlice, PushKernelArg};
 use ort::environment::Environment;
 use ort::ep;
 use ort::memory::{AllocationDevice, Allocator, AllocatorType, MemoryInfo, MemoryType};
@@ -42,7 +42,6 @@ pub fn init_ort_env(ort_lib_path: &Path) -> Result<&'static Environment> {
 pub enum ActiveProvider {
     TensorRtFp16,
     Cuda,
-    Cpu,
 }
 
 impl ActiveProvider {
@@ -50,7 +49,6 @@ impl ActiveProvider {
         match self {
             Self::TensorRtFp16 => "TensorRT FP16 (CUDA zero-copy)",
             Self::Cuda => "CUDA EP (FP32)",
-            Self::Cpu => "CPU EP",
         }
     }
 }
@@ -193,36 +191,24 @@ fn create_trt_session(
             .with_compute_stream(stream.cu_stream() as *mut ())
     };
 
-    // Attempt TensorRT FP16 -> CUDA -> CPU fallback
-    if let Ok(sess) = Session::builder(env)
-        .map_err(|e| anyhow::anyhow!("{e}"))
-        .and_then(|b| b.with_intra_threads(1).map_err(|e| anyhow::anyhow!("{e}")))
-        .and_then(|b| b.with_inter_threads(1).map_err(|e| anyhow::anyhow!("{e}")))
-        .and_then(|b| b.with_execution_providers([trt.build(), cuda.clone().build()]).map_err(|e| anyhow::anyhow!("{e}")))
-        .and_then(|mut b| b.commit_from_file(onnx_path).map_err(|e| anyhow::anyhow!("{e}")))
-    {
-        return Ok((sess, ActiveProvider::TensorRtFp16));
+    // All models use CUDA device buffers. Never advertise an ignored EP registration.
+    let build = |providers: Vec<ep::ExecutionProviderDispatch>| {
+        Session::builder(env)
+            .and_then(|b| b.with_intra_threads(1).map_err(Into::into))
+            .and_then(|b| b.with_inter_threads(1).map_err(Into::into))
+            .and_then(|b| b.with_execution_providers(providers).map_err(Into::into))
+            .and_then(|mut b| b.commit_from_file(onnx_path))
+            .map_err(|e| anyhow::anyhow!("{e}"))
+    };
+    let cuda = cuda.build().error_on_failure();
+    match build(vec![trt.build().error_on_failure(), cuda.clone()]) {
+        Ok(session) => Ok((session, ActiveProvider::TensorRtFp16)),
+        Err(trt_error) => {
+            eprintln!("TensorRT session failed, attempting CUDA EP: {trt_error}");
+            let session = build(vec![cuda]).context("CUDA execution provider required for device I/O")?;
+            Ok((session, ActiveProvider::Cuda))
+        }
     }
-
-    if let Ok(sess) = Session::builder(env)
-        .map_err(|e| anyhow::anyhow!("{e}"))
-        .and_then(|b| b.with_intra_threads(1).map_err(|e| anyhow::anyhow!("{e}")))
-        .and_then(|b| b.with_inter_threads(1).map_err(|e| anyhow::anyhow!("{e}")))
-        .and_then(|b| b.with_execution_providers([cuda.build()]).map_err(|e| anyhow::anyhow!("{e}")))
-        .and_then(|mut b| b.commit_from_file(onnx_path).map_err(|e| anyhow::anyhow!("{e}")))
-    {
-        return Ok((sess, ActiveProvider::Cuda));
-    }
-
-    let sess = Session::builder(env)
-        .map_err(|e| anyhow::anyhow!("{e}"))?
-        .with_intra_threads(2)
-        .map_err(|e| anyhow::anyhow!("{e}"))?
-        .with_inter_threads(1)
-        .map_err(|e| anyhow::anyhow!("{e}"))?
-        .commit_from_file(onnx_path)
-        .map_err(|e| anyhow::anyhow!("{e}"))?;
-    Ok((sess, ActiveProvider::Cpu))
 }
 
 struct BoundIo {
@@ -230,13 +216,45 @@ struct BoundIo {
     dets_ptr: u64,
     labels_ptr: u64,
     binding: IoBinding,
-    dets_host: Vec<f32>,
-    labels_host: Vec<f32>,
+    dets_host: PinnedHostSlice<f32>,
+    labels_host: PinnedHostSlice<f32>,
     _input: Tensor<f32>,
 }
 
 impl BoundIo {
-    fn new(session: &Session, cuda_alloc: &Allocator, batch: usize) -> Result<Self> {
+    fn run(&mut self, session: &mut Session, opts: &RunOptions, stream: &CudaStream) -> Result<()> {
+        let result = (|| -> Result<()> {
+            let _outputs = session.run_binding_with_options(&self.binding, opts)
+                .map_err(|e| anyhow::anyhow!("ORT binding failed: {e}"))?;
+            // The binding owns both CUDA tensors. Their shapes exactly match
+            // the pinned destinations allocated in new().
+            unsafe {
+                cudarc::driver::result::memcpy_dtoh_async(
+                    self.dets_host.as_mut_slice()?, self.dets_ptr, stream.cu_stream(),
+                )?;
+                cudarc::driver::result::memcpy_dtoh_async(
+                    self.labels_host.as_mut_slice()?, self.labels_ptr, stream.cu_stream(),
+                )?;
+            }
+            Ok(())
+        })();
+        // Also drain preprocessing and any first copy if ORT or the second
+        // transfer fails, before the caller releases its NVDEC sample.
+        stream.synchronize()?;
+        result
+    }
+
+    fn host_output(ctx: &Arc<CudaContext>, len: usize) -> Result<PinnedHostSlice<f32>> {
+        // CPU reads logits directly, so use cacheable memory. Initialize the
+        // allocation before exposing any slice of f32 to Rust or the DMA API.
+        unsafe {
+            let mut host = ctx.alloc_pinned_with_flags::<f32>(len, 0)?;
+            host.as_mut_ptr()?.write_bytes(0, len);
+            Ok(host)
+        }
+    }
+
+    fn new(ctx: &Arc<CudaContext>, session: &Session, cuda_alloc: &Allocator, batch: usize) -> Result<Self> {
         let mut input = Tensor::<f32>::new(cuda_alloc, [batch, 3, MODEL_IN_H, MODEL_IN_W])
             .map_err(|e| anyhow::anyhow!("alloc CUDA input batch={batch}: {e}"))?;
         let input_ptr = input.data_ptr_mut() as usize as u64;
@@ -267,27 +285,29 @@ impl BoundIo {
             dets_ptr,
             labels_ptr,
             binding,
-            dets_host: vec![0.0f32; batch * NUM_QUERIES * 4],
-            labels_host: vec![0.0f32; batch * NUM_QUERIES * NUM_CLASSES_TOTAL],
+            dets_host: Self::host_output(ctx, batch * NUM_QUERIES * 4)?,
+            labels_host: Self::host_output(ctx, batch * NUM_QUERIES * NUM_CLASSES_TOTAL)?,
             _input: input,
         })
     }
 }
 
 pub struct InferenceEngine {
-    pub ctx: Arc<CudaContext>,
-    pub stream: Arc<CudaStream>,
+    // Drop bindings before their sessions and keep the borrowed ORT
+    // compute stream alive until all device resources are released.
+    pass1_io: BoundIo,
+    pass2_io_b2: Option<BoundIo>,
+    pass1_session: Session,
+    pass2_session: Option<Session>,
     pub kernels: CudaKernels,
     pub provider: ActiveProvider,
-    pass1_session: Session,
-    pass1_io: BoundIo,
-    pass2_session: Option<Session>,
-    pass2_io_b2: Option<BoundIo>,
     run_opts: RunOptions,
     dev_bgr_stage: Option<CudaSlice<u8>>,
     dev_bgr_out: Option<CudaSlice<u8>>,
+    last_nv12_work_bgr: Option<(usize, usize)>,
     dev_gray_160: CudaSlice<u8>,
-    _dummy_src_keep: usize,
+    pub stream: Arc<CudaStream>,
+    pub ctx: Arc<CudaContext>,
 }
 
 impl InferenceEngine {
@@ -317,7 +337,7 @@ impl InferenceEngine {
             .map_err(|e| anyhow::anyhow!("{e}"))?,
         )
         .map_err(|e| anyhow::anyhow!("{e}"))?;
-        let pass1_io = BoundIo::new(&pass1_session, &cuda_alloc, 1)?;
+        let pass1_io = BoundIo::new(&ctx, &pass1_session, &cuda_alloc, 1)?;
 
         let mut pass2_session = None;
         let mut pass2_io_b2 = None;
@@ -347,7 +367,7 @@ impl InferenceEngine {
                 .map_err(|e| anyhow::anyhow!("{e}"))?,
             )
             .map_err(|e| anyhow::anyhow!("{e}"))?;
-            let io2 = BoundIo::new(&s2, &alloc2, 2)?;
+            let io2 = BoundIo::new(&ctx, &s2, &alloc2, 2)?;
             pass2_session = Some(s2);
             pass2_io_b2 = Some(io2);
         }
@@ -370,8 +390,8 @@ impl InferenceEngine {
             run_opts,
             dev_bgr_stage: None,
             dev_bgr_out: None,
+            last_nv12_work_bgr: None,
             dev_gray_160,
-            _dummy_src_keep: 0,
         })
     }
 
@@ -379,8 +399,25 @@ impl InferenceEngine {
         self.pass2_session.is_some() && self.pass2_io_b2.is_some()
     }
 
+    fn ensure_dev_bgr_out(&mut self, needed: usize) -> Result<u64> {
+        let realloc = self
+            .dev_bgr_out
+            .as_ref()
+            .map(|b| b.len() < needed)
+            .unwrap_or(true);
+        if realloc {
+            self.dev_bgr_out = Some(self.stream.alloc_zeros::<u8>(needed)?);
+        }
+        let (ptr, _guard) = self.dev_bgr_out.as_ref().unwrap().device_ptr(&self.stream);
+        Ok(ptr)
+    }
+
     fn upload_bgr_staged(&mut self, frame: &BgrImage) -> Result<u64> {
+        self.last_nv12_work_bgr = None;
         let needed = frame.data.len();
+        anyhow::ensure!(frame.width > 0 && frame.height > 0 && needed <= i32::MAX as usize
+            && frame.width.checked_mul(frame.height).and_then(|v| v.checked_mul(3)) == Some(needed),
+            "invalid packed BGR dimensions");
         let realloc = self
             .dev_bgr_stage
             .as_ref()
@@ -405,52 +442,150 @@ impl InferenceEngine {
     }
 
     fn run_pass1_bound(&mut self) -> Result<()> {
-        let _outs = self
-            .pass1_session
-            .run_binding_with_options(&self.pass1_io.binding, &self.run_opts)
-            .map_err(|e| anyhow::anyhow!("pass1 run_binding: {e}"))?;
-        unsafe {
-            cudarc::driver::result::memcpy_dtoh_async(
-                &mut self.pass1_io.dets_host,
-                self.pass1_io.dets_ptr,
-                self.stream.cu_stream(),
-            )?;
-            cudarc::driver::result::memcpy_dtoh_async(
-                &mut self.pass1_io.labels_host,
-                self.pass1_io.labels_ptr,
-                self.stream.cu_stream(),
-            )?;
-        }
-        self.stream.synchronize()?;
-        Ok(())
+        self.pass1_io.run(&mut self.pass1_session, &self.run_opts, &self.stream)
     }
 
     fn run_pass2_b2_bound(&mut self) -> Result<()> {
-        let s2 = self
-            .pass2_session
-            .as_mut()
-            .context("batched pass2 session not loaded")?;
-        let io2 = self
-            .pass2_io_b2
-            .as_mut()
-            .context("batched pass2 io not loaded")?;
-        let _outs = s2
-            .run_binding_with_options(&io2.binding, &self.run_opts)
-            .map_err(|e| anyhow::anyhow!("pass2 b2 run_binding: {e}"))?;
+        let session = self.pass2_session.as_mut().context("batched pass2 session not loaded")?;
+        self.pass2_io_b2.as_mut().context("batched pass2 io not loaded")?
+            .run(session, &self.run_opts, &self.stream)
+    }
+
+    fn launch_bgr_crop_kernel(
+        &self,
+        src_ptr: u64,
+        out_ptr: u64,
+        src_w: i32,
+        src_h: i32,
+        crop_x1: i32,
+        crop_y1: i32,
+        crop_w: i32,
+        crop_h: i32,
+        flip_mode: i32,
+        allow_area: bool,
+    ) -> Result<()> {
+        anyhow::ensure!(src_w > 0 && src_h > 0 && crop_w > 0 && crop_h > 0, "invalid BGR crop dimensions");
+        let use_area = allow_area && crop_w > MODEL_IN_W as i32 && crop_h > MODEL_IN_H as i32;
+        let func = if use_area {
+            &self.kernels.bgr_crop_resize_area_nchw_norm
+        } else {
+            &self.kernels.bgr_crop_resize_nchw_norm
+        };
+        let cfg = Self::launch_cfg_2d(MODEL_IN_W, MODEL_IN_H);
         unsafe {
-            cudarc::driver::result::memcpy_dtoh_async(
-                &mut io2.dets_host,
-                io2.dets_ptr,
-                self.stream.cu_stream(),
-            )?;
-            cudarc::driver::result::memcpy_dtoh_async(
-                &mut io2.labels_host,
-                io2.labels_ptr,
-                self.stream.cu_stream(),
-            )?;
+            self.stream
+                .launch_builder(func)
+                .arg(&src_ptr)
+                .arg(&out_ptr)
+                .arg(&src_w)
+                .arg(&src_h)
+                .arg(&crop_x1)
+                .arg(&crop_y1)
+                .arg(&crop_w)
+                .arg(&crop_h)
+                .arg(&(MODEL_IN_W as i32))
+                .arg(&(MODEL_IN_H as i32))
+                .arg(&flip_mode)
+                .launch(cfg)?;
         }
-        self.stream.synchronize()?;
         Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn launch_nv12_crop_kernel(
+        &self,
+        y_ptr: u64,
+        y_stride: i32,
+        uv_ptr: u64,
+        uv_stride: i32,
+        out_ptr: u64,
+        src_w: i32,
+        src_h: i32,
+        crop_x1: i32,
+        crop_y1: i32,
+        crop_w: i32,
+        crop_h: i32,
+        color: Nv12ColorSpec,
+        flip_mode: i32,
+        allow_area: bool,
+    ) -> Result<()> {
+        anyhow::ensure!(src_w >= 2 && src_h >= 2 && crop_w > 0 && crop_h > 0, "invalid NV12 crop dimensions");
+        let use_area = allow_area && crop_w > MODEL_IN_W as i32 && crop_h > MODEL_IN_H as i32;
+        let func = if use_area {
+            &self.kernels.nv12_crop_area_nchw_norm
+        } else {
+            &self.kernels.nv12_crop_resize_nchw_norm
+        };
+        let cfg = Self::launch_cfg_2d(MODEL_IN_W, MODEL_IN_H);
+        unsafe {
+            self.stream
+                .launch_builder(func)
+                .arg(&y_ptr)
+                .arg(&y_stride)
+                .arg(&uv_ptr)
+                .arg(&uv_stride)
+                .arg(&out_ptr)
+                .arg(&src_w)
+                .arg(&src_h)
+                .arg(&crop_x1)
+                .arg(&crop_y1)
+                .arg(&crop_w)
+                .arg(&crop_h)
+                .arg(&(MODEL_IN_W as i32))
+                .arg(&(MODEL_IN_H as i32))
+                .arg(&(if color.full_range { 1i32 } else { 0i32 }))
+                .arg(&(if color.bt709 { 1i32 } else { 0i32 }))
+                .arg(&flip_mode)
+                .launch(cfg)?;
+        }
+        Ok(())
+    }
+
+    fn decode_pass1_crop(&self, conf_thresh: f32) -> Result<Detections> {
+        let raw = decode_raw_slice(
+            self.pass1_io.dets_host.as_slice()?,
+            self.pass1_io.labels_host.as_slice()?,
+            MODEL_IN_W as f32,
+            MODEL_IN_H as f32,
+            conf_thresh,
+        );
+        Ok(filter_raw_packet_detections(
+            raw,
+            MODEL_IN_W as f32,
+            MODEL_IN_H as f32,
+            conf_thresh,
+        ))
+    }
+
+    fn decode_pass2_b2_pair(&self, conf_thresh: f32) -> Result<(Detections, Detections)> {
+        let io2 = self.pass2_io_b2.as_ref().context("batched pass2 io not loaded")?;
+        let d_stride = NUM_QUERIES * 4;
+        let l_stride = NUM_QUERIES * NUM_CLASSES_TOTAL;
+        let orig = filter_raw_packet_detections(
+            decode_raw_slice(
+                &io2.dets_host.as_slice()?[..d_stride],
+                &io2.labels_host.as_slice()?[..l_stride],
+                MODEL_IN_W as f32,
+                MODEL_IN_H as f32,
+                conf_thresh,
+            ),
+            MODEL_IN_W as f32,
+            MODEL_IN_H as f32,
+            conf_thresh,
+        );
+        let flip = filter_raw_packet_detections(
+            decode_raw_slice(
+                &io2.dets_host.as_slice()?[d_stride..],
+                &io2.labels_host.as_slice()?[l_stride..],
+                MODEL_IN_W as f32,
+                MODEL_IN_H as f32,
+                conf_thresh,
+            ),
+            MODEL_IN_W as f32,
+            MODEL_IN_H as f32,
+            conf_thresh,
+        );
+        Ok((orig, flip))
     }
 
     pub fn predict_bgr_crop_raw(
@@ -464,41 +599,52 @@ impl InferenceEngine {
     ) -> Result<Detections> {
         let src_ptr = self.upload_bgr_staged(frame)?;
         let out_ptr = self.pass1_io.input_ptr;
-        let cfg = Self::launch_cfg_2d(MODEL_IN_W, MODEL_IN_H);
-        unsafe {
-            self.stream
-                .launch_builder(&self.kernels.bgr_crop_resize_nchw_norm)
-                .arg(&src_ptr)
-                .arg(&out_ptr)
-                .arg(&(frame.width as i32))
-                .arg(&(frame.height as i32))
-                .arg(&crop_x1)
-                .arg(&crop_y1)
-                .arg(&crop_w)
-                .arg(&crop_h)
-                .arg(&(MODEL_IN_W as i32))
-                .arg(&(MODEL_IN_H as i32))
-                .arg(&0i32)
-                .launch(cfg)?;
-        }
+        self.launch_bgr_crop_kernel(
+            src_ptr,
+            out_ptr,
+            frame.width as i32,
+            frame.height as i32,
+            crop_x1,
+            crop_y1,
+            crop_w,
+            crop_h,
+            0,
+            true,
+        )?;
         self.run_pass1_bound()?;
-        let raw = decode_raw_slice(
-            &self.pass1_io.dets_host,
-            &self.pass1_io.labels_host,
-            MODEL_IN_W as f32,
-            MODEL_IN_H as f32,
-            conf_thresh,
-        );
-        Ok(filter_raw_packet_detections(
-            raw,
-            MODEL_IN_W as f32,
-            MODEL_IN_H as f32,
-            conf_thresh,
-        ))
+        self.decode_pass1_crop(conf_thresh)
+    }
+
+    /// Run Pass-2 H-flip crop prediction directly on GPU after crop resizing.
+    pub fn predict_bgr_crop_flipped_raw(
+        &mut self,
+        frame: &BgrImage,
+        crop_x1: i32,
+        crop_y1: i32,
+        crop_w: i32,
+        crop_h: i32,
+        conf_thresh: f32,
+    ) -> Result<Detections> {
+        let src_ptr = self.upload_bgr_staged(frame)?;
+        let out_ptr = self.pass1_io.input_ptr;
+        self.launch_bgr_crop_kernel(
+            src_ptr,
+            out_ptr,
+            frame.width as i32,
+            frame.height as i32,
+            crop_x1,
+            crop_y1,
+            crop_w,
+            crop_h,
+            2,
+            true,
+        )?;
+        self.run_pass1_bound()?;
+        self.decode_pass1_crop(conf_thresh)
     }
 
     /// Run Pass-2 orig + H-flip TTA in ONE batched `batch=2` TensorRT call when configured,
-    /// otherwise falls back to two sequential `batch=1` calls on `pass1_session`.
+    /// otherwise falls back to two sequential `batch=1` calls on `pass1_session` from one upload.
     pub fn predict_bgr_crop_tta_pair_raw(
         &mut self,
         frame: &BgrImage,
@@ -508,59 +654,55 @@ impl InferenceEngine {
         crop_h: i32,
         conf_thresh: f32,
     ) -> Result<(Detections, Detections)> {
+        let src_ptr = self.upload_bgr_staged(frame)?;
         if self.has_batched_tta() {
-            let src_ptr = self.upload_bgr_staged(frame)?;
             let out_ptr = self.pass2_io_b2.as_ref().unwrap().input_ptr;
-            let cfg = Self::launch_cfg_2d(MODEL_IN_W, MODEL_IN_H);
-            unsafe {
-                self.stream
-                    .launch_builder(&self.kernels.bgr_crop_resize_nchw_norm)
-                    .arg(&src_ptr)
-                    .arg(&out_ptr)
-                    .arg(&(frame.width as i32))
-                    .arg(&(frame.height as i32))
-                    .arg(&crop_x1)
-                    .arg(&crop_y1)
-                    .arg(&crop_w)
-                    .arg(&crop_h)
-                    .arg(&(MODEL_IN_W as i32))
-                    .arg(&(MODEL_IN_H as i32))
-                    .arg(&1i32)
-                    .launch(cfg)?;
-            }
+            self.launch_bgr_crop_kernel(
+                src_ptr,
+                out_ptr,
+                frame.width as i32,
+                frame.height as i32,
+                crop_x1,
+                crop_y1,
+                crop_w,
+                crop_h,
+                1,
+                true,
+            )?;
             self.run_pass2_b2_bound()?;
-            let io2 = self.pass2_io_b2.as_ref().unwrap();
-            let d_stride = NUM_QUERIES * 4;
-            let l_stride = NUM_QUERIES * NUM_CLASSES_TOTAL;
-            let orig = filter_raw_packet_detections(
-                decode_raw_slice(&io2.dets_host[..d_stride], &io2.labels_host[..l_stride], MODEL_IN_W as f32, MODEL_IN_H as f32, conf_thresh),
-                MODEL_IN_W as f32,
-                MODEL_IN_H as f32,
-                conf_thresh,
-            );
-            let flip = filter_raw_packet_detections(
-                decode_raw_slice(&io2.dets_host[d_stride..], &io2.labels_host[l_stride..], MODEL_IN_W as f32, MODEL_IN_H as f32, conf_thresh),
-                MODEL_IN_W as f32,
-                MODEL_IN_H as f32,
-                conf_thresh,
-            );
-            return Ok((orig, flip));
+            return self.decode_pass2_b2_pair(conf_thresh);
         }
 
-        let orig = self.predict_bgr_crop_raw(frame, crop_x1, crop_y1, crop_w, crop_h, conf_thresh)?;
-        let crop = frame.crop(
-            crop_x1.max(0) as usize,
-            crop_y1.max(0) as usize,
-            (crop_x1 + crop_w).max(0) as usize,
-            (crop_y1 + crop_h).max(0) as usize,
-        );
-        let mut flipped = BgrImage::new(crop.width, crop.height, 0);
-        for y in 0..crop.height {
-            for x in 0..crop.width {
-                flipped.set_pixel(crop.width - 1 - x, y, crop.pixel(x, y));
-            }
-        }
-        let flip = self.predict_bgr_crop_raw(&flipped, 0, 0, flipped.width as i32, flipped.height as i32, conf_thresh)?;
+        let out_ptr = self.pass1_io.input_ptr;
+        self.launch_bgr_crop_kernel(
+            src_ptr,
+            out_ptr,
+            frame.width as i32,
+            frame.height as i32,
+            crop_x1,
+            crop_y1,
+            crop_w,
+            crop_h,
+            0,
+            true,
+        )?;
+        self.run_pass1_bound()?;
+        let orig = self.decode_pass1_crop(conf_thresh)?;
+
+        self.launch_bgr_crop_kernel(
+            src_ptr,
+            out_ptr,
+            frame.width as i32,
+            frame.height as i32,
+            crop_x1,
+            crop_y1,
+            crop_w,
+            crop_h,
+            2,
+            true,
+        )?;
+        self.run_pass1_bound()?;
+        let flip = self.decode_pass1_crop(conf_thresh)?;
         Ok((orig, flip))
     }
 
@@ -569,27 +711,22 @@ impl InferenceEngine {
         let query_thresh = conf_thresh.min(crate_thresh);
         let src_ptr = self.upload_bgr_staged(frame)?;
         let out_ptr = self.pass1_io.input_ptr;
-        let cfg = Self::launch_cfg_2d(MODEL_IN_W, MODEL_IN_H);
-        unsafe {
-            self.stream
-                .launch_builder(&self.kernels.bgr_crop_resize_nchw_norm)
-                .arg(&src_ptr)
-                .arg(&out_ptr)
-                .arg(&(frame.width as i32))
-                .arg(&(frame.height as i32))
-                .arg(&0i32)
-                .arg(&0i32)
-                .arg(&(frame.width as i32))
-                .arg(&(frame.height as i32))
-                .arg(&(MODEL_IN_W as i32))
-                .arg(&(MODEL_IN_H as i32))
-                .arg(&0i32)
-                .launch(cfg)?;
-        }
+        self.launch_bgr_crop_kernel(
+            src_ptr,
+            out_ptr,
+            frame.width as i32,
+            frame.height as i32,
+            0,
+            0,
+            frame.width as i32,
+            frame.height as i32,
+            0,
+            false,
+        )?;
         self.run_pass1_bound()?;
         let raw = decode_raw_slice(
-            &self.pass1_io.dets_host,
-            &self.pass1_io.labels_host,
+            self.pass1_io.dets_host.as_slice()?,
+            self.pass1_io.labels_host.as_slice()?,
             frame.width as f32,
             frame.height as f32,
             query_thresh,
@@ -611,40 +748,107 @@ impl InferenceEngine {
         color: Nv12ColorSpec,
         conf_thresh: f32,
     ) -> Result<Detections> {
+        self.last_nv12_work_bgr = None;
+        anyhow::ensure!(src_w >= 2 && src_h >= 2 && out_w >= 2 && out_h >= 2, "invalid NV12 frame dimensions");
         let crate_thresh = conf_thresh.min((conf_thresh * 0.72).max(0.28));
         let query_thresh = conf_thresh.min(crate_thresh);
         let out_ptr = self.pass1_io.input_ptr;
-        let cfg = Self::launch_cfg_2d(MODEL_IN_W, MODEL_IN_H);
-        unsafe {
-            self.stream
-                .launch_builder(&self.kernels.nv12_crop_resize_nchw_norm)
-                .arg(&y_ptr)
-                .arg(&y_stride)
-                .arg(&uv_ptr)
-                .arg(&uv_stride)
-                .arg(&out_ptr)
-                .arg(&src_w)
-                .arg(&src_h)
-                .arg(&0i32)
-                .arg(&0i32)
-                .arg(&src_w)
-                .arg(&src_h)
-                .arg(&(MODEL_IN_W as i32))
-                .arg(&(MODEL_IN_H as i32))
-                .arg(&(if color.full_range { 1i32 } else { 0i32 }))
-                .arg(&(if color.bt709 { 1i32 } else { 0i32 }))
-                .arg(&0i32)
-                .launch(cfg)?;
+
+        if src_w > out_w as i32 && src_h > out_h as i32 {
+            // Downscale oversized NV12 frames (e.g. 5MP -> 1280x720) with INTER_AREA into
+            // reusable GPU working memory before bilinear 544x544 Pass-1 inference.
+            let needed = out_w.checked_mul(out_h).and_then(|n| n.checked_mul(3))
+                .filter(|&n| n > 0 && n <= i32::MAX as usize).context("invalid work BGR dimensions")?;
+            let work_bgr_ptr = self.ensure_dev_bgr_out(needed)?;
+            let cfg_work = Self::launch_cfg_2d(out_w, out_h);
+            unsafe {
+                self.stream
+                    .launch_builder(&self.kernels.nv12_area_crop_to_bgr_u8)
+                    .arg(&y_ptr)
+                    .arg(&y_stride)
+                    .arg(&uv_ptr)
+                    .arg(&uv_stride)
+                    .arg(&work_bgr_ptr)
+                    .arg(&src_w)
+                    .arg(&src_h)
+                    .arg(&0i32)
+                    .arg(&0i32)
+                    .arg(&src_w)
+                    .arg(&src_h)
+                    .arg(&(out_w as i32))
+                    .arg(&(out_h as i32))
+                    .arg(&(if color.full_range { 1i32 } else { 0i32 }))
+                    .arg(&(if color.bt709 { 1i32 } else { 0i32 }))
+                    .launch(cfg_work)?;
+            }
+            self.launch_bgr_crop_kernel(
+                work_bgr_ptr,
+                out_ptr,
+                out_w as i32,
+                out_h as i32,
+                0,
+                0,
+                out_w as i32,
+                out_h as i32,
+                0,
+                false,
+            )?;
+            self.run_pass1_bound()?;
+            self.last_nv12_work_bgr = Some((out_w, out_h));
+        } else {
+            self.launch_nv12_crop_kernel(
+                y_ptr,
+                y_stride,
+                uv_ptr,
+                uv_stride,
+                out_ptr,
+                src_w,
+                src_h,
+                0,
+                0,
+                src_w,
+                src_h,
+                color,
+                0,
+                false,
+            )?;
+            self.run_pass1_bound()?;
         }
-        self.run_pass1_bound()?;
+
         let raw = decode_raw_slice(
-            &self.pass1_io.dets_host,
-            &self.pass1_io.labels_host,
+            self.pass1_io.dets_host.as_slice()?,
+            self.pass1_io.labels_host.as_slice()?,
             out_w as f32,
             out_h as f32,
             query_thresh,
         );
         Ok(postprocess_with_thresholds(raw, out_w, out_h, conf_thresh))
+    }
+
+    /// Consume the working-resolution BGR image already generated on GPU during the immediately
+    /// preceding `predict_nv12_device` call, avoiding a redundant NV12->BGR kernel launch.
+    pub fn take_nv12_work_bgr(&mut self, dst_w: usize, dst_h: usize) -> Result<Option<BgrImage>> {
+        let Some((w, h)) = self.last_nv12_work_bgr.take() else {
+            return Ok(None);
+        };
+        if (w, h) != (dst_w, dst_h) {
+            return Ok(None);
+        }
+        let needed = w.checked_mul(h).and_then(|n| n.checked_mul(3))
+            .context("invalid work BGR dimensions")?;
+        let buf = self.dev_bgr_out.as_ref().context("missing work BGR buffer")?;
+        anyhow::ensure!(buf.len() >= needed, "work BGR buffer smaller than expected");
+        let (out_ptr, _guard) = buf.device_ptr(&self.stream);
+        let mut host = vec![0u8; needed];
+        unsafe {
+            cudarc::driver::result::memcpy_dtoh_async(&mut host, out_ptr, self.stream.cu_stream())?;
+        }
+        self.stream.synchronize()?;
+        Ok(Some(BgrImage {
+            width: w,
+            height: h,
+            data: host,
+        }))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -664,37 +868,62 @@ impl InferenceEngine {
         conf_thresh: f32,
     ) -> Result<Detections> {
         let out_ptr = self.pass1_io.input_ptr;
-        let cfg = Self::launch_cfg_2d(MODEL_IN_W, MODEL_IN_H);
-        unsafe {
-            self.stream
-                .launch_builder(&self.kernels.nv12_crop_resize_nchw_norm)
-                .arg(&y_ptr)
-                .arg(&y_stride)
-                .arg(&uv_ptr)
-                .arg(&uv_stride)
-                .arg(&out_ptr)
-                .arg(&src_w)
-                .arg(&src_h)
-                .arg(&crop_x1)
-                .arg(&crop_y1)
-                .arg(&crop_w)
-                .arg(&crop_h)
-                .arg(&(MODEL_IN_W as i32))
-                .arg(&(MODEL_IN_H as i32))
-                .arg(&(if color.full_range { 1i32 } else { 0i32 }))
-                .arg(&(if color.bt709 { 1i32 } else { 0i32 }))
-                .arg(&0i32)
-                .launch(cfg)?;
-        }
+        self.launch_nv12_crop_kernel(
+            y_ptr,
+            y_stride,
+            uv_ptr,
+            uv_stride,
+            out_ptr,
+            src_w,
+            src_h,
+            crop_x1,
+            crop_y1,
+            crop_w,
+            crop_h,
+            color,
+            0,
+            true,
+        )?;
         self.run_pass1_bound()?;
-        let raw = decode_raw_slice(
-            &self.pass1_io.dets_host,
-            &self.pass1_io.labels_host,
-            MODEL_IN_W as f32,
-            MODEL_IN_H as f32,
-            conf_thresh,
-        );
-        Ok(filter_raw_packet_detections(raw, MODEL_IN_W as f32, MODEL_IN_H as f32, conf_thresh))
+        self.decode_pass1_crop(conf_thresh)
+    }
+
+    /// Run Pass-2 H-flip crop prediction directly from NV12 CUDA memory after crop resizing.
+    #[allow(clippy::too_many_arguments)]
+    pub fn predict_nv12_crop_flipped_raw(
+        &mut self,
+        y_ptr: u64,
+        y_stride: i32,
+        uv_ptr: u64,
+        uv_stride: i32,
+        src_w: i32,
+        src_h: i32,
+        crop_x1: i32,
+        crop_y1: i32,
+        crop_w: i32,
+        crop_h: i32,
+        color: Nv12ColorSpec,
+        conf_thresh: f32,
+    ) -> Result<Detections> {
+        let out_ptr = self.pass1_io.input_ptr;
+        self.launch_nv12_crop_kernel(
+            y_ptr,
+            y_stride,
+            uv_ptr,
+            uv_stride,
+            out_ptr,
+            src_w,
+            src_h,
+            crop_x1,
+            crop_y1,
+            crop_w,
+            crop_h,
+            color,
+            2,
+            true,
+        )?;
+        self.run_pass1_bound()?;
+        self.decode_pass1_crop(conf_thresh)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -715,48 +944,34 @@ impl InferenceEngine {
     ) -> Result<(Detections, Detections)> {
         if self.has_batched_tta() {
             let out_ptr = self.pass2_io_b2.as_ref().unwrap().input_ptr;
-            let cfg = Self::launch_cfg_2d(MODEL_IN_W, MODEL_IN_H);
-            unsafe {
-                self.stream
-                    .launch_builder(&self.kernels.nv12_crop_resize_nchw_norm)
-                    .arg(&y_ptr)
-                    .arg(&y_stride)
-                    .arg(&uv_ptr)
-                    .arg(&uv_stride)
-                    .arg(&out_ptr)
-                    .arg(&src_w)
-                    .arg(&src_h)
-                    .arg(&crop_x1)
-                    .arg(&crop_y1)
-                    .arg(&crop_w)
-                    .arg(&crop_h)
-                    .arg(&(MODEL_IN_W as i32))
-                    .arg(&(MODEL_IN_H as i32))
-                    .arg(&(if color.full_range { 1i32 } else { 0i32 }))
-                    .arg(&(if color.bt709 { 1i32 } else { 0i32 }))
-                    .arg(&1i32)
-                    .launch(cfg)?;
-            }
+            self.launch_nv12_crop_kernel(
+                y_ptr,
+                y_stride,
+                uv_ptr,
+                uv_stride,
+                out_ptr,
+                src_w,
+                src_h,
+                crop_x1,
+                crop_y1,
+                crop_w,
+                crop_h,
+                color,
+                1,
+                true,
+            )?;
             self.run_pass2_b2_bound()?;
-            let io2 = self.pass2_io_b2.as_ref().unwrap();
-            let d_stride = NUM_QUERIES * 4;
-            let l_stride = NUM_QUERIES * NUM_CLASSES_TOTAL;
-            let orig = filter_raw_packet_detections(
-                decode_raw_slice(&io2.dets_host[..d_stride], &io2.labels_host[..l_stride], MODEL_IN_W as f32, MODEL_IN_H as f32, conf_thresh),
-                MODEL_IN_W as f32,
-                MODEL_IN_H as f32,
-                conf_thresh,
-            );
-            let flip = filter_raw_packet_detections(
-                decode_raw_slice(&io2.dets_host[d_stride..], &io2.labels_host[l_stride..], MODEL_IN_W as f32, MODEL_IN_H as f32, conf_thresh),
-                MODEL_IN_W as f32,
-                MODEL_IN_H as f32,
-                conf_thresh,
-            );
-            return Ok((orig, flip));
+            return self.decode_pass2_b2_pair(conf_thresh);
         }
-        let bgr_crop = self.extract_nv12_bgr_crop(y_ptr, y_stride, uv_ptr, uv_stride, src_w, src_h, crop_x1, crop_y1, crop_w, crop_h, crop_w as usize, crop_h as usize, color)?;
-        self.predict_bgr_crop_tta_pair_raw(&bgr_crop, 0, 0, crop_w, crop_h, conf_thresh)
+        let orig = self.predict_nv12_crop_raw(
+            y_ptr, y_stride, uv_ptr, uv_stride, src_w, src_h, crop_x1, crop_y1, crop_w, crop_h,
+            color, conf_thresh,
+        )?;
+        let flip = self.predict_nv12_crop_flipped_raw(
+            y_ptr, y_stride, uv_ptr, uv_stride, src_w, src_h, crop_x1, crop_y1, crop_w, crop_h,
+            color, conf_thresh,
+        )?;
+        Ok((orig, flip))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -776,16 +991,20 @@ impl InferenceEngine {
         dst_h: usize,
         color: Nv12ColorSpec,
     ) -> Result<BgrImage> {
-        let needed = dst_w * dst_h * 3;
-        let realloc = self.dev_bgr_out.as_ref().map(|b| b.len() < needed).unwrap_or(true);
-        if realloc {
-            self.dev_bgr_out = Some(self.stream.alloc_zeros::<u8>(needed)?);
-        }
-        let (out_ptr, _guard) = self.dev_bgr_out.as_ref().unwrap().device_ptr(&self.stream);
+        self.last_nv12_work_bgr = None;
+        anyhow::ensure!(crop_w > 0 && crop_h > 0, "invalid NV12 BGR crop dimensions");
+        let needed = dst_w.checked_mul(dst_h).and_then(|n| n.checked_mul(3))
+            .filter(|&n| n > 0 && n <= i32::MAX as usize).context("invalid BGR output dimensions")?;
+        let out_ptr = self.ensure_dev_bgr_out(needed)?;
+        let func = if crop_w > dst_w as i32 && crop_h > dst_h as i32 {
+            &self.kernels.nv12_area_crop_to_bgr_u8
+        } else {
+            &self.kernels.nv12_to_bgr_resize_u8
+        };
         let cfg = Self::launch_cfg_2d(dst_w, dst_h);
         unsafe {
             self.stream
-                .launch_builder(&self.kernels.nv12_to_bgr_resize_u8)
+                .launch_builder(func)
                 .arg(&y_ptr)
                 .arg(&y_stride)
                 .arg(&uv_ptr)

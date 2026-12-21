@@ -11,7 +11,7 @@ anyhow.workspace = true
 gstreamer.workspace = true
 gstreamer-app.workspace = true
 gstreamer-video.workspace = true
-libloading.workspace = true
+aavin-video.workspace = true
+aavin-server = { path = "../aavin-server" }
 serde.workspace = true
 serde_json.workspace = true
-sha2.workspace = true
