@@ -423,7 +423,9 @@ pub fn split_oversized_crate(
         .unwrap_or("blue_500");
     let exp_cap = expected_crate_pkts(dom_id) as f64;
 
-    let oversized_by_ref = ref_span.is_some_and(|r| curr_span > 1.42 * r) && n_pkts >= 8;
+    let plausible_merged = aspect >= 1.35 || n_pkts > (26usize).max((exp_cap * 1.10) as usize);
+    let oversized_by_ref =
+        ref_span.is_some_and(|r| curr_span > 1.42 * r) && n_pkts >= 8 && plausible_merged;
     let oversized_by_geom = aspect > 1.65 && n_pkts > (26usize).max((exp_cap * 1.12) as usize);
     let oversized_by_pkts = n_pkts > (exp_cap * 1.32) as usize && aspect > 1.20;
 

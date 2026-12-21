@@ -172,6 +172,8 @@ def _load_or_init_api_token(data_dir: Path) -> str:
     if env_tok:
         return env_tok
     token_path = data_dir / ".aavin_api_token"
+    if token_path.is_symlink():
+        raise RuntimeError("Operator token must not be a symlink")
     try:
         existing = token_path.read_text(encoding="utf-8").strip()
         if existing:
@@ -180,7 +182,7 @@ def _load_or_init_api_token(data_dir: Path) -> str:
         pass
     data_dir.mkdir(parents=True, exist_ok=True)
     generated = secrets.token_hex(32)
-    fd = os.open(str(token_path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    fd = os.open(str(token_path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     try:
         os.write(fd, (generated + "\n").encode("utf-8"))
     finally:
@@ -262,7 +264,7 @@ def _resolve_upload_file(raw_name: str) -> Optional[Path]:
         return None
 
 sys.path.insert(0, str(BASE_DIR))
-from db import ProductionDB
+from db import InspectionOutbox, ProductionDB
 from performance import BoundGpuInference, CapturedFrame, LatestFrame, PipelineTimings, read_bgr_frame
 from shift_logs import (
     append_crate_to_shift_log,
@@ -273,6 +275,7 @@ from shift_logs import (
     sync_db_crates_to_folders,
 )
 db = ProductionDB(DB_PATH)
+outbox = InspectionOutbox(DATA_DIR)
 try:
     sync_db_crates_to_folders(LOGS_DIR, db)
 except Exception as e:
@@ -281,8 +284,8 @@ pipeline_timings = PipelineTimings()
 audit_csv_lock = threading.Lock()
 
 
-class AsyncSnapshotWriter:
-    """Background disk writer & retention pruner so log_crate() never blocks on cv2.imwrite."""
+class InspectionWriter:
+    """Drain durable auto exits independently of capture. Manual saves wait for evidence."""
 
     def __init__(
         self,
@@ -294,17 +297,45 @@ class AsyncSnapshotWriter:
         self.snapshot_dir.mkdir(parents=True, exist_ok=True)
         self.max_age_s = max_age_days * 86400
         self.max_bytes = max_bytes
-        self.queue: queue.Queue = queue.Queue(maxsize=32)
-        self.running = True
+        self.stopped = threading.Event()
+        self.failed = False
+        self.failures = 0
         self._writes_since_prune = 0
-        self.thread = threading.Thread(target=self._worker, daemon=True, name="SnapshotWriter")
+        self.thread = None
+        self._lock = threading.Lock()
+
+    def start(self, stream):
+        self.thread = threading.Thread(target=self._worker, args=(stream,), daemon=True, name="InspectionWriter")
         self.thread.start()
 
-    def enqueue(self, snap_path: Path, thumb_path: Path, frame: np.ndarray) -> None:
-        try:
-            self.queue.put_nowait((snap_path, thumb_path, frame.copy()))
-        except queue.Full:
-            pass
+    def save(self, crate_id, frame):
+        with self._lock:
+            if shutil.disk_usage(self.snapshot_dir).free < 500 * 1024 * 1024:
+                raise OSError("snapshot disk reserve reached")
+            th_h = max(1, int(frame.shape[0] * (160 / frame.shape[1])))
+            thumb = cv2.resize(frame, (160, th_h), interpolation=cv2.INTER_AREA)
+            for prefix, image, quality in (("crate", frame, 95), ("thumb", thumb, 80)):
+                path = self.snapshot_dir / f"{prefix}_{crate_id}.jpg"
+                ok, encoded = cv2.imencode(".jpg", image, [cv2.IMWRITE_JPEG_QUALITY, quality])
+                if not ok:
+                    raise OSError("JPEG encoding failed")
+                tmp = path.with_suffix(".jpg.partial")
+                tmp.unlink(missing_ok=True)
+                with tmp.open("xb") as f:
+                    f.write(encoded)
+                    f.flush()
+                    os.fsync(f.fileno())
+                tmp.replace(path)
+            if os.name == "posix":
+                fd = os.open(self.snapshot_dir, os.O_RDONLY)
+                try:
+                    os.fsync(fd)
+                finally:
+                    os.close(fd)
+            self._writes_since_prune += 1
+            if self._writes_since_prune >= 25:
+                self._writes_since_prune = 0
+                self._prune_old_files()
 
     def _prune_old_files(self) -> None:
         try:
@@ -331,37 +362,44 @@ class AsyncSnapshotWriter:
         except Exception as e:
             print(f"[Snapshot Prune Note]: {e}")
 
-    def _worker(self) -> None:
-        while self.running:
-            try:
-                snap_path, thumb_path, frame = self.queue.get(timeout=0.5)
-            except queue.Empty:
+    def drain_one(self, stream):
+        item = outbox.front()
+        if item is None:
+            return False
+        crate_id, shift_id, observed, raw, w, h, pixels = item
+        record = json.loads(raw)
+        if record["crate_id"] != crate_id or not re.fullmatch(r"CR-[a-zA-Z0-9-]+", crate_id):
+            raise ValueError("invalid pending inspection identifier")
+        if not db.get_crates_by_ids([crate_id]):
+            if shift_id != state.shift_id:
+                raise ValueError("pending inspection belongs to a different shift")
+            if pixels is not None:
+                self.save(crate_id, np.frombuffer(pixels, dtype=np.uint8).reshape(h, w, 3))
+            stream._commit_crate(record, datetime.fromisoformat(observed).astimezone())
+        outbox.acknowledge(crate_id)
+        return True
+
+    def _worker(self, stream):
+        while not self.stopped.is_set():
+            if not outbox.depth:
+                self.stopped.wait(0.05)
                 continue
             try:
-                free_bytes = shutil.disk_usage(self.snapshot_dir).free
-                if free_bytes >= 500 * 1024 * 1024:
-                    cv2.imwrite(str(snap_path), frame)
-                    th_w = 160
-                    th_h = max(1, int(frame.shape[0] * (th_w / max(frame.shape[1], 1))))
-                    th_frame = cv2.resize(frame, (th_w, th_h), interpolation=cv2.INTER_AREA)
-                    cv2.imwrite(str(thumb_path), th_frame, [cv2.IMWRITE_JPEG_QUALITY, 80])
-                self._writes_since_prune += 1
-                if self._writes_since_prune >= 25:
-                    self._writes_since_prune = 0
-                    self._prune_old_files()
-            except Exception as e:
-                print(f"[Async Snapshot Error]: {e}")
+                self.drain_one(stream)
+                self.failed = False
+            except Exception as exc:
+                self.failed = True
+                self.failures += 1
+                print(f"[Inspection retained for retry] {exc}")
+                self.stopped.wait(1.0)
 
-    def stop(self) -> None:
-        self.running = False
-        if self.thread.is_alive():
-            try:
-                self.thread.join(timeout=1.0)
-            except Exception:
-                pass
+    def stop(self):
+        self.stopped.set()
+        if self.thread is not None:
+            self.thread.join(timeout=2.0)
 
 
-snapshot_writer = AsyncSnapshotWriter(SNAPSHOT_DIR)
+snapshot_writer = InspectionWriter(SNAPSHOT_DIR)
 
 try:
     from flask_compress import Compress
@@ -722,11 +760,14 @@ class SSEBroker:
                 try:
                     q.put_nowait(payload)
                 except queue.Full:
-                    try:
-                        q.get_nowait()
-                        q.put_nowait(payload)
-                    except Exception:
-                        pass
+                    # Drop the stale backlog and trigger EventSource rehydration.
+                    self.clients.remove(q)
+                    while True:
+                        try:
+                            q.get_nowait()
+                        except queue.Empty:
+                            break
+                    q.put_nowait(None)
 
 
 sse_broker = SSEBroker()
@@ -1004,7 +1045,12 @@ class AIModelEngine:
         print(f"[AI] TensorRT FP16 active on {gpu_name}, pipeline={mode}")
 
     @staticmethod
-    def _nms_indices(boxes: np.ndarray, scores: np.ndarray, iou_thresh: float) -> np.ndarray:
+    def _nms_indices(
+        boxes: np.ndarray,
+        scores: np.ndarray,
+        iou_thresh: float,
+        iomin_thresh: Optional[float] = None,
+    ) -> np.ndarray:
         """Fast class-agnostic NMS returning kept indices sorted by score descending."""
         if len(boxes) <= 1:
             return np.arange(len(boxes), dtype=np.int64)
@@ -1017,6 +1063,10 @@ class AIModelEngine:
         union = areas[:, None] + areas - intersection
         iou = np.divide(intersection, union, out=np.zeros_like(intersection), where=union > 0)
         suppress = iou > iou_thresh
+        if iomin_thresh is not None:
+            min_a = np.minimum(areas[:, None], areas)
+            iomin = np.divide(intersection, min_a, out=np.zeros_like(intersection), where=min_a > 0)
+            suppress = suppress | (iomin >= iomin_thresh)
         keep = np.ones(len(order), dtype=bool)
         for i in range(len(order)):
             if keep[i]:
@@ -1076,7 +1126,7 @@ class AIModelEngine:
         kept_boxes, kept_scores, kept_classes = [], [], []
         if np.any(is_crate):
             cb, cs, cc = boxes[is_crate], scores[is_crate], classes[is_crate]
-            idx = self._nms_indices(cb, cs, 0.55)
+            idx = self._nms_indices(cb, cs, 0.55, iomin_thresh=0.75)
             kept_boxes.append(cb[idx])
             kept_scores.append(cs[idx])
             kept_classes.append(cc[idx])
@@ -2206,13 +2256,16 @@ class CrateAccuracyRegulator:
                 fw_c = float(max(1, img_w))
                 fh_c = float(max(1, img_h))
                 aspect_c = bw_c / bh_c
-                plausible_single_crate = bw_c <= 0.58 * fw_c and bh_c <= 0.68 * fh_c
-                within_w = (self.ref_crate_w is None) or (0.65 * self.ref_crate_w <= bw_c <= 1.35 * self.ref_crate_w)
-                within_h = (self.ref_crate_h is None) or (0.65 * self.ref_crate_h <= bh_c <= 1.35 * self.ref_crate_h)
+                plausible_single_crate = (
+                    0.24 * fw_c <= bw_c <= 0.58 * fw_c
+                    and 0.25 * fh_c <= bh_c <= 0.68 * fh_c
+                )
+                within_w = (self.ref_crate_w is None) or (0.74 * self.ref_crate_w <= bw_c <= 1.35 * self.ref_crate_w)
+                within_h = (self.ref_crate_h is None) or (0.74 * self.ref_crate_h <= bh_c <= 1.35 * self.ref_crate_h)
                 if (
                     bool(crate.get("is_explicit_box", True))
                     and not is_clipped
-                    and 0.50 <= aspect_c <= 1.75
+                    and 0.72 <= aspect_c <= 1.75
                     and 6 <= raw_pkt_count <= 32
                     and plausible_single_crate
                     and within_w
@@ -2434,11 +2487,7 @@ class CrateAccuracyRegulator:
                         self.pending_exits[tid] = self._build_exit_record(tr)
                     del self.tracks[tid]
 
-        # Bound pending_exits cache if auto-logging is paused or DB is unreachable for a long period
-        while len(self.pending_exits) > 24:
-            oldest_tid = next(iter(self.pending_exits))
-            del self.pending_exits[oldest_tid]
-
+        # The capture loop journals qualified exits before advancing another frame.
         return segmented_crates, displacements, vectors
 
     @staticmethod
@@ -2857,6 +2906,8 @@ class VideoCameraStream:
         self.current_jpeg_seq = 0
         self.capture_errors = 0
         self.audit_errors = 0
+        self.pending_retry = None
+        self.last_capture_at = None
         self.frame_lock = threading.RLock()
         self.frame_cond = threading.Condition(self.frame_lock)
         self.switch_lock = threading.RLock()
@@ -2908,6 +2959,7 @@ class VideoCameraStream:
         self._init_placeholder_frame()
 
         if start_capture:
+            snapshot_writer.start(self)
             self._encode_thread = threading.Thread(target=self._encode_worker, daemon=True)
             self._encode_thread.start()
             self.thread = threading.Thread(target=self._capture_loop, daemon=True)
@@ -3064,6 +3116,12 @@ class VideoCameraStream:
 
     def switch_source(self, source) -> Tuple[bool, str]:
         """Synchronously switch and verify camera or video source without desyncing state."""
+        with self.switch_lock:
+            if self.pending_retry is not None:
+                return False, "Waiting for inspection storage"
+            return self._switch_source_locked(source)
+
+    def _switch_source_locked(self, source):
         str_source = str(source).strip()
         masked_source = mask_rtsp_url(str_source) if str_source.lower().startswith("rtsp://") else str_source
         print(f"[Camera] Source switch requested to: {masked_source}")
@@ -3196,9 +3254,10 @@ class VideoCameraStream:
 
     def _reset_source_frame(self):
         self._reset_motion_detector()
+        self.last_capture_at = None
         with state.lock:
             state.current_frame_status = {
-                **state.current_frame_status, "has_crate": False, "pipeline_status": "STANDBY",
+                **state.current_frame_status, "has_crate": False, "inspection_ready": False, "pipeline_status": "STANDBY",
                 "capture_fps": 0.0, "inference_fps": 0.0, "skipped_live_frames": 0,
                 "source_frame_id": None,
             }
@@ -3266,7 +3325,11 @@ class VideoCameraStream:
     def _capture_loop(self):
         initial_src = getattr(state, "raw_camera_source", state.camera_index)
         print(f"[Camera] Initializing capture loop on camera {state.camera_index}...")
-        self.switch_source(initial_src)
+        ok, _ = self.switch_source(initial_src)
+        if not ok:
+            with self.switch_lock:
+                self.source_type = "unavailable"
+                self._reset_source_frame()
 
         test_images = list((ROOT_DIR / "aavin_deployment_package" / "test_samples").glob("*.jpg"))
         if not test_images:
@@ -3299,7 +3362,13 @@ class VideoCameraStream:
             try:
                 hq_frame = None
                 with self.switch_lock:
+                    if self.pending_retry is not None:
+                        self._handle_crate_lifecycle(*self.pending_retry)
                     reader, source_type = self.reader, self.source_type
+                    frame_session = self.source_session_id
+                if self.pending_retry is not None or source_type == "unavailable":
+                    time.sleep(0.25)
+                    continue
                 if reader is not last_reader or source_type != last_source_type:
                     last_reader = reader
                     last_source_type = source_type
@@ -3488,7 +3557,7 @@ class VideoCameraStream:
                 prev_time = curr_time
 
                 with self.switch_lock:
-                    if not self.is_running or reader is not self.reader or source_type != self.source_type:
+                    if not self.is_running or reader is not self.reader or source_type != self.source_type or frame_session != self.source_session_id:
                         continue
                     if reader is not None and new_epoch:
                         self._reset_motion_detector()
@@ -3542,6 +3611,7 @@ class VideoCameraStream:
                         self.current_raw_frame = frame
                         self.current_annotated_frame = annotated_frame
                     with state.lock:
+                        self.last_capture_at = captured_at
                         state.current_frame_status = frame_summary
 
                     now_tick = time.perf_counter()
@@ -3567,7 +3637,7 @@ class VideoCameraStream:
         with state.lock:
             previous = state.current_frame_status
             state.current_frame_status = {
-                **previous, "pipeline_status": "STALE", "decode_mode": reader.decode_mode,
+                **previous, "inspection_ready": False, "pipeline_status": "STALE", "decode_mode": reader.decode_mode,
                 "has_crate": False, "is_stalled": True, "capture_fps": 0.0,
                 "fps": 0.0, "inference_fps": 0.0, "encode_fps": 0.0, "stream_fps": 0.0,
                 "frame_age_ms": round(age * 1000, 1),
@@ -4117,7 +4187,8 @@ class VideoCameraStream:
         dom_id = max(v_counts.items(), key=lambda x: x[1])[0] if v_counts else "blue_500"
         exp_cap = next((v.get("expected_crate_pkts", 24) for v in VARIANTS.values() if v["id"] == dom_id), 24)
 
-        oversized_by_ref = (ref_span is not None) and (curr_span > 1.42 * ref_span) and (n_pkts >= 8)
+        plausible_merged = (aspect >= 1.35) or (n_pkts > max(26, int(exp_cap * 1.10)))
+        oversized_by_ref = (ref_span is not None) and (curr_span > 1.42 * ref_span) and (n_pkts >= 8) and plausible_merged
         oversized_by_geom = (aspect > 1.65) and (n_pkts > max(26, int(exp_cap * 1.12)))
         oversized_by_pkts = (n_pkts > int(exp_cap * 1.32)) and (aspect > 1.20)
 
@@ -4742,6 +4813,9 @@ class VideoCameraStream:
             "active_source_session_id": self.source_session_id,
             "active_in_roi": active_in_roi,
             "active_in_gate": active_in_gate,
+            "inspection_ready": bool(active_in_gate and not active_is_scanning and not active_logged_flag
+                                     and (tr := self.accuracy_regulator.tracks.get(active_track_id))
+                                     and tr.locked_result),
             "active_frames_in_roi": active_frames_in_roi,
             "active_is_logged": active_logged_flag,
             "active_is_scanning": active_is_scanning,
@@ -4763,7 +4837,7 @@ class VideoCameraStream:
                 state.steady_count_history.clear()
             return
 
-        if not state.auto_log_enabled:
+        if not state.auto_log_enabled and self.pending_retry is None:
             for exit_summary in exited_crates:
                 self.accuracy_regulator.mark_logged(exit_summary.get("active_track_id"))
             return
@@ -4772,7 +4846,8 @@ class VideoCameraStream:
             track_id = exit_summary.get("active_track_id")
             session_id = int(exit_summary.get("active_source_session_id", self.source_session_id))
             if exit_summary.get("active_is_logged", False) or self._is_track_session_logged(session_id, track_id):
-                self.accuracy_regulator.mark_logged(track_id)
+                if session_id == self.source_session_id:
+                    self.accuracy_regulator.mark_logged(track_id)
                 continue
 
             snap_frame = self.accuracy_regulator.get_exit_snapshot(track_id)
@@ -4780,15 +4855,18 @@ class VideoCameraStream:
                 snap_frame = frame_to_save
 
             try:
-                self.log_crate(exit_summary, snap_frame)
+                self.log_crate({**exit_summary, "_auto_exit": True}, snap_frame)
             except sqlite3.Error as e:
+                self.pending_retry = (summary, frame_to_save)
                 print(f"[Log Crate Exception]: {e}")
                 return
             state.last_logged_time = now
             if exit_summary.get("active_crate_center") is not None:
                 self.last_logged_crate_center = exit_summary["active_crate_center"]
             self._mark_track_session_logged(session_id, track_id)
-            self.accuracy_regulator.mark_logged(track_id)
+            if session_id == self.source_session_id:
+                self.accuracy_regulator.mark_logged(track_id)
+        self.pending_retry = None
 
     def log_crate(self, summary: Dict[str, Any], frame_to_save: np.ndarray) -> Dict[str, Any]:
         """Record inspected crate, persist snapshot, update shift totals, and generate alerts."""
@@ -4796,9 +4874,7 @@ class VideoCameraStream:
         tid = summary.get("active_track_id")
         crate_id = _generate_unique_crate_id(now_dt, tid)
         snap_filename = f"crate_{crate_id}.jpg"
-        snap_path = SNAPSHOT_DIR / snap_filename
         thumb_filename = f"thumb_{crate_id}.jpg"
-        thumb_path = SNAPSHOT_DIR / thumb_filename
 
         crate_record = {
             "crate_id": crate_id,
@@ -4820,6 +4896,14 @@ class VideoCameraStream:
             "thumbnail_url": f"/snapshots/{thumb_filename}",
         }
 
+        if summary.get("_auto_exit"):
+            outbox.push(state.shift_id, now_dt.astimezone(), crate_record, frame_to_save)
+            return crate_record
+        snapshot_writer.save(crate_id, frame_to_save)
+        return self._commit_crate(crate_record, now_dt)
+
+    def _commit_crate(self, crate_record, now_dt):
+        crate_id = crate_record["crate_id"]
         dom_id = crate_record["dominant_id"]
         packets = crate_record["total_packets"]
         passed = crate_record["verdict_level"] == "pass"
@@ -4851,7 +4935,7 @@ class VideoCameraStream:
             }
             db_started = time.perf_counter()
             try:
-                db.persist_inspection(state.shift_id, crate_record, totals, booth, alert)
+                db.persist_inspection(state.shift_id, crate_record, totals, booth, alert, observed=now_dt)
             except sqlite3.Error:
                 self.audit_errors += 1
                 raise
@@ -4861,7 +4945,6 @@ class VideoCameraStream:
                 setattr(state, key, value)
             state.active_booth = booth
             state.recent_crates.appendleft(crate_record)
-            snapshot_writer.enqueue(snap_path, thumb_path, frame_to_save)
             if alert is not None:
                 state.alerts.appendleft(alert)
                 sse_broker.publish("alert", alert)
@@ -4880,11 +4963,11 @@ class VideoCameraStream:
                     writer.writerow([
                         now_dt.strftime("%Y-%m-%d %H:%M:%S"),
                         crate_id,
-                        summary.get("verdict", ""),
-                        summary.get("total_packets", 0),
-                        summary.get("total_liters", 0.0),
-                        summary.get("total_value_rs", 0.0),
-                        str(summary.get("breakdown", {})),
+                        crate_record.get("verdict", ""),
+                        crate_record.get("total_packets", 0),
+                        crate_record.get("total_liters", 0.0),
+                        crate_record.get("total_value_rs", 0.0),
+                        str(crate_record.get("breakdown", {})),
                     ])
             append_crate_to_shift_log(LOGS_DIR, now_dt, crate_record)
         except Exception as e:
@@ -4892,7 +4975,7 @@ class VideoCameraStream:
         finally:
             pipeline_timings.record("audit_csv", csv_started)
 
-        print(f"[LOGGED CRATE] {crate_id} -> {summary.get('verdict', '')} | Liters: {summary.get('total_liters', 0.0)}L")
+        print(f"[LOGGED CRATE] {crate_id} -> {crate_record.get('verdict', '')} | Liters: {crate_record.get('total_liters', 0.0)}L")
         return crate_record
 
 
@@ -5042,7 +5125,12 @@ def healthz():
     vram_mb = get_gpu_vram_mb()
     status_summary = dict(state.current_frame_status)
     pipeline_status = status_summary.get("pipeline_status", "STANDBY")
-    healthy = pipeline_status in ("LIVE", "SIM", "STANDBY")
+    age_ms = (time.perf_counter() - camera_stream.last_capture_at) * 1000 if camera_stream.last_capture_at is not None else None
+    inference_ready = bool(ai_engine.provider and ai_engine.provider.lower() not in
+                           ("none", "disabled", "error", "initializing", "unavailable"))
+    persistence_ok = not snapshot_writer.failed and camera_stream.pending_retry is None
+    healthy = (pipeline_status in ("LIVE", "SIM") and inference_ready and persistence_ok
+               and age_ms is not None and age_ms <= 5000 and not status_summary.get("is_stalled"))
     p50_ms, p95_ms = ai_engine.get_latency_percentiles()
     rtsp_reconnects = 0
     reader = camera_stream.reader
@@ -5068,9 +5156,12 @@ def healthz():
         "inference_p95_ms": p95_ms,
         "encode_fps": status_summary.get("encode_fps", 0.0),
         "stream_fps": status_summary.get("stream_fps", 0.0),
-        "frame_age_ms": status_summary.get("frame_age_ms", 0.0),
+        "frame_age_ms": age_ms if age_ms is not None else 0.0,
         "rtsp_reconnect_count": rtsp_reconnects,
-        "snapshot_queue_depth": snapshot_writer.queue.qsize(),
+        "snapshot_queue_depth": outbox.depth,
+        "pending_inspections": outbox.depth,
+        "persistence_ok": persistence_ok,
+        "inspection_write_failures": snapshot_writer.failures,
         "db_write_ms": db.last_write_ms,
         "strict_counting": bool(state.strict_counting),
         "error_correction_enabled": bool(state.error_correction_enabled),
@@ -5080,6 +5171,8 @@ def healthz():
         "gpu_name": "NVIDIA GeForce RTX 3050",
         "model_mode": state.model_mode,
         "subscribers": getattr(camera_stream, "stream_subscribers", 0),
+        "source_kind": camera_stream.source_type,
+        "inference_ready": inference_ready,
         "active_source": camera_stream.active_source_label,
         "app_version": APP_VERSION,
     }), (200 if healthy else 503)
@@ -5095,7 +5188,7 @@ def auth_status():
 
 @app.route("/api/auth/login", methods=["POST"])
 def auth_login():
-    client_key = (request.headers.get("X-Forwarded-For") or request.remote_addr or "direct").split(",")[0].strip()
+    client_key = request.remote_addr or "unix"
     now = time.monotonic()
     with _AUTH_FAILURES_LOCK:
         hist = [ts for ts in _AUTH_FAILURES.get(client_key, []) if (now - ts) < 60.0]
@@ -5306,10 +5399,22 @@ def _upload_dir_used_excluding(target_path: Path) -> int:
     return total
 
 
+_upload_lock = threading.Lock()
+
+
 @app.route("/api/upload_video", methods=["POST"])
 @require_operator_auth
 def upload_video():
     """Upload a factory conveyor video for instant inspection testing and looping."""
+    if not _upload_lock.acquire(blocking=False):
+        return jsonify({"success": False, "message": "Another upload is in progress"}), 409
+    try:
+        return _save_upload()
+    finally:
+        _upload_lock.release()
+
+
+def _save_upload():
     if "video" not in request.files:
         return jsonify({"success": False, "message": "No video file provided"}), 400
     file = request.files["video"]
@@ -5329,10 +5434,11 @@ def upload_video():
     if shutil.disk_usage(UPLOAD_DIR).free <= min_free:
         return jsonify({"success": False, "message": "Insufficient free disk space to accept uploaded video"}), 507
 
-    target_path = (UPLOAD_DIR / clean_name).resolve()
-    if not target_path.is_relative_to(UPLOAD_DIR.resolve()):
+    target_path = UPLOAD_DIR / clean_name
+    if target_path.is_symlink() or not target_path.resolve().is_relative_to(UPLOAD_DIR.resolve()):
         return jsonify({"success": False, "message": "Invalid upload target path"}), 400
 
+    available = shutil.disk_usage(UPLOAD_DIR).free - min_free
     base_used = _upload_dir_used_excluding(target_path)
     if base_used >= max_dir:
         return jsonify({"success": False, "message": "Upload directory storage quota reached"}), 507
@@ -5347,7 +5453,7 @@ def upload_video():
                 if not chunk:
                     break
                 written += len(chunk)
-                if (base_used + written) > max_dir:
+                if written > available or (base_used + written) > max_dir:
                     tmp_path.unlink(missing_ok=True)
                     return jsonify({"success": False, "message": "Upload directory storage quota exceeded"}), 507
                 out_f.write(chunk)
@@ -5447,6 +5553,8 @@ def trigger_crate():
             summary = dict(state.current_frame_status)
         if frame is None or not summary.get("has_crate", False):
             return jsonify({"success": False, "message": "No crate detected in camera view"}), 400
+        if camera_stream.last_capture_at is not None and time.perf_counter() - camera_stream.last_capture_at > 2.5:
+            return jsonify({"success": False, "message": "Camera frame is stale"}), 409
         if summary.get("is_stalled") or summary.get("pipeline_status") in ("STALE", "STANDBY", "ERROR") or float(summary.get("frame_age_ms") or 0.0) > 2500.0:
             return jsonify({"success": False, "message": "Camera feed is stale or paused; cannot log outdated frame"}), 409
         tid = summary.get("active_track_id")
@@ -5454,15 +5562,19 @@ def trigger_crate():
         tr = camera_stream.accuracy_regulator.tracks.get(tid) if tid is not None else None
         if summary.get("active_is_logged") or camera_stream._is_track_session_logged(session_id, tid) or (tr is not None and tr.is_logged):
             return jsonify({"success": False, "already_logged": True, "message": "This crate has already been logged"}), 409
+        if (session_id != camera_stream.source_session_id or not summary.get("active_in_gate")
+                or summary.get("active_is_scanning") or tr is None or not tr.locked_result):
+            return jsonify({"success": False, "message": "Waiting for a stable crate in the inspection gate"}), 409
         try:
             record = camera_stream.log_crate(summary, frame)
-        except sqlite3.Error as e:
+        except (sqlite3.Error, OSError, cv2.error) as e:
             print(f"[Manual crate persistence error]: {e}")
             return jsonify({"success": False, "message": "Could not save crate inspection"}), 503
         camera_stream._mark_track_session_logged(session_id, tid)
         camera_stream.accuracy_regulator.mark_logged(tid)
         with state.lock:
             state.current_frame_status["active_is_logged"] = True
+            state.current_frame_status["inspection_ready"] = False
     return jsonify({"success": True, "crate": record})
 
 
@@ -5471,6 +5583,8 @@ def trigger_crate():
 def reset_shift():
     """Reset shift production counts."""
     with camera_stream.switch_lock:
+        if outbox.depth or camera_stream.pending_retry is not None:
+            return jsonify({"success": False, "message": "Waiting for pending inspections"}), 503
         try:
             state.reset_shift()
         except sqlite3.Error as e:
@@ -5479,7 +5593,9 @@ def reset_shift():
         except Exception as e:
             print(f"[Reset Shift Error]: {e}")
             return jsonify({"success": False, "message": "Shift reset failed"}), 500
-        camera_stream._reset_motion_detector()
+        camera_stream._reset_source_frame()
+        with camera_stream.frame_cond:
+            camera_stream.current_annotated_frame = None
     return jsonify({"success": True, "message": "Shift statistics reset successfully"})
 
 

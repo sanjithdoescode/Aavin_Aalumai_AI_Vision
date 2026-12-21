@@ -282,15 +282,15 @@ def test_nms_and_async_snapshot_retention(tmp_path: Path):
     tied_boxes = np.array([[0, 0, 3, 2], [0, 0, 3, 2], [1, 0, 4, 2]], dtype=np.float32)
     assert app.ai_engine._nms_indices(tied_boxes, np.ones(3), 0.5).tolist() == [0, 2]
 
-    # Async snapshot writer + retention pruner
-    writer = app.AsyncSnapshotWriter(tmp_path, max_age_days=7, max_bytes=1024 * 1024)
+    # The inspection worker acknowledges only a complete full/thumbnail pair.
+    writer = app.InspectionWriter(tmp_path, max_age_days=7, max_bytes=1024 * 1024)
     dummy = np.zeros((240, 320, 3), dtype=np.uint8)
     snap = tmp_path / "crate_test.jpg"
     thumb = tmp_path / "thumb_test.jpg"
-    writer.enqueue(snap, thumb, dummy)
-    time.sleep(0.3)
+    writer.save("test", dummy)
     writer.stop()
     assert snap.exists() and thumb.exists()
+    assert not list(tmp_path.glob("*.partial"))
 
 
 def test_conveyor_crate_tracker_anti_duplicate():
@@ -1259,6 +1259,54 @@ def test_ref_crate_w_poisoning_prevention_and_self_healing():
     assert healed_in_roi is True
 
 
+def test_nested_half_crate_suppression_and_single_crate_split_guard():
+    import app
+
+    app.camera_stream.stop()
+    app.snapshot_writer.stop()
+
+    img_w, img_h = 1280, 720
+    # 1. Nested low-score half-crate inside full crate (IoU ~ 0.54 < 0.55, IoMin ~ 0.97)
+    boxes = np.array([[464, 143, 916, 502], [459, 147, 714, 506]], dtype=np.float32)
+    scores = np.array([0.779, 0.298], dtype=np.float32)
+    classes = np.array([0, 0], dtype=int)
+    pb, ps, pc = app.ai_engine._postprocess_detections(boxes, scores, classes, img_w, img_h, 0.40, 0.288)
+    assert len(pb) == 1
+
+    # 2. Narrow half-crates in ROI must not shrink ref_crate_w or split compact 24-pkt full crate
+    worker = app.VideoCameraStream.__new__(app.VideoCameraStream)
+    reg = app.CrateAccuracyRegulator()
+    for _ in range(8):
+        narrow = [{
+            "bbox": [459, 147, 714, 506],
+            "raw_bbox": [459, 147, 714, 506],
+            "center": (586.5, 326.5),
+            "variant_counts": {"blue_500": 10},
+            "weighted_variants": {"blue_500": 8.0},
+            "total_optical_packets": 10,
+            "is_explicit_box": True,
+        }]
+        reg.update_and_regulate(narrow, img_w, img_h, axis_hint="horizontal")
+
+    frame = np.full((img_h, img_w, 3), 190, dtype=np.uint8)
+    frame[145:500, 635:645] = 20
+    full_box = np.array([[430, 145, 850, 500]], dtype=np.float32)
+    pkts = np.array(
+        [[445 + c * 62, 165 + r * 78, 495 + c * 62, 235 + r * 78] for r in range(4) for c in range(6)],
+        dtype=np.float32,
+    )
+    all_b = np.vstack([full_box, pkts])
+    all_s = np.full((len(all_b),), 0.90, dtype=np.float32)
+    all_c = np.array([0] + [2] * 24, dtype=int)
+    ref_w, ref_h = reg.get_reference_crate_size()
+    segs = worker._segment_crates_and_packets(
+        all_b, all_s, all_c, img_w, img_h,
+        axis_hint="horizontal", ref_w=ref_w, ref_h=ref_h, raw_frame_bgr=frame,
+    )
+    assert len(segs) == 1
+    assert segs[0]["total_optical_packets"] == 24
+
+
 def test_stationary_crate_falls_back_to_belt_optical_flow():
     import cv2
 
@@ -1339,6 +1387,12 @@ def test_manual_trigger_and_auto_exit_do_not_double_count_same_crate(monkeypatch
         with app.state.lock:
             app.state.current_frame_status = res
 
+    # A fresh image is insufficient before the center gate.
+    with app.state.lock:
+        app.state.current_frame_status = dict(res, active_in_gate=False, active_is_scanning=True)
+    assert client.post("/api/trigger_crate", headers=hdrs).status_code == 409
+    with app.state.lock:
+        app.state.current_frame_status = res
     # 1. Manual trigger succeeds once
     r1 = client.post("/api/trigger_crate", headers=hdrs)
     assert r1.status_code == 200, r1.get_json()
@@ -1424,7 +1478,8 @@ def test_h6_python_auth_cors_and_rtsp_redaction(monkeypatch):
     for _ in range(10):
         bad = client.post("/api/auth/login", json={"token": "wrong-token"})
         assert bad.status_code == 401
-    throttled = client.post("/api/auth/login", json={"token": "wrong-token"})
+    throttled = client.post("/api/auth/login", json={"token": "wrong-token"},
+                            headers={"X-Forwarded-For": "192.0.2.8"})
     assert throttled.status_code == 429
     with app._AUTH_FAILURES_LOCK:
         app._AUTH_FAILURES.clear()
@@ -1507,3 +1562,65 @@ def test_h7_h11_python_upload_confinement_and_disk_quota(monkeypatch, tmp_path):
 
 
 
+
+
+def test_lagging_sse_consumer_reconnects_for_full_hydration():
+    import app
+    broker = app.SSEBroker()
+    slow = broker.subscribe()
+    fast = broker.subscribe()
+    for i in range(slow.maxsize + 2):
+        broker.publish("crate", {"n": i})
+        assert fast.get_nowait().startswith("event: crate")
+    assert slow.get_nowait() is None
+    assert slow.empty()
+
+
+def test_portable_layer_stack_alias():
+    # Extract just the pure function. Importing this launcher opens cameras.
+    import ast
+    path = PROJECT_ROOT / "Aavin_Vision_Portable/web_dashboard/app.py"
+    fn = next(n for n in ast.parse(path.read_text()).body
+              if isinstance(n, ast.FunctionDef) and n.name == "resolve_crate_capacity")
+    scope = {}
+    exec(compile(ast.Module(body=[fn], type_ignores=[]), str(path), "exec"), scope)
+    resolve = scope["resolve_crate_capacity"]
+    for visible in (0, 1, 23, 60):
+        assert resolve("Purple_Packet_200", visible) == resolve("blue_200", visible)
+
+
+def test_inspection_journal_recovers_after_database_failure(tmp_path, monkeypatch):
+    import app
+    from db import InspectionOutbox
+
+    stream = app.VideoCameraStream(start_capture=False)
+    writer = app.InspectionWriter(tmp_path / "shots")
+    monkeypatch.setattr(app, "snapshot_writer", writer)
+    monkeypatch.setattr(app, "outbox", InspectionOutbox(tmp_path))
+    monkeypatch.setattr(app, "db", ProductionDB(tmp_path / "inspection.db"))
+    monkeypatch.setattr(app, "state", app.ProductionState())
+    monkeypatch.setattr(app, "LOGS_DIR", tmp_path / "logs")
+    monkeypatch.setattr(app, "AUDIT_LOG_CSV", tmp_path / "audit.csv")
+    item = {"_auto_exit": True, "active_track_id": 7, "dominant_id": "blue_200",
+            "raw_optical_packets": 19, "verified_packets": 60, "total_packets": 60,
+            "expected_packets": 60, "verdict_level": "pass"}
+    frame = np.zeros((96, 128, 3), dtype=np.uint8)
+    record = stream.log_crate(item, frame)
+    assert app.outbox.depth == 1
+    with monkeypatch.context() as m:
+        def fail(*args, **kwargs):
+            raise sqlite3.OperationalError("busy")
+        m.setattr(app.db, "persist_inspection", fail)
+        with pytest.raises(sqlite3.Error):
+            writer.drain_one(stream)
+        assert app.state.total_crates == 0
+    monkeypatch.setattr(app, "outbox", InspectionOutbox(tmp_path))
+    assert writer.drain_one(stream)
+    assert app.outbox.depth == 0
+    assert app.state.total_crates == 1
+    assert app.state.variant_counts["blue_200"] == 60
+    assert (tmp_path / "shots" / f"crate_{record['crate_id']}.jpg").exists()
+    app.outbox.push(app.state.shift_id, app.datetime.now().astimezone(), record, frame)
+    assert writer.drain_one(stream)
+    assert app.state.total_crates == 1
+    assert not writer.drain_one(stream)
