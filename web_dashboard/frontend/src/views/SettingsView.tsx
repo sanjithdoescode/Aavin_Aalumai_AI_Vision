@@ -71,7 +71,14 @@ export function SettingsView({ stats, live, onUpdateSettings }: {
     const controller = new AbortController();
     void fetchCameras(controller.signal);
     void fetchDiagnostics(controller.signal);
-    return () => controller.abort();
+    const onAuthChanged = () => {
+      void fetchDiagnostics(controller.signal);
+    };
+    window.addEventListener('aavin-auth-changed', onAuthChanged);
+    return () => {
+      window.removeEventListener('aavin-auth-changed', onAuthChanged);
+      controller.abort();
+    };
   }, []);
 
   useEffect(() => {

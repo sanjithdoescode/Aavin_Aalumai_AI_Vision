@@ -31,6 +31,13 @@ Aavin_Vision_Portable/web_dashboard/snapshots/
 Aavin_Vision_Portable/web_dashboard/uploads/
 onnxruntime_profile__*.json
 
+# Local secrets & environment files
+.env
+.env.*
+!.env.example
+*.env
+.aavin_api_token
+
 # Build / media outputs
 *.mp4
 *.mkv

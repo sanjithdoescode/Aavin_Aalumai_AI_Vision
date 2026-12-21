@@ -33,6 +33,7 @@ export interface FrameStatus {
   decode_mode: string;
   stream_subscribers: number;
   active_is_passed_locked?: boolean;
+  active_is_logged?: boolean;
 }
 
 export interface ShiftInfo {

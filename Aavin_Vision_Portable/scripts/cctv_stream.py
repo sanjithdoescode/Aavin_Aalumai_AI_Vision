@@ -21,14 +21,19 @@ import numpy as np
 
 logger = logging.getLogger("cctv_stream")
 
-# Default credentials and endpoint for the Hi-Focus HIPC-T4515-ADLS-I2
+DEFAULT_CCTV_HOST = os.environ.get("AAVIN_CCTV_HOST", "192.168.1.2")
+DEFAULT_CCTV_PORT = int(os.environ.get("AAVIN_CCTV_PORT", "554"))
+DEFAULT_CCTV_USER = os.environ.get("AAVIN_CCTV_USER", "admin")
+DEFAULT_CCTV_PASS = os.environ.get("AAVIN_CCTV_PASS", "")
+DEFAULT_CCTV_PATH = os.environ.get("AAVIN_CCTV_PATH", "live/ch0")
 DEFAULT_CCTV_RTSP = os.environ.get(
     "AAVIN_CCTV_RTSP",
-    "rtsp://admin:Aavinaalumai_12@192.168.1.2:554/live/ch0"
+    (
+        f"rtsp://{DEFAULT_CCTV_USER}:{DEFAULT_CCTV_PASS}@{DEFAULT_CCTV_HOST}:{DEFAULT_CCTV_PORT}/{DEFAULT_CCTV_PATH}"
+        if DEFAULT_CCTV_PASS
+        else f"rtsp://{DEFAULT_CCTV_HOST}:{DEFAULT_CCTV_PORT}/{DEFAULT_CCTV_PATH}"
+    ),
 )
-
-DEFAULT_CCTV_HOST = "192.168.1.2"
-DEFAULT_CCTV_PORT = 554
 
 
 def parse_rtsp_host_port(url: str) -> Tuple[str, int]:

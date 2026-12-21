@@ -119,6 +119,7 @@ impl WebcamReader {
                                 captured_at: last_ok,
                                 frame_id: fid,
                                 loop_epoch: 0,
+                                reconnect_epoch: 0,
                             });
                         } else if last_ok.elapsed() > Duration::from_millis(2500) {
                             break;

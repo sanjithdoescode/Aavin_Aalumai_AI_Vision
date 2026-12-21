@@ -1,16 +1,16 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Mutex;
 
 use aavin_core::{
     CrateRecord, DayFolderNode, FolderMetrics, LogsHierarchy, MonthFolderNode, ShiftFolderNode,
-    ShiftInfo, WeekFolderNode, py_round,
+    ShiftInfo, WeekFolderNode, expected_crate_pkts, py_round, variant_by_id,
 };
 use anyhow::Result;
 use chrono::{Datelike, Duration, Local, NaiveDate, NaiveDateTime, NaiveTime};
 
-use crate::db::ProductionDB;
+use crate::db::{DbCrateCandidate, ProductionDB};
 
 pub const CSV_HEADER: [&str; 8] = [
     "Timestamp",
@@ -428,6 +428,64 @@ fn title_case_id(id: &str) -> String {
         .join(" ")
 }
 
+fn match_db_candidate<'a>(
+    candidates: &'a [DbCrateCandidate],
+    used_db_ids: &mut HashSet<i64>,
+    csv_dt: Option<NaiveDateTime>,
+    day: &str,
+    shift: &str,
+    csv_packets: i64,
+    csv_verdict: &str,
+) -> Option<&'a CrateRecord> {
+    let mut best: Option<(i32, i64, &'a DbCrateCandidate)> = None;
+    for cand in candidates {
+        if used_db_ids.contains(&cand.db_id) {
+            continue;
+        }
+        let cand_dt = parse_timestamp(&cand.created_at);
+        let (date_ok, delta_secs) = match (csv_dt, cand_dt) {
+            (Some(cdt), Some(kdt)) => {
+                let delta = (cdt - kdt).num_seconds().abs();
+                let cand_shift = classify_shift(kdt);
+                let same_context = kdt.date() == cdt.date()
+                    || (cand_shift.day == day && cand_shift.folder == shift);
+                (same_context || delta <= 5, delta)
+            }
+            (None, Some(kdt)) => {
+                let cand_shift = classify_shift(kdt);
+                (cand_shift.day == day && cand_shift.folder == shift, i64::MAX)
+            }
+            _ => (false, i64::MAX),
+        };
+        if !date_ok {
+            continue;
+        }
+        if cand.record.verified_packets != csv_packets {
+            continue;
+        }
+        let mut rank = 0i32;
+        if delta_secs <= 2 {
+            rank += 4;
+        } else if delta_secs <= 60 {
+            rank += 2;
+        }
+        if cand.record.verdict == csv_verdict {
+            rank += 2;
+        }
+        let better = match best {
+            None => true,
+            Some((b_rank, b_delta, _)) => rank > b_rank || (rank == b_rank && delta_secs < b_delta),
+        };
+        if better {
+            best = Some((rank, delta_secs, cand));
+        }
+    }
+    best.map(|(_, _, c)| {
+        used_db_ids.insert(c.db_id);
+        &c.record
+    })
+}
+
 pub fn read_shift_folder_records(
     logs_dir: &Path,
     month: &str,
@@ -460,19 +518,28 @@ pub fn read_shift_folder_records(
         .filter_map(|r| i_cid.and_then(|i| r.get(i)).filter(|s| !s.is_empty()).map(str::to_string))
         .collect();
     let db_by_id = db
-        .and_then(|d| d.get_crates_by_ids(&crate_ids).ok())
+        .and_then(|d| d.get_crates_by_ids_grouped(&crate_ids).ok())
         .unwrap_or_default();
+    let mut used_db_ids = HashSet::new();
 
     let mut out = Vec::with_capacity(rows.len());
     for row in rows {
         let cid = i_cid.and_then(|i| row.get(i)).unwrap_or("").to_string();
-        if let Some(rec) = db_by_id.get(&cid) {
-            out.push(rec.clone());
-            continue;
-        }
         let ts_raw = i_ts.and_then(|i| row.get(i)).unwrap_or("");
         let dt = parse_timestamp(ts_raw);
         let verdict = i_verdict.and_then(|i| row.get(i)).unwrap_or("").to_string();
+        let packets = i_pkts
+            .and_then(|i| row.get(i))
+            .and_then(|s| s.parse::<f64>().ok())
+            .unwrap_or(0.0) as i64;
+
+        if let Some(candidates) = db_by_id.get(&cid)
+            && let Some(rec) =
+                match_db_candidate(candidates, &mut used_db_ids, dt, day, shift, packets, &verdict)
+        {
+            out.push(rec.clone());
+            continue;
+        }
         let bd_raw = i_bd.and_then(|i| row.get(i)).unwrap_or("");
         let breakdown = parse_breakdown(bd_raw);
         let dominant_id = breakdown
@@ -480,10 +547,6 @@ pub fn read_shift_folder_records(
             .max_by_key(|(_, v)| **v)
             .map(|(k, _)| k.clone())
             .unwrap_or_else(|| "none".to_string());
-        let packets = i_pkts
-            .and_then(|i| row.get(i))
-            .and_then(|s| s.parse::<f64>().ok())
-            .unwrap_or(0.0) as i64;
         let liters = i_liters
             .and_then(|i| row.get(i))
             .and_then(|s| s.parse::<f64>().ok())
@@ -492,13 +555,23 @@ pub fn read_shift_folder_records(
             .and_then(|i| row.get(i))
             .and_then(|s| s.parse::<f64>().ok())
             .unwrap_or(0.0);
+        let dominant_name = variant_by_id(&dominant_id)
+            .map(|v| v.name.to_string())
+            .unwrap_or_else(|| {
+                if dominant_id != "none" {
+                    title_case_id(&dominant_id)
+                } else {
+                    "Standard Crate".to_string()
+                }
+            });
+        let expected_packets = if dominant_id != "none" {
+            expected_crate_pkts(&dominant_id)
+        } else {
+            24
+        };
 
         out.push(CrateRecord {
-            dominant_name: if dominant_id != "none" {
-                title_case_id(&dominant_id)
-            } else {
-                "Standard Crate".to_string()
-            },
+            dominant_name,
             snapshot_url: if !cid.is_empty() {
                 format!("/snapshots/crate_{cid}.jpg")
             } else {
@@ -517,7 +590,7 @@ pub fn read_shift_folder_records(
             total_packets: packets,
             is_compensated: false,
             overlap_note: String::new(),
-            expected_packets: 24,
+            expected_packets,
             total_liters: liters,
             total_value_rs: val,
             verdict_level: verdict_level_from_text(&verdict).to_string(),

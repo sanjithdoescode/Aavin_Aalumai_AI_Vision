@@ -106,12 +106,31 @@ pub fn default_cctv_rtsp() -> String {
     if let Ok(full) = std::env::var("AAVIN_CCTV_RTSP")
         && !full.trim().is_empty()
     {
-        return full;
+        return full.trim().to_string();
     }
     let user = std::env::var("AAVIN_CCTV_USER").unwrap_or_else(|_| "admin".to_string());
-    let pass = std::env::var("AAVIN_CCTV_PASS").unwrap_or_else(|_| "Aavinaalumai_12".to_string());
+    let pass = std::env::var("AAVIN_CCTV_PASS").unwrap_or_default();
     let host = std::env::var("AAVIN_CCTV_HOST").unwrap_or_else(|_| "192.168.1.2".to_string());
     let port = std::env::var("AAVIN_CCTV_PORT").unwrap_or_else(|_| "554".to_string());
     let path = std::env::var("AAVIN_CCTV_PATH").unwrap_or_else(|_| "live/ch0".to_string());
-    format!("rtsp://{user}:{pass}@{host}:{port}/{path}")
+    if pass.trim().is_empty() {
+        format!("rtsp://{host}:{port}/{path}")
+    } else {
+        format!("rtsp://{user}:{pass}@{host}:{port}/{path}")
+    }
+}
+
+pub fn has_cctv_credentials(url: &str) -> bool {
+    if let Ok(full) = std::env::var("AAVIN_CCTV_RTSP")
+        && !full.trim().is_empty()
+    {
+        return true;
+    }
+    if let Ok(pass) = std::env::var("AAVIN_CCTV_PASS")
+        && !pass.trim().is_empty()
+    {
+        return true;
+    }
+    let after = url.split("://").nth(1).unwrap_or(url);
+    after.contains('@')
 }

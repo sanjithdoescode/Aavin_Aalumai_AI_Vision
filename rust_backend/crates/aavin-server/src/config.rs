@@ -26,6 +26,9 @@ pub struct ServerConfig {
     pub batched_tta: bool,
     pub max_fps: Option<f64>,
     pub jpeg_quality: i32,
+    pub cors_allowed_origins: Vec<String>,
+    pub min_free_disk_bytes: u64,
+    pub max_upload_dir_bytes: u64,
 }
 
 impl ServerConfig {
@@ -53,7 +56,7 @@ impl ServerConfig {
             .map(PathBuf::from)
             .unwrap_or_else(|_| project_root.join("model/trt_cache"));
 
-        let mut host = env::var("AAVIN_HOST").unwrap_or_else(|_| "0.0.0.0".to_string());
+        let mut host = env::var("AAVIN_HOST").unwrap_or_else(|_| "127.0.0.1".to_string());
         let mut port: u16 = env::var("AAVIN_PORT")
             .ok()
             .and_then(|s| s.parse().ok())
@@ -85,6 +88,20 @@ impl ServerConfig {
             .ok()
             .and_then(|s| s.parse().ok())
             .unwrap_or(82);
+        let cors_allowed_origins: Vec<String> = env::var("AAVIN_CORS_ORIGINS")
+            .unwrap_or_default()
+            .split(',')
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+        let min_free_disk_bytes: u64 = env::var("AAVIN_MIN_FREE_DISK_BYTES")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(2 * 1024 * 1024 * 1024);
+        let max_upload_dir_bytes: u64 = env::var("AAVIN_MAX_UPLOAD_DIR_BYTES")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(4 * 1024 * 1024 * 1024);
 
         let args: Vec<String> = env::args().skip(1).collect();
         let mut i = 0;
@@ -166,6 +183,9 @@ impl ServerConfig {
             batched_tta,
             max_fps,
             jpeg_quality,
+            cors_allowed_origins,
+            min_free_disk_bytes,
+            max_upload_dir_bytes,
         }
     }
 
@@ -200,6 +220,9 @@ impl ServerConfig {
             batched_tta: false,
             max_fps: Some(15.0),
             jpeg_quality: 82,
+            cors_allowed_origins: Vec::new(),
+            min_free_disk_bytes: 64 * 1024 * 1024,
+            max_upload_dir_bytes: 512 * 1024 * 1024,
         }
     }
 }

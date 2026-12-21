@@ -296,6 +296,7 @@ fn run_rtsp_session(
                 captured_at: now,
                 frame_id: fid,
                 loop_epoch: 0,
+                reconnect_epoch: 0,
             });
             produced += 1;
             continue;

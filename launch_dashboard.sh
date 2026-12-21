@@ -22,6 +22,20 @@ NC='\033[0m'
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "$SCRIPT_DIR"
 
+# Load operator-managed environment file if present and readable (never sourced when /dev/null)
+ENV_CANDIDATE="${AAVIN_ENV_FILE:-/etc/aavin-vision/aavin-vision.env}"
+if [[ "$ENV_CANDIDATE" != "/dev/null" && -f "$ENV_CANDIDATE" && -r "$ENV_CANDIDATE" ]]; then
+    set -a
+    # shellcheck disable=SC1090
+    source "$ENV_CANDIDATE"
+    set +a
+elif [[ "${AAVIN_ENV_FILE:-}" != "/dev/null" && -f "$SCRIPT_DIR/.env" && -r "$SCRIPT_DIR/.env" ]]; then
+    set -a
+    # shellcheck disable=SC1091
+    source "$SCRIPT_DIR/.env"
+    set +a
+fi
+
 BACKEND="${AAVIN_BACKEND:-rust}"
 if [[ "${1:-}" == "--python" ]]; then
     BACKEND="python"

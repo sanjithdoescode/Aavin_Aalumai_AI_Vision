@@ -137,7 +137,7 @@ except Exception as e:
     print(f"[CCTV Stream Import Note]: {e}")
     GstRTSPReader = None
     check_cctv_online = lambda *args, **kwargs: False
-    DEFAULT_CCTV_RTSP = "rtsp://admin:Aavinaalumai_12@192.168.1.2:554/live/ch0"
+    DEFAULT_CCTV_RTSP = os.environ.get("AAVIN_CCTV_RTSP", "")
 
 # -----------------------------------------------------------------------------
 # Aavin Milk Variant & Crate Specifications (7-Class Final Model)

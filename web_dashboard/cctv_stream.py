@@ -29,17 +29,39 @@ else:
 logger = logging.getLogger("cctv_stream")
 
 # Configurable credentials and endpoint for the Hi-Focus HIPC-T4515-ADLS-I2
-# Priority: AAVIN_CCTV_RTSP -> Construct from AAVIN_CCTV_USER / PASS / HOST / PORT / PATH -> Default
+# Priority: AAVIN_CCTV_RTSP -> Construct from AAVIN_CCTV_USER / PASS / HOST / PORT / PATH
 DEFAULT_CCTV_USER = os.environ.get("AAVIN_CCTV_USER", "admin")
-DEFAULT_CCTV_PASS = os.environ.get("AAVIN_CCTV_PASS", "Aavinaalumai_12")
+DEFAULT_CCTV_PASS = os.environ.get("AAVIN_CCTV_PASS", "")
 DEFAULT_CCTV_HOST = os.environ.get("AAVIN_CCTV_HOST", "192.168.1.2")
 DEFAULT_CCTV_PORT = int(os.environ.get("AAVIN_CCTV_PORT", "554"))
 DEFAULT_CCTV_PATH = os.environ.get("AAVIN_CCTV_PATH", "live/ch0")
 
-DEFAULT_CCTV_RTSP = os.environ.get(
-    "AAVIN_CCTV_RTSP",
-    f"rtsp://{DEFAULT_CCTV_USER}:{DEFAULT_CCTV_PASS}@{DEFAULT_CCTV_HOST}:{DEFAULT_CCTV_PORT}/{DEFAULT_CCTV_PATH}"
-)
+
+def build_default_cctv_rtsp() -> str:
+    explicit = os.environ.get("AAVIN_CCTV_RTSP", "").strip()
+    if explicit:
+        return explicit
+    user = os.environ.get("AAVIN_CCTV_USER", DEFAULT_CCTV_USER)
+    passwd = os.environ.get("AAVIN_CCTV_PASS", DEFAULT_CCTV_PASS)
+    host = os.environ.get("AAVIN_CCTV_HOST", DEFAULT_CCTV_HOST)
+    port = int(os.environ.get("AAVIN_CCTV_PORT", str(DEFAULT_CCTV_PORT)))
+    path = os.environ.get("AAVIN_CCTV_PATH", DEFAULT_CCTV_PATH)
+    if passwd:
+        return f"rtsp://{user}:{passwd}@{host}:{port}/{path}"
+    return f"rtsp://{host}:{port}/{path}"
+
+
+def has_cctv_credentials(url: str = "") -> bool:
+    if os.environ.get("AAVIN_CCTV_RTSP", "").strip() or os.environ.get("AAVIN_CCTV_PASS", "").strip():
+        return True
+    if url:
+        parsed = urllib.parse.urlparse(url)
+        if parsed.username or parsed.password:
+            return True
+    return False
+
+
+DEFAULT_CCTV_RTSP = build_default_cctv_rtsp()
 
 # Global GStreamer capability cache and stderr ring buffer
 _GST_CAPABILITIES: Optional[Dict[str, bool]] = None
@@ -104,7 +126,14 @@ def check_gstreamer_capabilities(force_refresh: bool = False) -> Dict[str, bool]
 
 def mask_rtsp_url(url: str) -> str:
     """Mask password from RTSP URL for safe telemetry display and logging."""
-    return re.sub(r":([^:@]+)@", r":****@", url)
+    if not url or "://" not in url or "@" not in url.split("://", 1)[1]:
+        return url
+    scheme, rest = url.split("://", 1)
+    userinfo, host_part = rest.rsplit("@", 1)
+    if ":" in userinfo:
+        user, _ = userinfo.split(":", 1)
+        return f"{scheme}://{user}:****@{host_part}"
+    return f"{scheme}://{userinfo}@{host_part}"
 
 
 def parse_rtsp_host_port(url: str) -> Tuple[str, int]:

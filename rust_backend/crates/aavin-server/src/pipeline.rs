@@ -1,5 +1,7 @@
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -15,15 +17,70 @@ use aavin_track::{
 use aavin_video::{
     CrateOverlayItem, DEFAULT_HUD_HEIGHT, FramePayload, GstRTSPReader, HudOverlayInput,
     HudRenderer, MappedCudaNv12, MjpegEncoder, PacketOverlayItem, RtspConfig, SimulationSource,
-    VideoFileConfig, VideoFileReader, WebcamReader, default_cctv_rtsp, mask_rtsp_url,
-    record_gst_diagnostic,
+    VideoFileConfig, VideoFileReader, WebcamReader, compute_work_dimensions, default_cctv_rtsp,
+    has_cctv_credentials, mask_rtsp_url, record_gst_diagnostic,
 };
 use crossbeam_channel::Receiver;
 
 use crate::state::{AppState, PipelineCmd};
 
-const WORK_W: usize = 1280;
-const WORK_H: usize = 720;
+const DEFAULT_WORK_W: usize = 1280;
+const DEFAULT_WORK_H: usize = 720;
+
+/// Compute inspection gate coordinates relative to the active frame's working dimensions.
+pub fn compute_gate_coords(work_w: usize, work_h: usize) -> (f64, f64) {
+    (work_w as f64 * 0.50, work_h as f64 * 0.52)
+}
+
+/// Run segmentation, tracker regulation, motion estimation, and gate selection using a frame's
+/// true `(work_w, work_h)` coordinate space so software-decoded non-720p videos align consistently.
+#[allow(clippy::too_many_arguments)]
+pub fn step_tracking_for_frame(
+    dets: &Detections,
+    work_w: usize,
+    work_h: usize,
+    host_bgr_opt: Option<&BgrImage>,
+    gray_160_opt: Option<Vec<u8>>,
+    reg: &mut CrateAccuracyRegulator,
+    motion: &mut ConveyorMotionDetector,
+    roi_margin: f64,
+    enable_compensation: bool,
+    dt_inv: f64,
+) -> (Vec<SegmentedCrate>, Option<usize>, String, f64, f64) {
+    let hud_h = (DEFAULT_HUD_HEIGHT as i32).min((work_h as i32 / 4).max(1));
+    let (ref_w, ref_h) = reg.get_reference_crate_size();
+    let pred = reg.get_predicted_crate_centers();
+    let mut crates = segment_crates_and_packets(
+        &dets.boxes,
+        &dets.scores,
+        &dets.classes,
+        work_w,
+        work_h,
+        hud_h,
+        "auto",
+        ref_w,
+        ref_h,
+        host_bgr_opt,
+        Some(&pred),
+    );
+    let (disps, vecs) = reg.update_and_regulate(
+        &mut crates,
+        work_w,
+        work_h,
+        "auto",
+        roi_margin,
+        enable_compensation,
+    );
+    if let Some(g) = gray_160_opt {
+        let _ = motion.update_gray_160x120(g, work_w, work_h, &disps, Some(dt_inv), Some(&vecs));
+    } else if let Some(bgr) = host_bgr_opt {
+        let _ = motion.update(bgr, &disps, Some(dt_inv), Some(&vecs));
+    }
+    let axis = reg.motion_axis.clone();
+    let (gate_x, gate_y) = compute_gate_coords(work_w, work_h);
+    let active_idx = select_active_crate_idx(&crates, &axis, gate_x, gate_y);
+    (crates, active_idx, axis, gate_x, gate_y)
+}
 
 enum ActiveSource {
     Rtsp(GstRTSPReader),
@@ -51,24 +108,162 @@ pub struct VisionPipeline {
 }
 
 impl VisionPipeline {
-    pub fn start(state: Arc<AppState>, cmd_rx: Receiver<PipelineCmd>, encoder: MjpegEncoder) -> Self {
+    pub fn start(
+        state: Arc<AppState>,
+        cmd_rx: Receiver<PipelineCmd>,
+        encoder: MjpegEncoder,
+    ) -> anyhow::Result<Self> {
+        state.pipeline_started.store(true, Ordering::Release);
+        let st_guard = Arc::clone(&state);
         let handle = thread::Builder::new()
             .name("VisionPipeline".to_string())
-            .spawn(move || run_pipeline_loop(state, cmd_rx, encoder))
-            .ok();
-        Self { handle }
+            .spawn(move || run_pipeline_loop(st_guard, cmd_rx, encoder))
+            .map_err(|e| {
+                state.pipeline_exited.store(true, Ordering::Release);
+                *state.pipeline_error.lock().unwrap_or_else(|l| l.into_inner()) =
+                    Some(format!("Failed to spawn VisionPipeline thread: {e}"));
+                anyhow::anyhow!("Failed to spawn VisionPipeline thread: {e}")
+            })?;
+        Ok(Self {
+            handle: Some(handle),
+        })
     }
 
-    pub fn join(&mut self) {
-        if let Some(h) = self.handle.take() {
-            let _ = h.join();
+    pub fn join(&mut self) -> anyhow::Result<()> {
+        if let Some(h) = self.handle.take()
+            && h.join().is_err()
+        {
+            anyhow::bail!("VisionPipeline thread panicked");
+        }
+        Ok(())
+    }
+}
+
+#[derive(Default)]
+pub struct AutoLogRetryState {
+    attempts: BTreeMap<i64, (u32, Instant)>,
+}
+
+impl AutoLogRetryState {
+    pub fn clear(&mut self) {
+        self.attempts.clear();
+    }
+
+    pub fn pending_retry_count(&self) -> usize {
+        self.attempts.len()
+    }
+}
+
+pub fn flush_auto_log_exits(
+    state: &AppState,
+    reg: &mut CrateAccuracyRegulator,
+    fallback_frame: Option<&BgrImage>,
+    retry_state: &mut AutoLogRetryState,
+    img_w: usize,
+    img_h: usize,
+    shift_epoch: u64,
+    session_id: u64,
+) {
+    let exits = reg.collect_exited_crates(img_w, img_h, "auto", 6);
+    let active_tids: BTreeSet<i64> = exits.iter().map(|e| e.track_id).collect();
+    retry_state.attempts.retain(|tid, _| active_tids.contains(tid));
+
+    let now = Instant::now();
+    for ex in exits {
+        if let Some((_, next_at)) = retry_state.attempts.get(&ex.track_id)
+            && now < *next_at
+        {
+            continue;
+        }
+        let ev = evaluate_crate_fields(
+            &ex.variant_counts,
+            Some(&ex.dominant_id),
+            ex.verified_packets,
+            ex.expected_packets,
+            ex.is_compensated,
+            &ex.regulation_note,
+            false,
+        );
+        let snap = ex.snapshot_frame.or_else(|| fallback_frame.cloned());
+        match state.persist_crate_checked(
+            Some(shift_epoch),
+            Some(ex.track_id),
+            Some((session_id, ex.track_id)),
+            ev.dominant_id,
+            ev.dominant_name,
+            ex.raw_optical_packets,
+            ev.verified_packets,
+            ev.expected_packets,
+            ev.total_liters,
+            ev.total_value_rs,
+            ev.is_compensated,
+            ev.overlap_note,
+            ev.verdict,
+            ev.verdict_level,
+            ex.variant_counts,
+            snap,
+        ) {
+            Ok(Some(_)) | Ok(None) => {
+                reg.mark_logged(Some(ex.track_id));
+                retry_state.attempts.remove(&ex.track_id);
+            }
+            Err(e) => {
+                let prev = retry_state
+                    .attempts
+                    .get(&ex.track_id)
+                    .map(|(a, _)| *a)
+                    .unwrap_or(0);
+                let next_att = prev.saturating_add(1);
+                let shift = (next_att - 1).min(6);
+                let backoff_ms = (50u64 << shift).min(2000);
+                retry_state
+                    .attempts
+                    .insert(ex.track_id, (next_att, Instant::now() + Duration::from_millis(backoff_ms)));
+                eprintln!(
+                    "[Auto-log persistence error (track={}, attempt={}, retry_ms={})]: {e:#}",
+                    ex.track_id, next_att, backoff_ms
+                );
+            }
         }
     }
 }
 
-/// Resolve an upload filename safely inside `upload_dir` (rejects traversal).
+struct PipelineExitGuard {
+    state: Arc<AppState>,
+}
+
+impl Drop for PipelineExitGuard {
+    fn drop(&mut self) {
+        if !self.state.shutting_down.load(Ordering::Acquire) {
+            self.state.pipeline_exited.store(true, Ordering::Release);
+            let mut err = self
+                .state
+                .pipeline_error
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if err.is_none() {
+                *err = Some("VisionPipeline loop terminated unexpectedly".to_string());
+            }
+        }
+    }
+}
+
+fn is_allowed_video_ext(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .map(|ext| {
+            matches!(
+                ext.to_ascii_lowercase().as_str(),
+                "mp4" | "avi" | "mov" | "mkv" | "webm" | "ts" | "m4v"
+            )
+        })
+        .unwrap_or(false)
+}
+
+/// Resolve an upload filename safely inside `upload_dir` (rejects traversal & non-video files).
 pub fn resolve_upload_file(upload_dir: &Path, raw_name: &str) -> Option<PathBuf> {
     if raw_name.is_empty()
+        || raw_name.contains('\0')
         || raw_name.contains('/')
         || raw_name.contains('\\')
         || raw_name.contains("..")
@@ -79,6 +274,7 @@ pub fn resolve_upload_file(upload_dir: &Path, raw_name: &str) -> Option<PathBuf>
     if rel
         .components()
         .any(|c| !matches!(c, Component::Normal(_)))
+        || !is_allowed_video_ext(rel)
     {
         return None;
     }
@@ -101,7 +297,7 @@ fn open_source(
     if lower == "-1" || lower == "sim" || lower == "simulation" {
         let fps = max_fps.unwrap_or(25.0).clamp(1.0, 60.0);
         return Ok((
-            ActiveSource::Sim(SimulationSource::new(WORK_W, WORK_H, fps)),
+            ActiveSource::Sim(SimulationSource::new(DEFAULT_WORK_W, DEFAULT_WORK_H, fps)),
             "-1".to_string(),
             "Simulation (Continuous Conveyor Stream)".to_string(),
             "SIM".to_string(),
@@ -111,16 +307,28 @@ fn open_source(
     if matches!(lower.as_str(), "cctv" | "rtsp" | "network" | "hipc")
         || lower.starts_with("rtsp://")
     {
-        let url = if lower.starts_with("rtsp://") {
-            trimmed.to_string()
-        } else {
+        let is_alias = matches!(lower.as_str(), "cctv" | "rtsp" | "network" | "hipc");
+        let url = if is_alias {
             default_cctv_rtsp()
+        } else {
+            trimmed.to_string()
         };
+        if is_alias && !has_cctv_credentials(&url) {
+            return Err(
+                "CCTV credentials not configured: set AAVIN_CCTV_RTSP or AAVIN_CCTV_PASS"
+                    .to_string(),
+            );
+        }
         let masked = mask_rtsp_url(&url);
+        let stored_index = if is_alias {
+            "cctv".to_string()
+        } else {
+            masked.clone()
+        };
         let reader = GstRTSPReader::start(url, RtspConfig::default());
         return Ok((
             ActiveSource::Rtsp(reader),
-            trimmed.to_string(),
+            stored_index,
             format!("CCTV RTSP ({masked})"),
             "LIVE".to_string(),
         ));
@@ -149,7 +357,7 @@ fn open_source(
     }
 
     if let Ok(idx) = trimmed.parse::<u32>() {
-        let reader = WebcamReader::start(idx, WORK_W as u32, WORK_H as u32);
+        let reader = WebcamReader::start(idx, DEFAULT_WORK_W as u32, DEFAULT_WORK_H as u32);
         return Ok((
             ActiveSource::Webcam(reader),
             idx.to_string(),
@@ -166,6 +374,10 @@ fn run_pipeline_loop(
     cmd_rx: Receiver<PipelineCmd>,
     mut encoder: MjpegEncoder,
 ) {
+    let _exit_guard = PipelineExitGuard {
+        state: Arc::clone(&state),
+    };
+
     let mut engine = if state.cfg.no_infer {
         None
     } else {
@@ -185,17 +397,36 @@ fn run_pipeline_loop(
                 Some(eng)
             }
             Err(e) => {
-                record_gst_diagnostic(format!("InferenceEngine init failed: {e:#}"));
-                let mut rt = state.runtime.lock().unwrap_or_else(|e| e.into_inner());
-                rt.model_mode = format!("ERROR: {e}");
-                rt.inference_provider = "error".to_string();
-                None
+                let msg = format!("InferenceEngine init failed: {e:#}");
+                record_gst_diagnostic(&msg);
+                {
+                    let mut rt = state.runtime.lock().unwrap_or_else(|e| e.into_inner());
+                    rt.model_mode = format!("ERROR: {e}");
+                    rt.inference_provider = "error".to_string();
+                    rt.current_frame.pipeline_status = "ERROR".to_string();
+                    rt.current_frame.decode_mode = "ERROR".to_string();
+                    rt.current_frame.has_crate = false;
+                }
+                *state.pipeline_error.lock().unwrap_or_else(|l| l.into_inner()) = Some(msg);
+                // Keep thread alive only to process control/shutdown cleanly while /healthz returns 503
+                while let Ok(cmd) = cmd_rx.recv() {
+                    match cmd {
+                        PipelineCmd::Shutdown => break,
+                        PipelineCmd::SwitchSource { reply, .. } => {
+                            let _ = reply.send(Err("Inference engine failed to initialize".to_string()));
+                        }
+                        _ => {}
+                    }
+                }
+                encoder.stop();
+                return;
             }
         }
     };
 
     let mut reg = CrateAccuracyRegulator::new(12, 0.25, 3);
     let mut motion = ConveyorMotionDetector::new(1.2, 10);
+    let mut retry_state = AutoLogRetryState::default();
     let hud = HudRenderer::new();
     let color = Nv12ColorSpec::default();
 
@@ -215,6 +446,15 @@ fn run_pipeline_loop(
     }
 
     let mut last_fid = 0u64;
+    let mut last_reconnect_epoch = 0u64;
+    let mut was_stalled = false;
+    let mut source_session_id = {
+        state
+            .runtime
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .source_session_id
+    };
     let mut frame_counter = 0u64;
     let mut last_ok_frame = Instant::now();
     let mut cap_fps_ema = 0.0f64;
@@ -233,10 +473,24 @@ fn run_pipeline_loop(
                 }
                 PipelineCmd::ResetShift => {
                     reg.reset();
+                    retry_state.clear();
                     motion = ConveyorMotionDetector::new(1.2, 10);
+                    source_session_id = state
+                        .runtime
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .source_session_id;
                 }
                 PipelineCmd::UnlockToleranceTracks => {
                     reg.unlock_tolerance_tracks();
+                }
+                PipelineCmd::MarkTrackLogged {
+                    session_id,
+                    track_id,
+                } => {
+                    if session_id == source_session_id {
+                        reg.mark_logged(Some(track_id));
+                    }
                 }
                 PipelineCmd::SwitchSource { source, reply } => {
                     match open_source(&source, &state.cfg.upload_dir, state.cfg.max_fps) {
@@ -245,14 +499,28 @@ fn run_pipeline_loop(
                             active = new_src;
                             pipe_status = new_status;
                             last_fid = 0;
+                            last_reconnect_epoch = 0;
+                            was_stalled = false;
                             last_ok_frame = Instant::now();
+                            cap_fps_ema = 0.0;
+                            inf_fps_ema = 0.0;
+                            last_cap_at = None;
+                            last_inf_at = None;
                             reg.reset();
+                            retry_state.clear();
                             motion = ConveyorMotionDetector::new(1.2, 10);
                             {
                                 let mut rt = state.runtime.lock().unwrap_or_else(|e| e.into_inner());
+                                rt.source_session_id = rt.source_session_id.saturating_add(1);
+                                source_session_id = rt.source_session_id;
+                                rt.active_track_id = None;
+                                rt.active_track_logged = false;
                                 rt.camera_index = new_id;
                                 rt.active_source_label = new_label.clone();
                                 rt.current_frame.pipeline_status = pipe_status.clone();
+                                rt.current_frame.has_crate = false;
+                                rt.current_frame.active_track_id = None;
+                                rt.current_frame.active_is_logged = false;
                                 rt.annotated_frame = None;
                             }
                             state.add_alert(format!("Switched camera source: {new_label}"), "info", None);
@@ -270,6 +538,7 @@ fn run_pipeline_loop(
         }
 
         // Snapshot mutable settings once per frame
+        let frame_shift_epoch = state.shift_epoch.load(Ordering::Acquire);
         let (conf_thresh, auto_log, strict_mode, error_correction, roi_margin) = {
             let rt = state.runtime.lock().unwrap_or_else(|e| e.into_inner());
             (
@@ -300,11 +569,19 @@ fn run_pipeline_loop(
                 let tel = r.telemetry();
                 let got = r.wait_for_frame(last_fid, Duration::from_millis(250));
                 if let Some(f) = got {
+                    let rec_reset = f.reconnect_epoch != last_reconnect_epoch;
+                    last_reconnect_epoch = f.reconnect_epoch;
                     last_fid = f.frame_id;
                     pipe_status = "LIVE".to_string();
-                    (Some(f.payload), tel.decode_mode, tel.reconnect_count, false, f.frame_id)
+                    (Some(f.payload), tel.decode_mode, tel.reconnect_count, rec_reset, f.frame_id)
                 } else {
-                    pipe_status = if tel.connected { "LIVE".to_string() } else { "STANDBY".to_string() };
+                    pipe_status = if last_fid > 0 {
+                        "STALE".to_string()
+                    } else if tel.connected {
+                        "LIVE".to_string()
+                    } else {
+                        "STANDBY".to_string()
+                    };
                     (None, tel.decode_mode, tel.reconnect_count, false, last_fid)
                 }
             }
@@ -323,11 +600,17 @@ fn run_pipeline_loop(
             ActiveSource::Webcam(w) => {
                 let got = w.wait_for_frame(last_fid, Duration::from_millis(250));
                 if let Some(f) = got {
+                    let rec_reset = f.reconnect_epoch != last_reconnect_epoch;
+                    last_reconnect_epoch = f.reconnect_epoch;
                     last_fid = f.frame_id;
                     pipe_status = "LIVE".to_string();
-                    (Some(f.payload), "V4L2".to_string(), 0u64, false, f.frame_id)
+                    (Some(f.payload), "V4L2".to_string(), 0u64, rec_reset, f.frame_id)
                 } else {
-                    pipe_status = "STANDBY".to_string();
+                    pipe_status = if last_fid > 0 {
+                        "STALE".to_string()
+                    } else {
+                        "STANDBY".to_string()
+                    };
                     (None, "V4L2".to_string(), 0u64, false, last_fid)
                 }
             }
@@ -335,12 +618,50 @@ fn run_pipeline_loop(
 
         let Some(payload) = maybe_payload else {
             let stalled = last_ok_frame.elapsed() > Duration::from_secs(3);
+            if stalled {
+                was_stalled = true;
+                cap_fps_ema = 0.0;
+                inf_fps_ema = 0.0;
+                last_cap_at = None;
+                last_inf_at = None;
+            }
             let mut rt = state.runtime.lock().unwrap_or_else(|e| e.into_inner());
-            rt.current_frame.pipeline_status = pipe_status.clone();
+            rt.current_frame.pipeline_status = if stalled && pipe_status == "LIVE" {
+                "STALE".to_string()
+            } else {
+                pipe_status.clone()
+            };
             rt.current_frame.decode_mode = cur_decode_mode;
             rt.current_frame.is_stalled = stalled;
             rt.current_frame.frame_age_ms = py_round(last_ok_frame.elapsed().as_secs_f64() * 1000.0, 1);
             rt.rtsp_reconnect_count = rtsp_rec;
+            if stalled || pipe_status == "STANDBY" {
+                rt.annotated_frame = None;
+                rt.active_track_id = None;
+                rt.active_track_logged = false;
+                let st = &mut rt.current_frame;
+                st.has_crate = false;
+                st.crates_in_view = 0;
+                st.raw_optical_packets = 0;
+                st.temporal_smoothed_packets = 0;
+                st.verified_packets = 0;
+                st.total_packets = 0;
+                st.total_liters = 0.0;
+                st.total_value_rs = 0.0;
+                st.breakdown.clear();
+                st.active_is_passed_locked = false;
+                st.active_track_id = None;
+                st.active_is_logged = false;
+                st.capture_fps = 0.0;
+                st.inference_fps = 0.0;
+                st.fps = 0.0;
+                st.verdict = if stalled {
+                    "CAMERA FEED PAUSED".to_string()
+                } else {
+                    "CAMERA STANDBY".to_string()
+                };
+                st.verdict_level = "warn".to_string();
+            }
             continue;
         };
 
@@ -356,9 +677,21 @@ fn run_pipeline_loop(
         last_cap_at = Some(now);
         last_ok_frame = now;
 
-        if loop_reset {
+        if loop_reset || was_stalled {
             reg.reset();
+            retry_state.clear();
             motion = ConveyorMotionDetector::new(1.2, 10);
+            cap_fps_ema = 0.0;
+            inf_fps_ema = 0.0;
+            last_cap_at = None;
+            last_inf_at = None;
+            was_stalled = false;
+            let mut rt = state.runtime.lock().unwrap_or_else(|e| e.into_inner());
+            rt.source_session_id = rt.source_session_id.saturating_add(1);
+            source_session_id = rt.source_session_id;
+            rt.active_track_id = None;
+            rt.active_track_logged = false;
+            rt.annotated_frame = None;
         }
 
         let need_stream = state.jpeg_hub.should_encode(false);
@@ -368,12 +701,22 @@ fn run_pipeline_loop(
         let mut host_bgr_opt: Option<BgrImage> = None;
         let mut gray_160_opt: Option<Vec<u8>> = None;
         let mut dets = Detections::empty();
-
-        match payload {
+        let (work_w, work_h): (usize, usize) = match payload {
             FramePayload::CudaNv12 { sample, info } => {
+                let Some((ww, wh)) =
+                    compute_work_dimensions(info.width() as usize, info.height() as usize)
+                else {
+                    continue;
+                };
                 if let Some(eng) = engine.as_mut() {
                     match MappedCudaNv12::map(&sample, &info, color) {
                         Ok(mapped) => {
+                            let Some((mww, mwh)) = compute_work_dimensions(
+                                mapped.width as usize,
+                                mapped.height as usize,
+                            ) else {
+                                continue;
+                            };
                             let t_p1 = Instant::now();
                             match eng.predict_nv12_device(
                                 mapped.y_ptr,
@@ -382,8 +725,8 @@ fn run_pipeline_loop(
                                 mapped.uv_stride,
                                 mapped.width,
                                 mapped.height,
-                                WORK_W,
-                                WORK_H,
+                                mww,
+                                mwh,
                                 color,
                                 conf_thresh,
                             ) {
@@ -399,8 +742,8 @@ fn run_pipeline_loop(
                                         mapped.uv_stride,
                                         mapped.width as usize,
                                         mapped.height as usize,
-                                        WORK_W,
-                                        WORK_H,
+                                        mww,
+                                        mwh,
                                         color,
                                         &p1,
                                         &locked,
@@ -440,7 +783,7 @@ fn run_pipeline_loop(
                             ) {
                                 gray_160_opt = Some(g);
                             }
-                            // Only download 1280x720 BGR from VRAM when streaming or a crate is visible for snapshots
+                            // Only download BGR from VRAM when streaming or a crate is visible for snapshots
                             let has_crates = dets.classes.iter().any(|&c| c == 0 || c == 1);
                             if (need_stream || has_crates)
                                 && let Ok(bgr) = eng.extract_nv12_bgr_crop(
@@ -454,22 +797,31 @@ fn run_pipeline_loop(
                                     0,
                                     mapped.width,
                                     mapped.height,
-                                    WORK_W,
-                                    WORK_H,
+                                    mww,
+                                    mwh,
                                     color,
                                 )
                             {
                                 host_bgr_opt = Some(bgr);
                             }
+                            (mww, mwh)
                         }
                         Err(e) => {
                             record_gst_diagnostic(format!("MappedCudaNv12 error: {e:#}"));
                             state.runtime.lock().unwrap_or_else(|e| e.into_inner()).capture_errors += 1;
+                            (ww, wh)
                         }
                     }
+                } else {
+                    (ww, wh)
                 }
             }
             FramePayload::HostBgr { frame, hq_frame } => {
+                let expected_len = frame.width.saturating_mul(frame.height).saturating_mul(3);
+                if frame.width < 2 || frame.height < 2 || frame.data.len() < expected_len {
+                    continue;
+                }
+                let dims = (frame.width, frame.height);
                 if let Some(eng) = engine.as_mut() {
                     let t_p1 = Instant::now();
                     match eng.predict_bgr(&frame, conf_thresh) {
@@ -507,44 +859,24 @@ fn run_pipeline_loop(
                     }
                 }
                 host_bgr_opt = Some(frame);
+                dims
             }
-        }
+        };
 
         let t_track = Instant::now();
-        let (ref_w, ref_h) = reg.get_reference_crate_size();
-        let pred = reg.get_predicted_crate_centers();
-        let mut crates = segment_crates_and_packets(
-            &dets.boxes,
-            &dets.scores,
-            &dets.classes,
-            WORK_W,
-            WORK_H,
-            DEFAULT_HUD_HEIGHT as i32,
-            "auto",
-            ref_w,
-            ref_h,
+        let dt_inv = if cap_fps_ema > 1.0 { 1.0 / cap_fps_ema } else { 1.0 / 25.0 };
+        let (crates, active_idx, axis, gate_x, gate_y) = step_tracking_for_frame(
+            &dets,
+            work_w,
+            work_h,
             host_bgr_opt.as_ref(),
-            Some(&pred),
-        );
-        let (disps, vecs) = reg.update_and_regulate(
-            &mut crates,
-            WORK_W,
-            WORK_H,
-            "auto",
+            gray_160_opt,
+            &mut reg,
+            &mut motion,
             roi_margin,
             error_correction && !strict_mode,
+            dt_inv,
         );
-        let dt_inv = if cap_fps_ema > 1.0 { 1.0 / cap_fps_ema } else { 1.0 / 25.0 };
-        if let Some(g) = gray_160_opt {
-            let _ = motion.update_gray_160x120(g, WORK_W, WORK_H, &disps, Some(dt_inv), Some(&vecs));
-        } else if let Some(ref bgr) = host_bgr_opt {
-            let _ = motion.update(bgr, &disps, Some(dt_inv), Some(&vecs));
-        }
-
-        let axis = reg.motion_axis.clone();
-        let gate_x = WORK_W as f64 * 0.50;
-        let gate_y = WORK_H as f64 * 0.52;
-        let active_idx = select_active_crate_idx(&crates, &axis, gate_x, gate_y);
         let crates_in_view = crates.len();
 
         let (
@@ -649,37 +981,16 @@ fn run_pipeline_loop(
 
         // Auto-log exited crates through SQLite WAL + Shift CSV + AsyncSnapshotWriter
         if auto_log {
-            for ex in reg.collect_exited_crates(WORK_W, WORK_H, "auto", 6) {
-                let ev = evaluate_crate_fields(
-                    &ex.variant_counts,
-                    Some(&ex.dominant_id),
-                    ex.verified_packets,
-                    ex.expected_packets,
-                    ex.is_compensated,
-                    &ex.regulation_note,
-                    false,
-                );
-                let snap = ex.snapshot_frame.or_else(|| host_bgr_opt.clone());
-                if let Err(e) = state.persist_crate_and_emit(
-                    Some(ex.track_id),
-                    ev.dominant_id,
-                    ev.dominant_name,
-                    ex.raw_optical_packets,
-                    ev.verified_packets,
-                    ev.expected_packets,
-                    ev.total_liters,
-                    ev.total_value_rs,
-                    ev.is_compensated,
-                    ev.overlap_note,
-                    ev.verdict,
-                    ev.verdict_level,
-                    ex.variant_counts,
-                    snap,
-                ) {
-                    eprintln!("[Auto-log persistence error]: {e:#}");
-                }
-                reg.mark_logged(Some(ex.track_id));
-            }
+            flush_auto_log_exits(
+                &state,
+                &mut reg,
+                host_bgr_opt.as_ref(),
+                &mut retry_state,
+                work_w,
+                work_h,
+                frame_shift_epoch,
+                source_session_id,
+            );
         }
 
         let dt_track_ms = t_track.elapsed().as_secs_f64() * 1000.0;
@@ -778,10 +1089,17 @@ fn run_pipeline_loop(
             .timings
             .record(dt_decode_ms, dt_p1, dt_p2, dt_track_ms, dt_ov, dt_total_ms);
 
+        let active_tid = active_idx.map(|ai| crates[ai].track_id);
+        let active_logged_in_reg = active_idx.is_some_and(|ai| crates[ai].is_logged);
+
         {
             let mut rt = state.runtime.lock().unwrap_or_else(|e| e.into_inner());
+            let active_logged = active_logged_in_reg
+                || active_tid.is_some_and(|tid| rt.logged_tracks.contains(&(source_session_id, tid)));
             rt.source_frame_id = Some(cap_fid);
             rt.rtsp_reconnect_count = rtsp_rec;
+            rt.active_track_id = active_tid;
+            rt.active_track_logged = active_logged;
             if annotated_for_trigger.is_some() {
                 rt.annotated_frame = annotated_for_trigger;
             } else if !has_crate {
@@ -789,6 +1107,8 @@ fn run_pipeline_loop(
             }
             let st = &mut rt.current_frame;
             st.has_crate = has_crate;
+            st.active_track_id = active_tid;
+            st.active_is_logged = active_logged;
             st.conveyor_state = motion.current_state.as_str().to_string();
             st.conveyor_speed_px = py_round(motion.current_speed_px, 2);
             st.crates_in_view = crates_in_view;

@@ -11,9 +11,9 @@ pub mod webcam;
 pub use cuda_mem::{GST_MAP_CUDA_READ, MappedCudaNv12};
 pub use diagnostics::{
     check_cctv_online, check_gstreamer_capabilities, default_cctv_rtsp, get_gst_diagnostics,
-    mask_rtsp_url, parse_rtsp_host_port, record_gst_diagnostic,
+    has_cctv_credentials, mask_rtsp_url, parse_rtsp_host_port, record_gst_diagnostic,
 };
-pub use file::{VideoFileConfig, VideoFileReader};
+pub use file::{MAX_WORK_HEIGHT, MAX_WORK_WIDTH, VideoFileConfig, VideoFileReader, compute_work_dimensions};
 pub use jpeg::{
     DEFAULT_JPEG_QUALITY, EncodedFrame, JpegStreamHub, MjpegEncoder, SubscriberGuard,
     encode_bgr_jpeg,

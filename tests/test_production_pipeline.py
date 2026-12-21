@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import atexit
 import io
 import os
 from pathlib import Path
@@ -10,6 +11,14 @@ import sys
 import tempfile
 import threading
 import time
+
+if "AAVIN_DATA_DIR" not in os.environ:
+    _fallback_test_dir = tempfile.TemporaryDirectory(prefix="aavin_test_data_")
+    atexit.register(_fallback_test_dir.cleanup)
+    os.environ["AAVIN_DATA_DIR"] = _fallback_test_dir.name
+os.environ.setdefault("AAVIN_DISABLE_CAPTURE_START", "1")
+os.environ.setdefault("AAVIN_CAMERA_SOURCE", "sim")
+os.environ.setdefault("AAVIN_ENV_FILE", "/dev/null")
 
 import numpy as np
 import pytest
@@ -1091,14 +1100,15 @@ def test_error_correction_tolerance_pass_and_pure_vision_toggle(monkeypatch, tmp
 
     # Verify /api/settings toggles error_correction_enabled and persists in DB
     client = app.app.test_client()
-    r1 = client.post("/api/settings", json={"error_correction_enabled": False})
+    hdrs = {"Authorization": f"Bearer {app.API_TOKEN}"}
+    r1 = client.post("/api/settings", json={"error_correction_enabled": False}, headers=hdrs)
     assert r1.status_code == 200
     assert r1.get_json()["settings"]["error_correction_enabled"] is False
     assert app.state.error_correction_enabled is False
     assert app.db.get_setting("error_correction_enabled") == "0"
     assert client.get("/api/stats").get_json()["error_correction_enabled"] is False
 
-    r2 = client.post("/api/settings", json={"error_correction_enabled": True})
+    r2 = client.post("/api/settings", json={"error_correction_enabled": True}, headers=hdrs)
     assert r2.status_code == 200
     assert r2.get_json()["settings"]["error_correction_enabled"] is True
     assert app.state.error_correction_enabled is True
@@ -1274,6 +1284,225 @@ def test_stationary_crate_falls_back_to_belt_optical_flow():
         state = det_stopped.update(static_frame, [0.0], dt=1.0 / 25.0, crate_vectors=[(0.0, 0.0)])
         if step >= 4:
             assert state == ConveyorState.STOPPED
+
+
+def test_reset_shift_preserves_state_and_returns_error_on_db_failure(monkeypatch):
+    import app
+
+    client = app.app.test_client()
+    with app.state.lock:
+        orig_shift_id = app.state.shift_id
+        app.state.total_crates = 7
+        app.state.passed_crates = 6
+        app.state.defect_crates = 1
+        app.state.total_packets = 168
+
+    def fail_start_new_shift(*_args, **_kwargs):
+        raise sqlite3.OperationalError("simulated disk full during shift reset")
+
+    monkeypatch.setattr(app.db, "start_new_shift", fail_start_new_shift)
+    resp = client.post("/api/reset_shift", headers={"Authorization": f"Bearer {app.API_TOKEN}"})
+    assert resp.status_code >= 500
+    data = resp.get_json()
+    assert data["success"] is False
+    assert app.state.shift_id == orig_shift_id
+    assert app.state.total_crates == 7
+
+
+def test_manual_trigger_and_auto_exit_do_not_double_count_same_crate(monkeypatch):
+    import app
+
+    app.camera_stream.stop()
+    app.snapshot_writer.stop()
+    client = app.app.test_client()
+    hdrs = {"Authorization": f"Bearer {app.API_TOKEN}"}
+    # Reset cleanly first
+    r_reset = client.post("/api/reset_shift", headers=hdrs)
+    assert r_reset.status_code == 200
+
+    blank = np.full((720, 1280, 3), 120, dtype=np.uint8)
+    with app.camera_stream.switch_lock:
+        app.camera_stream.source_type = "sim"
+        app.camera_stream._reset_motion_detector()
+    monkeypatch.setattr(app.state, "auto_log_enabled", True)
+    monkeypatch.setattr(app.state, "error_correction_enabled", False)
+
+    # Move crate into center ROI so it has a real track_id and is ready
+    for step in range(8):
+        x1 = 240 + step * 35
+        boxes, scores, classes = _make_teammate_frame_detections(x1, x1 + 340, n_pkts=12)
+        ann, res = app.camera_stream._process_detections(
+            blank.copy(), boxes, scores, classes, 30.0, 5.0, raw_frame_bgr=blank
+        )
+        with app.camera_stream.frame_cond:
+            app.camera_stream.current_annotated_frame = ann
+        with app.state.lock:
+            app.state.current_frame_status = res
+
+    # 1. Manual trigger succeeds once
+    r1 = client.post("/api/trigger_crate", headers=hdrs)
+    assert r1.status_code == 200, r1.get_json()
+    assert app.state.total_crates == 1
+
+    # 2. Second manual trigger on same track MUST be rejected (409) and not double count
+    r2 = client.post("/api/trigger_crate", headers=hdrs)
+    assert r2.status_code == 409, r2.get_json()
+    assert app.state.total_crates == 1
+
+    # 3. Crate continues exiting ROI -> auto-log MUST NOT double count it
+    for step in range(8, 22):
+        x1 = 240 + step * 50
+        if x1 < 1250:
+            boxes, scores, classes = _make_teammate_frame_detections(x1, min(1279, x1 + 340), n_pkts=12)
+        else:
+            boxes = np.empty((0, 4), dtype=np.float32)
+            scores = np.empty((0,), dtype=np.float32)
+            classes = np.empty((0,), dtype=int)
+        ann, res = app.camera_stream._process_detections(
+            blank.copy(), boxes, scores, classes, 30.0, 5.0, raw_frame_bgr=blank
+        )
+        app.camera_stream._handle_crate_lifecycle(res, ann, now=100.0 + step * 0.04)
+
+    assert app.state.total_crates == 1
+
+
+def test_graceful_cleanup_closes_sse_and_chains_sigterm(monkeypatch):
+    import signal as _sig
+    import app
+
+    called = []
+
+    def fake_prev(signum, frame):
+        called.append((signum, frame))
+
+    monkeypatch.setattr(app, "_prev_sigterm", fake_prev)
+    monkeypatch.setattr(app, "_cleanup_done", False)
+    app.sse_broker.reopen()
+    app._SHUTDOWN_EVENT.clear()
+
+    q = app.sse_broker.subscribe()
+    try:
+        app._graceful_cleanup(_sig.SIGTERM, None)
+        assert app._SHUTDOWN_EVENT.is_set()
+        assert called == [(_sig.SIGTERM, None)]
+        assert q.get(timeout=0.5) is None
+    finally:
+        app.sse_broker.unsubscribe(q)
+        app._SHUTDOWN_EVENT.clear()
+        app.sse_broker.reopen()
+        app._cleanup_done = False
+
+
+def test_h6_python_auth_cors_and_rtsp_redaction(monkeypatch):
+    import app
+
+    client = app.app.test_client()
+
+    # Protected routes reject unauthenticated calls with 401
+    for method, path in [
+        ("GET", "/api/v1/diagnostics"),
+        ("GET", "/api/booth"),
+        ("POST", "/api/booth"),
+        ("POST", "/api/settings"),
+        ("POST", "/api/trigger_crate"),
+        ("POST", "/api/reset_shift"),
+        ("POST", "/api/upload_video"),
+    ]:
+        r = client.open(path, method=method, json={}) if method == "POST" and path != "/api/upload_video" else client.open(path, method=method)
+        assert r.status_code == 401, f"{method} {path} returned {r.status_code}"
+
+    # CORS never returns wildcard '*' for untrusted origins, and respects explicit AAVIN_CORS_ORIGINS
+    monkeypatch.setenv("AAVIN_CORS_ORIGINS", "https://trusted.local")
+    r_evil = client.get("/api/stats", headers={"Origin": "https://evil.example"})
+    assert "Access-Control-Allow-Origin" not in r_evil.headers
+    r_ok = client.get("/api/stats", headers={"Origin": "https://trusted.local"})
+    assert r_ok.headers.get("Access-Control-Allow-Origin") == "https://trusted.local"
+
+    # Rate-limit login failures cleanly (429 after 10 wrong tokens), then clear & succeed
+    with app._AUTH_FAILURES_LOCK:
+        app._AUTH_FAILURES.clear()
+    for _ in range(10):
+        bad = client.post("/api/auth/login", json={"token": "wrong-token"})
+        assert bad.status_code == 401
+    throttled = client.post("/api/auth/login", json={"token": "wrong-token"})
+    assert throttled.status_code == 429
+    with app._AUTH_FAILURES_LOCK:
+        app._AUTH_FAILURES.clear()
+
+    login = client.post("/api/auth/login", json={"token": app.API_TOKEN})
+    assert login.status_code == 200
+    assert client.get("/api/v1/diagnostics").status_code == 200
+
+    # RTSP redaction + missing credentials failure for alias
+    monkeypatch.delenv("AAVIN_CCTV_RTSP", raising=False)
+    monkeypatch.delenv("AAVIN_CCTV_PASS", raising=False)
+    ok_alias, msg_alias = app.camera_stream.switch_source("cctv")
+    assert ok_alias is False
+    assert "credentials" in msg_alias.lower()
+
+    class _DummyReader:
+        def __init__(self, url=None):
+            self.url = url
+        def stop(self):
+            pass
+
+    monkeypatch.setattr(app, "GstRTSPReader", _DummyReader)
+    ok_rtsp, msg_rtsp = app.camera_stream.switch_source("rtsp://admin:TopSecret42@10.9.8.7:554/live/ch0")
+    assert ok_rtsp is True
+    assert "TopSecret42" not in msg_rtsp
+    assert "TopSecret42" not in str(app.state.camera_index)
+    assert "TopSecret42" not in app.camera_stream.active_source_label
+    diag_json = client.get("/api/v1/diagnostics").get_data(as_text=True)
+    assert "TopSecret42" not in diag_json
+
+
+def test_h7_h11_python_upload_confinement_and_disk_quota(monkeypatch, tmp_path):
+    import app
+
+    hdrs = {"Authorization": f"Bearer {app.API_TOKEN}"}
+    client = app.app.test_client()
+
+    outside_vid = tmp_path / "outside.mp4"
+    outside_vid.write_bytes(b"FAKE")
+    assert app._resolve_upload_file(f"file:{outside_vid}") is None
+    assert app._resolve_upload_file("file:../outside.mp4") is None
+    assert app._resolve_upload_file("file:bad.txt") is None
+
+    # Disallow ROOT_DIR fallback even if a file exists at ROOT_DIR/part_outside.mp4
+    ok_switch, _ = app.camera_stream.switch_source(f"file:{outside_vid.name}")
+    assert ok_switch is False
+
+    # Bad extension -> 400
+    r_bad = client.post(
+        "/api/upload_video",
+        data={"video": (io.BytesIO(b"hello"), "script.sh")},
+        content_type="multipart/form-data",
+        headers=hdrs,
+    )
+    assert r_bad.status_code == 400
+
+    # Quota exceeded -> 507 and clean temp cleanup
+    monkeypatch.setenv("AAVIN_MAX_UPLOAD_DIR_BYTES", "32")
+    r_quota = client.post(
+        "/api/upload_video",
+        data={"video": (io.BytesIO(b"X" * 64), "too_big.mp4")},
+        content_type="multipart/form-data",
+        headers=hdrs,
+    )
+    assert r_quota.status_code == 507
+    monkeypatch.delenv("AAVIN_MAX_UPLOAD_DIR_BYTES", raising=False)
+
+    # Corrupt/un-decodable mp4 -> returns 400 (not 200) when switch_source fails
+    r_corrupt = client.post(
+        "/api/upload_video",
+        data={"video": (io.BytesIO(b"not-a-valid-mp4"), "broken.mp4")},
+        content_type="multipart/form-data",
+        headers=hdrs,
+    )
+    assert r_corrupt.status_code == 400
+    assert r_corrupt.get_json()["success"] is False
+
+
 
 
 

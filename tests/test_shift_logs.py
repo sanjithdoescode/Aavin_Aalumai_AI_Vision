@@ -120,6 +120,109 @@ class ShiftLogsTests(unittest.TestCase):
             # Path traversal must be rejected
             self.assertIsNone(resolve_shift_csv_path(logs_dir, "..", "Week-48", "2026-11-29", "Evening_Shift"))
 
+    def test_colliding_legacy_crate_ids_disambiguated_by_timestamp(self):
+        import sqlite3
+        from db import ProductionDB
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            db_path = tmp_path / "legacy.db"
+            # Seed pre-existing legacy DB tables + duplicate crate_ids BEFORE opening ProductionDB
+            with sqlite3.connect(db_path) as conn:
+                conn.executescript(
+                    """
+                    CREATE TABLE shifts (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        started_at TEXT NOT NULL,
+                        is_active INTEGER NOT NULL DEFAULT 1,
+                        total_crates INTEGER NOT NULL DEFAULT 0,
+                        passed_crates INTEGER NOT NULL DEFAULT 0,
+                        defect_crates INTEGER NOT NULL DEFAULT 0,
+                        total_packets INTEGER NOT NULL DEFAULT 0,
+                        total_liters REAL NOT NULL DEFAULT 0.0,
+                        total_value_rs REAL NOT NULL DEFAULT 0.0,
+                        crate_variant_counts TEXT NOT NULL DEFAULT '{}',
+                        variant_counts TEXT NOT NULL DEFAULT '{}'
+                    );
+                    CREATE TABLE crates (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        shift_id INTEGER NOT NULL,
+                        crate_id TEXT NOT NULL,
+                        created_at TEXT NOT NULL,
+                        timestamp_str TEXT NOT NULL,
+                        dominant_id TEXT NOT NULL,
+                        dominant_name TEXT NOT NULL,
+                        raw_optical_packets INTEGER NOT NULL,
+                        verified_packets INTEGER NOT NULL,
+                        expected_packets INTEGER NOT NULL,
+                        total_liters REAL NOT NULL,
+                        total_value_rs REAL NOT NULL,
+                        is_compensated INTEGER NOT NULL DEFAULT 0,
+                        overlap_note TEXT NOT NULL DEFAULT '',
+                        verdict TEXT NOT NULL,
+                        verdict_level TEXT NOT NULL,
+                        breakdown_json TEXT NOT NULL DEFAULT '{}',
+                        snapshot_url TEXT NOT NULL DEFAULT '',
+                        thumbnail_url TEXT NOT NULL DEFAULT ''
+                    );
+                    """
+                )
+                conn.execute("INSERT INTO shifts (id, started_at, is_active) VALUES (1, '2026-12-02T00:00:00', 0)")
+                conn.execute("INSERT INTO shifts (id, started_at, is_active) VALUES (2, '2026-12-07T00:00:00', 1)")
+                conn.execute(
+                    """INSERT INTO crates (
+                        shift_id, crate_id, created_at, timestamp_str, dominant_id, dominant_name,
+                        raw_optical_packets, verified_packets, expected_packets, total_liters, total_value_rs,
+                        is_compensated, overlap_note, verdict, verdict_level, breakdown_json, snapshot_url, thumbnail_url
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                    (
+                        1, "CR-005937-014", "2026-12-02 00:59:37", "00:59:37", "blue_200", "Aavin Delite 200ml",
+                        24, 60, 60, 12.0, 600.0, 1, "Layer Stack", "PASSED (12.0L / 60 Pkts)", "pass",
+                        '{"blue_200": 60}', "/snapshots/crate_CR-005937-014.jpg", "/snapshots/thumb_CR-005937-014.jpg",
+                    ),
+                )
+                conn.execute(
+                    """INSERT INTO crates (
+                        shift_id, crate_id, created_at, timestamp_str, dominant_id, dominant_name,
+                        raw_optical_packets, verified_packets, expected_packets, total_liters, total_value_rs,
+                        is_compensated, overlap_note, verdict, verdict_level, breakdown_json, snapshot_url, thumbnail_url
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                    (
+                        2, "CR-005937-014", "2026-12-07 00:59:37", "00:59:37", "blue_500", "Aavin Delite 500ml",
+                        10, 10, 24, 5.0, 220.0, 0, "", "UNDERFILLED (10/24)", "defect",
+                        '{"blue_500": 10}', "/snapshots/crate_CR-005937-014.jpg", "/snapshots/thumb_CR-005937-014.jpg",
+                    ),
+                )
+
+            db = ProductionDB(db_path)
+            with self.assertRaises(sqlite3.IntegrityError):
+                db.insert_crate(2, {
+                    "crate_id": "CR-005937-014",
+                    "timestamp": "00:59:37",
+                    "dominant_id": "blue_500",
+                    "dominant_name": "Aavin Delite 500ml",
+                    "verdict": "PASSED",
+                })
+
+            logs_dir = tmp_path / "logs"
+            append_crate_to_shift_log(
+                logs_dir,
+                datetime(2026, 12, 2, 0, 59, 37),
+                {"crate_id": "CR-005937-014", "verdict": "PASSED (12.0L / 60 Pkts)", "total_packets": 60,
+                 "total_liters": 12.0, "total_value_rs": 600.0, "breakdown": {"blue_200": 60}},
+            )
+            append_crate_to_shift_log(
+                logs_dir,
+                datetime(2026, 12, 7, 0, 59, 37),
+                {"crate_id": "CR-005937-014", "verdict": "UNDERFILLED (10/24)", "total_packets": 10,
+                 "total_liters": 5.0, "total_value_rs": 220.0, "breakdown": {"blue_500": 10}},
+            )
+
+            dec2 = read_shift_folder_records(logs_dir, "2026-12", "Week-49", "2026-12-01", "Night_Shift", db=db)
+            dec7 = read_shift_folder_records(logs_dir, "2026-12", "Week-49", "2026-12-06", "Night_Shift", db=db)
+            self.assertEqual(dec2[0]["verified_packets"], 60)
+            self.assertEqual(dec7[0]["verified_packets"], 10)
+
 
 if __name__ == "__main__":
     unittest.main()

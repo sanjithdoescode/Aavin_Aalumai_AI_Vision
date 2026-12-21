@@ -33,10 +33,11 @@ export function navigateTo(href: string) {
   }
 }
 
-export function Navbar({ path, live, connectionLabel, children }: {
+export function Navbar({ path, live, connectionLabel, authControls, children }: {
   path: string;
   live: boolean;
   connectionLabel: string;
+  authControls?: ReactNode;
   children: ReactNode;
 }) {
   return (
@@ -73,6 +74,7 @@ export function Navbar({ path, live, connectionLabel, children }: {
         maxSidebarWidth={320}
         headerActions={
           <div className="flex shrink-0 items-center gap-2 sm:gap-3">
+            {authControls}
             <span role="status" className={`connection-badge ${live ? 'connection-live' : 'connection-waiting'}`}>
               <span aria-hidden="true" />
               {connectionLabel}

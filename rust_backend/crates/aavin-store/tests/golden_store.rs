@@ -123,6 +123,204 @@ fn snapshot_writer_writes_full_and_thumb() {
 }
 
 #[test]
+fn isolated_schema_and_legacy_db_compatibility() {
+    let tmp = scratch_dir("compat");
+    let copy_db = tmp.join("aavin_compat.db");
+
+    // Seed a deterministic SQLite fixture matching the production 5-table schema,
+    // including historical duplicate crate_id records from earlier deployments.
+    {
+        let conn = rusqlite::Connection::open(&copy_db).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE shifts (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                started_at TEXT NOT NULL,
+                is_active INTEGER NOT NULL DEFAULT 1,
+                total_crates INTEGER NOT NULL DEFAULT 0,
+                passed_crates INTEGER NOT NULL DEFAULT 0,
+                defect_crates INTEGER NOT NULL DEFAULT 0,
+                total_packets INTEGER NOT NULL DEFAULT 0,
+                total_liters REAL NOT NULL DEFAULT 0.0,
+                total_value_rs REAL NOT NULL DEFAULT 0.0,
+                crate_variant_counts TEXT NOT NULL DEFAULT '{}',
+                variant_counts TEXT NOT NULL DEFAULT '{}'
+            );
+            CREATE TABLE crates (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                shift_id INTEGER NOT NULL,
+                crate_id TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                timestamp_str TEXT NOT NULL,
+                dominant_id TEXT NOT NULL,
+                dominant_name TEXT NOT NULL,
+                raw_optical_packets INTEGER NOT NULL,
+                verified_packets INTEGER NOT NULL,
+                expected_packets INTEGER NOT NULL,
+                total_liters REAL NOT NULL,
+                total_value_rs REAL NOT NULL,
+                is_compensated INTEGER NOT NULL DEFAULT 0,
+                overlap_note TEXT NOT NULL DEFAULT '',
+                verdict TEXT NOT NULL,
+                verdict_level TEXT NOT NULL,
+                breakdown_json TEXT NOT NULL DEFAULT '{}',
+                snapshot_url TEXT NOT NULL DEFAULT '',
+                thumbnail_url TEXT NOT NULL DEFAULT ''
+            );
+            CREATE TABLE alerts (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                shift_id INTEGER NOT NULL,
+                created_at TEXT NOT NULL,
+                timestamp_str TEXT NOT NULL,
+                message TEXT NOT NULL,
+                level TEXT NOT NULL,
+                crate_id TEXT
+            );
+            CREATE TABLE booth_state (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                booth_id TEXT NOT NULL,
+                name TEXT NOT NULL,
+                vehicle_no TEXT NOT NULL,
+                requirements_json TEXT NOT NULL,
+                loaded_json TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            CREATE TABLE app_settings (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            INSERT INTO shifts (id, started_at, is_active, total_crates, passed_crates, total_packets, total_liters, total_value_rs)
+            VALUES (1, '2026-12-02T00:50:00', 0, 1, 1, 60, 12.0, 600.0),
+                   (2, '2026-12-07T00:50:00', 1, 1, 0, 10, 5.0, 220.0);
+            INSERT INTO crates (
+                shift_id, crate_id, created_at, timestamp_str, dominant_id, dominant_name,
+                raw_optical_packets, verified_packets, expected_packets, total_liters, total_value_rs,
+                is_compensated, overlap_note, verdict, verdict_level, breakdown_json, snapshot_url, thumbnail_url
+            ) VALUES
+                (1, 'CR-005937-014', '2026-12-02 00:59:37', '00:59:37', 'blue_200', 'Aavin Delite 200ml', 24, 60, 60, 12.0, 600.0, 1, 'Layer Stack', 'PASSED (12.0L / 60 Pkts)', 'pass', '{\"blue_200\":60}', '/snapshots/crate_CR-005937-014.jpg', '/snapshots/thumb_CR-005937-014.jpg'),
+                (2, 'CR-005937-014', '2026-12-07 00:59:37', '00:59:37', 'blue_500', 'Aavin Delite 500ml', 10, 10, 24, 5.0, 220.0, 0, '', 'UNDERFILLED (10/24)', 'defect', '{\"blue_500\":10}', '/snapshots/crate_CR-005937-014.jpg', '/snapshots/thumb_CR-005937-014.jpg');",
+        )
+        .unwrap();
+    }
+
+    let db = ProductionDB::open(&copy_db).expect("open deterministic compat db");
+    let before_count = db.count_all_crates().unwrap();
+    assert_eq!(before_count, 2);
+
+    let (dc, dv) = ProductionDB::default_crate_and_variant_maps();
+    let shift = db.get_or_create_active_shift(&dc, &dv).unwrap();
+    assert_eq!(shift.shift_id, 2);
+    assert_eq!(shift.total_crates, 1);
+
+    let mut booth = db.get_or_init_booth(&default_booth_state()).unwrap();
+    booth.loaded.entry("blue_500".to_string()).and_modify(|v| *v += 24).or_insert(24);
+    let crate_rec = CrateRecord {
+        crate_id: "RS-PARITY-001".to_string(),
+        timestamp: "23:59:59".to_string(),
+        dominant_name: "Aavin Delite 500ml".to_string(),
+        dominant_id: "blue_500".to_string(),
+        raw_optical_packets: 24,
+        verified_packets: 24,
+        total_packets: 24,
+        is_compensated: false,
+        overlap_note: "Parity test".to_string(),
+        expected_packets: 24,
+        total_liters: 12.0,
+        total_value_rs: 528.0,
+        verdict: "PASSED (12.0L / 24 Pkts)".to_string(),
+        verdict_level: "pass".to_string(),
+        breakdown: BTreeMap::from([("blue_500".to_string(), 24)]),
+        snapshot_url: "/snapshots/crate_RS-PARITY-001.jpg".to_string(),
+        thumbnail_url: "/snapshots/thumb_RS-PARITY-001.jpg".to_string(),
+    };
+    let totals = ShiftTotalsUpdate {
+        total_crates: shift.total_crates + 1,
+        passed_crates: shift.passed_crates + 1,
+        defect_crates: shift.defect_crates,
+        total_packets: shift.total_packets + 24,
+        total_liters: shift.total_liters + 12.0,
+        total_value_rs: shift.total_value_rs + 528.0,
+        crate_variant_counts: shift.crate_variant_counts.clone(),
+        variant_counts: shift.variant_counts.clone(),
+    };
+    db.persist_inspection(shift.shift_id, &crate_rec, &totals, &booth, None)
+        .expect("persist inspection on compat fixture");
+    assert_eq!(db.count_all_crates().unwrap(), before_count + 1);
+    let lookup = db.get_crates_by_ids(&["RS-PARITY-001".to_string()]).unwrap();
+    assert!(lookup.contains_key("RS-PARITY-001"));
+
+    db.set_setting("error_correction_enabled", "0").unwrap();
+    assert_eq!(db.get_setting("error_correction_enabled").unwrap().as_deref(), Some("0"));
+
+    // C2: Duplicate crate_id insert must be rejected for new inspections while preserving legacy duplicates
+    assert!(
+        db.persist_inspection(shift.shift_id, &crate_rec, &totals, &booth, None)
+            .is_err(),
+        "Duplicate crate_id insert should fail DB uniqueness check"
+    );
+
+    // C2: Historical shift CSV lookups must disambiguate colliding crate_ids by timestamp/shift
+    let logs_dir = tmp.join("logs");
+    let dt_dec2 = parse_timestamp("2026-12-02T00:59:37").unwrap();
+    let rec_dec2 = CrateRecord {
+        crate_id: "CR-005937-014".to_string(),
+        timestamp: "00:59:37".to_string(),
+        dominant_name: "Aavin Delite 200ml".to_string(),
+        dominant_id: "blue_200".to_string(),
+        raw_optical_packets: 24,
+        verified_packets: 60,
+        total_packets: 60,
+        is_compensated: true,
+        overlap_note: "Layer Stack".to_string(),
+        expected_packets: 60,
+        total_liters: 12.0,
+        total_value_rs: 600.0,
+        verdict: "PASSED (12.0L / 60 Pkts)".to_string(),
+        verdict_level: "pass".to_string(),
+        breakdown: BTreeMap::from([("blue_200".to_string(), 60)]),
+        snapshot_url: "/snapshots/crate_CR-005937-014.jpg".to_string(),
+        thumbnail_url: "/snapshots/thumb_CR-005937-014.jpg".to_string(),
+    };
+    let dt_dec7 = parse_timestamp("2026-12-07T00:59:37").unwrap();
+    let rec_dec7 = CrateRecord {
+        crate_id: "CR-005937-014".to_string(),
+        timestamp: "00:59:37".to_string(),
+        dominant_name: "Aavin Delite 500ml".to_string(),
+        dominant_id: "blue_500".to_string(),
+        raw_optical_packets: 10,
+        verified_packets: 10,
+        total_packets: 10,
+        is_compensated: false,
+        overlap_note: String::new(),
+        expected_packets: 24,
+        total_liters: 5.0,
+        total_value_rs: 220.0,
+        verdict: "UNDERFILLED (10/24)".to_string(),
+        verdict_level: "defect".to_string(),
+        breakdown: BTreeMap::from([("blue_500".to_string(), 10)]),
+        snapshot_url: "/snapshots/crate_CR-005937-014.jpg".to_string(),
+        thumbnail_url: "/snapshots/thumb_CR-005937-014.jpg".to_string(),
+    };
+    append_crate_to_shift_log(&logs_dir, dt_dec2, &rec_dec2).unwrap();
+    append_crate_to_shift_log(&logs_dir, dt_dec7, &rec_dec7).unwrap();
+
+    // Note: 00:59:37 belongs to previous operational day's Night_Shift
+    let got_dec2 = read_shift_folder_records(
+        &logs_dir, "2026-12", "Week-49", "2026-12-01", "Night_Shift", Some(&db), 50,
+    )
+    .unwrap();
+    let got_dec7 = read_shift_folder_records(
+        &logs_dir, "2026-12", "Week-49", "2026-12-06", "Night_Shift", Some(&db), 50,
+    )
+    .unwrap();
+    assert_eq!(got_dec2[0].verified_packets, 60);
+    assert_eq!(got_dec7[0].verified_packets, 10);
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+#[ignore = "requires populated web_dashboard/aavin_production.db; run manually with --ignored"]
 fn isolated_production_db_copy_compatibility() {
     let prod_db = project_root().join("web_dashboard/aavin_production.db");
     assert!(prod_db.exists(), "expected production DB at {}", prod_db.display());
