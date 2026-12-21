@@ -544,8 +544,8 @@ export function AuditLog({ crates, unavailable, loaded }: { crates: CrateRecord[
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-200">
-                {visible.map((crate) => (
-                  <tr key={crate.crate_id} className="hover:bg-blue-50/40">
+                {visible.map((crate, idx) => (
+                  <tr key={`${crate.crate_id}-${crate.timestamp}-${firstIndex + idx}`} className="hover:bg-blue-50/40">
                     <td className="py-2 pl-4 pr-2">
                       <Button
                         variant="ghost"
