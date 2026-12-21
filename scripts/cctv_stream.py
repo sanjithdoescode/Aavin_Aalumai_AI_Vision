@@ -26,14 +26,18 @@ logger = logging.getLogger("cctv_stream")
 # Configurable credentials and endpoint for the Hi-Focus HIPC-T4515-ADLS-I2
 # Priority: AAVIN_CCTV_RTSP -> Construct from AAVIN_CCTV_USER / PASS / HOST / PORT / PATH -> Default
 DEFAULT_CCTV_USER = os.environ.get("AAVIN_CCTV_USER", "admin")
-DEFAULT_CCTV_PASS = os.environ.get("AAVIN_CCTV_PASS", "Aavinaalumai_12")
+DEFAULT_CCTV_PASS = os.environ.get("AAVIN_CCTV_PASS", "")
 DEFAULT_CCTV_HOST = os.environ.get("AAVIN_CCTV_HOST", "192.168.1.2")
 DEFAULT_CCTV_PORT = int(os.environ.get("AAVIN_CCTV_PORT", "554"))
 DEFAULT_CCTV_PATH = os.environ.get("AAVIN_CCTV_PATH", "live/ch0")
 
 DEFAULT_CCTV_RTSP = os.environ.get(
     "AAVIN_CCTV_RTSP",
-    f"rtsp://{DEFAULT_CCTV_USER}:{DEFAULT_CCTV_PASS}@{DEFAULT_CCTV_HOST}:{DEFAULT_CCTV_PORT}/{DEFAULT_CCTV_PATH}"
+    (
+        f"rtsp://{DEFAULT_CCTV_USER}:{DEFAULT_CCTV_PASS}@{DEFAULT_CCTV_HOST}:{DEFAULT_CCTV_PORT}/{DEFAULT_CCTV_PATH}"
+        if DEFAULT_CCTV_PASS
+        else f"rtsp://{DEFAULT_CCTV_HOST}:{DEFAULT_CCTV_PORT}/{DEFAULT_CCTV_PATH}"
+    ),
 )
 
 # Global GStreamer capability cache and stderr ring buffer

@@ -15,13 +15,17 @@ import sys
 
 # Server Socket Binding
 # Defaults to Unix domain socket under /run/aavin-vision/gunicorn.sock when running behind Nginx,
-# or fallback to TCP binding (0.0.0.0:5000) when launched standalone.
+# or fallback to localhost TCP binding (127.0.0.1:5000) when launched standalone.
 socket_dir = "/run/aavin-vision"
-if os.environ.get("AAVIN_USE_SOCKET") == "1" or (os.path.isdir(socket_dir) and "AAVIN_PORT" not in os.environ and "AAVIN_BIND" not in os.environ):
+if os.environ.get("AAVIN_SOCKET_PATH"):
+    sock = os.environ["AAVIN_SOCKET_PATH"]
+    bind = sock if sock.startswith("unix:") else f"unix:{sock}"
+    umask = 0o007
+elif os.environ.get("AAVIN_USE_SOCKET") == "1" or (os.path.isdir(socket_dir) and "AAVIN_PORT" not in os.environ and "AAVIN_BIND" not in os.environ):
     bind = f"unix:{socket_dir}/gunicorn.sock"
     umask = 0o007
 else:
-    bind = os.environ.get("AAVIN_BIND", f"{os.environ.get('AAVIN_HOST', '0.0.0.0')}:{os.environ.get('AAVIN_PORT', '5000')}")
+    bind = os.environ.get("AAVIN_BIND", f"{os.environ.get('AAVIN_HOST', '127.0.0.1')}:{os.environ.get('AAVIN_PORT', '5000')}")
 backlog = 2048
 
 # Worker Model & Concurrency
