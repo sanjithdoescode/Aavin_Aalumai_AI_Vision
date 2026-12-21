@@ -19,7 +19,7 @@ sys.path.insert(0, str(PROJECT_ROOT / "web_dashboard"))
 sys.path.insert(0, str(PROJECT_ROOT / "scripts"))
 
 from db import ProductionDB
-from conveyor_crate_tracker import ConveyorCrateTracker, ConveyorState
+from conveyor_crate_tracker import ConveyorCrateTracker, ConveyorMotionDetector, ConveyorState
 from performance import LatestFrame, read_bgr_frame
 
 
@@ -1159,6 +1159,122 @@ def test_pass_once_and_move_on_locks_passed_and_shifts_focus(monkeypatch):
     assert len(logged) == 1
     assert logged[0]["verified_packets"] == 12
     assert logged[0]["verdict_level"] == "pass"
+
+
+def test_ref_crate_w_poisoning_prevention_and_self_healing():
+    import app
+
+    app.camera_stream.stop()
+    app.snapshot_writer.stop()
+
+    reg = app.CrateAccuracyRegulator()
+    img_w, img_h = 1280, 720
+
+    # 1. Calibrate on normal 430x360 crates
+    for step in range(8):
+        x1 = 220 + step * 35
+        crate = [{
+            "bbox": [x1, 160, x1 + 430, 520],
+            "raw_bbox": [x1, 160, x1 + 430, 520],
+            "center": (x1 + 215.0, 340.0),
+            "variant_counts": {"blue_500": 24},
+            "weighted_variants": {"blue_500": 21.6},
+            "total_optical_packets": 24,
+            "is_explicit_box": True,
+        }]
+        reg.update_and_regulate(crate, img_w, img_h, axis_hint="horizontal")
+    assert reg.ref_crate_w is not None and 420.0 <= reg.ref_crate_w <= 440.0
+
+    # 2. Unsplit wide 700x440 box (<8 pkts) lingering for 35 frames must NOT poison ref_crate_w
+    for _ in range(35):
+        wide = [{
+            "bbox": [250, 120, 950, 560],
+            "raw_bbox": [250, 120, 950, 560],
+            "center": (600.0, 340.0),
+            "variant_counts": {"blue_500": 5},
+            "weighted_variants": {"blue_500": 4.2},
+            "total_optical_packets": 5,
+            "is_explicit_box": True,
+        }]
+        reg.update_and_regulate(wide, img_w, img_h, axis_hint="horizontal")
+
+    for _ in range(14):
+        reg.update_and_regulate([], img_w, img_h, axis_hint="horizontal")
+
+    # 3. Next normal 430x360 crate must still enter ROI and pass-lock
+    saw_in_roi = False
+    saw_locked = False
+    for step in range(15):
+        x1 = 220 + step * 35
+        crate = [{
+            "bbox": [x1, 160, x1 + 430, 520],
+            "raw_bbox": [x1, 160, x1 + 430, 520],
+            "center": (x1 + 215.0, 340.0),
+            "variant_counts": {"blue_500": 24},
+            "weighted_variants": {"blue_500": 21.6},
+            "total_optical_packets": 24,
+            "is_explicit_box": True,
+        }]
+        out, _, _ = reg.update_and_regulate(crate, img_w, img_h, axis_hint="horizontal")
+        if out[0]["in_roi"]:
+            saw_in_roi = True
+        if out[0]["is_passed_locked"]:
+            saw_locked = True
+    assert saw_in_roi is True
+    assert saw_locked is True
+
+    # 4. Self-healing check if ref_crate_w was already artificially drifted to 720px
+    reg2 = app.CrateAccuracyRegulator()
+    reg2.motion_axis = "horizontal"
+    reg2.ref_crate_w = 720.0
+    reg2.ref_crate_h = 460.0
+    healed_in_roi = False
+    for _ in range(3):
+        for step in range(12):
+            x1 = 240 + step * 35
+            crate = [{
+                "bbox": [x1, 160, x1 + 430, 520],
+                "raw_bbox": [x1, 160, x1 + 430, 520],
+                "center": (x1 + 215.0, 340.0),
+                "variant_counts": {"blue_500": 24},
+                "weighted_variants": {"blue_500": 21.6},
+                "total_optical_packets": 24,
+                "is_explicit_box": True,
+            }]
+            out, _, _ = reg2.update_and_regulate(crate, img_w, img_h, axis_hint="horizontal")
+            if out[0]["in_roi"]:
+                healed_in_roi = True
+        for _ in range(14):
+            reg2.update_and_regulate([], img_w, img_h, axis_hint="horizontal")
+    assert healed_in_roi is True
+
+
+def test_stationary_crate_falls_back_to_belt_optical_flow():
+    import cv2
+
+    det = ConveyorMotionDetector(speed_threshold=1.2, history_len=10)
+    h, w = 720, 1280
+    for step in range(10):
+        frame = np.full((h, w, 3), 20, dtype=np.uint8)
+        shift = step * 6
+        for y in range(210, 500, 64):
+            for x in range(0, w, 48):
+                sx = (x + shift) % w
+                cv2.rectangle(frame, (sx, y), (min(w - 1, sx + 20), min(h - 1, y + 24)), (225, 225, 225), -1)
+        state = det.update(frame, [0.0], dt=1.0 / 25.0, crate_vectors=[(0.0, 0.0)])
+        if step >= 4:
+            assert state == ConveyorState.MOVING
+
+    det_stopped = ConveyorMotionDetector(speed_threshold=1.2, history_len=10)
+    static_frame = np.full((h, w, 3), 20, dtype=np.uint8)
+    for y in range(210, 500, 64):
+        for x in range(0, w, 48):
+            cv2.rectangle(static_frame, (x, y), (min(w - 1, x + 20), min(h - 1, y + 24)), (225, 225, 225), -1)
+    for step in range(10):
+        state = det_stopped.update(static_frame, [0.0], dt=1.0 / 25.0, crate_vectors=[(0.0, 0.0)])
+        if step >= 4:
+            assert state == ConveyorState.STOPPED
+
 
 
 

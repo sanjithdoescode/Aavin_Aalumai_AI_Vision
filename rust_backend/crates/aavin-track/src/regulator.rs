@@ -87,6 +87,7 @@ pub struct CrateTrackRecord {
     pub is_logged: bool,
     pub is_passed_locked: bool,
     pub pass_confirm_frames: i64,
+    pub ref_samples_pushed: u8,
     pub raw_optical_packets: i64,
     pub temporal_smoothed_packets: i64,
     pub verified_packets: i64,
@@ -124,6 +125,7 @@ impl CrateTrackRecord {
             is_logged: false,
             is_passed_locked: false,
             pass_confirm_frames: 0,
+            ref_samples_pushed: 0,
             raw_optical_packets: 0,
             temporal_smoothed_packets: 0,
             verified_packets: 0,
@@ -174,6 +176,7 @@ pub struct CrateAccuracyRegulator {
     ref_h_samples: VecDeque<f64>,
     pub ref_crate_w: Option<f64>,
     pub ref_crate_h: Option<f64>,
+    roi_span_reject_streak: usize,
 }
 
 impl Default for CrateAccuracyRegulator {
@@ -198,6 +201,7 @@ impl CrateAccuracyRegulator {
             ref_h_samples: VecDeque::with_capacity(30),
             ref_crate_w: None,
             ref_crate_h: None,
+            roi_span_reject_streak: 0,
         }
     }
 
@@ -212,6 +216,7 @@ impl CrateAccuracyRegulator {
         self.ref_h_samples.clear();
         self.ref_crate_w = None;
         self.ref_crate_h = None;
+        self.roi_span_reject_streak = 0;
     }
 
     pub fn get_reference_crate_size(&self) -> (Option<f64>, Option<f64>) {
@@ -757,6 +762,61 @@ impl CrateAccuracyRegulator {
         (in_band && !is_clipped, is_clipped)
     }
 
+    fn is_center_crate_rejected_only_by_ref(
+        &self,
+        bbox: [i32; 4],
+        img_w: usize,
+        img_h: usize,
+        is_explicit_box: bool,
+        roi_margin: f64,
+        raw_pkt_count: i64,
+    ) -> bool {
+        if !is_explicit_box
+            || raw_pkt_count < 8
+            || (self.ref_crate_w.is_none() && self.ref_crate_h.is_none())
+        {
+            return false;
+        }
+        let [bx1, by1, bx2, by2] = bbox;
+        let cx = (bx1 + bx2) as f64 / 2.0;
+        let cy = (by1 + by2) as f64 / 2.0;
+        let bw = (bx2 - bx1).max(1) as f64;
+        let bh = (by2 - by1).max(1) as f64;
+        let fw = img_w.max(1) as f64;
+        let fh = img_h.max(1) as f64;
+        let aspect = bw / bh;
+        if !(0.50..=1.75).contains(&aspect)
+            || bw < 0.22 * fw
+            || bw > 0.58 * fw
+            || bh > 0.68 * fh
+        {
+            return false;
+        }
+
+        let roi_margin = roi_margin.clamp(0.08, 0.35);
+        let mx = ((fw * 0.045) as i32).max(24);
+        let my = ((fh * 0.045) as i32).max(20);
+        let clipped_x = bx1 <= mx || bx2 >= img_w as i32 - mx;
+        let clipped_y = by1 <= my || by2 >= img_h as i32 - my;
+        if clipped_x || clipped_y {
+            return false;
+        }
+
+        match self.motion_axis.as_str() {
+            "horizontal" => {
+                let in_band = cx >= roi_margin * fw && cx <= (1.0 - roi_margin) * fw;
+                in_band && self.ref_crate_w.is_some_and(|rw| bw < 0.78 * rw)
+            }
+            "vertical" => {
+                let in_band = cy >= roi_margin * fh && cy <= (1.0 - roi_margin) * fh;
+                in_band
+                    && (self.ref_crate_h.is_some_and(|rh| bh < 0.78 * rh)
+                        || self.ref_crate_w.is_some_and(|rw| bw < 0.78 * rw))
+            }
+            _ => false,
+        }
+    }
+
     pub fn compute_iou(a: [i32; 4], b: [i32; 4]) -> f64 {
         let xa = a[0].max(b[0]);
         let ya = a[1].max(b[1]);
@@ -953,8 +1013,25 @@ impl CrateAccuracyRegulator {
 
                     let bw_c = (roi_box[2] - roi_box[0]).max(1) as f64;
                     let bh_c = (roi_box[3] - roi_box[1]).max(1) as f64;
+                    let fw_c = img_w.max(1) as f64;
+                    let fh_c = img_h.max(1) as f64;
                     let aspect_c = bw_c / bh_c;
-                    if cr.is_explicit_box && !is_clipped && (0.50..=1.75).contains(&aspect_c) && raw_pkt_count <= 32 {
+                    let plausible_single_crate = bw_c <= 0.58 * fw_c && bh_c <= 0.68 * fh_c;
+                    let within_ref_band = self
+                        .ref_crate_w
+                        .is_none_or(|rw| (0.65 * rw..=1.35 * rw).contains(&bw_c))
+                        && self
+                            .ref_crate_h
+                            .is_none_or(|rh| (0.65 * rh..=1.35 * rh).contains(&bh_c));
+                    if cr.is_explicit_box
+                        && !is_clipped
+                        && (0.50..=1.75).contains(&aspect_c)
+                        && (6..=32).contains(&raw_pkt_count)
+                        && plausible_single_crate
+                        && within_ref_band
+                        && tr.ref_samples_pushed < 3
+                    {
+                        tr.ref_samples_pushed += 1;
                         push_bounded(&mut self.ref_w_samples, bw_c, 30);
                         push_bounded(&mut self.ref_h_samples, bh_c, 30);
                         if self.ref_w_samples.len() >= 3 {
@@ -964,6 +1041,7 @@ impl CrateAccuracyRegulator {
                             self.ref_crate_h = Some(median_f64(&mut hs));
                         }
                     }
+                    self.roi_span_reject_streak = 0;
                 } else {
                     tr.consecutive_roi_frames = 0;
                     if !tr.entered_center_gate && !tr.is_passed_locked {
@@ -976,6 +1054,26 @@ impl CrateAccuracyRegulator {
                         tr.best_snapshot_frame = None;
                         tr.best_snapshot_score = (-1, -1, -1, -1, -1e9);
                     }
+                }
+            }
+
+            if !in_roi
+                && self.is_center_crate_rejected_only_by_ref(
+                    roi_box,
+                    img_w,
+                    img_h,
+                    cr.is_explicit_box,
+                    roi_margin,
+                    raw_pkt_count,
+                )
+            {
+                self.roi_span_reject_streak += 1;
+                if self.roi_span_reject_streak >= 18 {
+                    self.ref_w_samples.clear();
+                    self.ref_h_samples.clear();
+                    self.ref_crate_w = None;
+                    self.ref_crate_h = None;
+                    self.roi_span_reject_streak = 0;
                 }
             }
 

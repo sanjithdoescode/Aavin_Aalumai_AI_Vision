@@ -1381,6 +1381,7 @@ class CrateTrackRecord:
     is_logged: bool = False
     is_passed_locked: bool = False
     pass_confirm_frames: int = 0
+    ref_samples_pushed: int = 0
 
     # Error regulation states
     raw_optical_packets: int = 0
@@ -1413,6 +1414,7 @@ class CrateAccuracyRegulator:
         self._ref_h_samples = deque(maxlen=30)
         self.ref_crate_w: Optional[float] = None
         self.ref_crate_h: Optional[float] = None
+        self._roi_span_reject_streak: int = 0
 
     def reset(self) -> None:
         self.next_id = 1
@@ -1424,6 +1426,7 @@ class CrateAccuracyRegulator:
         self._ref_h_samples.clear()
         self.ref_crate_w = None
         self.ref_crate_h = None
+        self._roi_span_reject_streak = 0
 
     def get_reference_crate_size(self) -> Tuple[Optional[float], Optional[float]]:
         return self.ref_crate_w, self.ref_crate_h
@@ -1834,6 +1837,50 @@ class CrateAccuracyRegulator:
         in_band = (0.15 * img_w <= cx <= 0.85 * img_w) and (0.15 * img_h <= cy <= 0.85 * img_h)
         return (in_band and not is_clipped), is_clipped
 
+    def _is_center_crate_rejected_only_by_ref(
+        self,
+        bbox: List[int],
+        img_w: int,
+        img_h: int,
+        is_explicit_box: bool,
+        roi_margin: float,
+        raw_pkt_count: int,
+    ) -> bool:
+        """Detect unclipped populated crates centered in the ROI blocked solely by a stale ref size."""
+        if (
+            not is_explicit_box
+            or raw_pkt_count < 8
+            or (self.ref_crate_w is None and self.ref_crate_h is None)
+        ):
+            return False
+        bx1, by1, bx2, by2 = bbox
+        cx = (bx1 + bx2) / 2.0
+        cy = (by1 + by2) / 2.0
+        bw = float(max(1, bx2 - bx1))
+        bh = float(max(1, by2 - by1))
+        fw = float(max(1, img_w))
+        fh = float(max(1, img_h))
+        aspect = bw / bh
+        if not (0.50 <= aspect <= 1.75) or bw < 0.22 * fw or bw > 0.58 * fw or bh > 0.68 * fh:
+            return False
+
+        roi_margin = max(0.08, min(0.35, float(roi_margin)))
+        mx = max(24, int(img_w * 0.045))
+        my = max(20, int(img_h * 0.045))
+        if (bx1 <= mx) or (bx2 >= img_w - mx) or (by1 <= my) or (by2 >= img_h - my):
+            return False
+
+        if self.motion_axis == "horizontal":
+            in_band = roi_margin * fw <= cx <= (1.0 - roi_margin) * fw
+            return in_band and (self.ref_crate_w is not None and bw < 0.78 * self.ref_crate_w)
+        if self.motion_axis == "vertical":
+            in_band = roi_margin * fh <= cy <= (1.0 - roi_margin) * fh
+            return in_band and (
+                (self.ref_crate_h is not None and bh < 0.78 * self.ref_crate_h)
+                or (self.ref_crate_w is not None and bw < 0.78 * self.ref_crate_w)
+            )
+        return False
+
     def get_exit_snapshot(self, track_id: Optional[int]) -> Optional[np.ndarray]:
         if track_id is None:
             return None
@@ -2002,16 +2049,32 @@ class CrateAccuracyRegulator:
                         "conf_sum": float(sum(weighted_variants.values())),
                     })
 
-                # Learn single-crate reference dimensions from clean, unclipped detections
-                bw_c = max(1, roi_box[2] - roi_box[0])
-                bh_c = max(1, roi_box[3] - roi_box[1])
-                aspect_c = bw_c / float(bh_c)
-                if bool(crate.get("is_explicit_box", True)) and not is_clipped and 0.50 <= aspect_c <= 1.75 and raw_pkt_count <= 32:
-                    self._ref_w_samples.append(float(bw_c))
-                    self._ref_h_samples.append(float(bh_c))
+                # Learn single-crate reference dimensions from clean, bounded, unclipped detections
+                bw_c = float(max(1, roi_box[2] - roi_box[0]))
+                bh_c = float(max(1, roi_box[3] - roi_box[1]))
+                fw_c = float(max(1, img_w))
+                fh_c = float(max(1, img_h))
+                aspect_c = bw_c / bh_c
+                plausible_single_crate = bw_c <= 0.58 * fw_c and bh_c <= 0.68 * fh_c
+                within_w = (self.ref_crate_w is None) or (0.65 * self.ref_crate_w <= bw_c <= 1.35 * self.ref_crate_w)
+                within_h = (self.ref_crate_h is None) or (0.65 * self.ref_crate_h <= bh_c <= 1.35 * self.ref_crate_h)
+                if (
+                    bool(crate.get("is_explicit_box", True))
+                    and not is_clipped
+                    and 0.50 <= aspect_c <= 1.75
+                    and 6 <= raw_pkt_count <= 32
+                    and plausible_single_crate
+                    and within_w
+                    and within_h
+                    and track.ref_samples_pushed < 3
+                ):
+                    track.ref_samples_pushed += 1
+                    self._ref_w_samples.append(bw_c)
+                    self._ref_h_samples.append(bh_c)
                     if len(self._ref_w_samples) >= 3:
                         self.ref_crate_w = float(np.median(self._ref_w_samples))
                         self.ref_crate_h = float(np.median(self._ref_h_samples))
+                self._roi_span_reject_streak = 0
             else:
                 track.consecutive_roi_frames = 0
                 # If crate flickered at entry edge before ever reaching center gate, clear partial ROI history
@@ -2024,6 +2087,21 @@ class CrateAccuracyRegulator:
                     track.pass_confirm_frames = 0
                     track.best_snapshot_frame = None
                     track.best_snapshot_score = (-1, -1, -1, -1, -1e9)
+                if self._is_center_crate_rejected_only_by_ref(
+                    roi_box,
+                    img_w,
+                    img_h,
+                    is_explicit_box=bool(crate.get("is_explicit_box", True)),
+                    roi_margin=roi_margin,
+                    raw_pkt_count=raw_pkt_count,
+                ):
+                    self._roi_span_reject_streak += 1
+                    if self._roi_span_reject_streak >= 18:
+                        self._ref_w_samples.clear()
+                        self._ref_h_samples.clear()
+                        self.ref_crate_w = None
+                        self.ref_crate_h = None
+                        self._roi_span_reject_streak = 0
 
             # Pass-Once-and-Move-On: once a crate passes cleanly, freeze its PASSED verdict and stop re-counting
             if track.is_passed_locked and track.locked_result is not None:

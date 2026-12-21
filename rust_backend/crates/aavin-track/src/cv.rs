@@ -820,7 +820,11 @@ impl ConveyorMotionDetector {
                 dx_med = median_f64(&mut vxs) / dt_scale;
                 dy_med = median_f64(&mut vys) / dt_scale;
             }
-        } else if let Some(prev) = &self.prev_gray
+        }
+        // Stationary/edge-parked crates yield 0.0 displacement; fall back to belt optical flow
+        // so moving conveyor chains are not masked into false BELT: STOPPED states.
+        if (crate_displacements.is_empty() || frame_speed < self.speed_threshold)
+            && let Some(prev) = &self.prev_gray
             && prev.len() == 160 * 120
             && roi_curr.len() == 160 * 120
         {
@@ -842,9 +846,12 @@ impl ConveyorMotionDetector {
                     }
                 }
                 if disps.len() > 3 {
-                    frame_speed = median_f64(&mut disps) / dt_scale;
-                    dx_med = median_f64(&mut dxs) / dt_scale;
-                    dy_med = median_f64(&mut dys) / dt_scale;
+                    let flow_speed = median_f64(&mut disps) / dt_scale;
+                    if flow_speed > frame_speed {
+                        frame_speed = flow_speed;
+                        dx_med = median_f64(&mut dxs) / dt_scale;
+                        dy_med = median_f64(&mut dys) / dt_scale;
+                    }
                 }
             }
         }
