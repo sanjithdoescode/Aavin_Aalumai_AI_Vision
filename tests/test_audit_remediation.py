@@ -1094,8 +1094,12 @@ assert rst.status_code == 200
     res = subprocess.run([sys.executable, "-c", probe_script], capture_output=True, text=True, timeout=30)
     assert res.returncode == 0, f"Portable auth check failed:\nSTDOUT:{res.stdout}\nSTDERR:{res.stderr}"
 
-    # Legacy scripts/cctv_stream.py and portable scripts/cctv_stream.py must not put RTSP URI in Popen cmd args
-    for rel_mod in ("scripts/cctv_stream.py", "Aavin_Vision_Portable/scripts/cctv_stream.py"):
+    # Legacy scripts/cctv_stream.py, portable scripts/cctv_stream.py, and deployment cctv_stream.py must not put RTSP URI in Popen cmd args
+    for rel_mod in (
+        "scripts/cctv_stream.py",
+        "Aavin_Vision_Portable/scripts/cctv_stream.py",
+        "aavin_deployment_package/cctv_stream.py",
+    ):
         mod_path = root / rel_mod
         spec = importlib.util.spec_from_file_location(f"legacy_{mod_path.stem}_{hash(rel_mod)}", mod_path)
         mod = importlib.util.module_from_spec(spec)
@@ -1103,6 +1107,7 @@ assert rst.status_code == 200
 
         captured_cmds = []
         captured_stdin = []
+        captured_envs = []
 
         class _FakePipe:
             def __init__(self, store=None):
@@ -1127,6 +1132,7 @@ assert rst.status_code == 200
         class _FakeProc:
             def __init__(self, cmd, **kwargs):
                 captured_cmds.append([str(a) for a in cmd])
+                captured_envs.append(kwargs.get("env"))
                 self.stdin = _FakePipe(captured_stdin)
                 self.stdout = _FakePipe()
                 self.stderr = _FakePipe()
@@ -1168,6 +1174,8 @@ assert rst.status_code == 200
         reader._has_nvdec = lambda: True
 
         orig_popen = mod.subprocess.Popen
+        orig_env_val = os.environ.get("AAVIN_CCTV_RTSP")
+        os.environ["AAVIN_CCTV_RTSP"] = "rtsp://admin:envsecret88@192.168.1.2:554/live/ch0"
 
         def _fake_popen(cmd, **kwargs):
             reader.running = False
@@ -1178,14 +1186,21 @@ assert rst.status_code == 200
             reader._worker()
         finally:
             mod.subprocess.Popen = orig_popen
+            if orig_env_val is None:
+                os.environ.pop("AAVIN_CCTV_RTSP", None)
+            else:
+                os.environ["AAVIN_CCTV_RTSP"] = orig_env_val
 
         assert captured_cmds, f"{rel_mod} did not invoke Popen"
         joined = " ".join(captured_cmds[0])
-        assert "supersecret99" not in joined and "rtsp://" not in joined, (
+        assert "supersecret99" not in joined and "rtsp://" not in joined and "location=" not in joined, (
             f"{rel_mod} leaked RTSP URL in Popen argv: {joined}"
         )
         assert any(b"supersecret99" in chunk for chunk in captured_stdin), (
             f"{rel_mod} did not pass RTSP URL via stdin pipe"
+        )
+        assert captured_envs[0] is not None and not any(k.startswith("AAVIN_") for k in captured_envs[0]), (
+            f"{rel_mod} did not strip AAVIN_* env vars from worker child process"
         )
 
 

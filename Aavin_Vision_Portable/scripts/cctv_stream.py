@@ -38,6 +38,20 @@ DEFAULT_CCTV_RTSP = os.environ.get(
 )
 
 
+def mask_rtsp_url(url: str) -> str:
+    """Mask password from RTSP URL for safe telemetry display and logging."""
+    if url and url.lower().startswith(("rtsp://", "rtsps://")):
+        url = re.split(r"[?#]", url, maxsplit=1)[0]
+    if not url or "://" not in url or "@" not in url.split("://", 1)[1]:
+        return url
+    scheme, rest = url.split("://", 1)
+    userinfo, host_part = rest.rsplit("@", 1)
+    if ":" in userinfo:
+        user, _ = userinfo.split(":", 1)
+        return f"{scheme}://{user}:****@{host_part}"
+    return f"{scheme}://****@{host_part}"
+
+
 def parse_rtsp_host_port(url: str) -> Tuple[str, int]:
     """Parse hostname/IP and port from an RTSP URL."""
     try:
@@ -117,7 +131,7 @@ class GstRTSPReader:
             return False
 
     def _worker(self):
-        """Worker thread executing gst-launch-1.0 with hardware acceleration and reading raw BGR frames."""
+        """Worker thread launching the isolated GStreamer worker with RTSP URI over stdin."""
         while self.running:
             if not self._has_nvdec():
                 logger.warning("[GstRTSPReader] NVDEC (nvh265dec) plugin is unavailable")

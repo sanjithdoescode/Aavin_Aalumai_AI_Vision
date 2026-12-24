@@ -292,14 +292,14 @@ def annotate_frame(
 def open_camera(source: str | int):
     """Open camera source with GStreamer RTSP optimization for CCTV or standard VideoCapture."""
     str_src = str(source).strip()
-    if str_src.lower() in ("cctv", "rtsp", "network", "hipc") or str_src.startswith("rtsp://"):
+    if str_src.lower() in ("cctv", "rtsp", "network", "hipc") or str_src.lower().startswith(("rtsp://", "rtsps://")):
         try:
-            from cctv_stream import GstRTSPReader, DEFAULT_CCTV_RTSP
+            from cctv_stream import GstRTSPReader, DEFAULT_CCTV_RTSP, mask_rtsp_url
         except ImportError:
             sys.path.insert(0, str(Path(__file__).resolve().parent))
-            from cctv_stream import GstRTSPReader, DEFAULT_CCTV_RTSP
+            from cctv_stream import GstRTSPReader, DEFAULT_CCTV_RTSP, mask_rtsp_url
         rtsp_url = DEFAULT_CCTV_RTSP if str_src.lower() in ("cctv", "rtsp", "network", "hipc") else str_src
-        print(f"[CCTV] Connecting to Hi-Focus RTSP stream: {rtsp_url}")
+        print(f"[CCTV] Connecting to Hi-Focus RTSP stream: {mask_rtsp_url(rtsp_url)}")
         return GstRTSPReader(rtsp_url)
 
     if isinstance(source, int) or (isinstance(source, str) and source.isdigit()):
@@ -328,11 +328,19 @@ def run_inspection(args: argparse.Namespace) -> None:
     source = str(args.source)
 
     # Camera / RTSP mode
-    if source.isdigit() or source.lower() in ("cctv", "rtsp", "network", "hipc") or source.startswith("rtsp://") or source.startswith("http://"):
+    if source.isdigit() or source.lower() in ("cctv", "rtsp", "network", "hipc") or source.lower().startswith(("rtsp://", "rtsps://", "http://")):
         cam_id = int(source) if source.isdigit() else source
         cap = open_camera(cam_id)
         if not cap.isOpened():
-            print(f"Error: Could not open video/camera source: {source}")
+            display_source = source
+            if source.lower().startswith(("rtsp://", "rtsps://")):
+                try:
+                    from cctv_stream import mask_rtsp_url
+                except ImportError:
+                    sys.path.insert(0, str(Path(__file__).resolve().parent))
+                    from cctv_stream import mask_rtsp_url
+                display_source = mask_rtsp_url(source)
+            print(f"Error: Could not open video/camera source: {display_source}")
             return
 
         print(f"\n[LIVE WEBCAM MODE ACTIVE]")

@@ -224,12 +224,25 @@ except Exception as e:
 
 # Import Hi-Focus CCTV RTSP Streaming Engine
 try:
-    from cctv_stream import GstRTSPReader, check_cctv_online, DEFAULT_CCTV_RTSP
+    from cctv_stream import GstRTSPReader, check_cctv_online, DEFAULT_CCTV_RTSP, mask_rtsp_url
 except Exception as e:
     print(f"[CCTV Stream Import Note]: {e}")
     GstRTSPReader = None
     check_cctv_online = lambda *args, **kwargs: False
     DEFAULT_CCTV_RTSP = os.environ.get("AAVIN_CCTV_RTSP", "")
+
+    def mask_rtsp_url(url: str) -> str:
+        """Mask password from RTSP URL for safe telemetry display and logging."""
+        if url and url.lower().startswith(("rtsp://", "rtsps://")):
+            url = url.split("?", 1)[0].split("#", 1)[0]
+        if not url or "://" not in url or "@" not in url.split("://", 1)[1]:
+            return url
+        scheme, rest = url.split("://", 1)
+        userinfo, host_part = rest.rsplit("@", 1)
+        if ":" in userinfo:
+            user, _ = userinfo.split(":", 1)
+            return f"{scheme}://{user}:****@{host_part}"
+        return f"{scheme}://****@{host_part}"
 
 # -----------------------------------------------------------------------------
 # Aavin Milk Variant & Crate Specifications (7-Class Final Model)
@@ -410,10 +423,17 @@ class ProductionState:
         # Configurable Settings (Prioritize live Hi-Focus CCTV if online, otherwise simulation)
         env_cam = os.environ.get("AAVIN_CAMERA_SOURCE")
         if env_cam:
-            self.camera_index = env_cam
+            self.raw_camera_source = env_cam
+            self.camera_index = (
+                mask_rtsp_url(env_cam)
+                if str(env_cam).strip().lower().startswith(("rtsp://", "rtsps://"))
+                else env_cam
+            )
         elif check_cctv_online():
+            self.raw_camera_source = "cctv"
             self.camera_index = "cctv"
         else:
+            self.raw_camera_source = -1
             self.camera_index = -1
         self.confidence_threshold = 0.40
         self.model_mode = "GPU"  # GPU or ONNX
@@ -1023,12 +1043,16 @@ class VideoCameraStream:
     def switch_source(self, source) -> Tuple[bool, str]:
         """Synchronously switch and verify camera or video source without desyncing state."""
         str_source = str(source).strip()
-        print(f"[Camera] Source switch requested to: {str_source}")
+        is_rtsp_url = str_source.lower().startswith(("rtsp://", "rtsps://"))
+        masked_source = mask_rtsp_url(str_source) if is_rtsp_url else str_source
+        print(f"[Camera] Source switch requested to: {masked_source}")
 
         # 1. Hi-Focus CCTV Network IP Camera (RTSP)
-        if str_source.lower() in ("cctv", "rtsp", "network", "hipc") or str_source.startswith("rtsp://"):
-            rtsp_url = DEFAULT_CCTV_RTSP if str_source.lower() in ("cctv", "rtsp", "network", "hipc") else str_source
-            print(f"[Camera] Connecting to Hi-Focus CCTV RTSP feed: {rtsp_url}")
+        is_alias = str_source.lower() in ("cctv", "rtsp", "network", "hipc")
+        if is_alias or is_rtsp_url:
+            rtsp_url = (os.environ.get("AAVIN_CCTV_RTSP", "").strip() or DEFAULT_CCTV_RTSP) if is_alias else str_source
+            masked_rtsp = mask_rtsp_url(rtsp_url)
+            print(f"[Camera] Connecting to Hi-Focus CCTV RTSP feed: {masked_rtsp}")
             with self.switch_lock:
                 if self.reader is not None:
                     self.reader.stop()
@@ -1041,7 +1065,7 @@ class VideoCameraStream:
                 self.standby_cam_id = None
                 self.current_video_path = None
                 self.active_source_label = "Hi-Focus CCTV Camera (192.168.1.2)"
-                state.camera_index = "cctv" if str_source.lower() in ("cctv", "rtsp", "network", "hipc") else str_source
+                state.camera_index = "cctv" if is_alias else masked_rtsp
                 state.add_alert("Connected to Hi-Focus CCTV Camera (HIPC-T4515-ADLS-I2 @ 192.168.1.2) - Live feed active", "pass")
                 self._reset_motion_detector()
             return True, "Connected to Hi-Focus CCTV Camera (192.168.1.2)"
@@ -1093,7 +1117,7 @@ class VideoCameraStream:
         try:
             cam_id = int(str_source)
         except ValueError:
-            return False, f"Invalid camera selection: {str_source}"
+            return False, f"Invalid camera selection: {masked_source}"
 
         new_cap = None
         if sys.platform.startswith("linux"):
@@ -1159,8 +1183,9 @@ class VideoCameraStream:
                 pass
 
     def _capture_loop(self):
+        initial_source = getattr(state, "raw_camera_source", state.camera_index)
         print(f"[Camera] Initializing capture loop on camera {state.camera_index}...")
-        self.switch_source(state.camera_index)
+        self.switch_source(initial_source)
         
         test_images = list((ROOT_DIR / "aavin_deployment_package" / "test_samples").glob("*.jpg"))
         if not test_images:
@@ -1973,7 +1998,7 @@ def get_stats():
 def get_cameras():
     """Returns detected camera inputs, verified video loops, and continuous simulation."""
     is_cctv_live = check_cctv_online() if callable(check_cctv_online) else False
-    is_cctv_active = str(state.camera_index).lower() in ("cctv", "rtsp", "network", "hipc") or str(state.camera_index).startswith("rtsp://")
+    is_cctv_active = str(state.camera_index).lower() in ("cctv", "rtsp", "network", "hipc") or str(state.camera_index).lower().startswith(("rtsp://", "rtsps://"))
     cameras = [
         {
             "id": "cctv",
