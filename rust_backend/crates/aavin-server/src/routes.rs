@@ -6,8 +6,7 @@ use std::time::Duration;
 
 use aavin_core::CameraOption;
 use aavin_store::{
-    build_logs_hierarchy, free_disk_bytes, read_shift_folder_records, reconcile_db_to_shift_logs,
-    resolve_shift_csv_path,
+    build_logs_hierarchy, free_disk_bytes, read_shift_folder_records, resolve_shift_csv_path,
 };
 use aavin_video::{check_cctv_online, default_cctv_rtsp, detect_hardware_cameras};
 use axum::Router;
@@ -1212,11 +1211,11 @@ async fn resolve_quarantined_outbox(
 }
 
 async fn logs_hierarchy(State(state): State<Arc<AppState>>) -> Response {
-    let logs_dir = state.cfg.logs_dir.clone();
-    let db = state.db.clone();
     let tree = tokio::task::spawn_blocking(move || {
-        let _ = reconcile_db_to_shift_logs(&logs_dir, &db, None);
-        build_logs_hierarchy(&logs_dir, Local::now().naive_local())
+        if let Err(e) = state.reconcile_shift_logs_if_needed() {
+            eprintln!("[Logs Hierarchy CSV Reconcile Note]: {e}");
+        }
+        build_logs_hierarchy(&state.cfg.logs_dir, Local::now().naive_local())
     })
     .await
     .expect("logs hierarchy task");

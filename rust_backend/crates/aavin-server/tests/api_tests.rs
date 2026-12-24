@@ -622,3 +622,375 @@ fn video_feed_16_concurrent_subscribers_zero_blocking_pool_tasks() {
         let _ = blocking_hog.await;
     });
 }
+
+fn sample_crate_record(crate_id: &str, ts_hms: &str) -> aavin_core::CrateRecord {
+    let mut breakdown = std::collections::BTreeMap::new();
+    breakdown.insert("blue_500".to_string(), 24);
+    aavin_core::CrateRecord {
+        crate_id: crate_id.to_string(),
+        timestamp: ts_hms.to_string(),
+        dominant_name: "Blue (500ml)".to_string(),
+        dominant_id: "blue_500".to_string(),
+        raw_optical_packets: 24,
+        verified_packets: 24,
+        total_packets: 24,
+        is_compensated: false,
+        overlap_note: String::new(),
+        expected_packets: 24,
+        total_liters: 12.0,
+        total_value_rs: 528.0,
+        verdict: "PASSED (12.0L / 24 Pkts)".to_string(),
+        verdict_level: "pass".to_string(),
+        breakdown,
+        snapshot_url: String::new(),
+        thumbnail_url: String::new(),
+        db_row_id: None,
+        id_ambiguous: None,
+    }
+}
+
+fn total_hierarchy_crates(tree: &serde_json::Value) -> u64 {
+    tree["months"]
+        .as_array()
+        .map(|months| {
+            months
+                .iter()
+                .filter_map(|m| m["crate_count"].as_u64())
+                .sum()
+        })
+        .unwrap_or(0)
+}
+
+#[tokio::test]
+async fn logs_hierarchy_skips_reconcile_when_healthy_and_recovers_when_dirty() {
+    let data_dir = temp_data_dir("hierarchy_dirty_gate");
+    let cfg = ServerConfig::for_test(data_dir.clone(), data_dir.clone());
+    let hub = std::sync::Arc::new(aavin_video::JpegStreamHub::new());
+    let (cmd_tx, _cmd_rx) = bounded::<PipelineCmd>(8);
+    let state = AppState::init(cfg, hub, cmd_tx).expect("AppState::init");
+    assert!(!state.is_csv_reconcile_needed());
+
+    let app = build_router(state.clone());
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+    let srv = tokio::spawn(async move {
+        axum::serve(listener, app)
+            .with_graceful_shutdown(async move {
+                let _ = shutdown_rx.await;
+            })
+            .await
+            .unwrap();
+    });
+
+    // 1. Insert a crate directly into SQLite without touching shift CSVs or dirty state.
+    let now_dt = chrono::Local::now();
+    let shift_id = state.runtime.lock().unwrap().shift_id;
+    let (def_cv, def_v) = aavin_store::ProductionDB::default_crate_and_variant_maps();
+    let totals = aavin_core::ShiftTotalsUpdate {
+        total_crates: 1,
+        passed_crates: 1,
+        defect_crates: 0,
+        total_packets: 24,
+        total_liters: 12.0,
+        total_value_rs: 528.0,
+        crate_variant_counts: def_cv,
+        variant_counts: def_v,
+    };
+    let booth = aavin_core::default_booth_state();
+    let rec1 = sample_crate_record("CR-HEALTHY-SKIP-1", &now_dt.format("%H:%M:%S").to_string());
+    state
+        .db
+        .persist_inspection_at(shift_id, &rec1, &totals, &booth, None, now_dt)
+        .expect("persist direct sqlite row");
+
+    // Healthy GET /api/logs/hierarchy must NOT run reconcile_db_to_shift_logs.
+    let (h, b) = http_get(port, "/api/logs/hierarchy").await;
+    assert!(h.starts_with("HTTP/1.1 200 OK"), "{h}");
+    let tree: serde_json::Value = serde_json::from_slice(&b).unwrap();
+    assert_eq!(
+        total_hierarchy_crates(&tree),
+        0,
+        "healthy GET /api/logs/hierarchy should not run full-history reconciliation"
+    );
+
+    // 2. Marking dirty triggers repair on the next GET /api/logs/hierarchy.
+    state.mark_csv_reconcile_needed();
+    let (h, b) = http_get(port, "/api/logs/hierarchy").await;
+    assert!(h.starts_with("HTTP/1.1 200 OK"), "{h}");
+    let tree: serde_json::Value = serde_json::from_slice(&b).unwrap();
+    assert_eq!(total_hierarchy_crates(&tree), 1);
+    assert!(!state.is_csv_reconcile_needed());
+
+    // 3. Real CSV append failure inside commit_record sets dirty state, and next
+    // GET /api/logs/hierarchy repairs the missed row once the filesystem recovers.
+    let shift_info = aavin_store::classify_shift(chrono::Local::now().naive_local());
+    let csv_path = state
+        .cfg
+        .logs_dir
+        .join(aavin_store::shift_rel_dir(&shift_info))
+        .join("audit_log.csv");
+    std::fs::remove_file(&csv_path).expect("remove shift csv before blocking");
+    std::fs::create_dir(&csv_path).expect("create blocking dir at audit_log.csv");
+
+    let rec2 = sample_crate_record(
+        "CR-APPEND-FAIL-2",
+        &chrono::Local::now().format("%H:%M:%S").to_string(),
+    );
+    state
+        .outbox
+        .push_entry(&aavin_store::PendingOutboxEntry {
+            shift_id,
+            observed: chrono::Local::now(),
+            record: rec2,
+            frame: None,
+        })
+        .expect("push outbox entry");
+    assert!(
+        state
+            .drain_one()
+            .expect("drain_one should commit to sqlite even when csv append fails")
+    );
+    assert!(
+        state.is_csv_reconcile_needed(),
+        "failed CSV append in commit_record must mark dirty state"
+    );
+
+    // Clear filesystem obstruction and verify GET /api/logs/hierarchy repairs both rows.
+    std::fs::remove_dir(&csv_path).expect("remove blocking dir");
+    let (h, b) = http_get(port, "/api/logs/hierarchy").await;
+    assert!(h.starts_with("HTTP/1.1 200 OK"), "{h}");
+    let tree: serde_json::Value = serde_json::from_slice(&b).unwrap();
+    assert_eq!(total_hierarchy_crates(&tree), 2);
+    assert!(!state.is_csv_reconcile_needed());
+
+    let _ = shutdown_tx.send(());
+    let _ = srv.await;
+    drop(state);
+    let _ = std::fs::remove_dir_all(&data_dir);
+}
+
+#[tokio::test]
+async fn startup_reconcile_failure_marks_dirty_and_recovers_on_next_hierarchy_request() {
+    let data_dir = temp_data_dir("startup_reconcile_fail");
+    let cfg = ServerConfig::for_test(data_dir.clone(), data_dir.clone());
+    std::fs::create_dir_all(&cfg.logs_dir).unwrap();
+
+    // Seed a SQLite crate before AppState::init runs.
+    let now_dt = chrono::Local::now();
+    {
+        let db = aavin_store::ProductionDB::open(&cfg.db_path).expect("open seed db");
+        let (def_cv, def_v) = aavin_store::ProductionDB::default_crate_and_variant_maps();
+        let shift = db.get_or_create_active_shift(&def_cv, &def_v).unwrap();
+        let totals = aavin_core::ShiftTotalsUpdate {
+            total_crates: 1,
+            passed_crates: 1,
+            defect_crates: 0,
+            total_packets: 24,
+            total_liters: 12.0,
+            total_value_rs: 528.0,
+            crate_variant_counts: def_cv,
+            variant_counts: def_v,
+        };
+        let booth = aavin_core::default_booth_state();
+        let rec = sample_crate_record("CR-STARTUP-FAIL-1", &now_dt.format("%H:%M:%S").to_string());
+        db.persist_inspection_at(shift.shift_id, &rec, &totals, &booth, None, now_dt)
+            .expect("seed crate row");
+    }
+
+    // Place a regular file at the month directory path so startup reconcile fails.
+    let shift_info = aavin_store::classify_shift(now_dt.naive_local());
+    let month_blocker = cfg.logs_dir.join(&shift_info.month);
+    std::fs::write(&month_blocker, b"blocker").expect("write month blocker file");
+
+    let hub = std::sync::Arc::new(aavin_video::JpegStreamHub::new());
+    let (cmd_tx, _cmd_rx) = bounded::<PipelineCmd>(8);
+    let state = AppState::init(cfg, hub, cmd_tx).expect("AppState::init");
+    assert!(
+        state.is_csv_reconcile_needed(),
+        "AppState::init must mark dirty state when startup reconciliation fails"
+    );
+
+    // Resolve the filesystem issue and verify GET /api/logs/hierarchy repairs the CSV.
+    std::fs::remove_file(&month_blocker).expect("remove month blocker file");
+
+    let app = build_router(state.clone());
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+    let srv = tokio::spawn(async move {
+        axum::serve(listener, app)
+            .with_graceful_shutdown(async move {
+                let _ = shutdown_rx.await;
+            })
+            .await
+            .unwrap();
+    });
+
+    let (h, b) = http_get(port, "/api/logs/hierarchy").await;
+    assert!(h.starts_with("HTTP/1.1 200 OK"), "{h}");
+    let tree: serde_json::Value = serde_json::from_slice(&b).unwrap();
+    assert_eq!(total_hierarchy_crates(&tree), 1);
+    assert!(!state.is_csv_reconcile_needed());
+
+    let _ = shutdown_tx.send(());
+    let _ = srv.await;
+    drop(state);
+    let _ = std::fs::remove_dir_all(&data_dir);
+}
+
+#[tokio::test]
+#[ignore = "benchmark; run with cargo test -p aavin-server --release --test api_tests bench_logs_hierarchy_dirty_gated_vs_unconditional_reconcile -- --ignored --nocapture"]
+async fn bench_logs_hierarchy_dirty_gated_vs_unconditional_reconcile() {
+    use chrono::NaiveDate;
+    use std::io::{BufWriter, Write};
+
+    for &(total_rows, rows_per_shift) in &[(2_000usize, 20usize), (20_000usize, 200usize)] {
+        let data_dir = temp_data_dir(&format!("bench_hier_{total_rows}"));
+        let cfg = ServerConfig::for_test(data_dir.clone(), data_dir.clone());
+        std::fs::create_dir_all(&cfg.logs_dir).unwrap();
+
+        // Seed 100 shifts across 34 days in both SQLite and shift CSVs.
+        {
+            let db = aavin_store::ProductionDB::open(&cfg.db_path).expect("open bench db");
+            let (def_cv, def_v) = aavin_store::ProductionDB::default_crate_and_variant_maps();
+            let shift = db.get_or_create_active_shift(&def_cv, &def_v).unwrap();
+            drop(db);
+
+            let mut conn = rusqlite::Connection::open(&cfg.db_path).unwrap();
+            let tx = conn.transaction().unwrap();
+            let start_date = NaiveDate::from_ymd_opt(2026, 6, 1).unwrap();
+            let shift_hours = [10u32, 16u32, 22u32];
+
+            for s_idx in 0..100usize {
+                let date = start_date + chrono::Duration::days((s_idx / 3) as i64);
+                let hour = shift_hours[s_idx % 3];
+                let base_dt = date.and_hms_opt(hour, 0, 0).unwrap();
+                let info = aavin_store::classify_shift(base_dt);
+                let csv_path = cfg
+                    .logs_dir
+                    .join(aavin_store::shift_rel_dir(&info))
+                    .join("audit_log.csv");
+                std::fs::create_dir_all(csv_path.parent().unwrap()).unwrap();
+                let mut w = BufWriter::new(std::fs::File::create(&csv_path).unwrap());
+                writeln!(
+                    w,
+                    "Timestamp,Crate_ID,Shift,Verdict,Total_Packets,Liters,Value_Rs,Breakdown"
+                )
+                .unwrap();
+
+                for r in 0..rows_per_shift {
+                    let dt = base_dt + chrono::Duration::seconds(r as i64);
+                    let ts_str = dt.format("%Y-%m-%d %H:%M:%S").to_string();
+                    let cid = format!("CR-B{total_rows}-S{s_idx:03}-R{r:04}");
+                    let verdict = "PASSED (12.0L / 24 Pkts)";
+                    let breakdown = r#"{"blue_500":24}"#;
+                    let ts_hms = dt.format("%H:%M:%S").to_string();
+                    tx.execute(
+                        "INSERT INTO crates (
+                            shift_id, crate_id, created_at, timestamp_str, dominant_name, dominant_id,
+                            raw_optical_packets, verified_packets, expected_packets,
+                            total_liters, total_value_rs, is_compensated, overlap_note,
+                            verdict, verdict_level, breakdown_json, snapshot_url, thumbnail_url
+                        ) VALUES (?1, ?2, ?3, ?4, 'Blue (500ml)', 'blue_500', 24, 24, 24, 12.0, 528.0, 0, '', ?5, 'pass', ?6, '', '')",
+                        rusqlite::params![shift.shift_id, cid, ts_str, ts_hms, verdict, breakdown],
+                    )
+                    .unwrap();
+                    writeln!(
+                        w,
+                        "{ts_str},{cid},{},{verdict},24,12,528,\"{{\\\"blue_500\\\":24}}\"",
+                        info.label
+                    )
+                    .unwrap();
+                }
+                w.flush().unwrap();
+            }
+            tx.commit().unwrap();
+        }
+
+        let hub = std::sync::Arc::new(aavin_video::JpegStreamHub::new());
+        let (cmd_tx, _cmd_rx) = bounded::<PipelineCmd>(8);
+        let state = AppState::init(cfg, hub, cmd_tx).expect("AppState::init");
+        assert!(!state.is_csv_reconcile_needed());
+
+        let app = build_router(state.clone());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+        let srv = tokio::spawn(async move {
+            axum::serve(listener, app)
+                .with_graceful_shutdown(async move {
+                    let _ = shutdown_rx.await;
+                })
+                .await
+                .unwrap();
+        });
+
+        // Warm cache
+        let (h, b) = http_get(port, "/api/logs/hierarchy").await;
+        assert!(h.starts_with("HTTP/1.1 200 OK"), "{h}");
+        let warm_tree: serde_json::Value = serde_json::from_slice(&b).unwrap();
+        assert_eq!(total_hierarchy_crates(&warm_tree), total_rows as u64);
+
+        // Measure healthy gated GET /api/logs/hierarchy (after change)
+        let mut gated_ms = Vec::new();
+        for _ in 0..20 {
+            let t0 = Instant::now();
+            let (h, b) = http_get(port, "/api/logs/hierarchy").await;
+            let dt_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            assert!(h.starts_with("HTTP/1.1 200 OK"), "{h}");
+            let tree: serde_json::Value = serde_json::from_slice(&b).unwrap();
+            assert_eq!(total_hierarchy_crates(&tree), total_rows as u64);
+            gated_ms.push(dt_ms);
+        }
+
+        // Measure unconditional reconcile + build_logs_hierarchy (before change)
+        let mut unconditional_ms = Vec::new();
+        for _ in 0..10 {
+            let t0 = Instant::now();
+            let _ = aavin_store::reconcile_db_to_shift_logs(&state.cfg.logs_dir, &state.db, None)
+                .unwrap();
+            let tree = aavin_store::build_logs_hierarchy(
+                &state.cfg.logs_dir,
+                chrono::Local::now().naive_local(),
+            );
+            let dt_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            let count: usize = tree.months.iter().map(|m| m.metrics.crate_count).sum();
+            assert_eq!(count, total_rows);
+            unconditional_ms.push(dt_ms);
+        }
+
+        // Measure warm-cache build_logs_hierarchy directly
+        let mut warm_direct_ms = Vec::new();
+        for _ in 0..20 {
+            let t0 = Instant::now();
+            let tree = aavin_store::build_logs_hierarchy(
+                &state.cfg.logs_dir,
+                chrono::Local::now().naive_local(),
+            );
+            let dt_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            let count: usize = tree.months.iter().map(|m| m.metrics.crate_count).sum();
+            assert_eq!(count, total_rows);
+            warm_direct_ms.push(dt_ms);
+        }
+
+        gated_ms.sort_by(|a, b| a.total_cmp(b));
+        unconditional_ms.sort_by(|a, b| a.total_cmp(b));
+        warm_direct_ms.sort_by(|a, b| a.total_cmp(b));
+        let p50_gated = gated_ms[gated_ms.len() / 2];
+        let p50_uncond = unconditional_ms[unconditional_ms.len() / 2];
+        let p50_direct = warm_direct_ms[warm_direct_ms.len() / 2];
+        let speedup = p50_uncond / p50_gated.max(0.0001);
+
+        println!(
+            "100 shifts, {total_rows} crates: unconditional_reconcile+hierarchy p50 = {p50_uncond:.2} ms | healthy GET /api/logs/hierarchy p50 = {p50_gated:.2} ms | direct warm build_logs_hierarchy p50 = {p50_direct:.2} ms | speedup = {speedup:.1}x"
+        );
+
+        let _ = shutdown_tx.send(());
+        let _ = srv.await;
+        aavin_store::clear_csv_summary_cache_for_dir(&state.cfg.logs_dir);
+        drop(state);
+        let _ = std::fs::remove_dir_all(&data_dir);
+    }
+}
+
