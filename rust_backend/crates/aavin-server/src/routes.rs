@@ -1050,17 +1050,28 @@ async fn update_settings(
         pairs_owned.push(("roi_margin", format!("{clamped:.4}")));
     }
     if !pairs_owned.is_empty() {
-        let refs: Vec<(&str, &str)> = pairs_owned
-            .iter()
-            .map(|(k, v)| (*k, v.as_str()))
-            .collect();
-        if let Err(e) = state.db.set_settings_batch(&refs) {
+        let db = state.db.clone();
+        let persist_res = tokio::task::spawn_blocking(move || {
+            let refs: Vec<(&str, &str)> = pairs_owned
+                .iter()
+                .map(|(k, v)| (*k, v.as_str()))
+                .collect();
+            db.set_settings_batch(&refs)
+        })
+        .await;
+        let err_msg = match persist_res {
+            Ok(Ok(())) => None,
+            Ok(Err(e)) => Some(format!("Could not persist settings to database: {e}")),
+            Err(e) => Some(format!("Could not persist settings to database: {e}")),
+        };
+        if let Some(message) = err_msg {
+            eprintln!("[Settings] {message}");
             return (
                 StatusCode::SERVICE_UNAVAILABLE,
                 axum::Json(serde_json::json!({
                     "success": false,
                     "durable_settings_saved": false,
-                    "message": format!("Could not persist settings to database: {e}"),
+                    "message": message,
                 })),
             )
                 .into_response();
@@ -1311,7 +1322,7 @@ async fn export_csv(State(state): State<Arc<AppState>>) -> Response {
         .shift_id;
     let db = state.db.clone();
     let built = tokio::task::spawn_blocking(move || -> anyhow::Result<Option<Vec<u8>>> {
-        let rows = db.iter_shift_crates_for_csv(Some(shift_id))?;
+        let rows = db.iter_shift_crates_for_csv_export(Some(shift_id))?;
         if rows.is_empty() {
             return Ok(None);
         }
