@@ -29,6 +29,9 @@ Environment=AAVIN_USE_SOCKET=1
 Environment=AAVIN_SOCKET_PATH=/run/aavin-vision/gunicorn.sock
 Environment=AAVIN_CAMERA_SOURCE=cctv
 Environment=AAVIN_DATA_DIR=/home/aavin/Projects/Aavin-RFDETR/web_dashboard
+# Batched batch=2 GPU TTA is enabled by default when model/dyn_test/rfdetr-nano-544-dyn.onnx exists.
+# Set AAVIN_BATCHED_TTA=0 (here or in /etc/aavin-vision/aavin-vision.env) to force sequential batch=1 TTA:
+# Environment=AAVIN_BATCHED_TTA=0
 EnvironmentFile=-/etc/aavin-vision/aavin-vision.env
 # Instant rollback to legacy Python Gunicorn (retain for 1 week post-cutover):
 # Environment=AAVIN_BACKEND=python

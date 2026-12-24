@@ -8,6 +8,24 @@ use anyhow::Result;
 
 use crate::engine::{InferenceEngine, MODEL_IN_H, MODEL_IN_W, Nv12ColorSpec};
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum MotionAxis {
+    #[default]
+    Auto,
+    Horizontal,
+    Vertical,
+}
+
+impl MotionAxis {
+    pub fn from_axis_str(axis: &str) -> Self {
+        match axis.trim().to_ascii_lowercase().as_str() {
+            "horizontal" => Self::Horizontal,
+            "vertical" => Self::Vertical,
+            _ => Self::Auto,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct RefineOptions {
     pub conf_thresh: f32,
@@ -16,6 +34,8 @@ pub struct RefineOptions {
     pub enable_tta: bool,
     pub allow_tta: bool,
     pub disable_refine: bool,
+    pub roi_margin: f64,
+    pub motion_axis: MotionAxis,
 }
 
 impl Default for RefineOptions {
@@ -27,6 +47,8 @@ impl Default for RefineOptions {
             enable_tta: true,
             allow_tta: true,
             disable_refine: false,
+            roi_margin: 0.20,
+            motion_axis: MotionAxis::Auto,
         }
     }
 }
@@ -122,6 +144,43 @@ fn filter_high_conf(raw: &Detections, crop_conf: f32) -> Detections {
     dedup_packet_detections(&b, &s, &c, 0.58, 0.80)
 }
 
+fn is_candidate_in_roi(
+    cb: [f32; 4],
+    img_w: usize,
+    img_h: usize,
+    roi_margin: f64,
+    motion_axis: MotionAxis,
+) -> bool {
+    let fw = img_w as f64;
+    let fh = img_h as f64;
+    let cx = (cb[0] + cb[2]) as f64 * 0.5;
+    let cy = (cb[1] + cb[3]) as f64 * 0.5;
+    let roi_margin = if roi_margin.is_finite() {
+        roi_margin.clamp(0.08, 0.35)
+    } else {
+        0.20
+    };
+    let mx = ((fw * 0.045) as i32).max(24) as f64;
+    let my = ((fh * 0.045) as i32).max(20) as f64;
+    let clipped_x = (cb[0] as f64) <= mx || (cb[2] as f64) >= fw - mx;
+    let clipped_y = (cb[1] as f64) <= my || (cb[3] as f64) >= fh - my;
+
+    match motion_axis {
+        MotionAxis::Horizontal => {
+            let in_band = cx >= roi_margin * fw && cx <= (1.0 - roi_margin) * fw;
+            in_band && !clipped_x
+        }
+        MotionAxis::Vertical => {
+            let in_band = cy >= roi_margin * fh && cy <= (1.0 - roi_margin) * fh;
+            in_band && !clipped_y
+        }
+        MotionAxis::Auto => {
+            let in_band = cx >= 0.15 * fw && cx <= 0.85 * fw && cy >= 0.15 * fh && cy <= 0.85 * fh;
+            in_band && !(clipped_x || clipped_y)
+        }
+    }
+}
+
 fn select_candidates(
     pass1: &Detections,
     img_w: usize,
@@ -129,6 +188,8 @@ fn select_candidates(
     locked_boxes: &[[i32; 4]],
     dom_hints: &BTreeMap<(i32, i32), String>,
     max_crops: usize,
+    roi_margin: f64,
+    motion_axis: MotionAxis,
 ) -> (
     Vec<usize>,
     Vec<usize>,
@@ -183,8 +244,6 @@ fn select_candidates(
 
     let fw = img_w as f32;
     let fh = img_h as f32;
-    let edge_x = 16.0f32.max(fw * 0.03);
-    let edge_y = 16.0f32.max(fh * 0.03);
 
     let mut cands: Vec<(f32, usize, Option<String>)> = Vec::new();
     for &ci in &crate_indices {
@@ -200,7 +259,7 @@ fn select_candidates(
         if cw < 0.10 * fw || ch < 0.10 * fh {
             continue;
         }
-        if cb[0] <= edge_x || cb[2] >= fw - edge_x || cb[1] <= edge_y || cb[3] >= fh - edge_y {
+        if !is_candidate_in_roi(cb, img_w, img_h, roi_margin, motion_axis) {
             continue;
         }
         if is_crate_passed_locked(cb, locked_boxes) {
@@ -308,7 +367,16 @@ pub fn refine_small_crates_bgr(
     let scale_y = if use_hq { src_img.height as f64 / img_h.max(1) as f64 } else { 1.0 };
 
     let (crate_indices, pkt_indices, pkt_assigned, crate_p1_pkts, dropped_p1, selected) =
-        select_candidates(pass1, img_w, img_h, locked_boxes, dom_hints, opts.max_crops);
+        select_candidates(
+            pass1,
+            img_w,
+            img_h,
+            locked_boxes,
+            dom_hints,
+            opts.max_crops,
+            opts.roi_margin,
+            opts.motion_axis,
+        );
     if selected.is_empty() && dropped_p1.is_empty() {
         return Ok(pass1.clone());
     }
@@ -356,7 +424,25 @@ pub fn refine_small_crates_bgr(
             (src_img, sx1 as i32, sy1 as i32, src_cw as i32, src_ch as i32)
         };
 
-        let raw = engine.predict_bgr_crop_raw(active_img, ax1, ay1, aw, ah, rescue_conf)?;
+        let may_tta = opts.enable_tta
+            && opts.allow_tta
+            && rank_idx == 0
+            && !matches!(dom_hint.as_deref(), Some("red_1000") | Some("blue_200"));
+
+        let (raw, tta_flip_opt) = if may_tta && engine.has_batched_tta() {
+            let (orig, flip) = engine.predict_bgr_crop_tta_pair_raw(
+                active_img,
+                ax1,
+                ay1,
+                aw,
+                ah,
+                rescue_conf,
+            )?;
+            (orig, Some(flip))
+        } else {
+            let orig = engine.predict_bgr_crop_raw(active_img, ax1, ay1, aw, ah, rescue_conf)?;
+            (orig, None)
+        };
         let hi = filter_high_conf(&raw, crop_conf);
         let mut valid_p2 = map_and_filter(&hi, src_cw, src_ch, sx1, sy1, scale_x, scale_y, cb);
 
@@ -365,22 +451,23 @@ pub fn refine_small_crates_bgr(
         let p1_list = &crate_p1_pkts[&ci];
         let p1_count = p1_list.len();
 
-        if opts.enable_tta
-            && opts.allow_tta
-            && rank_idx == 0
-            && !matches!(dom_hint.as_deref(), Some("red_1000") | Some("blue_200"))
+        if may_tta
             && p2_r1l_pre < 6
             && p2_b200_pre < 6
             && (15..24).contains(&valid_p2.len())
         {
-            let flip = engine.predict_bgr_crop_flipped_raw(
-                active_img,
-                ax1,
-                ay1,
-                aw,
-                ah,
-                rescue_conf,
-            )?;
+            let flip = if let Some(precomputed) = tta_flip_opt {
+                precomputed
+            } else {
+                engine.predict_bgr_crop_flipped_raw(
+                    active_img,
+                    ax1,
+                    ay1,
+                    aw,
+                    ah,
+                    rescue_conf,
+                )?
+            };
             let fused = fuse_tta_packet_views(&raw, &flip, MODEL_IN_W as f32, crop_conf, rescue_conf, 0.35);
             let valid_tta = map_and_filter(&fused, src_cw, src_ch, sx1, sy1, scale_x, scale_y, cb);
             if valid_tta.len() >= valid_p2.len() {
@@ -441,7 +528,16 @@ pub fn refine_small_crates_nv12(
     let scale_y = src_h as f64 / logical_h.max(1) as f64;
 
     let (crate_indices, pkt_indices, pkt_assigned, crate_p1_pkts, dropped_p1, selected) =
-        select_candidates(pass1, logical_w, logical_h, locked_boxes, dom_hints, opts.max_crops);
+        select_candidates(
+            pass1,
+            logical_w,
+            logical_h,
+            locked_boxes,
+            dom_hints,
+            opts.max_crops,
+            opts.roi_margin,
+            opts.motion_axis,
+        );
     if selected.is_empty() && dropped_p1.is_empty() {
         return Ok((pass1.clone(), false));
     }
@@ -546,4 +642,121 @@ pub fn refine_small_crates_nv12(
         ),
         did_run_crop,
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn crate_det(boxes: Vec<[f32; 4]>) -> Detections {
+        let n = boxes.len();
+        Detections {
+            boxes,
+            scores: vec![0.95; n],
+            classes: vec![0; n], // class 0 = explicit crate
+        }
+    }
+
+    #[test]
+    fn select_candidates_enforces_horizontal_roi_band_and_border() {
+        let w = 1280usize;
+        let h = 720usize;
+        let hints = BTreeMap::new();
+
+        // Out-of-ROI left: cx = 190 < 0.20 * 1280 (256), even though x1 = 90 > 57 (not clipped)
+        let left_out = crate_det(vec![[90.0, 180.0, 290.0, 480.0]]);
+        let (_, _, _, _, _, sel) =
+            select_candidates(&left_out, w, h, &[], &hints, 1, 0.20, MotionAxis::Horizontal);
+        assert!(sel.is_empty(), "left out-of-ROI crate must be rejected");
+
+        // Out-of-ROI right: cx = 1090 > 0.80 * 1280 (1024), even though x2 = 1190 < 1223
+        let right_out = crate_det(vec![[990.0, 180.0, 1190.0, 480.0]]);
+        let (_, _, _, _, _, sel) =
+            select_candidates(&right_out, w, h, &[], &hints, 1, 0.20, MotionAxis::Horizontal);
+        assert!(sel.is_empty(), "right out-of-ROI crate must be rejected");
+
+        // Clipped on left edge (x1 = 50 <= mx = 57) even if cx is inside ROI (cx = 260 >= 256)
+        let clipped = crate_det(vec![[50.0, 180.0, 470.0, 480.0]]);
+        let (_, _, _, _, _, sel) =
+            select_candidates(&clipped, w, h, &[], &hints, 1, 0.20, MotionAxis::Horizontal);
+        assert!(sel.is_empty(), "left-clipped crate must be rejected");
+
+        // Inside horizontal ROI band (cx = 640 in [256, 1024], not clipped_x) -> accepted
+        let inside = crate_det(vec![[480.0, 180.0, 800.0, 480.0]]);
+        let (_, _, _, _, _, sel) =
+            select_candidates(&inside, w, h, &[], &hints, 1, 0.20, MotionAxis::Horizontal);
+        assert_eq!(sel.len(), 1, "in-ROI horizontal crate must be selected");
+
+        // Tighter roi_margin = 0.35 rejects cx = 400 (< 0.35 * 1280 = 448)
+        let tighter = crate_det(vec![[260.0, 180.0, 540.0, 480.0]]);
+        let (_, _, _, _, _, sel) =
+            select_candidates(&tighter, w, h, &[], &hints, 1, 0.35, MotionAxis::Horizontal);
+        assert!(sel.is_empty(), "crate outside tighter 0.35 margin must be rejected");
+
+        // Clamping: roi_margin = 0.01 clamps to 0.08 (0.08 * 1280 = 102.4);
+        // roi_margin = 0.90 clamps to 0.35 (0.35 * 1280 = 448), so center crate (cx=640) still passes.
+        let (_, _, _, _, _, sel) =
+            select_candidates(&inside, w, h, &[], &hints, 1, 0.90, MotionAxis::Horizontal);
+        assert_eq!(sel.len(), 1, "clamped roi_margin=0.90->0.35 must still allow centered crate");
+    }
+
+    #[test]
+    fn select_candidates_enforces_vertical_roi_band_and_border() {
+        let w = 1280usize;
+        let h = 720usize;
+        let hints = BTreeMap::new();
+
+        // Out-of-ROI top: cy = 120 < 0.20 * 720 (144), y1 = 40 > my (32)
+        let top_out = crate_det(vec![[480.0, 40.0, 800.0, 200.0]]);
+        let (_, _, _, _, _, sel) =
+            select_candidates(&top_out, w, h, &[], &hints, 1, 0.20, MotionAxis::Vertical);
+        assert!(sel.is_empty(), "top out-of-ROI crate must be rejected");
+
+        // Out-of-ROI bottom: cy = 600 > 0.80 * 720 (576), y2 = 680 < 688
+        let bot_out = crate_det(vec![[480.0, 520.0, 800.0, 680.0]]);
+        let (_, _, _, _, _, sel) =
+            select_candidates(&bot_out, w, h, &[], &hints, 1, 0.20, MotionAxis::Vertical);
+        assert!(sel.is_empty(), "bottom out-of-ROI crate must be rejected");
+
+        // Inside vertical ROI band (cy = 360 in [144, 576], not clipped_y) -> accepted
+        let inside = crate_det(vec![[480.0, 210.0, 800.0, 510.0]]);
+        let (_, _, _, _, _, sel) =
+            select_candidates(&inside, w, h, &[], &hints, 1, 0.20, MotionAxis::Vertical);
+        assert_eq!(sel.len(), 1, "in-ROI vertical crate must be selected");
+    }
+
+    #[test]
+    fn select_candidates_enforces_auto_roi_band_and_rejects_locked_tracks() {
+        let w = 1280usize;
+        let h = 720usize;
+        let hints = BTreeMap::new();
+
+        // Auto mode requires cx in [0.15*w, 0.85*w] ([192, 1088]) and cy in [0.15*h, 0.85*h] ([108, 612])
+        let out_x = crate_det(vec![[70.0, 220.0, 280.0, 500.0]]); // cx = 175 < 192
+        let (_, _, _, _, _, sel) =
+            select_candidates(&out_x, w, h, &[], &hints, 1, 0.20, MotionAxis::Auto);
+        assert!(sel.is_empty(), "auto mode must reject crate outside 15% x-band");
+
+        let out_y = crate_det(vec![[480.0, 40.0, 800.0, 170.0]]); // cy = 105 < 108
+        let (_, _, _, _, _, sel) =
+            select_candidates(&out_y, w, h, &[], &hints, 1, 0.20, MotionAxis::Auto);
+        assert!(sel.is_empty(), "auto mode must reject crate outside 15% y-band");
+
+        let inside = crate_det(vec![[480.0, 210.0, 800.0, 510.0]]);
+        let (_, _, _, _, _, sel) =
+            select_candidates(&inside, w, h, &[], &hints, 1, 0.20, MotionAxis::Auto);
+        assert_eq!(sel.len(), 1, "auto mode must select centered crate");
+
+        // Overlapping locked track (IoU >= 0.35) -> rejected
+        let locked_overlap = vec![[500, 220, 810, 520]];
+        let (_, _, _, _, _, sel) =
+            select_candidates(&inside, w, h, &locked_overlap, &hints, 1, 0.20, MotionAxis::Auto);
+        assert!(sel.is_empty(), "crate overlapping exported locked track must be rejected");
+
+        // Non-overlapping locked track -> still selected
+        let locked_far = vec![[100, 100, 300, 300]];
+        let (_, _, _, _, _, sel) =
+            select_candidates(&inside, w, h, &locked_far, &hints, 1, 0.20, MotionAxis::Auto);
+        assert_eq!(sel.len(), 1, "non-overlapping locked track must not block active crate");
+    }
 }

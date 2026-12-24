@@ -116,10 +116,16 @@ impl ServerConfig {
             env::var("AAVIN_NO_INFER").as_deref(),
             Ok("1") | Ok("true") | Ok("TRUE")
         );
-        let mut batched_tta = matches!(
-            env::var("AAVIN_BATCHED_TTA").as_deref(),
-            Ok("1") | Ok("true") | Ok("TRUE")
-        );
+        let default_dyn_onnx = project_root.join("model/dyn_test/rfdetr-nano-544-dyn.onnx");
+        let mut batched_tta = match env::var("AAVIN_BATCHED_TTA") {
+            Ok(v) => match v.trim().to_ascii_lowercase().as_str() {
+                "" => default_dyn_onnx.exists(),
+                "0" | "false" | "no" | "off" => false,
+                "1" | "true" | "yes" | "on" => true,
+                _ => default_dyn_onnx.exists(),
+            },
+            Err(_) => default_dyn_onnx.exists(),
+        };
         let mut max_fps: Option<f64> = env::var("AAVIN_MAX_FPS").ok().and_then(|s| s.parse().ok());
         let jpeg_quality: i32 = env::var("AAVIN_JPEG_QUALITY")
             .ok()
@@ -356,4 +362,98 @@ fn detect_project_root() -> PathBuf {
         .and_then(|p| p.parent())
         .map(PathBuf::from)
         .unwrap_or(cwd)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+    struct EnvGuard {
+        saved: Vec<(&'static str, Option<String>)>,
+    }
+
+    impl EnvGuard {
+        fn new(keys: &[&'static str]) -> Self {
+            let saved = keys.iter().map(|&k| (k, env::var(k).ok())).collect();
+            Self { saved }
+        }
+    }
+
+    impl Drop for EnvGuard {
+        fn drop(&mut self) {
+            for (k, v) in &self.saved {
+                // SAFETY: guarded by ENV_LOCK across tests in this module.
+                unsafe {
+                    match v {
+                        Some(val) => env::set_var(k, val),
+                        None => env::remove_var(k),
+                    }
+                }
+            }
+        }
+    }
+
+    fn unique_temp_root(tag: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = env::temp_dir().join(format!("aavin_cfg_test_{tag}_{nanos}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn batched_tta_defaults_on_when_dyn_onnx_exists_and_respects_opt_out() {
+        let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = EnvGuard::new(&["AAVIN_PROJECT_ROOT", "AAVIN_BATCHED_TTA"]);
+
+        let root_with_model = unique_temp_root("with_dyn");
+        let dyn_dir = root_with_model.join("model/dyn_test");
+        std::fs::create_dir_all(&dyn_dir).unwrap();
+        let dyn_onnx = dyn_dir.join("rfdetr-nano-544-dyn.onnx");
+        std::fs::write(&dyn_onnx, b"dummy").unwrap();
+
+        // 1. Unset AAVIN_BATCHED_TTA + dyn ONNX exists -> enabled by default.
+        unsafe {
+            env::set_var("AAVIN_PROJECT_ROOT", &root_with_model);
+            env::remove_var("AAVIN_BATCHED_TTA");
+        }
+        let cfg = ServerConfig::from_env_and_args();
+        assert!(cfg.batched_tta, "batched_tta should default to true when dynamic ONNX exists");
+        assert_eq!(cfg.dyn_pass2_onnx.as_deref(), Some(dyn_onnx.as_path()));
+
+        // 2. Explicit opt-out via AAVIN_BATCHED_TTA=0 -> disabled.
+        unsafe {
+            env::set_var("AAVIN_BATCHED_TTA", "0");
+        }
+        let cfg = ServerConfig::from_env_and_args();
+        assert!(!cfg.batched_tta, "AAVIN_BATCHED_TTA=0 must disable batched_tta");
+        assert!(cfg.dyn_pass2_onnx.is_none());
+
+        // 3. Explicit opt-out via AAVIN_BATCHED_TTA=false -> disabled.
+        unsafe {
+            env::set_var("AAVIN_BATCHED_TTA", "false");
+        }
+        let cfg = ServerConfig::from_env_and_args();
+        assert!(!cfg.batched_tta, "AAVIN_BATCHED_TTA=false must disable batched_tta");
+        assert!(cfg.dyn_pass2_onnx.is_none());
+
+        // 4. Unset AAVIN_BATCHED_TTA + dyn ONNX absent -> disabled by default.
+        let root_no_model = unique_temp_root("no_dyn");
+        unsafe {
+            env::set_var("AAVIN_PROJECT_ROOT", &root_no_model);
+            env::remove_var("AAVIN_BATCHED_TTA");
+        }
+        let cfg = ServerConfig::from_env_and_args();
+        assert!(!cfg.batched_tta, "batched_tta should default to false when dynamic ONNX is absent");
+        assert!(cfg.dyn_pass2_onnx.is_none());
+
+        let _ = std::fs::remove_dir_all(&root_with_model);
+        let _ = std::fs::remove_dir_all(&root_no_model);
+    }
 }

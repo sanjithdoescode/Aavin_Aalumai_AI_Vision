@@ -6,8 +6,8 @@ use std::time::{Duration, Instant};
 
 use aavin_core::{BgrImage, evaluate_crate_fields, py_round};
 use aavin_infer::{
-    EngineConfig, InferenceEngine, Nv12ColorSpec, RefineOptions, refine_small_crates_bgr,
-    refine_small_crates_nv12,
+    EngineConfig, InferenceEngine, MotionAxis, Nv12ColorSpec, RefineOptions,
+    refine_small_crates_bgr, refine_small_crates_nv12,
 };
 use aavin_track::{
     ConveyorMotionDetector, CrateAccuracyRegulator, Detections, SegmentedCrate,
@@ -550,6 +550,11 @@ fn run_pipeline_loop(
                 let mut rt = state.runtime.lock().unwrap_or_else(|e| e.into_inner());
                 rt.model_mode = eng.provider.display_label().to_string();
                 rt.inference_provider = format!("{:?}", eng.provider);
+                rt.gpu_pipeline = if eng.has_batched_tta() {
+                    "cuda_nv12_zero_copy_b2_tta".to_string()
+                } else {
+                    "cuda_nv12_zero_copy".to_string()
+                };
                 Some(eng)
             }
             Err(e) => {
@@ -579,6 +584,11 @@ fn run_pipeline_loop(
                                     let mut rt = state.runtime.lock().unwrap_or_else(|l| l.into_inner());
                                     rt.model_mode = eng.provider.display_label().to_string();
                                     rt.inference_provider = format!("{:?}", eng.provider);
+                                    rt.gpu_pipeline = if eng.has_batched_tta() {
+                                        "cuda_nv12_zero_copy_b2_tta".to_string()
+                                    } else {
+                                        "cuda_nv12_zero_copy".to_string()
+                                    };
                                 }
                                 *state.pipeline_error.lock().unwrap_or_else(|l| l.into_inner()) = None;
                                 recovered = Some(eng);
@@ -1004,6 +1014,17 @@ fn run_pipeline_loop(
         let mut gray_160_opt: Option<Vec<u8>> = None;
         let mut dets = Detections::empty();
         let mut valid = engine.is_none();
+        let refine_motion_axis = {
+            let cfg_axis = state.cfg.conveyor_axis.as_str();
+            let active_axis = if cfg_axis == "horizontal" || cfg_axis == "vertical" {
+                cfg_axis
+            } else if matches!(active, ActiveSource::Rtsp(_)) {
+                "horizontal"
+            } else {
+                reg.motion_axis.as_str()
+            };
+            MotionAxis::from_axis_str(active_axis)
+        };
         let (work_w, work_h): (usize, usize) = match payload {
             FramePayload::CudaNv12 { sample, info } => {
                 let Some((ww, wh)) =
@@ -1059,6 +1080,8 @@ fn run_pipeline_loop(
                                             enable_tta: true,
                                             allow_tta: should_allow_tta(frame_counter),
                                             disable_refine: false,
+                                            roi_margin,
+                                            motion_axis: refine_motion_axis,
                                         },
                                     ) {
                                         Ok((p2, did_crop)) => {
@@ -1158,6 +1181,8 @@ fn run_pipeline_loop(
                                     enable_tta: true,
                                     allow_tta: should_allow_tta(frame_counter),
                                     disable_refine: false,
+                                    roi_margin,
+                                    motion_axis: refine_motion_axis,
                                 },
                             ) {
                                 Ok(p2) => {
