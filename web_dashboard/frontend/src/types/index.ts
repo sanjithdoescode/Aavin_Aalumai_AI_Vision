@@ -35,6 +35,7 @@ export interface FrameStatus {
   active_is_passed_locked?: boolean;
   active_is_logged?: boolean;
   inspection_ready?: boolean;
+  logging_eligible?: boolean;
 }
 
 export interface ShiftInfo {
@@ -110,7 +111,22 @@ export interface ProductionStats {
   camera_index: string | number;
   confidence_threshold: number;
   auto_log_enabled: boolean;
+  strict_counting?: boolean;
   error_correction_enabled?: boolean;
+  effective_error_correction?: boolean;
+  ready?: boolean;
+  counting_active?: boolean;
+  persistence_ok?: boolean;
+  journal_blocked?: boolean;
+  journal_paused?: boolean;
+  pending_inspections?: number;
+  quarantined_outbox_count?: number;
+  unresolved_exits?: number;
+  source_frame_id?: number | null;
+  source_generation?: number;
+  source_state?: string;
+  inference_ready?: boolean;
+  settings_revision?: number;
   app_version: string;
 }
 

@@ -33,9 +33,10 @@ export function navigateTo(href: string) {
   }
 }
 
-export function Navbar({ path, live, connectionLabel, authControls, children }: {
+export function Navbar({ path, live, degraded = false, connectionLabel, authControls, children }: {
   path: string;
   live: boolean;
+  degraded?: boolean;
   connectionLabel: string;
   authControls?: ReactNode;
   children: ReactNode;
@@ -75,7 +76,7 @@ export function Navbar({ path, live, connectionLabel, authControls, children }: 
         headerActions={
           <div className="flex shrink-0 items-center gap-2 sm:gap-3">
             {authControls}
-            <span role="status" className={`connection-badge ${live ? 'connection-live' : 'connection-waiting'}`}>
+            <span role="status" className={`connection-badge ${live && !degraded ? 'connection-live' : 'connection-waiting'}`}>
               <span aria-hidden="true" />
               {connectionLabel}
             </span>
