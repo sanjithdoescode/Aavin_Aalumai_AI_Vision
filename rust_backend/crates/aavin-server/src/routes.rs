@@ -1169,7 +1169,10 @@ async fn resolve_quarantined_outbox(
                 .into_response();
         };
         return match state.outbox.replay_quarantined(&crate_id, record_json) {
-            Ok(()) => axum::Json(serde_json::json!({"success": true, "action": "replayed", "crate_id": crate_id})).into_response(),
+            Ok(()) => {
+                state.wake_persistence_worker();
+                axum::Json(serde_json::json!({"success": true, "action": "replayed", "crate_id": crate_id})).into_response()
+            }
             Err(e) => (
                 StatusCode::BAD_REQUEST,
                 axum::Json(serde_json::json!({"success": false, "message": e.to_string()})),

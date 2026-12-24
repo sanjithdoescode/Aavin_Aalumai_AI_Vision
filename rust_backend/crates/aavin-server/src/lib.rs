@@ -13,4 +13,4 @@ pub use pipeline::{
     step_tracking_for_frame,
 };
 pub use routes::build_router;
-pub use state::{AppState, PipelineCmd, SseEvent};
+pub use state::{AppState, PipelineCmd, STAGING_CAPACITY, SseEvent};

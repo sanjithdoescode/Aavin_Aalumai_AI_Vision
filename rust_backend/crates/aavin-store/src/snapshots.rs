@@ -9,13 +9,88 @@ use std::time::{Duration, SystemTime};
 
 use aavin_core::BgrImage;
 use crossbeam_channel::{Sender, bounded};
-use fast_image_resize::{PixelType, Resizer, images::Image as FirImage};
+use fast_image_resize::{PixelType, Resizer, images::{Image as FirImage, ImageRef as FirImageRef}};
+
+pub enum SnapshotPayload {
+    RawBgr(BgrImage),
+    Precompressed {
+        snap_jpeg: Vec<u8>,
+        thumb_jpeg: Vec<u8>,
+    },
+}
 
 pub struct SnapshotJob {
     pub snap_path: PathBuf,
     pub thumb_path: PathBuf,
-    pub frame: BgrImage,
+    pub payload: SnapshotPayload,
     reply: Sender<anyhow::Result<()>>,
+}
+
+/// Compress a BGR frame into full-resolution (quality 92) and 160 px thumbnail (quality 80)
+/// JPEG byte buffers. Intended to run off the vision thread (e.g., on the staging or snapshot worker).
+pub fn encode_snapshot_and_thumb(
+    frame: &BgrImage,
+    comp_snap: &mut turbojpeg::Compressor,
+    comp_thumb: &mut turbojpeg::Compressor,
+) -> anyhow::Result<(Vec<u8>, Vec<u8>)> {
+    let full_img = turbojpeg::Image {
+        pixels: frame.data.as_slice(),
+        width: frame.width,
+        pitch: frame.width * 3,
+        height: frame.height,
+        format: turbojpeg::PixelFormat::BGR,
+    };
+    let snap_jpeg = comp_snap.compress_to_vec(full_img)?;
+
+    let th_w = 160u32;
+    let th_h =
+        ((frame.height as f64 * (th_w as f64 / frame.width.max(1) as f64)) as u32).max(1);
+    let src_img = FirImageRef::new(
+        frame.width as u32,
+        frame.height as u32,
+        frame.data.as_slice(),
+        PixelType::U8x3,
+    )?;
+    let mut dst_img = FirImage::new(th_w, th_h, PixelType::U8x3);
+    Resizer::new().resize(&src_img, &mut dst_img, None)?;
+    let thumb = turbojpeg::Image {
+        pixels: dst_img.buffer(),
+        width: th_w as usize,
+        pitch: th_w as usize * 3,
+        height: th_h as usize,
+        format: turbojpeg::PixelFormat::BGR,
+    };
+    let thumb_jpeg = comp_thumb.compress_to_vec(thumb)?;
+    Ok((snap_jpeg, thumb_jpeg))
+}
+
+/// Reusable off-vision-thread JPEG encoder pair (quality 92 full snapshot, quality 80 160 px thumbnail).
+pub struct SnapshotEncoder {
+    comp_snap: turbojpeg::Compressor,
+    comp_thumb: turbojpeg::Compressor,
+}
+
+impl SnapshotEncoder {
+    pub fn new() -> anyhow::Result<Self> {
+        let (comp_snap, comp_thumb) = new_snapshot_compressors()?;
+        Ok(Self {
+            comp_snap,
+            comp_thumb,
+        })
+    }
+
+    pub fn encode(&mut self, frame: &BgrImage) -> anyhow::Result<(Vec<u8>, Vec<u8>)> {
+        encode_snapshot_and_thumb(frame, &mut self.comp_snap, &mut self.comp_thumb)
+    }
+}
+
+/// Create reusable `(full_quality_92, thumb_quality_80)` TurboJPEG compressors.
+pub fn new_snapshot_compressors() -> anyhow::Result<(turbojpeg::Compressor, turbojpeg::Compressor)> {
+    let mut comp_snap = turbojpeg::Compressor::new()?;
+    comp_snap.set_quality(92)?;
+    let mut comp_thumb = turbojpeg::Compressor::new()?;
+    comp_thumb.set_quality(80)?;
+    Ok((comp_snap, comp_thumb))
 }
 
 /// Background disk writer & retention pruner (7 days / 5 GiB) matching `AsyncSnapshotWriter`.
@@ -88,37 +163,26 @@ fn publish(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
 }
 
 fn write_snapshot_and_thumb(
-    job: &mut SnapshotJob,
-    comp_snap: &mut turbojpeg::Compressor,
-    comp_thumb: &mut turbojpeg::Compressor,
+    job: &SnapshotJob,
+    comp_snap: Option<&mut turbojpeg::Compressor>,
+    comp_thumb: Option<&mut turbojpeg::Compressor>,
 ) -> anyhow::Result<()> {
-    let full_img = turbojpeg::Image {
-        pixels: job.frame.data.as_slice(),
-        width: job.frame.width,
-        pitch: job.frame.width * 3,
-        height: job.frame.height,
-        format: turbojpeg::PixelFormat::BGR,
-    };
-    publish(&job.snap_path, &comp_snap.compress_to_vec(full_img)?)?;
-    let th_w = 160u32;
-    let th_h =
-        ((job.frame.height as f64 * (th_w as f64 / job.frame.width.max(1) as f64)) as u32).max(1);
-    let src_img = FirImage::from_slice_u8(
-        job.frame.width as u32,
-        job.frame.height as u32,
-        &mut job.frame.data,
-        PixelType::U8x3,
-    )?;
-    let mut dst_img = FirImage::new(th_w, th_h, PixelType::U8x3);
-    Resizer::new().resize(&src_img, &mut dst_img, None)?;
-    let thumb = turbojpeg::Image {
-        pixels: dst_img.buffer(),
-        width: th_w as usize,
-        pitch: th_w as usize * 3,
-        height: th_h as usize,
-        format: turbojpeg::PixelFormat::BGR,
-    };
-    publish(&job.thumb_path, &comp_thumb.compress_to_vec(thumb)?)?;
+    match &job.payload {
+        SnapshotPayload::RawBgr(frame) => {
+            let cs = comp_snap.ok_or_else(|| anyhow::anyhow!("JPEG compressor unavailable"))?;
+            let ct = comp_thumb.ok_or_else(|| anyhow::anyhow!("JPEG compressor unavailable"))?;
+            let (snap_jpeg, thumb_jpeg) = encode_snapshot_and_thumb(frame, cs, ct)?;
+            publish(&job.snap_path, &snap_jpeg)?;
+            publish(&job.thumb_path, &thumb_jpeg)?;
+        }
+        SnapshotPayload::Precompressed {
+            snap_jpeg,
+            thumb_jpeg,
+        } => {
+            publish(&job.snap_path, snap_jpeg)?;
+            publish(&job.thumb_path, thumb_jpeg)?;
+        }
+    }
     if let Some(dir) = job.snap_path.parent() {
         fs::File::open(dir)?.sync_all()?;
     }
@@ -147,14 +211,14 @@ impl AsyncSnapshotWriter {
                 }
                 let mut writes_since_prune = 0u32;
 
-                while let Ok(mut job) = rx.recv() {
+                while let Ok(job) = rx.recv() {
                     let has_space = free_disk_bytes(&dir)
                         .map(|b| b >= 500 * 1024 * 1024)
                         .unwrap_or(true);
-                    let result = match (has_space, comp_snap.as_mut(), comp_thumb.as_mut()) {
-                        (true, Some(cs), Some(ct)) => write_snapshot_and_thumb(&mut job, cs, ct),
-                        (false, _, _) => Err(anyhow::anyhow!("snapshot disk reserve reached")),
-                        _ => Err(anyhow::anyhow!("JPEG compressor unavailable")),
+                    let result = if has_space {
+                        write_snapshot_and_thumb(&job, comp_snap.as_mut(), comp_thumb.as_mut())
+                    } else {
+                        Err(anyhow::anyhow!("snapshot disk reserve reached"))
                     };
                     if result.is_err() {
                         failures_worker.fetch_add(1, Ordering::Relaxed);
@@ -191,6 +255,34 @@ impl AsyncSnapshotWriter {
         thumb_path: PathBuf,
         frame: BgrImage,
     ) -> anyhow::Result<()> {
+        self.write_payload(snap_path, thumb_path, SnapshotPayload::RawBgr(frame))
+    }
+
+    /// Publish pre-compressed full and thumbnail JPEG buffers atomically without re-encoding.
+    /// Called on the persistence worker, never on the inference thread.
+    pub fn write_precompressed(
+        &self,
+        snap_path: PathBuf,
+        thumb_path: PathBuf,
+        snap_jpeg: Vec<u8>,
+        thumb_jpeg: Vec<u8>,
+    ) -> anyhow::Result<()> {
+        self.write_payload(
+            snap_path,
+            thumb_path,
+            SnapshotPayload::Precompressed {
+                snap_jpeg,
+                thumb_jpeg,
+            },
+        )
+    }
+
+    fn write_payload(
+        &self,
+        snap_path: PathBuf,
+        thumb_path: PathBuf,
+        payload: SnapshotPayload,
+    ) -> anyhow::Result<()> {
         let (reply, done) = bounded(1);
         self.tx
             .as_ref()
@@ -198,7 +290,7 @@ impl AsyncSnapshotWriter {
             .try_send(SnapshotJob {
                 snap_path,
                 thumb_path,
-                frame,
+                payload,
                 reply,
             })
             .map_err(|_| anyhow::anyhow!("snapshot writer unavailable or busy"))?;

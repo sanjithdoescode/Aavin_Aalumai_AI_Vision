@@ -181,6 +181,10 @@ fn c1_auto_log_preserves_and_retries_pending_exit_on_sqlite_lock() {
 
     flush_auto_log_exits(&state, &mut reg, Some(&snap), img_w, img_h, epoch, session_id).unwrap();
     assert!(reg.pending_exits.is_empty());
+    assert_eq!(state.staging_depth(), 1);
+    assert_eq!(state.outbox.depth(), 0);
+    state.flush_staging_to_outbox().unwrap();
+    assert_eq!(state.staging_depth(), 0);
     assert_eq!(state.outbox.depth(), 1);
     assert!(state.drain_one().is_err());
     assert_eq!(state.db.count_all_crates().unwrap(), 0);

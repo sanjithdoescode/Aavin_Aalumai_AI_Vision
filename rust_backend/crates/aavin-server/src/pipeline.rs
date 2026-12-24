@@ -353,6 +353,7 @@ fn flush_frozen_queue(
                 if state.shutting_down.load(Ordering::Acquire) {
                     let mut last_err = err.to_string();
                     for _ in 0..5 {
+                        let _ = state.flush_staging_to_outbox();
                         let _ = state.drain_one();
                         match state.stage_frozen_exit(&frozen_queue[0]) {
                             Ok(AdmissionOutcome::Admitted(_)) | Ok(AdmissionOutcome::DuplicateTrack) => {
@@ -1397,7 +1398,7 @@ fn run_pipeline_loop(
                     let score = (is_act, c.verified_packets, c.raw_optical_packets, c.frames_in_roi, -dist);
                     if score > tr.best_snapshot_score {
                         tr.best_snapshot_score = score;
-                        tr.best_snapshot_frame = Some(frame.clone());
+                        tr.best_snapshot_frame = Some(Arc::new(frame.clone()));
                     }
                 }
             }

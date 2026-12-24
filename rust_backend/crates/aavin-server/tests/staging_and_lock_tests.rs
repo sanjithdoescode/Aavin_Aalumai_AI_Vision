@@ -1,0 +1,713 @@
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, AtomicUsize, Ordering},
+};
+use std::time::{Duration, Instant};
+
+use aavin_core::{BgrImage, CrateRecord};
+use aavin_server::{
+    AppState, PipelineCmd, STAGING_CAPACITY, ServerConfig, build_router, flush_auto_log_exits,
+    pipeline::step_tracking_for_frame_with_axis,
+};
+use aavin_store::{InspectionOutbox, PendingInspection};
+use aavin_track::{ConveyorMotionDetector, CrateAccuracyRegulator, Detections};
+use aavin_video::{DEFAULT_JPEG_QUALITY, MjpegEncoder};
+use crossbeam_channel::bounded;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+
+fn temp_data_dir(tag: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!(
+        "aavin_staging_test_{tag}_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn real_frontend_dist() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../..")
+        .join("web_dashboard/frontend/dist")
+}
+
+async fn http_raw(port: u16, req: &str) -> (String, Vec<u8>) {
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    stream.write_all(req.as_bytes()).await.unwrap();
+    stream.flush().await.unwrap();
+    let mut buf = Vec::new();
+    stream.read_to_end(&mut buf).await.unwrap();
+    let sep = buf
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .expect("HTTP header separator");
+    (
+        String::from_utf8_lossy(&buf[..sep]).to_string(),
+        buf[sep + 4..].to_vec(),
+    )
+}
+
+fn make_720p_frame(seed: u8) -> BgrImage {
+    let mut img = BgrImage::new(1280, 720, seed);
+    for y in 0..720usize {
+        for x in 0..1280usize {
+            let idx = (y * 1280 + x) * 3;
+            img.data[idx] = ((x / 8) as u8).wrapping_add(seed);
+            img.data[idx + 1] = ((y / 4) as u8).wrapping_add(seed);
+            img.data[idx + 2] = (((x + y) / 10) as u8).wrapping_add(seed);
+        }
+    }
+    img
+}
+
+fn drive_one_exit(
+    reg: &mut CrateAccuracyRegulator,
+    motion: &mut ConveyorMotionDetector,
+    frame: &BgrImage,
+) {
+    let img_w = 1280usize;
+    let img_h = 720usize;
+    let make_crate_det = |x1: f32, x2: f32, n_pkts: usize| {
+        let mut boxes = vec![[x1, 150.0, x2, 510.0]];
+        let mut scores = vec![0.92f32];
+        let mut classes = vec![1i32];
+        let cols = 2usize;
+        let cw = (x2 - x1).max(60.0);
+        for i in 0..n_pkts {
+            let c = (i % cols) as f32;
+            let r = (i / cols) as f32;
+            let px1 = x1 + 16.0 + c * ((cw - 32.0) / cols as f32);
+            let py1 = 165.0 + r * 52.0;
+            boxes.push([px1, py1, px1 + 50.0, py1 + 42.0]);
+            scores.push(0.88);
+            classes.push(4);
+        }
+        Detections {
+            boxes,
+            scores,
+            classes,
+        }
+    };
+
+    for step in 0..22 {
+        let x1 = 120.0 + step as f32 * 50.0;
+        if x1 >= 1240.0 {
+            break;
+        }
+        let x2 = (x1 + 320.0).min(1280.0);
+        let cnt = if x1 >= 150.0 && x2 <= 1220.0 { 12 } else { 4 };
+        let dets = make_crate_det(x1, x2, cnt);
+        let (crates, ..) = step_tracking_for_frame_with_axis(
+            &dets,
+            img_w,
+            img_h,
+            Some(frame),
+            None,
+            reg,
+            motion,
+            "horizontal",
+            0.20,
+            false,
+            0.04,
+        );
+        // Mirror VisionPipeline's best_snapshot_frame capture while the crate is in the ROI.
+        for c in &crates {
+            if c.in_roi
+                && let Some(tr) = reg.tracks.get_mut(&c.track_id)
+                && tr.best_snapshot_frame.is_none()
+            {
+                tr.best_snapshot_frame = Some(Arc::new(frame.clone()));
+            }
+        }
+    }
+    for _ in 0..5 {
+        let empty = Detections::empty();
+        step_tracking_for_frame_with_axis(
+            &empty,
+            img_w,
+            img_h,
+            Some(frame),
+            None,
+            reg,
+            motion,
+            "horizontal",
+            0.20,
+            false,
+            0.04,
+        );
+    }
+}
+
+fn percentile(sorted: &[f64], p: f64) -> f64 {
+    if sorted.is_empty() {
+        return 0.0;
+    }
+    let idx = ((sorted.len() as f64 - 1.0) * p).round() as usize;
+    sorted[idx.min(sorted.len() - 1)]
+}
+
+fn sample_record(id: &str) -> CrateRecord {
+    CrateRecord {
+        crate_id: id.to_string(),
+        timestamp: "10:00:00".to_string(),
+        dominant_name: "Aavin Delite 500ml".to_string(),
+        dominant_id: "blue_500".to_string(),
+        raw_optical_packets: 24,
+        verified_packets: 24,
+        total_packets: 24,
+        is_compensated: false,
+        overlap_note: String::new(),
+        expected_packets: 24,
+        total_liters: 12.0,
+        total_value_rs: 528.0,
+        verdict: "PASSED (12.0L / 24 Pkts)".to_string(),
+        verdict_level: "pass".to_string(),
+        breakdown: BTreeMap::from([("blue_500".to_string(), 24)]),
+        snapshot_url: format!("/snapshots/crate_{id}.jpg"),
+        thumbnail_url: format!("/snapshots/thumb_{id}.jpg"),
+        db_row_id: None,
+        id_ambiguous: None,
+    }
+}
+
+/// Repeatable 50-crate 1280x720 exit benchmark under concurrent `/api/trigger_crate` and
+/// `/api/export_csv` load. Run with `--release -- --nocapture` to inspect p50/p95/p99 latencies.
+#[tokio::test]
+async fn bench_flush_auto_log_exits_50_crates_concurrent_load() {
+    let dir = temp_data_dir("bench50");
+    let mut cfg = ServerConfig::for_test(dir.clone(), real_frontend_dist());
+    cfg.initial_camera_source = "cctv".to_string();
+    let mut enc = MjpegEncoder::start(DEFAULT_JPEG_QUALITY);
+    let hub = enc.hub();
+    let (tx, _rx) = bounded::<PipelineCmd>(128);
+    let state = AppState::init(cfg, hub.clone(), tx).unwrap();
+
+    // Start background InspectionWriter persistence worker
+    let worker_state = Arc::clone(&state);
+    let worker = std::thread::Builder::new()
+        .name("InspectionWriterBench".into())
+        .spawn(move || worker_state.run_persistence_worker())
+        .unwrap();
+
+    let app = build_router(Arc::clone(&state));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (sd_tx, sd_rx) = tokio::sync::oneshot::channel::<()>();
+    let srv = tokio::spawn(async move {
+        axum::serve(listener, app)
+            .with_graceful_shutdown(async move {
+                let _ = sd_rx.await;
+            })
+            .await
+            .unwrap();
+    });
+
+    let token = state.api_token().to_string();
+    let running = Arc::new(AtomicBool::new(true));
+    let manual_ok = Arc::new(AtomicUsize::new(0));
+    let csv_ok = Arc::new(AtomicUsize::new(0));
+    let frame_720p = make_720p_frame(42);
+
+    // Concurrent manual trigger load (/api/trigger_crate)
+    let r_trig = Arc::clone(&running);
+    let st_trig = Arc::clone(&state);
+    let tok_trig = token.clone();
+    let m_ok = Arc::clone(&manual_ok);
+    let trig_frame = frame_720p.clone();
+    let trigger_task = tokio::spawn(async move {
+        let mut tid = 10_000i64;
+        while r_trig.load(Ordering::Acquire) {
+            tid += 1;
+            {
+                let mut rt = st_trig.runtime.lock().unwrap();
+                rt.source_logging_eligible = true;
+                rt.annotated_frame = Some(trig_frame.clone());
+                rt.active_track_id = Some(tid);
+                rt.active_track_logged = false;
+                rt.captured_at = Some(Instant::now());
+                rt.current_frame.has_crate = true;
+                rt.current_frame.inspection_ready = true;
+                rt.current_frame.is_stalled = false;
+                rt.current_frame.pipeline_status = "LIVE".to_string();
+                rt.current_frame.frame_age_ms = 5.0;
+                rt.current_frame.dominant_id = "blue_500".to_string();
+                rt.current_frame.dominant_name = "Aavin Delite 500ml".to_string();
+                rt.current_frame.raw_optical_packets = 24;
+                rt.current_frame.verified_packets = 24;
+                rt.current_frame.expected_packets = 24;
+                rt.current_frame.total_liters = 12.0;
+                rt.current_frame.total_value_rs = 528.0;
+                rt.current_frame.verdict = "PASSED".to_string();
+                rt.current_frame.verdict_level = "pass".to_string();
+                rt.current_frame
+                    .breakdown
+                    .insert("blue_500".to_string(), 24);
+            }
+            let req = format!(
+                "POST /api/trigger_crate HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {tok_trig}\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"
+            );
+            let (head, _) = http_raw(port, &req).await;
+            if head.starts_with("HTTP/1.1 200") {
+                m_ok.fetch_add(1, Ordering::Relaxed);
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+    });
+
+    // Concurrent CSV export load (/api/export_csv)
+    let r_csv = Arc::clone(&running);
+    let c_ok = Arc::clone(&csv_ok);
+    let csv_task = tokio::spawn(async move {
+        while r_csv.load(Ordering::Acquire) {
+            let (head, _) = http_raw(
+                port,
+                "GET /api/export_csv HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+            )
+            .await;
+            if head.starts_with("HTTP/1.1 200") {
+                c_ok.fetch_add(1, Ordering::Relaxed);
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    });
+
+    // Run 50 consecutive 1280x720 crate exits on a dedicated vision-like thread
+    let st_vis = Arc::clone(&state);
+    let vis_frame = frame_720p.clone();
+    let latencies_ms = tokio::task::spawn_blocking(move || {
+        let mut reg = CrateAccuracyRegulator::new(12, 0.25, 3);
+        let mut motion = ConveyorMotionDetector::new(1.2, 10);
+        let mut samples = Vec::with_capacity(50);
+
+        for i in 0..50usize {
+            reg.reset();
+            drive_one_exit(&mut reg, &mut motion, &vis_frame);
+            let epoch = st_vis.shift_epoch.load(Ordering::Acquire);
+            let session_id = 100 + i as u64;
+
+            let t0 = Instant::now();
+            loop {
+                match flush_auto_log_exits(
+                    &st_vis,
+                    &mut reg,
+                    Some(&vis_frame),
+                    1280,
+                    720,
+                    epoch,
+                    session_id,
+                ) {
+                    Ok(()) => break,
+                    Err(_) => std::thread::sleep(Duration::from_millis(1)),
+                }
+            }
+            samples.push(t0.elapsed().as_secs_f64() * 1000.0);
+            // Pace at ~30 FPS (33.33 ms budget) between crate exits
+            std::thread::sleep(Duration::from_millis(33));
+        }
+        samples
+    })
+    .await
+    .unwrap();
+
+    running.store(false, Ordering::Release);
+    let _ = trigger_task.await;
+    let _ = csv_task.await;
+
+    // Wait for worker to drain remaining exits
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline
+        && (state.staging_depth() > 0 || state.outbox.depth() > 0 || state.db.count_all_crates().unwrap() < 50)
+    {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    let mut sorted = latencies_ms.clone();
+    sorted.sort_by(|a, b| a.total_cmp(b));
+    let p50 = percentile(&sorted, 0.50);
+    let p95 = percentile(&sorted, 0.95);
+    let p99 = percentile(&sorted, 0.99);
+    let max_ms = *sorted.last().unwrap_or(&0.0);
+    let frame_drops = latencies_ms.iter().filter(|&&ms| ms > 33.33).count();
+
+    println!(
+        "BENCH flush_auto_log_exits (50x 1280x720 crates, manual_ok={}, csv_ok={}): p50={:.3} ms | p95={:.3} ms | p99={:.3} ms | max={:.3} ms | frame_drops(>33.33ms)={}",
+        manual_ok.load(Ordering::Relaxed),
+        csv_ok.load(Ordering::Relaxed),
+        p50,
+        p95,
+        p99,
+        max_ms,
+        frame_drops
+    );
+
+    state.request_shutdown();
+    let _ = sd_tx.send(());
+    let _ = srv.await;
+    let _ = tokio::task::spawn_blocking(move || worker.join()).await;
+    hub.close();
+    enc.stop();
+    let total_persisted = state.db.count_all_crates().unwrap();
+    drop(state);
+    let _ = std::fs::remove_dir_all(&dir);
+
+    assert!(
+        total_persisted >= 50,
+        "expected >= 50 persisted crates, got {total_persisted}"
+    );
+    assert_eq!(frame_drops, 0, "expected zero frame drops over 33.33 ms budget");
+    if !cfg!(debug_assertions) {
+        assert!(p95 < 1.0, "expected p95 < 1.0 ms, got {p95:.3} ms");
+        assert!(p99 < 1.0, "expected p99 < 1.0 ms, got {p99:.3} ms");
+    }
+}
+
+#[tokio::test]
+async fn staging_backpressure_sets_journal_blocked_healthz_503_and_preserves_outbox() {
+    let dir = temp_data_dir("backpressure");
+    let mut cfg = ServerConfig::for_test(dir.clone(), real_frontend_dist());
+    cfg.initial_camera_source = "cctv".to_string();
+    let mut enc = MjpegEncoder::start(DEFAULT_JPEG_QUALITY);
+    let hub = enc.hub();
+    let (tx, _rx) = bounded::<PipelineCmd>(16);
+    let state = AppState::init(cfg, hub.clone(), tx).unwrap();
+
+    // Seed one previously accepted outbox row that must NEVER be evicted under backpressure.
+    let accepted = PendingInspection {
+        shift_id: 1,
+        observed: chrono::Local::now(),
+        record: sample_record("CR-ACCEPTED-0001"),
+        frame: Some(BgrImage::new(64, 48, 80)),
+    };
+    state.outbox.push(&accepted).unwrap();
+    assert_eq!(state.outbox.depth(), 1);
+
+    // Block pending_inspections.db so staging cannot flush if attempted.
+    let locker = rusqlite::Connection::open(dir.join("pending_inspections.db")).unwrap();
+    locker.execute_batch("BEGIN IMMEDIATE;").unwrap();
+
+    let app = build_router(Arc::clone(&state));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (sd_tx, sd_rx) = tokio::sync::oneshot::channel::<()>();
+    let srv = tokio::spawn(async move {
+        axum::serve(listener, app)
+            .with_graceful_shutdown(async move {
+                let _ = sd_rx.await;
+            })
+            .await
+            .unwrap();
+    });
+
+    let frame = BgrImage::new(160, 90, 100);
+    let mut reg = CrateAccuracyRegulator::new(12, 0.25, 3);
+    let mut motion = ConveyorMotionDetector::new(1.2, 10);
+    let epoch = state.shift_epoch.load(Ordering::Acquire);
+
+    // Fill bounded staging channel completely (STAGING_CAPACITY = 32) without draining.
+    for i in 0..STAGING_CAPACITY {
+        reg.reset();
+        drive_one_exit(&mut reg, &mut motion, &frame);
+        flush_auto_log_exits(&state, &mut reg, Some(&frame), 1280, 720, epoch, 200 + i as u64)
+            .unwrap();
+    }
+    assert_eq!(state.staging_depth(), STAGING_CAPACITY);
+    assert!(!state.journal_blocked.load(Ordering::Acquire));
+
+    // Next exit must hit backpressure: return Err, set journal_blocked=true, increment counter,
+    // return HTTP 503 on /healthz, and leave the accepted outbox row untouched.
+    reg.reset();
+    drive_one_exit(&mut reg, &mut motion, &frame);
+    let overflow = flush_auto_log_exits(
+        &state,
+        &mut reg,
+        Some(&frame),
+        1280,
+        720,
+        epoch,
+        200 + STAGING_CAPACITY as u64,
+    );
+    assert!(overflow.is_err(), "overflow beyond STAGING_CAPACITY must fail with backpressure");
+    assert!(state.journal_blocked.load(Ordering::Acquire));
+    assert!(state.staging_backpressure_events() >= 1);
+
+    let (head, body) = http_raw(
+        port,
+        "GET /healthz HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    let hz: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert!(head.starts_with("HTTP/1.1 503"), "expected 503 degraded, got {head} body={hz}");
+    assert_eq!(hz["status"], "degraded");
+    assert_eq!(hz["journal_blocked"], true);
+    assert_eq!(hz["staging_queue_depth"], STAGING_CAPACITY);
+    assert_eq!(hz["staging_capacity"], STAGING_CAPACITY);
+    assert!(hz["staging_backpressure_events"].as_u64().unwrap() >= 1);
+
+    // Release SQLite lock and verify accepted row was never evicted and all 32 staged rows flush.
+    locker.execute_batch("ROLLBACK;").unwrap();
+    drop(locker);
+    let head_before = state.outbox.front().unwrap().unwrap();
+    assert_eq!(head_before.record.crate_id, "CR-ACCEPTED-0001");
+    assert_eq!(state.flush_staging_to_outbox().unwrap(), STAGING_CAPACITY);
+    assert_eq!(state.staging_depth(), 0);
+    assert_eq!(state.outbox.depth(), STAGING_CAPACITY + 1);
+    assert!(!state.journal_blocked.load(Ordering::Acquire));
+
+    let _ = sd_tx.send(());
+    let _ = srv.await;
+    hub.close();
+    enc.stop();
+    drop(state);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn graceful_shutdown_flushes_in_memory_staged_exits_and_recovers_on_restart() {
+    let dir = temp_data_dir("shutdown_flush");
+    let mut cfg = ServerConfig::for_test(dir.clone(), real_frontend_dist());
+    cfg.initial_camera_source = "cctv".to_string();
+    let mut enc = MjpegEncoder::start(DEFAULT_JPEG_QUALITY);
+    let hub = enc.hub();
+    let (tx, _rx) = bounded::<PipelineCmd>(16);
+    let state = AppState::init(cfg.clone(), hub.clone(), tx).unwrap();
+
+    // Stage 5 exits purely in memory (no worker running yet).
+    let frame = make_720p_frame(77);
+    let mut reg = CrateAccuracyRegulator::new(12, 0.25, 3);
+    let mut motion = ConveyorMotionDetector::new(1.2, 10);
+    let epoch = state.shift_epoch.load(Ordering::Acquire);
+    for i in 0..5usize {
+        reg.reset();
+        drive_one_exit(&mut reg, &mut motion, &frame);
+        flush_auto_log_exits(&state, &mut reg, Some(&frame), 1280, 720, epoch, 500 + i as u64)
+            .unwrap();
+    }
+    assert_eq!(state.staging_depth(), 5);
+    assert_eq!(state.outbox.depth(), 0);
+
+    // Start persistence worker and immediately request graceful shutdown (mirroring main.rs).
+    state.request_shutdown();
+    let ws = Arc::clone(&state);
+    let worker = std::thread::spawn(move || ws.run_persistence_worker());
+    worker.join().unwrap();
+    assert_eq!(state.staging_depth(), 0);
+    assert_eq!(state.outbox.depth(), 5);
+    assert_eq!(state.db.count_all_crates().unwrap(), 0);
+
+    // Simulate process restart by dropping AppState and re-initializing from the same data_dir.
+    drop(state);
+    let (tx2, _rx2) = bounded::<PipelineCmd>(16);
+    let restarted = AppState::init(cfg.clone(), hub.clone(), tx2).unwrap();
+    assert_eq!(restarted.outbox.depth(), 5);
+
+    // Verify rows stored compact JPEGs (< 300 KB) instead of 2.76 MB raw BGR BLOBs.
+    {
+        let conn = rusqlite::Connection::open(dir.join("pending_inspections.db")).unwrap();
+        let mut stmt = conn
+            .prepare("SELECT length(bgr), length(snap_jpeg), length(thumb_jpeg) FROM pending")
+            .unwrap();
+        let rows: Vec<(Option<i64>, Option<i64>, Option<i64>)> = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        assert_eq!(rows.len(), 5);
+        for (bgr_len, snap_len, thumb_len) in rows {
+            assert!(bgr_len.is_none(), "new outbox rows must not store raw BGR BLOBs");
+            let s = snap_len.expect("snap_jpeg present");
+            let t = thumb_len.expect("thumb_jpeg present");
+            assert!(s > 1_000 && s < 400_000, "unexpected compact JPEG size: {s}");
+            assert!(t > 200 && t < 50_000, "unexpected thumbnail JPEG size: {t}");
+        }
+    }
+
+    let mut drained = 0usize;
+    while restarted.drain_one().unwrap() {
+        drained += 1;
+    }
+    assert_eq!(drained, 5);
+    assert_eq!(restarted.outbox.depth(), 0);
+    assert_eq!(restarted.db.count_all_crates().unwrap(), 5);
+
+    hub.close();
+    enc.stop();
+    drop(restarted);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn outbox_legacy_bgr_migration_and_compact_jpeg_roundtrip() {
+    let dir = temp_data_dir("legacy_migration");
+    let legacy_db = dir.join("pending_inspections.db");
+    // Create a pre-migration database without snap_jpeg / thumb_jpeg columns.
+    {
+        let conn = rusqlite::Connection::open(&legacy_db).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE pending (
+                id INTEGER PRIMARY KEY, crate_id TEXT NOT NULL UNIQUE,
+                shift_id INTEGER NOT NULL, observed TEXT NOT NULL, record TEXT NOT NULL,
+                width INTEGER NOT NULL, height INTEGER NOT NULL, bgr BLOB
+             );
+             CREATE TABLE quarantined_pending (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                crate_id TEXT NOT NULL, shift_id INTEGER NOT NULL, observed TEXT NOT NULL,
+                raw_record TEXT NOT NULL, width INTEGER NOT NULL, height INTEGER NOT NULL,
+                bgr BLOB, reason TEXT NOT NULL, quarantined_at TEXT NOT NULL,
+                resolved_at TEXT, resolution TEXT
+             );
+             CREATE TABLE unresolved_exits (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                crate_id TEXT NOT NULL, shift_id INTEGER NOT NULL, observed TEXT NOT NULL,
+                record TEXT NOT NULL, reason TEXT NOT NULL, created_at TEXT NOT NULL,
+                resolved_at TEXT
+             );",
+        )
+        .unwrap();
+        let legacy_rec = sample_record("CR-LEGACY-0001");
+        let legacy_img = BgrImage::new(64, 48, 128);
+        conn.execute(
+            "INSERT INTO pending(crate_id, shift_id, observed, record, width, height, bgr)
+             VALUES (?, 1, ?, ?, ?, ?, ?)",
+            rusqlite::params![
+                legacy_rec.crate_id,
+                chrono::Local::now().to_rfc3339(),
+                serde_json::to_string(&legacy_rec).unwrap(),
+                legacy_img.width,
+                legacy_img.height,
+                legacy_img.data.as_slice(),
+            ],
+        )
+        .unwrap();
+    }
+
+    // Opening InspectionOutbox migrates schema cleanly while preserving the legacy row.
+    let outbox = InspectionOutbox::open(&dir).unwrap();
+    assert_eq!(outbox.depth(), 1);
+    drop(outbox);
+
+    let mut cfg = ServerConfig::for_test(dir.clone(), real_frontend_dist());
+    cfg.initial_camera_source = "cctv".to_string();
+    let mut enc = MjpegEncoder::start(DEFAULT_JPEG_QUALITY);
+    let hub = enc.hub();
+    let (tx, _rx) = bounded::<PipelineCmd>(16);
+    let state = AppState::init(cfg.clone(), hub.clone(), tx).unwrap();
+
+    // Stage one new exit (compressed JPEG) on top of the migrated legacy row.
+    let frame = BgrImage::new(320, 180, 90);
+    let mut reg = CrateAccuracyRegulator::new(12, 0.25, 3);
+    let mut motion = ConveyorMotionDetector::new(1.2, 10);
+    let epoch = state.shift_epoch.load(Ordering::Acquire);
+    drive_one_exit(&mut reg, &mut motion, &frame);
+    flush_auto_log_exits(&state, &mut reg, Some(&frame), 1280, 720, epoch, 1).unwrap();
+    state.flush_staging_to_outbox().unwrap();
+    assert_eq!(state.outbox.depth(), 2);
+
+    // Drain both legacy BGR row and new compact JPEG row cleanly.
+    assert!(state.drain_one().unwrap());
+    assert!(state.drain_one().unwrap());
+    assert!(!state.drain_one().unwrap());
+    assert_eq!(state.db.count_all_crates().unwrap(), 2);
+    assert!(cfg.snapshot_dir.join("crate_CR-LEGACY-0001.jpg").is_file());
+    assert!(cfg.snapshot_dir.join("thumb_CR-LEGACY-0001.jpg").is_file());
+
+    hub.close();
+    enc.stop();
+    drop(state);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn narrow_admission_lock_and_reset_shift_waits_for_staging_empty() {
+    let dir = temp_data_dir("narrow_lock");
+    let mut cfg = ServerConfig::for_test(dir.clone(), real_frontend_dist());
+    cfg.initial_camera_source = "cctv".to_string();
+    let mut enc = MjpegEncoder::start(DEFAULT_JPEG_QUALITY);
+    let hub = enc.hub();
+    let (tx, _rx) = bounded::<PipelineCmd>(16);
+    let state = AppState::init(cfg.clone(), hub.clone(), tx).unwrap();
+    state.db.set_busy_timeout_ms(2000).unwrap();
+
+    // 1. Hold a SQLite write lock on aavin_production.db for 150ms while trigger_manual_inspection runs.
+    //    Because self.admission is released before disk/SQLite I/O, flush_auto_log_exits must NOT stall.
+    let db_path = cfg.db_path.clone();
+    let locked = Arc::new(AtomicBool::new(false));
+    let locked_bg = Arc::clone(&locked);
+    let locker = std::thread::spawn(move || {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute_batch("BEGIN IMMEDIATE;").unwrap();
+        locked_bg.store(true, Ordering::Release);
+        std::thread::sleep(Duration::from_millis(150));
+        conn.execute_batch("ROLLBACK;").unwrap();
+    });
+    while !locked.load(Ordering::Acquire) {
+        std::thread::sleep(Duration::from_millis(2));
+    }
+
+    {
+        let mut rt = state.runtime.lock().unwrap();
+        rt.source_logging_eligible = true;
+        rt.annotated_frame = Some(BgrImage::new(320, 180, 96));
+        rt.active_track_id = Some(999);
+        rt.captured_at = Some(Instant::now());
+        rt.current_frame.has_crate = true;
+        rt.current_frame.inspection_ready = true;
+        rt.current_frame.pipeline_status = "LIVE".to_string();
+        rt.current_frame.dominant_id = "blue_500".to_string();
+        rt.current_frame.dominant_name = "Aavin Delite 500ml".to_string();
+        rt.current_frame.verified_packets = 24;
+        rt.current_frame.expected_packets = 24;
+        rt.current_frame.total_liters = 12.0;
+        rt.current_frame.total_value_rs = 528.0;
+        rt.current_frame.verdict = "PASSED".to_string();
+        rt.current_frame.verdict_level = "pass".to_string();
+        rt.current_frame.breakdown.insert("blue_500".to_string(), 24);
+    }
+
+    let st_manual = Arc::clone(&state);
+    let manual_thread = std::thread::spawn(move || st_manual.trigger_manual_inspection());
+    // Let trigger_manual_inspection pass Phase 1 (admission) and block in SQLite/snapshot I/O.
+    std::thread::sleep(Duration::from_millis(25));
+
+    let frame = make_720p_frame(11);
+    let mut reg = CrateAccuracyRegulator::new(12, 0.25, 3);
+    let mut motion = ConveyorMotionDetector::new(1.2, 10);
+    drive_one_exit(&mut reg, &mut motion, &frame);
+    let epoch = state.shift_epoch.load(Ordering::Acquire);
+
+    let t0 = Instant::now();
+    flush_auto_log_exits(&state, &mut reg, Some(&frame), 1280, 720, epoch, 777).unwrap();
+    let stall_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    assert!(
+        stall_ms < 5.0,
+        "flush_auto_log_exits stalled {stall_ms:.2} ms while trigger_manual_inspection was blocked on SQLite!"
+    );
+
+    locker.join().unwrap();
+    manual_thread.join().unwrap().unwrap();
+
+    // 2. Requirement 5: reset_shift must fail while in-memory staging_depth() > 0 even if outbox.depth() == 0.
+    assert_eq!(state.staging_depth(), 1);
+    assert_eq!(state.outbox.depth(), 0);
+    assert!(
+        state.reset_shift().is_err(),
+        "reset_shift must refuse to rotate shift while staging channel is non-empty"
+    );
+
+    // After draining staging -> outbox -> DB, reset_shift succeeds cleanly.
+    while state.drain_one().unwrap() {}
+    assert_eq!(state.staging_depth(), 0);
+    assert_eq!(state.outbox.depth(), 0);
+    state.reset_shift().unwrap();
+
+    hub.close();
+    enc.stop();
+    drop(state);
+    let _ = std::fs::remove_dir_all(&dir);
+}
