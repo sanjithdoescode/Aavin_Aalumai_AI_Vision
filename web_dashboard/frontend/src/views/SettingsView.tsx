@@ -1,4 +1,4 @@
-import { useEffect, useState, type FormEvent, type ReactNode } from 'react';
+import { memo, useEffect, useState, type FormEvent, type ReactNode } from 'react';
 import { Camera, ChevronDown, RefreshCw, Save, Terminal, Upload } from 'lucide-react';
 import { Button } from '@/components/motion/button/base';
 import { AnimatedCounter } from '@/components/ui/animated-counter';
@@ -10,16 +10,51 @@ import {
   DropdownMenuTrigger,
 } from '@/components/motion/dropdown-menu';
 import { toast } from '@/components/ui/toast';
+import { selectSettingsSlice, useStatsSelector, type StatsStore } from '../hooks/useSSE';
 import { getJson, postForm, type MutationResult } from '../lib/api';
 import type { CameraOption, DiagnosticsData, ProductionStats } from '../types';
 
 type Settings = { confidence_threshold?: number; auto_log_enabled?: boolean; error_correction_enabled?: boolean; camera_index?: string | number };
 
-export function SettingsView({ stats, live, onUpdateSettings }: {
-  stats: ProductionStats | null;
+function selectDiagnosticsFrame(stats: ProductionStats | null) {
+  const frame = stats?.current_frame;
+  if (!frame) return null;
+  return {
+    capture_fps: frame.capture_fps,
+    inference_fps: frame.inference_fps ?? frame.fps,
+    stream_fps: frame.stream_fps,
+    frame_age_ms: frame.frame_age_ms,
+    latency_ms: frame.latency_ms,
+  };
+}
+
+const LiveFrameDiagnostics = memo(function LiveFrameDiagnostics({ statsStore, live }: { statsStore: StatsStore; live: boolean }) {
+  const frame = useStatsSelector(statsStore, selectDiagnosticsFrame, { enabled: live });
+  const rows: [string, ReactNode][] = [
+    ['Capture', frame && <AnimatedCounter value={frame.capture_fps} decimals={1} grouping="indian" suffix=" fps" />],
+    ['Inference', frame && <AnimatedCounter value={frame.inference_fps} decimals={1} grouping="indian" suffix=" fps" />],
+    ['Stream', frame && <AnimatedCounter value={frame.stream_fps} decimals={1} grouping="indian" suffix=" fps" />],
+    ['Frame age', frame && <AnimatedCounter value={frame.frame_age_ms} decimals={1} grouping="indian" suffix=" ms" />],
+    ['Inference latency', frame && <AnimatedCounter value={frame.latency_ms} decimals={1} grouping="indian" suffix=" ms" />],
+  ];
+
+  return (
+    <>
+      {rows.map(([label, value]) => (
+        <div key={label} className="min-w-0 rounded-lg border border-slate-200 bg-slate-50 p-2.5">
+          <dt className="text-sm text-slate-700">{label}</dt><dd className="break-words text-sm font-bold">{value ?? '—'}</dd>
+        </div>
+      ))}
+    </>
+  );
+});
+
+export const SettingsView = memo(function SettingsView({ statsStore, live, onUpdateSettings }: {
+  statsStore: StatsStore;
   live: boolean;
   onUpdateSettings: (settings: Settings) => Promise<MutationResult>;
 }) {
+  const stats = useStatsSelector(statsStore, selectSettingsSlice);
   const [cameras, setCameras] = useState<CameraOption[]>([]);
   const [diagnostics, setDiagnostics] = useState<DiagnosticsData | null>(null);
   const [loadingCameras, setLoadingCameras] = useState(true);
@@ -33,13 +68,12 @@ export function SettingsView({ stats, live, onUpdateSettings }: {
   const [confidence, setConfidence] = useState<number>();
   const [autoLog, setAutoLog] = useState<boolean>();
   const [errorCorrection, setErrorCorrection] = useState<boolean>();
-  const activeCamera = cameras.find((camera) => camera.active)?.id ?? stats?.camera_index;
+  const activeCamera = cameras.find((camera) => camera.active)?.id ?? stats.camera_index;
   const currentCameraId = selectedCamera ?? (activeCamera !== undefined ? String(activeCamera) : '');
   const currentCamera = cameras.find((camera) => camera.id === currentCameraId);
-  const confidenceValue = confidence ?? stats?.confidence_threshold;
-  const autoLogValue = autoLog ?? stats?.auto_log_enabled;
-  const errorCorrectionValue = errorCorrection ?? (stats?.error_correction_enabled ?? true);
-  const frame = live ? stats?.current_frame : undefined;
+  const confidenceValue = confidence ?? stats.confidence_threshold;
+  const autoLogValue = autoLog ?? stats.auto_log_enabled;
+  const errorCorrectionValue = errorCorrection ?? (stats.error_correction_enabled ?? true);
 
   async function fetchCameras(signal?: AbortSignal) {
     setLoadingCameras(true);
@@ -82,10 +116,10 @@ export function SettingsView({ stats, live, onUpdateSettings }: {
   }, []);
 
   useEffect(() => {
-    if (confidence !== undefined && confidence === stats?.confidence_threshold) setConfidence(undefined);
-    if (autoLog !== undefined && autoLog === stats?.auto_log_enabled) setAutoLog(undefined);
-    if (errorCorrection !== undefined && errorCorrection === stats?.error_correction_enabled) setErrorCorrection(undefined);
-  }, [confidence, autoLog, errorCorrection, stats?.confidence_threshold, stats?.auto_log_enabled, stats?.error_correction_enabled]);
+    if (confidence !== undefined && confidence === stats.confidence_threshold) setConfidence(undefined);
+    if (autoLog !== undefined && autoLog === stats.auto_log_enabled) setAutoLog(undefined);
+    if (errorCorrection !== undefined && errorCorrection === stats.error_correction_enabled) setErrorCorrection(undefined);
+  }, [confidence, autoLog, errorCorrection, stats.confidence_threshold, stats.auto_log_enabled, stats.error_correction_enabled]);
 
   async function changeSource(event: FormEvent) {
     event.preventDefault();
@@ -141,21 +175,19 @@ export function SettingsView({ stats, live, onUpdateSettings }: {
     }
   }
 
-  const status: [string, ReactNode][] = [
+  const leadingStatus: [string, ReactNode][] = [
     ['Active source', diagnostics?.active_source_label],
     ['Pipeline', diagnostics?.pipeline_status],
     ['Decoder', diagnostics?.decode_mode],
     ['NVDEC H.265', diagnostics && (diagnostics.gstreamer_caps.nvh265dec ? 'Available' : 'Unavailable')],
-    ['Model mode', diagnostics?.model_mode ?? stats?.model_mode],
+    ['Model mode', diagnostics?.model_mode ?? stats.model_mode],
     ['GPU', diagnostics?.gpu_name],
     ['GPU memory', diagnostics && <><AnimatedCounter value={diagnostics.gpu_vram_mb} grouping="indian" /> / <AnimatedCounter value={diagnostics.gpu_total_mb} grouping="indian" suffix=" MB" /></>],
-    ['Capture', frame && <AnimatedCounter value={frame.capture_fps} decimals={1} grouping="indian" suffix=" fps" />],
-    ['Inference', frame && <AnimatedCounter value={frame.inference_fps ?? frame.fps} decimals={1} grouping="indian" suffix=" fps" />],
-    ['Stream', frame && <AnimatedCounter value={frame.stream_fps} decimals={1} grouping="indian" suffix=" fps" />],
-    ['Frame age', frame && <AnimatedCounter value={frame.frame_age_ms} decimals={1} grouping="indian" suffix=" ms" />],
-    ['Inference latency', frame && <AnimatedCounter value={frame.latency_ms} decimals={1} grouping="indian" suffix=" ms" />],
+  ];
+
+  const trailingStatus: [string, ReactNode][] = [
     ['Stream subscribers', diagnostics ? <AnimatedCounter value={diagnostics.stream_subscribers} grouping="indian" /> : undefined],
-    ['App version', diagnostics?.app_version ?? stats?.app_version],
+    ['App version', diagnostics?.app_version ?? stats.app_version],
   ];
 
   return (
@@ -238,9 +270,9 @@ export function SettingsView({ stats, live, onUpdateSettings }: {
               variant="primary"
               size="md"
               disabled={
-                confidenceValue === stats?.confidence_threshold
-                && autoLogValue === stats?.auto_log_enabled
-                && errorCorrectionValue === (stats?.error_correction_enabled ?? true)
+                confidenceValue === stats.confidence_threshold
+                && autoLogValue === stats.auto_log_enabled
+                && errorCorrectionValue === (stats.error_correction_enabled ?? true)
                 && !settingsError
               }
             >
@@ -258,7 +290,13 @@ export function SettingsView({ stats, live, onUpdateSettings }: {
         </div>
         {diagnosticsError && <p role="alert" className="mt-2 text-sm text-rose-800">{diagnosticsError}</p>}
         <dl className="mt-4 grid grid-cols-2 gap-2 sm:grid-cols-3 xl:grid-cols-5">
-          {status.map(([label, value]) => (
+          {leadingStatus.map(([label, value]) => (
+            <div key={label} className="min-w-0 rounded-lg border border-slate-200 bg-slate-50 p-2.5">
+              <dt className="text-sm text-slate-700">{label}</dt><dd className="break-words text-sm font-bold">{value ?? '—'}</dd>
+            </div>
+          ))}
+          <LiveFrameDiagnostics statsStore={statsStore} live={live} />
+          {trailingStatus.map(([label, value]) => (
             <div key={label} className="min-w-0 rounded-lg border border-slate-200 bg-slate-50 p-2.5">
               <dt className="text-sm text-slate-700">{label}</dt><dd className="break-words text-sm font-bold">{value ?? '—'}</dd>
             </div>
@@ -271,4 +309,4 @@ export function SettingsView({ stats, live, onUpdateSettings }: {
       </section>
     </div>
   );
-}
+});

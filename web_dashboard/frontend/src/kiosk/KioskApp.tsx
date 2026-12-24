@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { memo, useEffect, useState } from 'react';
 import {
   AlertOctagon, AlertTriangle, Camera, CameraOff, CheckCircle2, Droplets,
   Gauge, Maximize, Minimize, Package, ScanLine, Wifi, WifiOff,
@@ -6,8 +6,17 @@ import {
 import logo from '../assets/aavin_aalumai_logo.jpg';
 import { Button } from '@/components/motion/button/base';
 import { AnimatedCounter } from '@/components/ui/animated-counter';
-import { useSSE } from '../hooks/useSSE';
+import {
+  deriveConnectionInfo,
+  isFrameAgeStale,
+  isJournalPaused,
+  selectConnectionSlice,
+  useSSE,
+  useStatsSelector,
+  type StatsStore,
+} from '../hooks/useSSE';
 import { useCameraFeed } from '../hooks/useCameraFeed';
+import type { ProductionStats } from '../types';
 
 const verdictStyles = {
   normal: { icon: ScanLine, classes: 'border-sky-200 bg-sky-50 text-sky-950' },
@@ -16,8 +25,274 @@ const verdictStyles = {
   defect: { icon: AlertOctagon, classes: 'border-rose-300 bg-rose-50 text-rose-950' },
 };
 
+function selectKioskBelt(stats: ProductionStats | null) {
+  const frame = stats?.current_frame;
+  const persistenceOk = stats?.persistence_ok ?? true;
+  const journalPaused = isJournalPaused(stats);
+  return {
+    persistenceDegraded: !persistenceOk || journalPaused,
+    pipeline_status: frame?.pipeline_status,
+    decode_mode: frame?.decode_mode,
+    is_stalled: frame?.is_stalled,
+    frameAgeStale: isFrameAgeStale(frame),
+    conveyor_state: frame?.conveyor_state,
+  };
+}
+
+function selectKioskInspection(stats: ProductionStats | null) {
+  const frame = stats?.current_frame;
+  const persistenceOk = stats?.persistence_ok ?? true;
+  const journalPaused = isJournalPaused(stats);
+  return {
+    persistenceDegraded: !persistenceOk || journalPaused,
+    strict_counting: stats?.strict_counting,
+    effective_error_correction: stats?.effective_error_correction,
+    error_correction_enabled: stats?.error_correction_enabled,
+    pipeline_status: frame?.pipeline_status,
+    is_stalled: frame?.is_stalled,
+    frameAgeStale: isFrameAgeStale(frame),
+    has_crate: frame?.has_crate,
+    verdict: frame?.verdict,
+    verdict_level: frame?.verdict_level,
+    active_is_passed_locked: frame?.active_is_passed_locked,
+    overlap_note: frame?.overlap_note,
+    verified_packets: frame?.verified_packets,
+    total_packets: frame?.total_packets,
+    expected_packets: frame?.expected_packets,
+    raw_optical_packets: frame?.raw_optical_packets,
+    dominant_name: frame?.dominant_name,
+    total_liters: frame?.total_liters,
+  };
+}
+
+function selectKioskShiftTotals(stats: ProductionStats | null) {
+  if (!stats) return null;
+  return {
+    total_crates: stats.total_crates,
+    passed_crates: stats.passed_crates,
+    defect_crates: stats.defect_crates,
+    pass_rate_pct: stats.pass_rate_pct,
+  };
+}
+
+function selectKioskFooter(stats: ProductionStats | null) {
+  const frame = stats?.current_frame;
+  return {
+    decode_mode: frame?.decode_mode,
+    inference_fps: frame?.inference_fps ?? frame?.fps,
+    latency_ms: frame?.latency_ms,
+  };
+}
+
+const KioskConnectionBadge = memo(function KioskConnectionBadge({
+  statsStore,
+  live,
+  streamError,
+  receivedTick,
+}: {
+  statsStore: StatsStore;
+  live: boolean;
+  streamError: boolean;
+  receivedTick: boolean;
+}) {
+  const slice = useStatsSelector(statsStore, selectConnectionSlice);
+  const { countingActive, connectionLabel } = deriveConnectionInfo(slice, live, streamError, receivedTick);
+  const ConnectionIcon = live ? Wifi : WifiOff;
+
+  return (
+    <span role="status" className={`inline-flex items-center gap-2 rounded-full border px-3 py-1.5 text-sm font-bold sm:text-base ${countingActive ? 'border-emerald-200 bg-emerald-50 text-emerald-800' : 'border-amber-200 bg-amber-50 text-amber-900'}`}>
+      <ConnectionIcon aria-hidden="true" className="size-4" />
+      {connectionLabel}
+    </span>
+  );
+});
+
+const KioskBeltBadge = memo(function KioskBeltBadge({
+  statsStore,
+  live,
+  cameraUnavailable,
+}: {
+  statsStore: StatsStore;
+  live: boolean;
+  cameraUnavailable: boolean;
+}) {
+  const belt = useStatsSelector(statsStore, selectKioskBelt, { enabled: live });
+  const persistenceDegraded = Boolean(live && belt.persistenceDegraded);
+  const cameraError = belt.pipeline_status === 'ERROR';
+  const cameraPaused = belt.pipeline_status === 'STALE' || belt.is_stalled || belt.frameAgeStale;
+  const cameraStandby = belt.pipeline_status === 'STANDBY';
+  const cameraStarting = belt.pipeline_status === 'INIT';
+  const conveyorState = persistenceDegraded || cameraError || cameraUnavailable || cameraPaused || cameraStandby || cameraStarting
+    ? undefined
+    : belt.conveyor_state;
+
+  return (
+    <span className={`rounded-full border px-3 py-1 text-sm font-bold ${conveyorState === 'MOVING' ? 'border-emerald-200 bg-emerald-50 text-emerald-800' : 'border-slate-200 bg-slate-50 text-slate-700'}`}>
+      {(belt.decode_mode === 'SIM' || belt.pipeline_status === 'SIM') ? 'Simulation · ' : belt.pipeline_status === 'REPLAY' ? 'Replay · ' : ''}{conveyorState ? `Belt ${conveyorState.toLowerCase()}` : 'Belt status unavailable'}
+    </span>
+  );
+});
+
+const KioskInspectionPanel = memo(function KioskInspectionPanel({
+  statsStore,
+  live,
+  cameraUnavailable,
+}: {
+  statsStore: StatsStore;
+  live: boolean;
+  cameraUnavailable: boolean;
+}) {
+  const data = useStatsSelector(statsStore, selectKioskInspection);
+  const persistenceDegraded = Boolean(live && data.persistenceDegraded);
+  const pipelineStatus = live ? data.pipeline_status : undefined;
+  const isStalled = live ? data.is_stalled : undefined;
+  const frameAgeStale = live ? data.frameAgeStale : false;
+  const cameraError = pipelineStatus === 'ERROR';
+  const cameraPaused = pipelineStatus === 'STALE' || isStalled || frameAgeStale;
+  const cameraStandby = pipelineStatus === 'STANDBY';
+  const cameraStarting = pipelineStatus === 'INIT';
+  const hasCrate = Boolean(
+    live && data.has_crate && !persistenceDegraded && !cameraError && !cameraUnavailable && !cameraPaused && !cameraStandby && !cameraStarting,
+  );
+  const verdictLevel = !live || cameraUnavailable || cameraPaused || cameraStandby || persistenceDegraded
+    ? 'warn'
+    : cameraError
+      ? 'defect'
+      : hasCrate ? data.verdict_level ?? 'normal' : 'normal';
+  const verdictStyle = verdictStyles[verdictLevel];
+  const VerdictIcon = verdictStyle.icon;
+
+  let verdict = 'Awaiting crate';
+  if (!live) verdict = 'Waiting for live data';
+  else if (persistenceDegraded) verdict = 'Persistence degraded';
+  else if (cameraError) verdict = 'Vision pipeline error';
+  else if (cameraUnavailable) verdict = 'Camera feed unavailable';
+  else if (cameraPaused) verdict = 'Camera feed paused';
+  else if (cameraStandby) verdict = 'Camera standby';
+  else if (cameraStarting) verdict = 'Starting camera';
+  else if (hasCrate) verdict = data.verdict || 'Inspecting crate';
+
+  return (
+    <section aria-labelledby="inspection-title" className="grid min-w-0 gap-4 lg:grid-rows-[1fr_auto] lg:gap-5">
+      <div className={`flex min-w-0 flex-col justify-center rounded-xl border p-5 shadow-xs sm:p-6 xl:p-8 ${verdictStyle.classes}`}>
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <h2 id="inspection-title" className="flex items-center gap-2 text-sm font-bold tracking-wide uppercase xl:text-lg">
+            <VerdictIcon aria-hidden="true" className="size-6 xl:size-8" />
+            Crate inspection
+          </h2>
+          <div className="flex flex-wrap items-center gap-2">
+            {hasCrate && data.active_is_passed_locked && (
+              <span className="rounded-full bg-emerald-700 px-3 py-0.5 text-xs font-bold tracking-wide text-white uppercase xl:text-sm">Pass Locked</span>
+            )}
+            <span className="rounded-full border border-current/20 bg-white/75 px-3 py-0.5 text-xs font-bold tracking-wide uppercase xl:text-sm">
+              {data.strict_counting
+                ? 'Strict Pure Vision'
+                : (data.effective_error_correction === false || data.error_correction_enabled === false)
+                  ? 'Pure Vision'
+                  : '±1 Precision'}
+            </span>
+          </div>
+        </div>
+        <p role="status" className="mt-3 text-[clamp(1.75rem,3vw,4.5rem)] leading-[1.08] font-black tracking-tight wrap-break-word">{verdict}</p>
+        {hasCrate && data.overlap_note && (
+          <p className="mt-3 text-base leading-snug font-medium wrap-break-word xl:text-xl">{data.overlap_note}</p>
+        )}
+      </div>
+
+      <dl className="grid grid-cols-2 gap-3 sm:gap-4">
+        <div className="min-w-0 rounded-xl border border-sky-100 bg-white p-3 shadow-xs sm:p-5">
+          <dt className="flex items-start gap-2 text-sm font-semibold text-slate-700 xl:text-lg">
+            <Package aria-hidden="true" className="mt-0.5 size-4 shrink-0 text-sky-700 xl:size-5" />
+            Milk pouches
+          </dt>
+          <dd className="mt-2 font-mono text-[clamp(1.75rem,3.2vw,4rem)] leading-none font-bold tracking-tight">
+            {hasCrate && (data.verified_packets ?? data.total_packets) != null
+              ? <AnimatedCounter value={data.verified_packets ?? data.total_packets ?? 0} grouping="indian" />
+              : '—'}
+            {hasCrate && data.expected_packets != null && (
+              <span className="ml-1 inline-block text-[clamp(0.9rem,1.5vw,1.75rem)] font-medium text-slate-600">
+                / <AnimatedCounter value={data.expected_packets} grouping="indian" />
+              </span>
+            )}
+          </dd>
+          {hasCrate && data.raw_optical_packets !== data.verified_packets && (
+            <dd className="mt-1 text-sm font-semibold text-blue-800 xl:text-base">Optical count: {data.raw_optical_packets}</dd>
+          )}
+          {hasCrate && data.dominant_name && <dd className="mt-2 text-sm font-medium wrap-break-word text-slate-600 xl:text-base">{data.dominant_name}</dd>}
+        </div>
+        <div className="min-w-0 rounded-xl border border-sky-100 bg-white p-3 shadow-xs sm:p-5">
+          <dt className="flex items-start gap-2 text-sm font-semibold text-slate-700 xl:text-lg">
+            <Droplets aria-hidden="true" className="mt-0.5 size-4 shrink-0 text-sky-700 xl:size-5" />
+            Crate volume
+          </dt>
+          <dd className="mt-2 font-mono text-[clamp(1.75rem,3.2vw,4rem)] leading-none font-bold tracking-tight text-sky-800">
+            {hasCrate && data.total_liters != null
+              ? <AnimatedCounter value={data.total_liters} decimals={1} grouping="indian" />
+              : '—'}
+            <span className="ml-1 text-[clamp(0.9rem,1.5vw,1.75rem)] font-medium text-slate-600">L</span>
+          </dd>
+          <dd className="mt-2 text-sm font-medium text-slate-600 xl:text-base">12.0 L target</dd>
+        </div>
+      </dl>
+    </section>
+  );
+});
+
+export const KioskShiftTotals = memo(function KioskShiftTotals({
+  statsStore,
+  live,
+}: {
+  statsStore: StatsStore;
+  live: boolean;
+}) {
+  const stats = useStatsSelector(statsStore, selectKioskShiftTotals);
+  const shiftMetrics = [
+    { label: 'Shift crates', value: stats ? <AnimatedCounter value={stats.total_crates} grouping="indian" /> : '—', icon: Package, color: 'bg-sky-50 text-sky-700' },
+    { label: 'Passed', value: stats ? <AnimatedCounter value={stats.passed_crates} grouping="indian" /> : '—', icon: CheckCircle2, color: 'bg-emerald-50 text-emerald-700' },
+    { label: 'Defects', value: stats ? <AnimatedCounter value={stats.defect_crates} grouping="indian" /> : '—', icon: AlertOctagon, color: 'bg-rose-50 text-rose-700' },
+    { label: 'Pass rate', value: stats?.total_crates ? <AnimatedCounter value={stats.pass_rate_pct} decimals={1} grouping="indian" suffix="%" /> : '—', icon: Gauge, color: 'bg-sky-50 text-sky-700' },
+  ];
+
+  return (
+    <section className="min-w-0">
+      {!live && stats && <p className="mb-2 text-sm font-semibold text-slate-700">Last reported shift totals</p>}
+      <dl aria-label={live ? 'Shift totals' : 'Last reported shift totals'} className="grid grid-cols-2 gap-3 lg:grid-cols-4 lg:gap-5">
+        {shiftMetrics.map(({ label, value, icon: Icon, color }) => (
+          <div key={label} className="relative min-w-0 rounded-xl border border-sky-100 bg-white py-3 pr-3 pl-13 shadow-xs sm:pr-5 sm:pl-20 xl:pl-23">
+            <dt className="text-sm font-semibold text-slate-600 xl:text-lg">
+              <span className={`absolute top-1/2 left-3 grid size-8 -translate-y-1/2 place-items-center rounded-lg sm:left-5 sm:size-11 xl:size-14 ${color}`}>
+                <Icon aria-hidden="true" className="size-4 sm:size-5 xl:size-6" />
+              </span>
+              {label}
+            </dt>
+            <dd className="font-mono text-lg leading-tight font-bold tracking-tight wrap-break-word sm:text-2xl xl:text-4xl">{value ?? '—'}</dd>
+          </div>
+        ))}
+      </dl>
+    </section>
+  );
+});
+
+const KioskFooterMetrics = memo(function KioskFooterMetrics({
+  statsStore,
+  live,
+}: {
+  statsStore: StatsStore;
+  live: boolean;
+}) {
+  const footer = useStatsSelector(statsStore, selectKioskFooter, { enabled: live });
+
+  return (
+    <dl className="flex flex-wrap gap-x-5 gap-y-1">
+      <div className="flex gap-2"><dt>Decode</dt><dd className="font-mono font-semibold text-slate-900">{footer.decode_mode ?? '—'}</dd></div>
+      <div className="flex gap-2"><dt>Inference</dt><dd className="font-mono font-semibold text-slate-900">{footer.inference_fps == null ? '—' : <AnimatedCounter value={footer.inference_fps} decimals={1} grouping="indian" suffix=" fps" />}</dd></div>
+      <div className="flex gap-2"><dt>Latency</dt><dd className="font-mono font-semibold text-slate-900">{footer.latency_ms == null ? '—' : <AnimatedCounter value={footer.latency_ms} decimals={1} grouping="indian" suffix=" ms" />}</dd></div>
+    </dl>
+  );
+});
+
 export function KioskApp() {
-  const { stats, live, persistenceOk, journalPaused, pipelineError, countingActive, connectionLabel } = useSSE({ monitor: true });
+  const { statsStore, live, streamError, receivedTick } = useSSE({ monitor: true });
   const { unavailable: cameraUnavailable, imageProps } = useCameraFeed();
   const [fullscreen, setFullscreen] = useState(false);
 
@@ -39,48 +314,6 @@ export function KioskApp() {
     }
   };
 
-  const frame = live ? stats?.current_frame : undefined;
-  const inferenceFps = frame?.inference_fps ?? frame?.fps;
-  const persistenceDegraded = Boolean(live && (!persistenceOk || journalPaused));
-  const frameAgeStale = Boolean(
-    frame && (frame.frame_age_ms ?? 0) > 5000 && ['LIVE', 'SIM', 'REPLAY'].includes(frame.pipeline_status),
-  );
-  const cameraError = Boolean(pipelineError || frame?.pipeline_status === 'ERROR');
-  const cameraPaused = frame?.pipeline_status === 'STALE' || frame?.is_stalled || frameAgeStale;
-  const cameraStandby = frame?.pipeline_status === 'STANDBY';
-  const cameraStarting = frame?.pipeline_status === 'INIT';
-  const hasCrate = Boolean(
-    frame?.has_crate && !persistenceDegraded && !cameraError && !cameraUnavailable && !cameraPaused && !cameraStandby && !cameraStarting,
-  );
-  const verdictLevel = !live || cameraUnavailable || cameraPaused || cameraStandby || persistenceDegraded
-    ? 'warn'
-    : cameraError
-      ? 'defect'
-      : hasCrate ? frame?.verdict_level ?? 'normal' : 'normal';
-  const verdictStyle = verdictStyles[verdictLevel];
-  const VerdictIcon = verdictStyle.icon;
-  const ConnectionIcon = live ? Wifi : WifiOff;
-  const conveyorState = persistenceDegraded || cameraError || cameraUnavailable || cameraPaused || cameraStandby || cameraStarting
-    ? undefined
-    : frame?.conveyor_state;
-
-  let verdict = 'Awaiting crate';
-  if (!live) verdict = 'Waiting for live data';
-  else if (persistenceDegraded) verdict = 'Persistence degraded';
-  else if (cameraError) verdict = 'Vision pipeline error';
-  else if (cameraUnavailable) verdict = 'Camera feed unavailable';
-  else if (cameraPaused) verdict = 'Camera feed paused';
-  else if (cameraStandby) verdict = 'Camera standby';
-  else if (cameraStarting) verdict = 'Starting camera';
-  else if (hasCrate) verdict = frame?.verdict || 'Inspecting crate';
-
-  const shiftMetrics = [
-    { label: 'Shift crates', value: stats ? <AnimatedCounter value={stats.total_crates} grouping="indian" /> : '—', icon: Package, color: 'bg-sky-50 text-sky-700' },
-    { label: 'Passed', value: stats ? <AnimatedCounter value={stats.passed_crates} grouping="indian" /> : '—', icon: CheckCircle2, color: 'bg-emerald-50 text-emerald-700' },
-    { label: 'Defects', value: stats ? <AnimatedCounter value={stats.defect_crates} grouping="indian" /> : '—', icon: AlertOctagon, color: 'bg-rose-50 text-rose-700' },
-    { label: 'Pass rate', value: stats?.total_crates ? <AnimatedCounter value={stats.pass_rate_pct} decimals={1} grouping="indian" suffix="%" /> : '—', icon: Gauge, color: 'bg-sky-50 text-sky-700' },
-  ];
-
   return (
     <div className="flex min-h-dvh flex-col bg-slate-50 text-slate-900">
       <header className="border-b border-sky-100 bg-white">
@@ -93,10 +326,7 @@ export function KioskApp() {
             </div>
           </div>
           <div className="flex items-center gap-2 sm:gap-3">
-            <span role="status" className={`inline-flex items-center gap-2 rounded-full border px-3 py-1.5 text-sm font-bold sm:text-base ${countingActive ? 'border-emerald-200 bg-emerald-50 text-emerald-800' : 'border-amber-200 bg-amber-50 text-amber-900'}`}>
-              <ConnectionIcon aria-hidden="true" className="size-4" />
-              {connectionLabel}
-            </span>
+            <KioskConnectionBadge statsStore={statsStore} live={live} streamError={streamError} receivedTick={receivedTick} />
             {document.fullscreenEnabled && (
               <Button
                 variant="outline"
@@ -120,9 +350,7 @@ export function KioskApp() {
                 <Camera aria-hidden="true" className="size-5 text-sky-700" />
                 Conveyor camera
               </h2>
-              <span className={`rounded-full border px-3 py-1 text-sm font-bold ${conveyorState === 'MOVING' ? 'border-emerald-200 bg-emerald-50 text-emerald-800' : 'border-slate-200 bg-slate-50 text-slate-700'}`}>
-                {(frame?.decode_mode === 'SIM' || frame?.pipeline_status === 'SIM') ? 'Simulation · ' : frame?.pipeline_status === 'REPLAY' ? 'Replay · ' : ''}{conveyorState ? `Belt ${conveyorState.toLowerCase()}` : 'Belt status unavailable'}
-              </span>
+              <KioskBeltBadge statsStore={statsStore} live={live} cameraUnavailable={cameraUnavailable} />
             </div>
             <div className="relative aspect-video min-w-0 flex-1 bg-slate-950 lg:aspect-auto lg:min-h-[clamp(12rem,35dvh,20rem)]">
               <img
@@ -139,95 +367,15 @@ export function KioskApp() {
             </div>
           </section>
 
-          <section aria-labelledby="inspection-title" className="grid min-w-0 gap-4 lg:grid-rows-[1fr_auto] lg:gap-5">
-            <div className={`flex min-w-0 flex-col justify-center rounded-xl border p-5 shadow-xs sm:p-6 xl:p-8 ${verdictStyle.classes}`}>
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <h2 id="inspection-title" className="flex items-center gap-2 text-sm font-bold tracking-wide uppercase xl:text-lg">
-                  <VerdictIcon aria-hidden="true" className="size-6 xl:size-8" />
-                  Crate inspection
-                </h2>
-                <div className="flex flex-wrap items-center gap-2">
-                  {hasCrate && frame?.active_is_passed_locked && (
-                    <span className="rounded-full bg-emerald-700 px-3 py-0.5 text-xs font-bold tracking-wide text-white uppercase xl:text-sm">Pass Locked</span>
-                  )}
-                  <span className="rounded-full border border-current/20 bg-white/75 px-3 py-0.5 text-xs font-bold tracking-wide uppercase xl:text-sm">
-                    {stats?.strict_counting
-                      ? 'Strict Pure Vision'
-                      : (stats?.effective_error_correction === false || stats?.error_correction_enabled === false)
-                        ? 'Pure Vision'
-                        : '±1 Precision'}
-                  </span>
-                </div>
-              </div>
-              <p role="status" className="mt-3 text-[clamp(1.75rem,3vw,4.5rem)] leading-[1.08] font-black tracking-tight wrap-break-word">{verdict}</p>
-              {hasCrate && frame?.overlap_note && (
-                <p className="mt-3 text-base leading-snug font-medium wrap-break-word xl:text-xl">{frame.overlap_note}</p>
-              )}
-            </div>
-
-            <dl className="grid grid-cols-2 gap-3 sm:gap-4">
-              <div className="min-w-0 rounded-xl border border-sky-100 bg-white p-3 shadow-xs sm:p-5">
-                <dt className="flex items-start gap-2 text-sm font-semibold text-slate-700 xl:text-lg">
-                  <Package aria-hidden="true" className="mt-0.5 size-4 shrink-0 text-sky-700 xl:size-5" />
-                  Milk pouches
-                </dt>
-                <dd className="mt-2 font-mono text-[clamp(1.75rem,3.2vw,4rem)] leading-none font-bold tracking-tight">
-                  {hasCrate && (frame?.verified_packets ?? frame?.total_packets) != null
-                    ? <AnimatedCounter value={frame?.verified_packets ?? frame?.total_packets ?? 0} grouping="indian" />
-                    : '—'}
-                  {hasCrate && frame?.expected_packets != null && (
-                    <span className="ml-1 inline-block text-[clamp(0.9rem,1.5vw,1.75rem)] font-medium text-slate-600">
-                      / <AnimatedCounter value={frame.expected_packets} grouping="indian" />
-                    </span>
-                  )}
-                </dd>
-                {hasCrate && frame && frame.raw_optical_packets !== frame.verified_packets && (
-                  <dd className="mt-1 text-sm font-semibold text-blue-800 xl:text-base">Optical count: {frame.raw_optical_packets}</dd>
-                )}
-                {hasCrate && frame?.dominant_name && <dd className="mt-2 text-sm font-medium wrap-break-word text-slate-600 xl:text-base">{frame.dominant_name}</dd>}
-              </div>
-              <div className="min-w-0 rounded-xl border border-sky-100 bg-white p-3 shadow-xs sm:p-5">
-                <dt className="flex items-start gap-2 text-sm font-semibold text-slate-700 xl:text-lg">
-                  <Droplets aria-hidden="true" className="mt-0.5 size-4 shrink-0 text-sky-700 xl:size-5" />
-                  Crate volume
-                </dt>
-                <dd className="mt-2 font-mono text-[clamp(1.75rem,3.2vw,4rem)] leading-none font-bold tracking-tight text-sky-800">
-                  {hasCrate && frame?.total_liters != null
-                    ? <AnimatedCounter value={frame.total_liters} decimals={1} grouping="indian" />
-                    : '—'}
-                  <span className="ml-1 text-[clamp(0.9rem,1.5vw,1.75rem)] font-medium text-slate-600">L</span>
-                </dd>
-                <dd className="mt-2 text-sm font-medium text-slate-600 xl:text-base">12.0 L target</dd>
-              </div>
-            </dl>
-          </section>
+          <KioskInspectionPanel statsStore={statsStore} live={live} cameraUnavailable={cameraUnavailable} />
         </div>
 
-        <section className="min-w-0">
-          {!live && stats && <p className="mb-2 text-sm font-semibold text-slate-700">Last reported shift totals</p>}
-          <dl aria-label={live ? 'Shift totals' : 'Last reported shift totals'} className="grid grid-cols-2 gap-3 lg:grid-cols-4 lg:gap-5">
-            {shiftMetrics.map(({ label, value, icon: Icon, color }) => (
-              <div key={label} className="relative min-w-0 rounded-xl border border-sky-100 bg-white py-3 pr-3 pl-13 shadow-xs sm:pr-5 sm:pl-20 xl:pl-23">
-                <dt className="text-sm font-semibold text-slate-600 xl:text-lg">
-                  <span className={`absolute top-1/2 left-3 grid size-8 -translate-y-1/2 place-items-center rounded-lg sm:left-5 sm:size-11 xl:size-14 ${color}`}>
-                    <Icon aria-hidden="true" className="size-4 sm:size-5 xl:size-6" />
-                  </span>
-                  {label}
-                </dt>
-                <dd className="font-mono text-lg leading-tight font-bold tracking-tight wrap-break-word sm:text-2xl xl:text-4xl">{value ?? '—'}</dd>
-              </div>
-            ))}
-          </dl>
-        </section>
+        <KioskShiftTotals statsStore={statsStore} live={live} />
       </main>
 
       <footer className="border-t border-sky-100 bg-white">
         <div className="mx-auto flex max-w-[120rem] flex-wrap items-center justify-between gap-x-6 gap-y-2 px-4 py-3 text-sm text-slate-600 sm:px-6 lg:px-8">
-          <dl className="flex flex-wrap gap-x-5 gap-y-1">
-            <div className="flex gap-2"><dt>Decode</dt><dd className="font-mono font-semibold text-slate-900">{frame?.decode_mode ?? '—'}</dd></div>
-            <div className="flex gap-2"><dt>Inference</dt><dd className="font-mono font-semibold text-slate-900">{inferenceFps == null ? '—' : <AnimatedCounter value={inferenceFps} decimals={1} grouping="indian" suffix=" fps" />}</dd></div>
-            <div className="flex gap-2"><dt>Latency</dt><dd className="font-mono font-semibold text-slate-900">{frame?.latency_ms == null ? '—' : <AnimatedCounter value={frame.latency_ms} decimals={1} grouping="indian" suffix=" ms" />}</dd></div>
-          </dl>
+          <KioskFooterMetrics statsStore={statsStore} live={live} />
           <p>Aavin Madurai · Aavin Aalumai</p>
         </div>
       </footer>
