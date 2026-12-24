@@ -21,12 +21,98 @@ use aavin_video::{
 };
 use crossbeam_channel::Receiver;
 
-use crate::state::{AppState, PipelineCmd};
+use crate::state::{AdmissionOutcome, AppState, FrozenExit, PipelineCmd};
 
 const DEFAULT_WORK_W: usize = 1280;
 const DEFAULT_WORK_H: usize = 720;
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct InferenceFailureDecision {
+    pub prolonged_loss: bool,
+    pub should_reinit: bool,
+    pub exhausted: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct InferenceRecoveryTracker {
+    prolonged_threshold: u32,
+    max_reinit_attempts: u32,
+    consecutive_failures: u32,
+    reinit_attempts: u32,
+    prolonged_notified: bool,
+}
+
+impl InferenceRecoveryTracker {
+    pub fn new(prolonged_threshold: u32, max_reinit_attempts: u32) -> Self {
+        Self {
+            prolonged_threshold: prolonged_threshold.max(1),
+            max_reinit_attempts: max_reinit_attempts.max(1),
+            consecutive_failures: 0,
+            reinit_attempts: 0,
+            prolonged_notified: false,
+        }
+    }
+
+    pub fn consecutive_failures(&self) -> u32 {
+        self.consecutive_failures
+    }
+
+    pub fn reinit_attempts(&self) -> u32 {
+        self.reinit_attempts
+    }
+
+    pub fn on_success(&mut self) {
+        self.consecutive_failures = 0;
+        self.reinit_attempts = 0;
+        self.prolonged_notified = false;
+    }
+
+    pub fn on_failure(&mut self) -> InferenceFailureDecision {
+        self.consecutive_failures = self.consecutive_failures.saturating_add(1);
+        let prolonged = self.consecutive_failures >= self.prolonged_threshold;
+        if prolonged && !self.prolonged_notified {
+            self.prolonged_notified = true;
+        }
+        let should_reinit = prolonged && self.reinit_attempts < self.max_reinit_attempts;
+        InferenceFailureDecision {
+            prolonged_loss: prolonged,
+            should_reinit,
+            exhausted: prolonged && self.reinit_attempts >= self.max_reinit_attempts,
+        }
+    }
+
+    pub fn record_reinit_success(&mut self) {
+        self.consecutive_failures = 0;
+        self.reinit_attempts = 0;
+        self.prolonged_notified = false;
+    }
+
+    pub fn record_reinit_failure(&mut self) -> InferenceFailureDecision {
+        self.reinit_attempts = self.reinit_attempts.saturating_add(1);
+        InferenceFailureDecision {
+            prolonged_loss: true,
+            should_reinit: false,
+            exhausted: self.reinit_attempts >= self.max_reinit_attempts,
+        }
+    }
+}
+
+fn build_engine_config(state: &AppState) -> EngineConfig {
+    EngineConfig {
+        ort_lib_path: state.cfg.ort_lib_path.clone(),
+        onnx_path: state.cfg.onnx_path.clone(),
+        trt_cache_dir: state.cfg.trt_cache_dir.clone(),
+        dyn_pass2_onnx: state.cfg.dyn_pass2_onnx.clone(),
+        dyn_pass2_cache_dir: state.cfg.dyn_pass2_cache_dir.clone(),
+        device_id: 0,
+    }
+}
+
 /// Compute inspection gate coordinates relative to the active frame's working dimensions.
+pub fn should_allow_tta(processed_frame_idx: u64) -> bool {
+    processed_frame_idx.is_multiple_of(2)
+}
+
 pub fn compute_gate_coords(work_w: usize, work_h: usize) -> (f64, f64) {
     (work_w as f64 * 0.50, work_h as f64 * 0.52)
 }
@@ -129,6 +215,10 @@ enum ActiveSource {
 }
 
 impl ActiveSource {
+    fn is_production_eligible(&self) -> bool {
+        matches!(self, Self::Rtsp(_) | Self::Webcam(_))
+    }
+
     fn stop(&mut self) {
         match self {
             Self::Rtsp(r) => r.stop(),
@@ -184,10 +274,118 @@ pub fn flush_auto_log_exits(
     shift_epoch: u64,
     session_id: u64,
 ) -> anyhow::Result<()> {
-    for ex in reg.collect_exited_crates(img_w, img_h, "auto", 6) {
+    flush_auto_log_exits_with_dir(
+        state,
+        reg,
+        fallback_frame,
+        img_w,
+        img_h,
+        shift_epoch,
+        session_id,
+        "auto",
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn flush_auto_log_exits_with_dir(
+    state: &AppState,
+    reg: &mut CrateAccuracyRegulator,
+    fallback_frame: Option<&BgrImage>,
+    img_w: usize,
+    img_h: usize,
+    shift_epoch: u64,
+    session_id: u64,
+    belt_direction: &str,
+) -> anyhow::Result<()> {
+    let exits = reg.collect_exited_crates(img_w, img_h, belt_direction, 6);
+    for ex in exits {
         let tid = ex.track_id;
-        state.stage_exit(shift_epoch, session_id, ex, fallback_frame)?;
-        reg.mark_logged(Some(tid));
+        match state.stage_exit(shift_epoch, session_id, ex, fallback_frame)? {
+            AdmissionOutcome::Admitted(_) | AdmissionOutcome::DuplicateTrack => {
+                reg.mark_logged(Some(tid));
+            }
+            AdmissionOutcome::StaleEpoch => {
+                // Keep track unlogged cleanly when an old-epoch exit is refused.
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Freeze qualified exits once per detection, perform bounded retries under shutdown,
+/// and persist an explicit unresolved audit record if admission remains blocked.
+#[allow(clippy::too_many_arguments)]
+pub fn flush_exits_with_shutdown_policy(
+    state: &AppState,
+    reg: &mut CrateAccuracyRegulator,
+    fallback_frame: Option<&BgrImage>,
+    img_w: usize,
+    img_h: usize,
+    shift_epoch: u64,
+    session_id: u64,
+    belt_direction: &str,
+) -> anyhow::Result<()> {
+    let mut frozen_queue: Vec<FrozenExit> = reg
+        .collect_exited_crates(img_w, img_h, belt_direction, 6)
+        .into_iter()
+        .map(|ex| state.freeze_exit(shift_epoch, session_id, ex, fallback_frame))
+        .collect();
+    flush_frozen_queue(state, reg, &mut frozen_queue)
+}
+
+fn flush_frozen_queue(
+    state: &AppState,
+    reg: &mut CrateAccuracyRegulator,
+    frozen_queue: &mut Vec<FrozenExit>,
+) -> anyhow::Result<()> {
+    while !frozen_queue.is_empty() {
+        let frozen = &frozen_queue[0];
+        match state.stage_frozen_exit(frozen) {
+            Ok(AdmissionOutcome::Admitted(_)) | Ok(AdmissionOutcome::DuplicateTrack) => {
+                let tid = frozen.exit.track_id;
+                frozen_queue.remove(0);
+                reg.mark_logged(Some(tid));
+            }
+            Ok(AdmissionOutcome::StaleEpoch) => {
+                frozen_queue.remove(0);
+            }
+            Err(err) => {
+                if state.shutting_down.load(Ordering::Acquire) {
+                    let mut last_err = err.to_string();
+                    for _ in 0..5 {
+                        let _ = state.drain_one();
+                        match state.stage_frozen_exit(&frozen_queue[0]) {
+                            Ok(AdmissionOutcome::Admitted(_)) | Ok(AdmissionOutcome::DuplicateTrack) => {
+                                let tid = frozen_queue[0].exit.track_id;
+                                frozen_queue.remove(0);
+                                reg.mark_logged(Some(tid));
+                                last_err.clear();
+                                break;
+                            }
+                            Ok(AdmissionOutcome::StaleEpoch) => {
+                                frozen_queue.remove(0);
+                                last_err.clear();
+                                break;
+                            }
+                            Err(retry_err) => {
+                                last_err = retry_err.to_string();
+                                thread::sleep(Duration::from_millis(100));
+                            }
+                        }
+                    }
+                    if !last_err.is_empty() {
+                        for rem in frozen_queue.drain(..) {
+                            state.record_unresolved_shutdown_exit(&rem, &last_err);
+                        }
+                        anyhow::bail!(
+                            "Journal admission failed across bounded shutdown retries: {last_err}"
+                        );
+                    }
+                } else {
+                    return Err(err);
+                }
+            }
+        }
     }
     Ok(())
 }
@@ -254,6 +452,7 @@ fn open_source(
     source_id: &str,
     upload_dir: &Path,
     max_fps: Option<f64>,
+    video_max_loops: Option<u64>,
 ) -> Result<(ActiveSource, String, String, String), String> {
     let trimmed = source_id.trim();
     let lower = trimmed.to_ascii_lowercase();
@@ -305,7 +504,7 @@ fn open_source(
             path.clone(),
             VideoFileConfig {
                 paced: true,
-                max_loops: None,
+                max_loops: video_max_loops,
                 prefer_nvdec: true,
             },
         );
@@ -316,7 +515,7 @@ fn open_source(
             },
             format!("file:{fname}"),
             format!("Video Loop: {fname}"),
-            "LIVE".to_string(),
+            "REPLAY".to_string(),
         ));
     }
 
@@ -345,14 +544,7 @@ fn run_pipeline_loop(
     let mut engine = if state.cfg.no_infer {
         None
     } else {
-        let ecfg = EngineConfig {
-            ort_lib_path: state.cfg.ort_lib_path.clone(),
-            onnx_path: state.cfg.onnx_path.clone(),
-            trt_cache_dir: state.cfg.trt_cache_dir.clone(),
-            dyn_pass2_onnx: state.cfg.dyn_pass2_onnx.clone(),
-            dyn_pass2_cache_dir: state.cfg.dyn_pass2_cache_dir.clone(),
-            device_id: 0,
-        };
+        let ecfg = build_engine_config(&state);
         match InferenceEngine::new(&ecfg) {
             Ok(eng) => {
                 let mut rt = state.runtime.lock().unwrap_or_else(|e| e.into_inner());
@@ -372,23 +564,59 @@ fn run_pipeline_loop(
                     rt.current_frame.has_crate = false;
                 }
                 *state.pipeline_error.lock().unwrap_or_else(|l| l.into_inner()) = Some(msg);
-                // Keep thread alive only to process control/shutdown cleanly while /healthz returns 503
+                // Bounded retry (up to 3 attempts spaced 5s apart) while keeping /livez=200 & /healthz=503
+                let mut recovered: Option<InferenceEngine> = None;
+                let mut init_retries = 0u32;
+                let mut last_attempt = Instant::now();
+                let mut shutdown_requested = false;
                 while !state.shutting_down.load(Ordering::Acquire) {
+                    if init_retries < 3 && last_attempt.elapsed() >= Duration::from_secs(5) {
+                        init_retries += 1;
+                        last_attempt = Instant::now();
+                        match InferenceEngine::new(&build_engine_config(&state)) {
+                            Ok(eng) => {
+                                {
+                                    let mut rt = state.runtime.lock().unwrap_or_else(|l| l.into_inner());
+                                    rt.model_mode = eng.provider.display_label().to_string();
+                                    rt.inference_provider = format!("{:?}", eng.provider);
+                                }
+                                *state.pipeline_error.lock().unwrap_or_else(|l| l.into_inner()) = None;
+                                recovered = Some(eng);
+                                break;
+                            }
+                            Err(retry_err) => {
+                                let rmsg = format!(
+                                    "InferenceEngine retry {init_retries}/3 failed: {retry_err:#}"
+                                );
+                                record_gst_diagnostic(&rmsg);
+                                *state.pipeline_error.lock().unwrap_or_else(|l| l.into_inner()) = Some(rmsg);
+                            }
+                        }
+                    }
                     let cmd = match cmd_rx.recv_timeout(Duration::from_millis(100)) {
                         Ok(cmd) => cmd,
                         Err(crossbeam_channel::RecvTimeoutError::Timeout) => continue,
-                        Err(_) => break,
+                        Err(_) => {
+                            shutdown_requested = true;
+                            break;
+                        }
                     };
                     match cmd {
-                        PipelineCmd::Shutdown => break,
+                        PipelineCmd::Shutdown => {
+                            shutdown_requested = true;
+                            break;
+                        }
                         PipelineCmd::SwitchSource { reply, .. } => {
                             let _ = reply.send(Err("Inference engine failed to initialize".to_string()));
                         }
                         _ => {}
                     }
                 }
-                encoder.stop();
-                return;
+                if shutdown_requested || state.shutting_down.load(Ordering::Acquire) || recovered.is_none() {
+                    encoder.stop();
+                    return;
+                }
+                recovered
             }
         }
     };
@@ -399,7 +627,12 @@ fn run_pipeline_loop(
     let color = Nv12ColorSpec::default();
 
     let (mut active, init_id, init_label, mut pipe_status) =
-        match open_source(&state.cfg.initial_camera_source, &state.cfg.upload_dir, state.cfg.max_fps) {
+        match open_source(
+            &state.cfg.initial_camera_source,
+            &state.cfg.upload_dir,
+            state.cfg.max_fps,
+            state.cfg.video_max_loops,
+        ) {
             Ok(v) => v,
             Err(e) => {
                 record_gst_diagnostic(format!("Initial source open failed: {e}"));
@@ -407,16 +640,29 @@ fn run_pipeline_loop(
                  "Source unavailable".into(), "ERROR".into())
             }
         };
+    let init_eligible = active.is_production_eligible();
     {
         let mut rt = state.runtime.lock().unwrap_or_else(|e| e.into_inner());
         rt.camera_index = init_id;
         rt.active_source_label = init_label;
+        rt.source_logging_eligible = init_eligible;
+        rt.source_state = if matches!(active, ActiveSource::Unavailable) {
+            "error"
+        } else if pipe_status == "STANDBY" {
+            "opening"
+        } else {
+            "ready"
+        }
+        .to_string();
         rt.current_frame.pipeline_status = pipe_status.clone();
+        rt.current_frame.logging_eligible = init_eligible || state.effective_allow_replay_persistence();
     }
 
     let mut last_fid = 0u64;
     let mut last_reconnect_epoch = 0u64;
     let mut was_stalled = false;
+    let mut last_work_w = DEFAULT_WORK_W;
+    let mut last_work_h = DEFAULT_WORK_H;
     let mut source_session_id = {
         state
             .runtime
@@ -430,9 +676,14 @@ fn run_pipeline_loop(
     let mut inf_fps_ema = 0.0f64;
     let mut last_cap_at: Option<Instant> = None;
     let mut last_inf_at: Option<Instant> = None;
+    let mut last_src_captured: Option<(u64, Instant)> = None;
+    let mut infer_recovery = InferenceRecoveryTracker::new(5, 3);
 
     let mut tracker_epoch = state.shift_epoch.load(Ordering::Acquire);
+    let mut tracker_unlock_epoch = state.unlock_tolerance_epoch.load(Ordering::Acquire);
+    let mut frozen_pending: Vec<FrozenExit> = Vec::new();
     loop {
+        state.pipeline_quiesce_checkpoint();
         // Handle pending control commands promptly
         let mut shutdown = false;
         while let Ok(cmd) = cmd_rx.try_recv() {
@@ -453,12 +704,41 @@ fn run_pipeline_loop(
                         reg.mark_logged(Some(track_id));
                     }
                 }
-                PipelineCmd::SwitchSource { source, reply } => {
-                    match open_source(&source, &state.cfg.upload_dir, state.cfg.max_fps) {
+                PipelineCmd::SwitchSource {
+                    source,
+                    generation,
+                    expires_at,
+                    reply,
+                } => {
+                    if Instant::now() > expires_at {
+                        let _ = reply.send(Err(
+                            "Timed out switching camera source (expired in queue)".to_string(),
+                        ));
+                        continue;
+                    }
+                    let latest_gen = state.next_source_generation.load(Ordering::Acquire);
+                    if generation < latest_gen {
+                        let _ = reply.send(Err(
+                            "Superseded by newer camera switch request".to_string(),
+                        ));
+                        continue;
+                    }
+                    {
+                        let mut rt = state.runtime.lock().unwrap_or_else(|e| e.into_inner());
+                        rt.source_generation = generation;
+                        rt.source_state = "opening".to_string();
+                    }
+                    match open_source(
+                        &source,
+                        &state.cfg.upload_dir,
+                        state.cfg.max_fps,
+                        state.cfg.video_max_loops,
+                    ) {
                         Ok((new_src, new_id, new_label, new_status)) => {
                             active.stop();
                             active = new_src;
                             pipe_status = new_status;
+                            let new_eligible = active.is_production_eligible();
                             last_fid = 0;
                             last_reconnect_epoch = 0;
                             was_stalled = false;
@@ -467,12 +747,22 @@ fn run_pipeline_loop(
                             inf_fps_ema = 0.0;
                             last_cap_at = None;
                             last_inf_at = None;
+                            last_src_captured = None;
+                            frame_counter = 0;
+                            state.timings.reset();
                             reg.reset();
                             motion = ConveyorMotionDetector::new(1.2, 10);
                             {
                                 let mut rt = state.runtime.lock().unwrap_or_else(|e| e.into_inner());
                                 rt.source_session_id = rt.source_session_id.saturating_add(1);
                                 source_session_id = rt.source_session_id;
+                                rt.source_generation = generation;
+                                rt.source_state = if pipe_status == "STANDBY" {
+                                    "opening".to_string()
+                                } else {
+                                    "ready".to_string()
+                                };
+                                rt.source_logging_eligible = new_eligible;
                                 rt.active_track_id = None;
                                 rt.active_track_logged = false;
                                 rt.source_frame_id = None;
@@ -481,6 +771,8 @@ fn run_pipeline_loop(
                                 rt.camera_index = new_id;
                                 rt.active_source_label = new_label.clone();
                                 rt.current_frame.pipeline_status = pipe_status.clone();
+                                rt.current_frame.logging_eligible =
+                                    new_eligible || state.effective_allow_replay_persistence();
                                 rt.current_frame.has_crate = false;
                                 rt.current_frame.active_track_id = None;
                                 rt.current_frame.active_is_logged = false;
@@ -490,6 +782,8 @@ fn run_pipeline_loop(
                             let _ = reply.send(Ok(format!("Switched to {new_label}")));
                         }
                         Err(err) => {
+                            let mut rt = state.runtime.lock().unwrap_or_else(|e| e.into_inner());
+                            rt.source_state = "error".to_string();
                             let _ = reply.send(Err(err));
                         }
                     }
@@ -504,9 +798,15 @@ fn run_pipeline_loop(
         let frame_shift_epoch = state.shift_epoch.load(Ordering::Acquire);
         if frame_shift_epoch != tracker_epoch {
             reg.reset();
+            frozen_pending.clear();
             motion = ConveyorMotionDetector::new(1.2, 10);
             source_session_id = state.runtime.lock().unwrap_or_else(|e| e.into_inner()).source_session_id;
             tracker_epoch = frame_shift_epoch;
+        }
+        let frame_unlock_epoch = state.unlock_tolerance_epoch.load(Ordering::Acquire);
+        if frame_unlock_epoch != tracker_unlock_epoch {
+            reg.unlock_tolerance_tracks();
+            tracker_unlock_epoch = frame_unlock_epoch;
         }
         let (conf_thresh, auto_log, strict_mode, error_correction, roi_margin) = {
             let rt = state.runtime.lock().unwrap_or_else(|e| e.into_inner());
@@ -567,7 +867,7 @@ fn run_pipeline_loop(
                     captured_at = Some(f.captured_at);
                     let reset = f.loop_epoch != *last_epoch;
                     *last_epoch = f.loop_epoch;
-                    pipe_status = "LIVE".to_string();
+                    pipe_status = "REPLAY".to_string();
                     (Some(f.payload), mode, 0u64, reset, f.frame_id)
                 } else {
                     (None, mode, 0u64, false, last_fid)
@@ -603,7 +903,7 @@ fn run_pipeline_loop(
                 last_inf_at = None;
             }
             let mut rt = state.runtime.lock().unwrap_or_else(|e| e.into_inner());
-            rt.current_frame.pipeline_status = if stalled && pipe_status == "LIVE" {
+            rt.current_frame.pipeline_status = if stalled && matches!(pipe_status.as_str(), "LIVE" | "REPLAY") {
                 "STALE".to_string()
             } else {
                 pipe_status.clone()
@@ -645,33 +945,57 @@ fn run_pipeline_loop(
 
         let dt_decode_ms = t_frame_start.elapsed().as_secs_f64() * 1000.0;
         let now = Instant::now();
-        if let Some(prev) = last_cap_at {
-            let dt = now.duration_since(prev).as_secs_f64();
-            if dt > 0.0 {
-                let f = 1.0 / dt;
+        let captured_at = captured_at.unwrap_or(now);
+        let queue_wait_ms = now.saturating_duration_since(captured_at).as_secs_f64() * 1000.0;
+        if let Some((prev_fid, prev_t)) = last_src_captured
+            && !loop_reset
+        {
+            let dt = captured_at.saturating_duration_since(prev_t).as_secs_f64();
+            if dt > 0.001 && captured_at > prev_t {
+                let df = cap_fid.saturating_sub(prev_fid).max(1) as f64;
+                let f = (df / dt).clamp(0.1, 240.0);
                 cap_fps_ema = if cap_fps_ema <= 0.0 { f } else { cap_fps_ema * 0.8 + f * 0.2 };
+            } else if let Some(prev) = last_cap_at {
+                let cdt = now.duration_since(prev).as_secs_f64();
+                if cdt > 0.0 {
+                    let f = (1.0 / cdt).clamp(0.1, 240.0);
+                    cap_fps_ema = if cap_fps_ema <= 0.0 { f } else { cap_fps_ema * 0.8 + f * 0.2 };
+                }
             }
         }
+        last_src_captured = Some((cap_fid, captured_at));
         last_cap_at = Some(now);
         last_ok_frame = now;
 
         if loop_reset || was_stalled {
-            reg.reset();
+            if matches!(active, ActiveSource::File { .. }) {
+                reg.reset();
+                let mut rt = state.runtime.lock().unwrap_or_else(|e| e.into_inner());
+                rt.source_session_id = rt.source_session_id.saturating_add(1);
+                source_session_id = rt.source_session_id;
+                rt.active_track_id = None;
+                rt.active_track_logged = false;
+                rt.annotated_frame = None;
+            } else {
+                reg.on_camera_reconnect_or_stall(
+                    last_work_w,
+                    last_work_h,
+                    &state.cfg.belt_direction,
+                );
+                let mut rt = state.runtime.lock().unwrap_or_else(|e| e.into_inner());
+                rt.active_track_id = None;
+                rt.active_track_logged = false;
+                rt.annotated_frame = None;
+            }
             motion = ConveyorMotionDetector::new(1.2, 10);
             cap_fps_ema = 0.0;
             inf_fps_ema = 0.0;
             last_cap_at = None;
             last_inf_at = None;
+            last_src_captured = None;
             was_stalled = false;
-            let mut rt = state.runtime.lock().unwrap_or_else(|e| e.into_inner());
-            rt.source_session_id = rt.source_session_id.saturating_add(1);
-            source_session_id = rt.source_session_id;
-            rt.active_track_id = None;
-            rt.active_track_logged = false;
-            rt.annotated_frame = None;
         }
 
-        let captured_at = captured_at.unwrap_or(now);
         let need_stream = state.jpeg_hub.should_encode(false);
         let mut dt_p1 = 0.0;
         let mut dt_p2: Option<f64> = None;
@@ -733,7 +1057,7 @@ fn run_pipeline_loop(
                                             max_crops: 1,
                                             enable_crop_enhance: false,
                                             enable_tta: true,
-                                            allow_tta: frame_counter.is_multiple_of(2),
+                                            allow_tta: should_allow_tta(frame_counter),
                                             disable_refine: false,
                                         },
                                     ) {
@@ -832,7 +1156,7 @@ fn run_pipeline_loop(
                                     max_crops: 1,
                                     enable_crop_enhance: false,
                                     enable_tta: true,
-                                    allow_tta: frame_counter.is_multiple_of(2),
+                                    allow_tta: should_allow_tta(frame_counter),
                                     disable_refine: false,
                                 },
                             ) {
@@ -857,19 +1181,88 @@ fn run_pipeline_loop(
         };
 
         if !valid {
+            let decision = infer_recovery.on_failure();
+            if infer_recovery.consecutive_failures() == 5 {
+                reg.on_camera_reconnect_or_stall(
+                    last_work_w,
+                    last_work_h,
+                    &state.cfg.belt_direction,
+                );
+                state.add_alert(
+                    "Inference degraded: prolonged failures (preserving crate occupancy)"
+                        .to_string(),
+                    "warn",
+                    None,
+                );
+            }
             // A failed inference is not an observation of an empty conveyor.
-            let mut rt = state.runtime.lock().unwrap_or_else(|e| e.into_inner());
-            rt.capture_errors += 1;
-            rt.current_frame = Default::default();
-            rt.current_frame.pipeline_status = "ERROR".into();
-            rt.current_frame.is_stalled = true;
-            rt.active_track_id = None;
-            rt.annotated_frame = None;
+            {
+                let mut rt = state.runtime.lock().unwrap_or_else(|e| e.into_inner());
+                rt.capture_errors += 1;
+                rt.current_frame.pipeline_status = "ERROR".into();
+                rt.current_frame.is_stalled = true;
+                rt.current_frame.has_crate = false;
+                rt.current_frame.inspection_ready = false;
+                rt.current_frame.verdict = "INFERENCE ERROR".into();
+                rt.current_frame.verdict_level = "defect".into();
+                rt.active_track_id = None;
+                rt.annotated_frame = None;
+            }
+            if decision.should_reinit && !state.cfg.no_infer {
+                engine = None;
+                let ecfg = build_engine_config(&state);
+                match InferenceEngine::new(&ecfg) {
+                    Ok(new_eng) => {
+                        infer_recovery.record_reinit_success();
+                        {
+                            let mut rt = state.runtime.lock().unwrap_or_else(|e| e.into_inner());
+                            rt.model_mode = new_eng.provider.display_label().to_string();
+                            rt.inference_provider = format!("{:?}", new_eng.provider);
+                        }
+                        *state.pipeline_error.lock().unwrap_or_else(|l| l.into_inner()) = None;
+                        engine = Some(new_eng);
+                        state.add_alert("Inference engine recovered".to_string(), "info", None);
+                    }
+                    Err(e) => {
+                        let msg = format!("Inference reinit failed: {e:#}");
+                        record_gst_diagnostic(&msg);
+                        *state.pipeline_error.lock().unwrap_or_else(|l| l.into_inner()) =
+                            Some(msg);
+                        let d2 = infer_recovery.record_reinit_failure();
+                        {
+                            let mut rt = state.runtime.lock().unwrap_or_else(|l| l.into_inner());
+                            rt.model_mode = format!("ERROR: {e}");
+                            rt.inference_provider = "error".to_string();
+                        }
+                        if d2.exhausted {
+                            state.fatal_inference_exit.store(true, Ordering::Release);
+                            state.request_shutdown();
+                            break;
+                        }
+                    }
+                }
+            } else if decision.exhausted {
+                state.fatal_inference_exit.store(true, Ordering::Release);
+                state.request_shutdown();
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
             continue;
         }
+        infer_recovery.on_success();
+        last_work_w = work_w;
+        last_work_h = work_h;
+
         let t_track = Instant::now();
         let dt_inv = if cap_fps_ema > 1.0 { 1.0 / cap_fps_ema } else { 1.0 / 25.0 };
-        let axis_hint = if matches!(active, ActiveSource::Rtsp(_)) { "horizontal" } else { "auto" };
+        let cfg_axis = state.cfg.conveyor_axis.as_str();
+        let axis_hint = if cfg_axis == "horizontal" || cfg_axis == "vertical" {
+            cfg_axis
+        } else if matches!(active, ActiveSource::Rtsp(_)) {
+            "horizontal"
+        } else {
+            "auto"
+        };
         let (crates, active_idx, axis, gate_x, gate_y) = step_tracking_for_frame_with_axis(
             &dets,
             work_w,
@@ -987,26 +1380,27 @@ fn run_pipeline_loop(
 
         // Never advance the tracker or reset it while an accepted exit is
         // still only in memory. A full journal degrades readiness immediately.
-        if auto_log {
-            while let Err(e) = flush_auto_log_exits(
-                &state,
-                &mut reg,
-                host_bgr_opt.as_ref(),
-                work_w,
-                work_h,
-                frame_shift_epoch,
-                source_session_id,
-            ) {
-                eprintln!("Inspection journal unavailable, pausing tracking: {e:#}");
+        let logging_allowed = active.is_production_eligible() || state.effective_allow_replay_persistence();
+        let belt_dir = state.cfg.belt_direction.as_str();
+        if auto_log && logging_allowed {
+            let new_exits = reg.collect_exited_crates(work_w, work_h, belt_dir, 6);
+            for ex in new_exits {
+                if !frozen_pending.iter().any(|f| f.exit.track_id == ex.track_id && f.session_id == source_session_id) {
+                    frozen_pending.push(state.freeze_exit(frame_shift_epoch, source_session_id, ex, host_bgr_opt.as_ref()));
+                }
+            }
+            while let Err(e) = flush_frozen_queue(&state, &mut reg, &mut frozen_pending) {
                 if state.shutting_down.load(Ordering::Acquire) {
+                    eprintln!("Shutdown exited with unresolved inspections: {e:#}");
                     break;
                 }
+                eprintln!("Inspection journal unavailable, pausing tracking: {e:#}");
                 thread::sleep(Duration::from_millis(500));
             }
         } else {
-            // Match Python's explicit pause semantics. Never backfill a paused
-            // exit when the operator enables automatic logging again.
-            for ex in reg.collect_exited_crates(work_w, work_h, "auto", 6) {
+            // Match Python's explicit pause semantics and isolate replay/sim sources.
+            // Never backfill a paused or replay exit when logging becomes eligible again.
+            for ex in reg.collect_exited_crates(work_w, work_h, belt_dir, 6) {
                 reg.mark_logged(Some(ex.track_id));
             }
         }
@@ -1103,9 +1497,15 @@ fn run_pipeline_loop(
             }
         }
         last_inf_at = Some(inf_now);
-        state
-            .timings
-            .record(dt_decode_ms, dt_p1, dt_p2, dt_track_ms, dt_ov, dt_total_ms);
+        state.timings.record_with_queue(
+            queue_wait_ms,
+            dt_decode_ms,
+            dt_p1,
+            dt_p2,
+            dt_track_ms,
+            dt_ov,
+            dt_total_ms,
+        );
 
         let active_tid = active_idx.map(|ai| crates[ai].track_id);
         let active_logged_in_reg = active_idx.is_some_and(|ai| crates[ai].is_logged);
@@ -1115,6 +1515,7 @@ fn run_pipeline_loop(
             if frame_shift_epoch != state.shift_epoch.load(Ordering::Acquire) {
                 continue;
             }
+            rt.source_state = "ready".to_string();
             if !loop_reset && matches!(active, ActiveSource::Rtsp(_) | ActiveSource::Webcam(_))
                 && let Some(prev) = rt.source_frame_id
             {
@@ -1130,11 +1531,13 @@ fn run_pipeline_loop(
             rt.annotated_frame = annotated_for_trigger;
             let st = &mut rt.current_frame;
             st.has_crate = has_crate;
-            st.inspection_ready = active_idx.is_some_and(|i| {
-                let c = &crates[i];
-                !c.is_scanning && c.in_center_gate && !active_logged
-                    && reg.tracks.get(&c.track_id).is_some_and(|tr| tr.locked_result.is_some())
-            });
+            st.logging_eligible = logging_allowed;
+            st.inspection_ready = logging_allowed
+                && active_idx.is_some_and(|i| {
+                    let c = &crates[i];
+                    !c.is_scanning && c.in_center_gate && !active_logged
+                        && reg.tracks.get(&c.track_id).is_some_and(|tr| tr.locked_result.is_some())
+                });
             st.active_track_id = active_tid;
             st.active_is_logged = active_logged;
             st.conveyor_state = motion.current_state.as_str().to_string();

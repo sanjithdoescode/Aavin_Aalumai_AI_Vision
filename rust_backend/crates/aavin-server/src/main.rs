@@ -122,6 +122,18 @@ async fn main() -> Result<()> {
     join_res
         .context("pipeline shutdown deadline exceeded")?
         .context("pipeline join task failed")??;
+    if state
+        .shutdown_admission_failed
+        .load(std::sync::atomic::Ordering::Acquire)
+    {
+        anyhow::bail!("Server exiting with unresolved shutdown inspection exits recorded in unresolved_exits");
+    }
+    if state
+        .fatal_inference_exit
+        .load(std::sync::atomic::Ordering::Acquire)
+    {
+        anyhow::bail!("Server exiting after exhausting inference recovery attempts");
+    }
     Ok(())
 }
 

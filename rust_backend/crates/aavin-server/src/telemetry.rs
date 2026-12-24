@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -72,57 +72,91 @@ fn query_nvml(nvml: Option<&Nvml>) -> Option<GpuSample> {
     })
 }
 
+pub const ROLLING_STAGE_WINDOW: usize = 240;
+
 fn new_hist() -> Histogram<u64> {
     // 1 us to 60 s, 3 significant digits
     Histogram::<u64>::new_with_bounds(1, 60_000_000, 3).expect("valid hdrhistogram bounds")
 }
 
+struct RollingStage {
+    samples: VecDeque<u64>,
+}
+
+impl Default for RollingStage {
+    fn default() -> Self {
+        Self {
+            samples: VecDeque::with_capacity(ROLLING_STAGE_WINDOW),
+        }
+    }
+}
+
+impl RollingStage {
+    fn push_ms(&mut self, ms: f64) {
+        if !ms.is_finite() || ms < 0.0 {
+            return;
+        }
+        let us = (ms * 1000.0).round().clamp(1.0, 60_000_000.0) as u64;
+        if self.samples.len() >= ROLLING_STAGE_WINDOW {
+            self.samples.pop_front();
+        }
+        self.samples.push_back(us);
+    }
+
+    fn summary(&self, scratch: &mut Histogram<u64>) -> serde_json::Value {
+        if self.samples.is_empty() {
+            return serde_json::json!({
+                "p50": 0.0,
+                "p95": 0.0,
+                "p99": 0.0,
+                "count": 0,
+                "window_size": ROLLING_STAGE_WINDOW,
+            });
+        }
+        scratch.reset();
+        for &us in &self.samples {
+            let _ = scratch.record(us);
+        }
+        let round2 = |us: u64| ((us as f64 / 1000.0) * 100.0).round() / 100.0;
+        serde_json::json!({
+            "p50": round2(scratch.value_at_quantile(0.50)),
+            "p95": round2(scratch.value_at_quantile(0.95)),
+            "p99": round2(scratch.value_at_quantile(0.99)),
+            "count": self.samples.len(),
+            "window_size": ROLLING_STAGE_WINDOW,
+        })
+    }
+}
+
 struct HistSet {
-    decode: Histogram<u64>,
-    inference: Histogram<u64>,
-    pass1: Histogram<u64>,
-    pass2: Histogram<u64>,
-    track: Histogram<u64>,
-    overlay: Histogram<u64>,
-    total: Histogram<u64>,
+    queue_wait: RollingStage,
+    decode: RollingStage,
+    inference: RollingStage,
+    pass1: RollingStage,
+    pass2: RollingStage,
+    track: RollingStage,
+    overlay: RollingStage,
+    total: RollingStage,
+    scratch: Histogram<u64>,
 }
 
 impl Default for HistSet {
     fn default() -> Self {
         Self {
-            decode: new_hist(),
-            inference: new_hist(),
-            pass1: new_hist(),
-            pass2: new_hist(),
-            track: new_hist(),
-            overlay: new_hist(),
-            total: new_hist(),
+            queue_wait: RollingStage::default(),
+            decode: RollingStage::default(),
+            inference: RollingStage::default(),
+            pass1: RollingStage::default(),
+            pass2: RollingStage::default(),
+            track: RollingStage::default(),
+            overlay: RollingStage::default(),
+            total: RollingStage::default(),
+            scratch: new_hist(),
         }
     }
 }
 
-fn record_ms(h: &mut Histogram<u64>, ms: f64) {
-    if !ms.is_finite() || ms < 0.0 {
-        return;
-    }
-    let us = (ms * 1000.0).round().clamp(1.0, 60_000_000.0) as u64;
-    let _ = h.record(us);
-}
-
-fn hist_summary(h: &Histogram<u64>) -> serde_json::Value {
-    if h.is_empty() {
-        return serde_json::json!({ "p50": 0.0, "p95": 0.0, "p99": 0.0, "count": 0 });
-    }
-    let round2 = |us: u64| ((us as f64 / 1000.0) * 100.0).round() / 100.0;
-    serde_json::json!({
-        "p50": round2(h.value_at_quantile(0.50)),
-        "p95": round2(h.value_at_quantile(0.95)),
-        "p99": round2(h.value_at_quantile(0.99)),
-        "count": h.len(),
-    })
-}
-
-/// Rolling HDRHistogram stage timing collector for `/healthz` and `/api/v1/diagnostics`.
+/// Rolling HDRHistogram stage timing collector (bounded 240-frame window) for `/healthz` and `/api/v1/diagnostics`.
 pub struct StageTimings {
     inner: Mutex<HistSet>,
 }
@@ -149,43 +183,70 @@ impl StageTimings {
         overlay_ms: Option<f64>,
         total_ms: f64,
     ) {
+        self.record_with_queue(0.0, decode_ms, pass1_ms, pass2_ms, track_ms, overlay_ms, total_ms);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_with_queue(
+        &self,
+        queue_wait_ms: f64,
+        decode_ms: f64,
+        pass1_ms: f64,
+        pass2_ms: Option<f64>,
+        track_ms: f64,
+        overlay_ms: Option<f64>,
+        total_ms: f64,
+    ) {
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        record_ms(&mut g.decode, decode_ms);
-        record_ms(&mut g.inference, pass1_ms + pass2_ms.unwrap_or(0.0));
-        record_ms(&mut g.pass1, pass1_ms);
+        g.queue_wait.push_ms(queue_wait_ms);
+        g.decode.push_ms(decode_ms);
+        g.inference.push_ms(pass1_ms + pass2_ms.unwrap_or(0.0));
+        g.pass1.push_ms(pass1_ms);
         if let Some(p2) = pass2_ms {
-            record_ms(&mut g.pass2, p2);
+            g.pass2.push_ms(p2);
         }
-        record_ms(&mut g.track, track_ms);
+        g.track.push_ms(track_ms);
         if let Some(ov) = overlay_ms {
-            record_ms(&mut g.overlay, ov);
+            g.overlay.push_ms(ov);
         }
-        record_ms(&mut g.total, total_ms);
+        g.total.push_ms(total_ms);
     }
 
     pub fn snapshot(&self) -> BTreeMap<String, serde_json::Value> {
-        let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut scratch = new_hist();
+        std::mem::swap(&mut g.scratch, &mut scratch);
         let mut out = BTreeMap::new();
-        out.insert("decode".to_string(), hist_summary(&g.decode));
-        out.insert("inference".to_string(), hist_summary(&g.inference));
-        out.insert("pass1".to_string(), hist_summary(&g.pass1));
-        out.insert("pass2".to_string(), hist_summary(&g.pass2));
-        out.insert("track".to_string(), hist_summary(&g.track));
-        out.insert("overlay".to_string(), hist_summary(&g.overlay));
-        out.insert("total".to_string(), hist_summary(&g.total));
+        out.insert("queue_wait".to_string(), g.queue_wait.summary(&mut scratch));
+        out.insert("decode".to_string(), g.decode.summary(&mut scratch));
+        out.insert("inference".to_string(), g.inference.summary(&mut scratch));
+        out.insert("pass1".to_string(), g.pass1.summary(&mut scratch));
+        out.insert("pass2".to_string(), g.pass2.summary(&mut scratch));
+        out.insert("track".to_string(), g.track.summary(&mut scratch));
+        out.insert("overlay".to_string(), g.overlay.summary(&mut scratch));
+        out.insert("total".to_string(), g.total.summary(&mut scratch));
+        g.scratch = scratch;
         out
     }
 
     pub fn inference_p50_p95(&self) -> (f64, f64) {
-        let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if g.inference.is_empty() {
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if g.inference.samples.is_empty() {
             return (0.0, 0.0);
         }
+        let mut scratch = new_hist();
+        std::mem::swap(&mut g.scratch, &mut scratch);
+        scratch.reset();
+        for &us in &g.inference.samples {
+            let _ = scratch.record(us);
+        }
         let round2 = |us: u64| ((us as f64 / 1000.0) * 100.0).round() / 100.0;
-        (
-            round2(g.inference.value_at_quantile(0.50)),
-            round2(g.inference.value_at_quantile(0.95)),
-        )
+        let res = (
+            round2(scratch.value_at_quantile(0.50)),
+            round2(scratch.value_at_quantile(0.95)),
+        );
+        g.scratch = scratch;
+        res
     }
 
     pub fn reset(&self) {

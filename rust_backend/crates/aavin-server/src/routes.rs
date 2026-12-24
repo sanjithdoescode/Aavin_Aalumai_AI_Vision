@@ -6,7 +6,8 @@ use std::time::Duration;
 
 use aavin_core::CameraOption;
 use aavin_store::{
-    build_logs_hierarchy, free_disk_bytes, read_shift_folder_records, resolve_shift_csv_path,
+    build_logs_hierarchy, free_disk_bytes, read_shift_folder_records, reconcile_db_to_shift_logs,
+    resolve_shift_csv_path,
 };
 use aavin_video::{SubscriberGuard, check_cctv_online, default_cctv_rtsp, detect_hardware_cameras};
 use axum::Router;
@@ -75,6 +76,11 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/trigger_crate", post(trigger_crate))
         .route("/api/reset_shift", post(reset_shift))
         .route("/api/settings", post(update_settings))
+        .route("/api/outbox/quarantine", get(list_quarantined_outbox))
+        .route(
+            "/api/outbox/quarantine/{crate_id}/resolve",
+            post(resolve_quarantined_outbox),
+        )
         .route("/api/logs/hierarchy", get(logs_hierarchy))
         .route("/api/logs/records", get(logs_records))
         .route("/api/logs/export", get(logs_export))
@@ -852,6 +858,8 @@ async fn upload_video(
     let (ok, msg) = send_switch_source(&state, val.clone()).await;
     let code = if ok {
         StatusCode::OK
+    } else if msg.contains("busy") || msg.contains("Timed out") || msg.contains("not running") {
+        StatusCode::SERVICE_UNAVAILABLE
     } else {
         StatusCode::BAD_REQUEST
     };
@@ -867,20 +875,36 @@ async fn upload_video(
         .into_response()
 }
 
-async fn send_switch_source(state: &AppState, source: String) -> (bool, String) {
+pub async fn send_switch_source_now(state: &AppState, source: String) -> (bool, String) {
+    let generation = state.next_source_generation.fetch_add(1, Ordering::AcqRel) + 1;
+    let expires_at = std::time::Instant::now() + Duration::from_secs(5);
     let (rtx, rrx) = crossbeam_channel::bounded(1);
-    if state
-        .cmd_tx
-        .send(PipelineCmd::SwitchSource { source, reply: rtx })
-        .is_err()
-    {
-        return (false, "Vision pipeline is not running".to_string());
+    match state.cmd_tx.try_send(PipelineCmd::SwitchSource {
+        source,
+        generation,
+        expires_at,
+        reply: rtx,
+    }) {
+        Ok(()) => {}
+        Err(crossbeam_channel::TrySendError::Full(_)) => {
+            return (
+                false,
+                "Pipeline control queue is busy; try switching source again shortly".to_string(),
+            );
+        }
+        Err(crossbeam_channel::TrySendError::Disconnected(_)) => {
+            return (false, "Vision pipeline is not running".to_string());
+        }
     }
     match tokio::task::spawn_blocking(move || rrx.recv_timeout(Duration::from_secs(5))).await {
         Ok(Ok(Ok(msg))) => (true, msg),
         Ok(Ok(Err(msg))) => (false, msg),
         _ => (false, "Timed out switching camera source".to_string()),
     }
+}
+
+async fn send_switch_source(state: &AppState, source: String) -> (bool, String) {
+    send_switch_source_now(state, source).await
 }
 
 async fn trigger_crate(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
@@ -905,6 +929,14 @@ async fn trigger_crate(State(state): State<Arc<AppState>>, headers: HeaderMap) -
         )
             .into_response(),
         Err(ManualTriggerError::StaleFrame(msg)) => (
+            StatusCode::CONFLICT,
+            axum::Json(serde_json::json!({
+                "success": false,
+                "message": msg,
+            })),
+        )
+            .into_response(),
+        Err(ManualTriggerError::NonProductionSource(msg)) => (
             StatusCode::CONFLICT,
             axum::Json(serde_json::json!({
                 "success": false,
@@ -978,14 +1010,68 @@ async fn update_settings(
         return resp;
     }
     let data = body.map(|b| b.0).unwrap_or_default();
-    let mut ec_toggled_off = false;
-    let mut ec_to_persist: Option<bool> = None;
+    if let Some(c) = data.confidence_threshold
+        && !c.is_finite()
+    {
+        return (
+            StatusCode::BAD_REQUEST,
+            axum::Json(serde_json::json!({
+                "success": false,
+                "message": "Invalid non-finite confidence_threshold",
+            })),
+        )
+            .into_response();
+    }
+    if let Some(m) = data.roi_margin
+        && !m.is_finite()
+    {
+        return (
+            StatusCode::BAD_REQUEST,
+            axum::Json(serde_json::json!({
+                "success": false,
+                "message": "Invalid non-finite roi_margin",
+            })),
+        )
+            .into_response();
+    }
 
+    let mut pairs_owned: Vec<(&'static str, String)> = Vec::new();
+    if let Some(sc) = data.strict_counting {
+        pairs_owned.push(("strict_counting", if sc { "1".into() } else { "0".into() }));
+    }
+    if let Some(ec) = data.error_correction_enabled {
+        pairs_owned.push((
+            "error_correction_enabled",
+            if ec { "1".into() } else { "0".into() },
+        ));
+    }
+    if let Some(m) = data.roi_margin {
+        let clamped = m.clamp(0.08, 0.35);
+        pairs_owned.push(("roi_margin", format!("{clamped:.4}")));
+    }
+    if !pairs_owned.is_empty() {
+        let refs: Vec<(&str, &str)> = pairs_owned
+            .iter()
+            .map(|(k, v)| (*k, v.as_str()))
+            .collect();
+        if let Err(e) = state.db.set_settings_batch(&refs) {
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                axum::Json(serde_json::json!({
+                    "success": false,
+                    "durable_settings_saved": false,
+                    "message": format!("Could not persist settings to database: {e}"),
+                })),
+            )
+                .into_response();
+        }
+    }
+
+    let unlock_needed;
     {
         let mut rt = state.runtime.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(c) = data.confidence_threshold
-            && c.is_finite()
-        {
+        let prev_effective = rt.error_correction_enabled && !rt.strict_counting;
+        if let Some(c) = data.confidence_threshold {
             rt.confidence_threshold = c.clamp(0.05, 0.95);
         }
         if let Some(al) = data.auto_log_enabled {
@@ -995,30 +1081,24 @@ async fn update_settings(
             rt.strict_counting = sc;
         }
         if let Some(ec) = data.error_correction_enabled {
-            ec_toggled_off = !ec && rt.error_correction_enabled;
             rt.error_correction_enabled = ec;
-            ec_to_persist = Some(ec);
         }
-        if let Some(m) = data.roi_margin
-            && m.is_finite()
-        {
+        if let Some(m) = data.roi_margin {
             rt.roi_margin = m.clamp(0.08, 0.35);
         }
+        let new_effective = rt.error_correction_enabled && !rt.strict_counting;
+        unlock_needed = prev_effective && !new_effective;
     }
 
-    if let Some(ec) = ec_to_persist
-        && let Err(e) = state
-            .db
-            .set_setting("error_correction_enabled", if ec { "1" } else { "0" })
-    {
-        eprintln!("[Settings DB Persist Note]: {e}");
-    }
-    if ec_toggled_off {
+    let rev = state.settings_revision.fetch_add(1, Ordering::AcqRel) + 1;
+    if unlock_needed {
+        state.unlock_tolerance_epoch.fetch_add(1, Ordering::AcqRel);
         let _ = state.cmd_tx.try_send(PipelineCmd::UnlockToleranceTracks);
     }
 
     let mut success = true;
     let mut msg = "Settings updated successfully".to_string();
+    let mut source_switched: Option<bool> = None;
     if let Some(cam_val) = data.camera_index {
         let cam_str = match cam_val {
             serde_json::Value::String(s) => s,
@@ -1027,6 +1107,7 @@ async fn update_settings(
         };
         let (ok, m) = send_switch_source(&state, cam_str).await;
         success = ok;
+        source_switched = Some(ok);
         msg = m;
     }
 
@@ -1037,13 +1118,18 @@ async fn update_settings(
             "auto_log_enabled": rt.auto_log_enabled,
             "strict_counting": rt.strict_counting,
             "error_correction_enabled": rt.error_correction_enabled,
+            "effective_error_correction": rt.error_correction_enabled && !rt.strict_counting,
             "roi_margin": rt.roi_margin,
+            "conveyor_axis": state.cfg.conveyor_axis,
+            "belt_direction": state.cfg.belt_direction,
             "camera_index": rt.camera_index,
         })
     };
 
     let code = if success {
         StatusCode::OK
+    } else if msg.contains("busy") || msg.contains("Timed out") || msg.contains("not running") {
+        StatusCode::SERVICE_UNAVAILABLE
     } else {
         StatusCode::BAD_REQUEST
     };
@@ -1051,6 +1137,9 @@ async fn update_settings(
         code,
         axum::Json(serde_json::json!({
             "success": success,
+            "durable_settings_saved": true,
+            "source_switched": source_switched,
+            "settings_revision": rev,
             "message": msg,
             "settings": settings_out,
         })),
@@ -1058,9 +1147,92 @@ async fn update_settings(
         .into_response()
 }
 
+async fn list_quarantined_outbox(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(resp) = require_operator_auth(&state, &headers) {
+        return resp;
+    }
+    let q = state.outbox.list_quarantined().unwrap_or_default();
+    let u = state.outbox.list_unresolved_exits().unwrap_or_default();
+    axum::Json(serde_json::json!({
+        "quarantined": q,
+        "unresolved_exits": u,
+    }))
+    .into_response()
+}
+
+#[derive(Deserialize)]
+struct ResolveQuarantineBody {
+    action: String,
+    record_json: Option<String>,
+    note: Option<String>,
+}
+
+async fn resolve_quarantined_outbox(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath(crate_id): AxumPath<String>,
+    body: axum::Json<ResolveQuarantineBody>,
+) -> Response {
+    if let Err(resp) = require_operator_auth(&state, &headers) {
+        return resp;
+    }
+    let action = body.action.trim().to_ascii_lowercase();
+    if action == "replay" {
+        let Some(ref record_json) = body.record_json else {
+            return (
+                StatusCode::BAD_REQUEST,
+                axum::Json(serde_json::json!({"success": false, "message": "record_json required"})),
+            )
+                .into_response();
+        };
+        return match state.outbox.replay_quarantined(&crate_id, record_json) {
+            Ok(()) => axum::Json(serde_json::json!({"success": true, "action": "replayed", "crate_id": crate_id})).into_response(),
+            Err(e) => (
+                StatusCode::BAD_REQUEST,
+                axum::Json(serde_json::json!({"success": false, "message": e.to_string()})),
+            )
+                .into_response(),
+        };
+    }
+    if action == "acknowledge_unresolved" {
+        let note = body
+            .note
+            .as_deref()
+            .unwrap_or("operator acknowledged unresolved quarantine");
+        return match state
+            .outbox
+            .acknowledge_unresolved_quarantined(&crate_id, note)
+        {
+            Ok(()) => {
+                state.add_alert(
+                    format!("Operator acknowledged unresolved outbox entry {crate_id}: {note}"),
+                    "warn",
+                    Some(&crate_id),
+                );
+                axum::Json(serde_json::json!({"success": true, "action": "acknowledged_unresolved", "crate_id": crate_id})).into_response()
+            }
+            Err(e) => (
+                StatusCode::NOT_FOUND,
+                axum::Json(serde_json::json!({"success": false, "message": e.to_string()})),
+            )
+                .into_response(),
+        };
+    }
+    (
+        StatusCode::BAD_REQUEST,
+        axum::Json(serde_json::json!({"success": false, "message": "Invalid resolution action"})),
+    )
+        .into_response()
+}
+
 async fn logs_hierarchy(State(state): State<Arc<AppState>>) -> Response {
     let logs_dir = state.cfg.logs_dir.clone();
+    let db = state.db.clone();
     let tree = tokio::task::spawn_blocking(move || {
+        let _ = reconcile_db_to_shift_logs(&logs_dir, &db, None);
         build_logs_hierarchy(&logs_dir, Local::now().naive_local())
     })
     .await
