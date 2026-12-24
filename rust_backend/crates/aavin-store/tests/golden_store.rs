@@ -1,12 +1,13 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use aavin_core::{BgrImage, CrateRecord, ShiftInfo, ShiftTotalsUpdate, default_booth_state};
 use aavin_store::{
     AsyncSnapshotWriter, ProductionDB, append_crate_to_shift_log, build_logs_hierarchy,
-    classify_shift, parse_breakdown, parse_timestamp, read_shift_folder_records,
-    resolve_shift_csv_path, shift_rel_dir,
+    build_logs_hierarchy_with_stats, classify_shift, clear_csv_summary_cache_for_dir,
+    csv_summary_cache_entry_count_for_dir, parse_breakdown, parse_timestamp,
+    read_shift_folder_records, resolve_shift_csv_path, shift_rel_dir,
 };
 use serde::Deserialize;
 
@@ -401,5 +402,371 @@ fn isolated_production_db_copy_compatibility() {
     assert_eq!(db.get_setting("error_correction_enabled").unwrap().as_deref(), Some("0"));
     println!("Production DB isolated copy write latency: {:.2} ms", db.last_write_ms());
 
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+fn make_crate_record(
+    id: &str,
+    verdict: &str,
+    verdict_level: &str,
+    packets: i64,
+    liters: f64,
+    value_rs: f64,
+) -> CrateRecord {
+    CrateRecord {
+        crate_id: id.to_string(),
+        timestamp: "10:15:00".to_string(),
+        dominant_name: "Aavin Delite 500ml".to_string(),
+        dominant_id: "blue_500".to_string(),
+        raw_optical_packets: packets,
+        verified_packets: packets,
+        total_packets: packets,
+        is_compensated: false,
+        overlap_note: String::new(),
+        expected_packets: 24,
+        total_liters: liters,
+        total_value_rs: value_rs,
+        verdict: verdict.to_string(),
+        verdict_level: verdict_level.to_string(),
+        breakdown: BTreeMap::from([("blue_500".to_string(), packets)]),
+        snapshot_url: format!("/snapshots/crate_{id}.jpg"),
+        thumbnail_url: format!("/snapshots/thumb_{id}.jpg"),
+        db_row_id: None,
+        id_ambiguous: None,
+    }
+}
+
+#[test]
+fn logs_hierarchy_cache_matches_uncached_across_months_and_shifts() {
+    let tmp = scratch_dir("cache_parity");
+
+    let entries = [
+        (
+            "2026-09-14T10:15:00",
+            make_crate_record("CR-SEP-M1", "PASSED (12.0L / 24 Pkts)", "pass", 24, 12.004, 528.004),
+        ),
+        (
+            "2026-09-14T10:20:00",
+            make_crate_record("CR-SEP-M2", "UNDERFILLED (-2 pkts)", "defect", 22, 11.004, 484.004),
+        ),
+        (
+            "2026-09-14T16:30:00",
+            make_crate_record("CR-SEP-E1", "MIXED SKU WARNING", "warn", 24, 12.0, 540.0),
+        ),
+        (
+            "2026-10-05T22:10:00",
+            make_crate_record("CR-OCT-N1", "OVERFILLED (+2 pkts)", "defect", 26, 13.0, 572.0),
+        ),
+        (
+            "2026-10-05T22:25:00",
+            make_crate_record("CR-OCT-N2", "CUSTOM UNMAPPED TEXT", "normal", 10, 5.0, 220.0),
+        ),
+        (
+            "2026-11-29T10:05:00",
+            make_crate_record("CR-NOV-M1", "PASSED (12.0L / 24 Pkts)", "pass", 24, 12.0, 528.0),
+        ),
+    ];
+
+    for (ts, rec) in &entries {
+        let dt = parse_timestamp(ts).unwrap();
+        append_crate_to_shift_log(&tmp, dt, rec).unwrap();
+    }
+
+    let now_nov = parse_timestamp("2026-11-29T11:00:00").unwrap();
+    let (cold, cold_stats) = build_logs_hierarchy_with_stats(&tmp, now_nov);
+    assert_eq!(cold_stats.hits, 0);
+    assert_eq!(cold_stats.misses, 4);
+    assert_eq!(cold_stats.pruned, 0);
+    assert_eq!(csv_summary_cache_entry_count_for_dir(&tmp), 4);
+
+    let (warm, warm_stats) = build_logs_hierarchy_with_stats(&tmp, now_nov);
+    assert_eq!(warm_stats.hits, 4);
+    assert_eq!(warm_stats.misses, 0);
+    assert_eq!(warm_stats.pruned, 0);
+
+    // Exact JSON + FolderMetrics parity before and after cache warm-up
+    assert_eq!(
+        serde_json::to_value(&cold).unwrap(),
+        serde_json::to_value(&warm).unwrap()
+    );
+    assert_eq!(warm.months.len(), 3);
+    // Verify py_round two-decimal rounding on September Morning Shift (12.004 + 11.004 = 23.008 -> 23.01)
+    let sep_month = warm.months.iter().find(|m| m.id == "2026-09").unwrap();
+    let sep_morning = &sep_month.weeks[0].days[0].shifts[0];
+    assert_eq!(sep_morning.metrics.total_liters, 23.01);
+    assert_eq!(sep_morning.metrics.total_value_rs, 1012.01);
+
+    // Verify is_current is recomputed from wall-clock `now` without reparsing cached CSVs
+    let now_oct = parse_timestamp("2026-10-05T23:00:00").unwrap();
+    let (shifted_now, shifted_stats) = build_logs_hierarchy_with_stats(&tmp, now_oct);
+    assert_eq!(shifted_stats.hits, 4);
+    assert_eq!(shifted_stats.misses, 0);
+    let nov_shift_is_current = shifted_now
+        .months
+        .iter()
+        .find(|m| m.id == "2026-11")
+        .unwrap()
+        .weeks[0]
+        .days[0]
+        .shifts[0]
+        .is_current;
+    let oct_shift_is_current = shifted_now
+        .months
+        .iter()
+        .find(|m| m.id == "2026-10")
+        .unwrap()
+        .weeks[0]
+        .days[0]
+        .shifts[0]
+        .is_current;
+    assert!(!nov_shift_is_current);
+    assert!(oct_shift_is_current);
+
+    clear_csv_summary_cache_for_dir(&tmp);
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn logs_hierarchy_cache_hits_historical_and_updates_on_append_and_prune() {
+    let tmp = scratch_dir("cache_append_prune");
+
+    let hist_ts = [
+        "2026-10-01T10:00:00",
+        "2026-10-02T15:00:00",
+        "2026-10-03T22:00:00",
+    ];
+    let mut hist_paths = Vec::new();
+    for (i, ts) in hist_ts.iter().enumerate() {
+        let dt = parse_timestamp(ts).unwrap();
+        let rec = make_crate_record(
+            &format!("CR-HIST-{i}"),
+            "PASSED (12.0L / 24 Pkts)",
+            "pass",
+            24,
+            12.0,
+            528.0,
+        );
+        hist_paths.push(append_crate_to_shift_log(&tmp, dt, &rec).unwrap());
+    }
+
+    let active_dt = parse_timestamp("2026-11-29T10:15:00").unwrap();
+    let active_rec1 = make_crate_record(
+        "CR-ACT-1",
+        "PASSED (12.0L / 24 Pkts)",
+        "pass",
+        24,
+        12.0,
+        528.0,
+    );
+    append_crate_to_shift_log(&tmp, active_dt, &active_rec1).unwrap();
+
+    // Cold read parses all 4 shifts
+    let (h1, s1) = build_logs_hierarchy_with_stats(&tmp, active_dt);
+    assert_eq!(s1.hits, 0);
+    assert_eq!(s1.misses, 4);
+    assert_eq!(h1.months[0].metrics.crate_count, 1);
+
+    // Warm read hits all 4 shifts with zero CSV parses
+    let (_, s2) = build_logs_hierarchy_with_stats(&tmp, active_dt);
+    assert_eq!(s2.hits, 4);
+    assert_eq!(s2.misses, 0);
+
+    // Appending to the active shift invalidates only the active shift
+    let active_rec2 = make_crate_record(
+        "CR-ACT-2",
+        "UNDERFILLED (-4 pkts)",
+        "defect",
+        20,
+        10.0,
+        440.0,
+    );
+    append_crate_to_shift_log(&tmp, active_dt, &active_rec2).unwrap();
+
+    let (h3, s3) = build_logs_hierarchy_with_stats(&tmp, active_dt);
+    assert_eq!(s3.hits, 3, "3 unchanged historical shifts must hit cache");
+    assert_eq!(s3.misses, 1, "only the appended active shift should miss");
+    let nov_metrics = &h3.months[0].metrics;
+    assert_eq!(nov_metrics.crate_count, 2);
+    assert_eq!(nov_metrics.passed_count, 1);
+    assert_eq!(nov_metrics.defect_count, 1);
+    assert_eq!(nov_metrics.total_packets, 44);
+    assert_eq!(nov_metrics.total_liters, 22.0);
+    assert_eq!(nov_metrics.total_value_rs, 968.0);
+
+    // Deleting a historical CSV prunes its stale cache entry on next traversal
+    std::fs::remove_file(&hist_paths[0]).unwrap();
+    let (h4, s4) = build_logs_hierarchy_with_stats(&tmp, active_dt);
+    assert_eq!(s4.hits, 3);
+    assert_eq!(s4.misses, 0);
+    assert_eq!(s4.pruned, 1);
+    assert_eq!(csv_summary_cache_entry_count_for_dir(&tmp), 3);
+    let oct_month = h4.months.iter().find(|m| m.id == "2026-10").unwrap();
+    assert_eq!(oct_month.metrics.crate_count, 2);
+
+    clear_csv_summary_cache_for_dir(&tmp);
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn logs_hierarchy_cache_misses_on_external_csv_modification() {
+    let tmp = scratch_dir("cache_external_mod");
+
+    let dt1 = parse_timestamp("2026-10-10T10:00:00").unwrap();
+    let dt2 = parse_timestamp("2026-10-11T10:00:00").unwrap();
+    let csv1 = append_crate_to_shift_log(
+        &tmp,
+        dt1,
+        &make_crate_record("CR-EXT-1", "PASSED (12.0L / 24 Pkts)", "pass", 24, 12.0, 528.0),
+    )
+    .unwrap();
+    let _csv2 = append_crate_to_shift_log(
+        &tmp,
+        dt2,
+        &make_crate_record("CR-EXT-2", "PASSED (12.0L / 24 Pkts)", "pass", 24, 12.0, 528.0),
+    )
+    .unwrap();
+
+    // Warm cache
+    let (_, s_cold) = build_logs_hierarchy_with_stats(&tmp, dt2);
+    assert_eq!(s_cold.misses, 2);
+    let (_, s_warm) = build_logs_hierarchy_with_stats(&tmp, dt2);
+    assert_eq!(s_warm.hits, 2);
+    assert_eq!(s_warm.misses, 0);
+
+    // External modification 1: append a row directly (changes size and mtime)
+    {
+        use std::io::Write;
+        let mut f = std::fs::OpenOptions::new().append(true).open(&csv1).unwrap();
+        writeln!(
+            f,
+            "2026-10-10 10:05:00,CR-EXT-1B,Morning Shift,UNDERFILLED (-2 pkts),22,11,484,\"{{\"\"blue_500\"\":22}}\""
+        )
+        .unwrap();
+        f.flush().unwrap();
+    }
+
+    let (h_after_append, s_after_append) = build_logs_hierarchy_with_stats(&tmp, dt2);
+    assert_eq!(s_after_append.hits, 1, "unmodified shift must hit cache");
+    assert_eq!(s_after_append.misses, 1, "externally appended CSV must miss");
+    assert_eq!(h_after_append.months[0].metrics.crate_count, 3);
+    assert_eq!(h_after_append.months[0].metrics.defect_count, 1);
+
+    // External modification 2: same-size rewrite with bumped mtime
+    {
+        let content = std::fs::read_to_string(&csv1).unwrap();
+        let replaced = content.replacen("22,11,484", "20,10,440", 1);
+        assert_eq!(content.len(), replaced.len(), "test requires identical byte size");
+        std::fs::write(&csv1, replaced).unwrap();
+        let f = std::fs::OpenOptions::new().write(true).open(&csv1).unwrap();
+        f.set_modified(SystemTime::now() + Duration::from_secs(5)).unwrap();
+    }
+
+    let (h_after_mtime, s_after_mtime) = build_logs_hierarchy_with_stats(&tmp, dt2);
+    assert_eq!(s_after_mtime.hits, 1);
+    assert_eq!(s_after_mtime.misses, 1, "same-size mtime change must miss");
+    assert_eq!(h_after_mtime.months[0].metrics.total_packets, 68);
+    assert_eq!(h_after_mtime.months[0].metrics.total_liters, 34.0);
+    assert_eq!(h_after_mtime.months[0].metrics.total_value_rs, 1496.0);
+
+    clear_csv_summary_cache_for_dir(&tmp);
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+#[ignore = "benchmark; run with cargo test -p aavin-store --release --test golden_store bench_logs_hierarchy_180_day_cache_speedup -- --ignored --nocapture"]
+fn bench_logs_hierarchy_180_day_cache_speedup() {
+    use chrono::NaiveDate;
+    use std::io::{BufWriter, Write};
+
+    let tmp = scratch_dir("bench_180d");
+    let start_date = NaiveDate::from_ymd_opt(2026, 6, 1).unwrap();
+    let days = 180i64;
+    let shifts_per_day = [
+        ("Morning_Shift", "Morning Shift", 10u32),
+        ("Evening_Shift", "Evening Shift", 16u32),
+        ("Night_Shift", "Night Shift", 22u32),
+    ];
+    let rows_per_shift = 500usize;
+
+    for d in 0..days {
+        let date = start_date + chrono::Duration::days(d);
+        for &(_folder, label, hour) in &shifts_per_day {
+            let dt = date.and_hms_opt(hour, 0, 0).unwrap();
+            let info = classify_shift(dt);
+            let csv_path = tmp.join(shift_rel_dir(&info)).join("audit_log.csv");
+            std::fs::create_dir_all(csv_path.parent().unwrap()).unwrap();
+            let file = std::fs::File::create(&csv_path).unwrap();
+            let mut w = BufWriter::new(file);
+            writeln!(
+                w,
+                "Timestamp,Crate_ID,Shift,Verdict,Total_Packets,Liters,Value_Rs,Breakdown"
+            )
+            .unwrap();
+            let date_str = date.format("%Y-%m-%d");
+            for r in 0..rows_per_shift {
+                let is_defect = r % 20 == 0;
+                let verdict = if is_defect {
+                    "UNDERFILLED (-2 pkts)"
+                } else {
+                    "PASSED (12.0L / 24 Pkts)"
+                };
+                let pkts = if is_defect { 22 } else { 24 };
+                let liters = if is_defect { 11.0 } else { 12.0 };
+                let val = if is_defect { 484.0 } else { 528.0 };
+                writeln!(
+                    w,
+                    "{date_str} {hour:02}:{:02}:{:02},CR-{d:03}-{hour:02}-{r:04},{label},{verdict},{pkts},{liters},{val},\"{{\\\"blue_500\\\":{pkts}}}\"",
+                    (r / 60) % 60,
+                    r % 60
+                )
+                .unwrap();
+            }
+            w.flush().unwrap();
+        }
+    }
+
+    let now = (start_date + chrono::Duration::days(days - 1))
+        .and_hms_opt(22, 30, 0)
+        .unwrap();
+
+    // Uncached (cold) benchmark across 5 runs
+    let mut cold_ms = Vec::new();
+    let mut cold_total_crates = 0usize;
+    for _ in 0..5 {
+        clear_csv_summary_cache_for_dir(&tmp);
+        let t0 = Instant::now();
+        let (h, stats) = build_logs_hierarchy_with_stats(&tmp, now);
+        let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(stats.hits, 0);
+        assert_eq!(stats.misses, 540);
+        cold_total_crates = h.months.iter().map(|m| m.metrics.crate_count).sum();
+        assert_eq!(cold_total_crates, 270_000);
+        cold_ms.push(elapsed_ms);
+    }
+
+    // Warm (cached) benchmark across 20 runs
+    let mut warm_ms = Vec::new();
+    for _ in 0..20 {
+        let t0 = Instant::now();
+        let (h, stats) = build_logs_hierarchy_with_stats(&tmp, now);
+        let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(stats.hits, 540);
+        assert_eq!(stats.misses, 0);
+        let warm_total_crates: usize = h.months.iter().map(|m| m.metrics.crate_count).sum();
+        assert_eq!(warm_total_crates, cold_total_crates);
+        warm_ms.push(elapsed_ms);
+    }
+
+    cold_ms.sort_by(|a, b| a.total_cmp(b));
+    warm_ms.sort_by(|a, b| a.total_cmp(b));
+    let cold_median = cold_ms[cold_ms.len() / 2];
+    let warm_median = warm_ms[warm_ms.len() / 2];
+    let speedup = cold_median / warm_median.max(0.0001);
+
+    println!(
+        "180-day synthetic archive (540 shifts, 270,000 rows): uncached median = {cold_median:.2} ms, warm cached median = {warm_median:.2} ms, speedup = {speedup:.1}x"
+    );
+
+    clear_csv_summary_cache_for_dir(&tmp);
     let _ = std::fs::remove_dir_all(&tmp);
 }
