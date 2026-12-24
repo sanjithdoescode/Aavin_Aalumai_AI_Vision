@@ -33,6 +33,26 @@ pub fn detect_hardware_cameras() -> Vec<(String, String)> {
         .collect()
 }
 
+/// Watchdog tracking valid-frame freshness on webcam streams across truncated or failed reads.
+pub struct WebcamWatchdog {
+    timeout: Duration,
+    last_ok: Instant,
+}
+
+impl WebcamWatchdog {
+    pub fn new(timeout: Duration, now: Instant) -> Self {
+        Self { timeout, last_ok: now }
+    }
+
+    pub fn on_valid_frame(&mut self, now: Instant) {
+        self.last_ok = now;
+    }
+
+    pub fn on_invalid_or_empty(&mut self, now: Instant) -> bool {
+        now.saturating_duration_since(self.last_ok) >= self.timeout
+    }
+}
+
 /// Linux V4L2 camera reader backed by GStreamer `v4l2src` with automatic 2.5 s standby re-probe.
 pub struct WebcamReader {
     running: Arc<AtomicBool>,
@@ -55,9 +75,11 @@ impl WebcamReader {
             .name("WebcamReader".to_string())
             .spawn(move || {
                 let dev = format!("/dev/video{device_index}");
+                let mut backoff_ms = 500u64;
                 while r_run.load(Ordering::Acquire) {
                     if !std::path::Path::new(&dev).exists() {
-                        sleep_interruptible(&r_run, Duration::from_millis(2500));
+                        sleep_interruptible(&r_run, Duration::from_millis(backoff_ms));
+                        backoff_ms = (backoff_ms * 2).min(2500);
                         continue;
                     }
                     let _ = gst::init();
@@ -68,28 +90,33 @@ impl WebcamReader {
                     );
                     let Ok(elem) = gst::parse::launch(&desc) else {
                         record_gst_diagnostic(format!("WebcamReader parse failed for {dev}"));
-                        sleep_interruptible(&r_run, Duration::from_millis(2500));
+                        sleep_interruptible(&r_run, Duration::from_millis(backoff_ms));
+                        backoff_ms = (backoff_ms * 2).min(2500);
                         continue;
                     };
                     let Ok(pipeline) = elem.downcast::<gst::Pipeline>() else {
-                        sleep_interruptible(&r_run, Duration::from_millis(2500));
+                        sleep_interruptible(&r_run, Duration::from_millis(backoff_ms));
+                        backoff_ms = (backoff_ms * 2).min(2500);
                         continue;
                     };
                     let Some(appsink) = pipeline
                         .by_name("sink")
                         .and_then(|e| e.downcast::<gst_app::AppSink>().ok())
                     else {
-                        sleep_interruptible(&r_run, Duration::from_millis(2500));
+                        sleep_interruptible(&r_run, Duration::from_millis(backoff_ms));
+                        backoff_ms = (backoff_ms * 2).min(2500);
                         continue;
                     };
                     if pipeline.set_state(gst::State::Playing).is_err() {
                         let _ = pipeline.set_state(gst::State::Null);
-                        sleep_interruptible(&r_run, Duration::from_millis(2500));
+                        sleep_interruptible(&r_run, Duration::from_millis(backoff_ms));
+                        backoff_ms = (backoff_ms * 2).min(2500);
                         continue;
                     }
 
-                    let mut last_ok = Instant::now();
+                    let mut wd = WebcamWatchdog::new(Duration::from_millis(2500), Instant::now());
                     while r_run.load(Ordering::Acquire) {
+                        let mut published = false;
                         if let Some(sample) = appsink.try_pull_sample(gst::ClockTime::from_mseconds(250))
                             && let Some(caps) = sample.caps()
                             && let Ok(info) = gst_video::VideoInfo::from_caps(caps)
@@ -98,31 +125,36 @@ impl WebcamReader {
                         {
                             let w = info.width() as usize;
                             let h = info.height() as usize;
-                            let Some(full) = crate::source::unpack_bgr(map.as_slice(), w, h, info.stride()[0]) else {
+                            if let Some(full) = crate::source::unpack_bgr(map.as_slice(), w, h, info.stride()[0]) {
+                                drop(map);
+                                let now = Instant::now();
+                                wd.on_valid_frame(now);
+                                backoff_ms = 500;
+                                let fid = r_fid.fetch_add(1, Ordering::AcqRel) + 1;
+                                r_slot.publish(CapturedVideoFrame {
+                                    payload: FramePayload::HostBgr {
+                                        frame: full,
+                                        hq_frame: None,
+                                    },
+                                    captured_at: now,
+                                    frame_id: fid,
+                                    loop_epoch: 0,
+                                    reconnect_epoch: 0,
+                                });
+                                published = true;
+                            } else {
                                 record_gst_diagnostic("Invalid or truncated BGR frame");
-                                continue;
-                            };
-                            drop(map);
-                            let fid = r_fid.fetch_add(1, Ordering::AcqRel) + 1;
-                            last_ok = Instant::now();
-                            r_slot.publish(CapturedVideoFrame {
-                                payload: FramePayload::HostBgr {
-                                    frame: full,
-                                    hq_frame: None,
-                                },
-                                captured_at: last_ok,
-                                frame_id: fid,
-                                loop_epoch: 0,
-                                reconnect_epoch: 0,
-                            });
-                        } else if last_ok.elapsed() > Duration::from_millis(2500) {
+                            }
+                        }
+                        if !published && wd.on_invalid_or_empty(Instant::now()) {
                             break;
                         }
                     }
                     let _ = pipeline.set_state(gst::State::Null);
                     r_slot.notify_reconnect();
                     if r_run.load(Ordering::Acquire) {
-                        sleep_interruptible(&r_run, Duration::from_millis(2500));
+                        sleep_interruptible(&r_run, Duration::from_millis(backoff_ms));
+                        backoff_ms = (backoff_ms * 2).min(2500);
                     }
                 }
             })

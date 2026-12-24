@@ -79,7 +79,39 @@ pub struct EngineConfig {
     pub device_id: i32,
 }
 
-/// Decode `[300, 4]` boxes + `[300, 8]` logits into pre-NMS xyxy detections.
+/// Decode `[300, 4]` boxes + `[300, 8]` logits into pre-NMS xyxy detections, failing cleanly
+/// on shape mismatches or any non-finite (`NaN`/`Inf`) coordinate/logit.
+pub fn try_decode_raw_slice(
+    dets: &[f32],
+    labels: &[f32],
+    orig_w: f32,
+    orig_h: f32,
+    query_thresh: f32,
+) -> Result<Detections> {
+    anyhow::ensure!(
+        dets.len() == NUM_QUERIES * 4,
+        "invalid dets tensor length {} (expected {})",
+        dets.len(),
+        NUM_QUERIES * 4
+    );
+    anyhow::ensure!(
+        labels.len() == NUM_QUERIES * NUM_CLASSES_TOTAL,
+        "invalid labels tensor length {} (expected {})",
+        labels.len(),
+        NUM_QUERIES * NUM_CLASSES_TOTAL
+    );
+    anyhow::ensure!(
+        orig_w.is_finite() && orig_w > 0.0 && orig_h.is_finite() && orig_h > 0.0,
+        "invalid decode frame dimensions ({orig_w}x{orig_h})"
+    );
+    if dets.iter().any(|v| !v.is_finite()) || labels.iter().any(|v| !v.is_finite()) {
+        anyhow::bail!("Non-finite inference output tensor");
+    }
+    Ok(decode_raw_slice(dets, labels, orig_w, orig_h, query_thresh))
+}
+
+/// Decode `[300, 4]` boxes + `[300, 8]` logits into pre-NMS xyxy detections, skipping
+/// any query containing non-finite logits or box coordinates.
 pub fn decode_raw_slice(
     dets: &[f32],
     labels: &[f32],
@@ -87,12 +119,27 @@ pub fn decode_raw_slice(
     orig_h: f32,
     query_thresh: f32,
 ) -> Detections {
+    if dets.len() < NUM_QUERIES * 4
+        || labels.len() < NUM_QUERIES * NUM_CLASSES_TOTAL
+        || !orig_w.is_finite()
+        || !orig_h.is_finite()
+        || orig_w <= 0.0
+        || orig_h <= 0.0
+    {
+        return Detections::empty();
+    }
     let mut boxes = Vec::new();
     let mut scores = Vec::new();
     let mut classes = Vec::new();
 
     for q in 0..NUM_QUERIES {
         let l_off = q * NUM_CLASSES_TOTAL;
+        if labels[l_off..l_off + NUM_FG_CLASSES]
+            .iter()
+            .any(|v| !v.is_finite())
+        {
+            continue;
+        }
         let mut best_c = 0i32;
         let mut best_s = 0.0f32;
         for c in 0..NUM_FG_CLASSES {
@@ -103,7 +150,7 @@ pub fn decode_raw_slice(
                 best_c = c as i32;
             }
         }
-        if best_s <= query_thresh {
+        if !best_s.is_finite() || best_s <= query_thresh {
             continue;
         }
         let d_off = q * 4;
@@ -111,6 +158,9 @@ pub fn decode_raw_slice(
         let cy = dets[d_off + 1];
         let bw = dets[d_off + 2];
         let bh = dets[d_off + 3];
+        if !cx.is_finite() || !cy.is_finite() || !bw.is_finite() || !bh.is_finite() {
+            continue;
+        }
         let x1 = ((cx - bw * 0.5) * orig_w).clamp(0.0, orig_w);
         let y1 = ((cy - bh * 0.5) * orig_h).clamp(0.0, orig_h);
         let x2 = ((cx + bw * 0.5) * orig_w).clamp(0.0, orig_w);
@@ -542,13 +592,13 @@ impl InferenceEngine {
     }
 
     fn decode_pass1_crop(&self, conf_thresh: f32) -> Result<Detections> {
-        let raw = decode_raw_slice(
+        let raw = try_decode_raw_slice(
             self.pass1_io.dets_host.as_slice()?,
             self.pass1_io.labels_host.as_slice()?,
             MODEL_IN_W as f32,
             MODEL_IN_H as f32,
             conf_thresh,
-        );
+        )?;
         Ok(filter_raw_packet_detections(
             raw,
             MODEL_IN_W as f32,
@@ -562,25 +612,25 @@ impl InferenceEngine {
         let d_stride = NUM_QUERIES * 4;
         let l_stride = NUM_QUERIES * NUM_CLASSES_TOTAL;
         let orig = filter_raw_packet_detections(
-            decode_raw_slice(
+            try_decode_raw_slice(
                 &io2.dets_host.as_slice()?[..d_stride],
                 &io2.labels_host.as_slice()?[..l_stride],
                 MODEL_IN_W as f32,
                 MODEL_IN_H as f32,
                 conf_thresh,
-            ),
+            )?,
             MODEL_IN_W as f32,
             MODEL_IN_H as f32,
             conf_thresh,
         );
         let flip = filter_raw_packet_detections(
-            decode_raw_slice(
+            try_decode_raw_slice(
                 &io2.dets_host.as_slice()?[d_stride..],
                 &io2.labels_host.as_slice()?[l_stride..],
                 MODEL_IN_W as f32,
                 MODEL_IN_H as f32,
                 conf_thresh,
-            ),
+            )?,
             MODEL_IN_W as f32,
             MODEL_IN_H as f32,
             conf_thresh,
@@ -724,13 +774,13 @@ impl InferenceEngine {
             false,
         )?;
         self.run_pass1_bound()?;
-        let raw = decode_raw_slice(
+        let raw = try_decode_raw_slice(
             self.pass1_io.dets_host.as_slice()?,
             self.pass1_io.labels_host.as_slice()?,
             frame.width as f32,
             frame.height as f32,
             query_thresh,
-        );
+        )?;
         Ok(postprocess_with_thresholds(raw, frame.width, frame.height, conf_thresh))
     }
 
@@ -815,13 +865,13 @@ impl InferenceEngine {
             self.run_pass1_bound()?;
         }
 
-        let raw = decode_raw_slice(
+        let raw = try_decode_raw_slice(
             self.pass1_io.dets_host.as_slice()?,
             self.pass1_io.labels_host.as_slice()?,
             out_w as f32,
             out_h as f32,
             query_thresh,
-        );
+        )?;
         Ok(postprocess_with_thresholds(raw, out_w, out_h, conf_thresh))
     }
 

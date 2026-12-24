@@ -551,25 +551,44 @@ const fn fnv1a_64(bytes: &[u8]) -> u64 {
 
 const KERNEL_PTX_NAME: u64 = fnv1a_64(CUDA_KERNEL_SRC.as_bytes());
 
+fn write_ptx_atomically(ptx_path: &Path, src: &str) -> Result<()> {
+    if let Some(parent) = ptx_path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let tmp_path = ptx_path.with_extension(format!("ptx.tmp.{}", std::process::id()));
+    std::fs::write(&tmp_path, src)?;
+    std::fs::rename(&tmp_path, ptx_path)?;
+    Ok(())
+}
+
 impl CudaKernels {
     pub fn load_or_compile(ctx: &Arc<CudaContext>, cache_dir: Option<&Path>) -> Result<Self> {
-        let ptx = if let Some(dir) = cache_dir {
+        let module = if let Some(dir) = cache_dir {
             let ptx_path = dir.join(format!("aavin_kernels_{KERNEL_PTX_NAME:016x}.ptx"));
-            if ptx_path.exists() {
-                let bytes = std::fs::read_to_string(&ptx_path)
-                    .with_context(|| format!("read cached PTX {}", ptx_path.display()))?;
-                Ptx::from_src(bytes)
+            let cached_module = if ptx_path.exists() {
+                match std::fs::read_to_string(&ptx_path) {
+                    Ok(bytes) => ctx.load_module(Ptx::from_src(bytes)).ok(),
+                    Err(_) => None,
+                }
             } else {
+                None
+            };
+            if let Some(m) = cached_module {
+                m
+            } else {
+                if ptx_path.exists() {
+                    eprintln!("[CUDA] Removing invalid cached PTX and recompiling: {}", ptx_path.display());
+                    let _ = std::fs::remove_file(&ptx_path);
+                }
                 let compiled = compile_ptx(CUDA_KERNEL_SRC).context("NVRTC compile_ptx failed")?;
-                let _ = std::fs::create_dir_all(dir);
-                let _ = std::fs::write(&ptx_path, compiled.to_src());
-                compiled
+                let _ = write_ptx_atomically(&ptx_path, &compiled.to_src());
+                ctx.load_module(compiled).context("load compiled CUDA PTX module")?
             }
         } else {
-            compile_ptx(CUDA_KERNEL_SRC).context("NVRTC compile_ptx failed")?
+            let compiled = compile_ptx(CUDA_KERNEL_SRC).context("NVRTC compile_ptx failed")?;
+            ctx.load_module(compiled).context("load CUDA PTX module")?
         };
 
-        let module = ctx.load_module(ptx).context("load CUDA PTX module")?;
         Ok(Self {
             bgr_crop_resize_nchw_norm: module.load_function("bgr_crop_resize_nchw_norm")?,
             bgr_crop_resize_area_nchw_norm: module.load_function("bgr_crop_resize_area_nchw_norm")?,

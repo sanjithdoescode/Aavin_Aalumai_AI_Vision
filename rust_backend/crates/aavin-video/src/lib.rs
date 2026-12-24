@@ -19,7 +19,7 @@ pub use jpeg::{
     encode_bgr_jpeg,
 };
 pub use overlay::{CrateOverlayItem, DEFAULT_HUD_HEIGHT, HudOverlayInput, HudRenderer, PacketOverlayItem};
-pub use rtsp::{GstRTSPReader, RtspConfig, RtspTelemetry};
+pub use rtsp::{GstRTSPReader, RtspConfig, RtspTelemetry, select_rtsp_decoder};
 pub use sim::SimulationSource;
 pub use source::{CapturedVideoFrame, FramePayload, LatestFrameSlot};
 pub use webcam::{WebcamReader, detect_hardware_cameras};
