@@ -25,10 +25,12 @@ export function LiveOperations({ stats, live, onTriggerInspection, onResetShift,
   const [resetting, setResetting] = useState(false);
   const [togglingPrecision, setTogglingPrecision] = useState(false);
   const [confirmReset, setConfirmReset] = useState(false);
-  const errorCorrection = stats?.error_correction_enabled ?? true;
+  const strictCounting = stats?.strict_counting ?? false;
+  const errorCorrection = stats?.effective_error_correction ?? ((stats?.error_correction_enabled ?? true) && !strictCounting);
+  const precisionLabel = strictCounting ? 'Strict Pure Vision' : errorCorrection ? '±1 Precision' : 'Pure Vision';
 
   async function setPrecisionMode(enabled: boolean) {
-    if (!onTogglePrecision || togglingPrecision || enabled === errorCorrection) return;
+    if (!onTogglePrecision || togglingPrecision || strictCounting || enabled === errorCorrection) return;
     setTogglingPrecision(true);
     try { await onTogglePrecision(enabled); }
     finally { setTogglingPrecision(false); }
@@ -36,14 +38,36 @@ export function LiveOperations({ stats, live, onTriggerInspection, onResetShift,
   const resetButton = useRef<HTMLButtonElement>(null);
   const camera = useCameraFeed();
   const frame = live ? stats?.current_frame : undefined;
+  const frameAgeStale = Boolean(
+    frame && (frame.frame_age_ms ?? 0) > 5000 && ['LIVE', 'SIM', 'REPLAY'].includes(frame.pipeline_status),
+  );
+  const persistenceDegraded = Boolean(
+    stats && (
+      stats.persistence_ok === false
+      || stats.journal_blocked
+      || stats.journal_paused
+      || (stats.quarantined_outbox_count ?? 0) > 0
+      || (stats.unresolved_exits ?? 0) > 0
+    ),
+  );
   const cameraStatus = camera.unavailable ? 'Camera unavailable'
-    : frame?.pipeline_status === 'STALE' || frame?.is_stalled ? 'Camera feed paused'
+    : frame?.pipeline_status === 'ERROR' ? 'Vision pipeline error'
+    : frame?.pipeline_status === 'STALE' || frame?.is_stalled || frameAgeStale ? 'Camera feed paused'
     : frame?.pipeline_status === 'STANDBY' ? 'Camera standby'
     : frame?.pipeline_status === 'INIT' ? 'Starting camera' : null;
-  const inspection = live && !cameraStatus && frame?.has_crate ? frame : undefined;
-  const verdict = verdictStyles[inspection?.verdict_level ?? (cameraStatus || !live ? 'warn' : 'normal')] ?? verdictStyles.normal;
-  const verdictText = !live ? 'Waiting for live data' : cameraStatus ?? inspection?.verdict ?? 'Awaiting crate';
+  const countingPaused = !live || Boolean(cameraStatus) || persistenceDegraded;
+  const inspection = !countingPaused && frame?.has_crate ? frame : undefined;
+  const verdict = verdictStyles[
+    inspection?.verdict_level ?? (
+      frame?.pipeline_status === 'ERROR' ? 'defect' : (cameraStatus || persistenceDegraded || !live ? 'warn' : 'normal')
+    )
+  ] ?? verdictStyles.normal;
+  const verdictText = !live
+    ? 'Waiting for live data'
+    : cameraStatus ?? (persistenceDegraded ? 'Persistence degraded — logging paused' : inspection?.verdict ?? 'Awaiting crate');
   const isSimulation = frame?.pipeline_status === 'SIM' || frame?.decode_mode === 'SIM';
+  const isReplay = frame?.pipeline_status === 'REPLAY';
+  const nonProductionSource = (isSimulation || isReplay) && frame?.logging_eligible === false;
 
   async function inspect() {
     setTriggering(true);
@@ -66,7 +90,7 @@ export function LiveOperations({ stats, live, onTriggerInspection, onResetShift,
               <Camera aria-hidden="true" className="size-5 text-blue-700" />Conveyor camera
             </h2>
             <span className="rounded-md bg-slate-100 px-2.5 py-1 text-sm font-semibold text-slate-700">
-              {isSimulation ? 'Simulation · ' : ''}{!cameraStatus && frame?.conveyor_state ? `Belt ${frame.conveyor_state.toLowerCase()}` : 'Belt status unavailable'}
+              {isSimulation ? 'Simulation · ' : isReplay ? 'Replay · ' : ''}{!cameraStatus && frame?.conveyor_state ? `Belt ${frame.conveyor_state.toLowerCase()}` : 'Belt status unavailable'}
             </span>
           </header>
           <div className="relative aspect-video min-h-52 flex-1 bg-slate-950 lg:max-h-[60dvh]">
@@ -93,17 +117,20 @@ export function LiveOperations({ stats, live, onTriggerInspection, onResetShift,
                 <button
                   type="button"
                   aria-pressed={errorCorrection}
-                  disabled={!stats || togglingPrecision || !onTogglePrecision}
+                  disabled={!stats || togglingPrecision || strictCounting || !onTogglePrecision}
                   onClick={() => void setPrecisionMode(true)}
+                  title={strictCounting ? 'Locked off while strict counting policy is active' : undefined}
                   className={`inline-flex items-center gap-1.5 rounded-md px-2.5 py-1.5 transition ${errorCorrection ? 'bg-blue-700 text-white shadow-xs' : 'text-slate-600 hover:text-slate-900'} disabled:opacity-60`}
                 >
                   <Sparkles aria-hidden="true" className="size-3.5" />±1 Precision
                 </button>
               </div>
-              <span className="text-xs font-medium text-slate-600">{stats ? (stats.auto_log_enabled ? 'Auto-log ON' : 'Auto-log OFF') : 'Settings unavailable'}</span>
+              <span className="text-xs font-medium text-slate-600">
+                {nonProductionSource ? (isReplay ? 'Replay (read-only)' : 'Simulation (read-only)') : stats ? (stats.auto_log_enabled ? 'Auto-log ON' : 'Auto-log OFF') : 'Settings unavailable'}
+              </span>
             </div>
-            <Button variant="primary" size="md" onClick={inspect} disabled={triggering || !inspection?.inspection_ready || Boolean(inspection.active_is_logged)}>
-              <PlayCircle aria-hidden="true" className="size-4" />{triggering ? 'Inspecting…' : inspection?.active_is_logged ? 'Already logged' : 'Inspect crate'}
+            <Button variant="primary" size="md" onClick={inspect} disabled={triggering || countingPaused || nonProductionSource || !inspection?.inspection_ready || Boolean(inspection.active_is_logged)}>
+              <PlayCircle aria-hidden="true" className="size-4" />{triggering ? 'Inspecting…' : inspection?.active_is_logged ? 'Already logged' : nonProductionSource ? (isReplay ? 'Replay mode' : 'Sim mode') : 'Inspect crate'}
             </Button>
           </div>
         </section>
@@ -119,7 +146,7 @@ export function LiveOperations({ stats, live, onTriggerInspection, onResetShift,
                 </span>
               )}
               <span className={`rounded-full border px-2 py-0.5 text-xs font-semibold ${errorCorrection ? 'border-blue-300 bg-blue-100/80 text-blue-900' : 'border-slate-300 bg-white/80 text-slate-700'}`}>
-                {errorCorrection ? '±1 Precision' : 'Pure Vision'}
+                {precisionLabel}
               </span>
             </div>
           </div>

@@ -108,7 +108,8 @@ async fn full_react_api_contract_sse_mjpeg_and_unix_socket() {
     assert!(dist.join("monitor.html").is_file(), "dist/monitor.html missing");
     let asset_name = find_first_asset(&dist);
 
-    let cfg = ServerConfig::for_test(data_dir.clone(), dist);
+    let mut cfg = ServerConfig::for_test(data_dir.clone(), dist);
+    cfg.initial_camera_source = "cctv".to_string();
     let mut encoder = MjpegEncoder::start(DEFAULT_JPEG_QUALITY);
     let jpeg_hub = encoder.hub();
     let (cmd_tx, cmd_rx) = bounded::<PipelineCmd>(16);
@@ -117,7 +118,7 @@ async fn full_react_api_contract_sse_mjpeg_and_unix_socket() {
     let cmd_thread = std::thread::spawn(move || {
         while let Ok(cmd) = cmd_rx.recv() {
             match cmd {
-                PipelineCmd::SwitchSource { source, reply } => {
+                PipelineCmd::SwitchSource { source, reply, .. } => {
                     if source.contains("..") {
                         let _ = reply.send(Err("Invalid path".to_string()));
                     } else {

@@ -209,6 +209,9 @@ pub fn postprocess_detections(
         let bx = boxes[i];
         let sc = scores[i];
         let cl = classes[i];
+        if !sc.is_finite() || !bx.iter().all(|v| v.is_finite()) {
+            continue;
+        }
         let bw = bx[2] - bx[0];
         let bh = bx[3] - bx[1];
         if bw < 8.0 || bh < 8.0 {

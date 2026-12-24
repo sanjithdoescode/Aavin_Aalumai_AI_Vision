@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::fs::{self, OpenOptions};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Mutex;
@@ -158,7 +158,7 @@ pub fn parse_breakdown(raw: &str) -> BTreeMap<String, i64> {
 }
 
 pub fn verdict_level_from_text(verdict: &str) -> &'static str {
-    let upper = verdict.to_ascii_uppercase();
+    let upper = verdict.trim().to_ascii_uppercase();
     if upper.starts_with("PASS") {
         "pass"
     } else if upper.starts_with("UNDERFILLED")
@@ -166,11 +166,28 @@ pub fn verdict_level_from_text(verdict: &str) -> &'static str {
         || upper.starts_with("DEFECT")
     {
         "defect"
-    } else if upper.starts_with("MIXED") || upper.starts_with("WARN") {
+    } else if upper.starts_with("EMPTY")
+        || upper.starts_with("MIXED")
+        || upper.starts_with("WARN")
+    {
         "warn"
     } else {
         "normal"
     }
+}
+
+pub fn is_recognized_verdict_text(verdict: &str) -> bool {
+    let upper = verdict.trim().to_ascii_uppercase();
+    upper.starts_with("PASS")
+        || upper.starts_with("UNDERFILLED")
+        || upper.starts_with("OVERFILLED")
+        || upper.starts_with("DEFECT")
+        || upper.starts_with("EMPTY")
+        || upper.starts_with("MIXED")
+        || upper.starts_with("WARN")
+        || upper.starts_with("WAITING")
+        || upper.starts_with("SCANNING")
+        || upper.starts_with("INSPECTING")
 }
 
 fn is_safe_segment(seg: &str) -> bool {
@@ -253,10 +270,15 @@ fn summarize_csv(csv_path: &Path) -> FolderMetrics {
     for rec in rdr.records().flatten() {
         m.crate_count += 1;
         if let Some(i) = i_verdict {
-            match verdict_level_from_text(rec.get(i).unwrap_or("")) {
+            let vtext = rec.get(i).unwrap_or("");
+            match verdict_level_from_text(vtext) {
                 "pass" => m.passed_count += 1,
                 "defect" | "warn" => m.defect_count += 1,
-                _ => {}
+                _ => {
+                    if !is_recognized_verdict_text(vtext) {
+                        m.unrecognized_count += 1;
+                    }
+                }
             }
         }
         if let Some(i) = i_pkts
@@ -280,6 +302,87 @@ fn summarize_csv(csv_path: &Path) -> FolderMetrics {
     m
 }
 
+/// Idempotently backfill/repair hierarchical shift `audit_log.csv` files from
+/// authoritative SQLite `crates` rows without duplicating existing entries.
+pub fn reconcile_db_to_shift_logs(
+    logs_dir: &Path,
+    db: &ProductionDB,
+    shift_id: Option<i64>,
+) -> Result<usize> {
+    let rows = db.iter_shift_crates_for_csv(shift_id)?;
+    if rows.is_empty() {
+        return Ok(0);
+    }
+
+    let mut grouped: BTreeMap<PathBuf, Vec<(String, String, crate::db::CsvCrateRow, ShiftInfo)>> =
+        BTreeMap::new();
+    for r in rows {
+        let Some(dt) = parse_timestamp(&r.created_at) else {
+            continue;
+        };
+        let ts_str = dt.format("%Y-%m-%d %H:%M:%S").to_string();
+        let info = classify_shift(dt);
+        let csv_path = logs_dir.join(shift_rel_dir(&info)).join("audit_log.csv");
+        grouped
+            .entry(csv_path)
+            .or_default()
+            .push((ts_str, r.crate_id.clone(), r, info));
+    }
+
+    let _guard = LOG_WRITE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut appended = 0usize;
+    for (csv_path, entries) in grouped {
+        if let Some(parent) = csv_path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let mut existing_keys: HashSet<(String, String)> = HashSet::new();
+        let file_exists_nonempty =
+            csv_path.exists() && fs::metadata(&csv_path).map(|m| m.len() > 0).unwrap_or(false);
+        if file_exists_nonempty && let Ok(mut rdr) = csv::Reader::from_path(&csv_path) {
+            let hdrs = rdr.headers().ok().cloned();
+            let i_ts = hdrs.as_ref().and_then(|h| h.iter().position(|c| c == "Timestamp"));
+            let i_cid = hdrs.as_ref().and_then(|h| h.iter().position(|c| c == "Crate_ID"));
+            for rec in rdr.records().flatten() {
+                if let (Some(ti), Some(ci)) = (i_ts, i_cid) {
+                    let ts = rec.get(ti).unwrap_or("").trim().to_string();
+                    let cid = rec.get(ci).unwrap_or("").trim().to_string();
+                    if !ts.is_empty() && !cid.is_empty() {
+                        existing_keys.insert((ts, cid));
+                    }
+                }
+            }
+        }
+        let missing: Vec<_> = entries
+            .into_iter()
+            .filter(|(ts, cid, _, _)| existing_keys.insert((ts.clone(), cid.clone())))
+            .collect();
+        if missing.is_empty() {
+            continue;
+        }
+        let write_header = !file_exists_nonempty;
+        let file = OpenOptions::new().create(true).append(true).open(&csv_path)?;
+        let mut wtr = csv::Writer::from_writer(file);
+        if write_header {
+            wtr.write_record(CSV_HEADER)?;
+        }
+        for (ts_str, cid, r, info) in missing {
+            wtr.write_record([
+                ts_str,
+                cid,
+                info.label,
+                r.verdict,
+                r.verified_packets.to_string(),
+                r.total_liters.to_string(),
+                r.total_value_rs.to_string(),
+                r.breakdown_json,
+            ])?;
+            appended += 1;
+        }
+        wtr.flush()?;
+    }
+    Ok(appended)
+}
+
 fn sum_metrics<'a>(iter: impl Iterator<Item = &'a FolderMetrics>) -> FolderMetrics {
     let mut out = FolderMetrics::default();
     for m in iter {
@@ -289,6 +392,7 @@ fn sum_metrics<'a>(iter: impl Iterator<Item = &'a FolderMetrics>) -> FolderMetri
         out.total_packets += m.total_packets;
         out.total_liters += m.total_liters;
         out.total_value_rs += m.total_value_rs;
+        out.unrecognized_count += m.unrecognized_count;
     }
     out.total_liters = py_round(out.total_liters, 2);
     out.total_value_rs = py_round(out.total_value_rs, 2);
@@ -507,11 +611,19 @@ pub fn read_shift_folder_records(
     let i_val = idx_of("Value_Rs");
     let i_bd = idx_of("Breakdown");
 
-    let mut rows: Vec<csv::StringRecord> = rdr.records().flatten().collect();
+    let mut rows: Vec<csv::StringRecord> = if limit > 0 {
+        let mut ring = VecDeque::with_capacity(limit);
+        for rec in rdr.records().flatten() {
+            if ring.len() == limit {
+                ring.pop_front();
+            }
+            ring.push_back(rec);
+        }
+        ring.into_iter().collect()
+    } else {
+        rdr.records().flatten().collect()
+    };
     rows.reverse();
-    if limit > 0 && rows.len() > limit {
-        rows.truncate(limit);
-    }
 
     let crate_ids: Vec<String> = rows
         .iter()
@@ -596,6 +708,8 @@ pub fn read_shift_folder_records(
             verdict_level: verdict_level_from_text(&verdict).to_string(),
             verdict,
             breakdown,
+            db_row_id: None,
+            id_ambiguous: None,
         });
     }
     Some(out)

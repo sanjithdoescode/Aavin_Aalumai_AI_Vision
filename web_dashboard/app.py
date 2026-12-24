@@ -158,6 +158,22 @@ LOGS_DIR = DATA_DIR / "logs"
 LOGS_DIR.mkdir(parents=True, exist_ok=True)
 DB_PATH = DATA_DIR / "aavin_production.db"
 
+
+def _is_isolated_data_dir() -> bool:
+    prod_dir = (ROOT_DIR / "web_dashboard").resolve()
+    curr_dir = Path(os.environ.get("AAVIN_DATA_DIR", str(DATA_DIR))).resolve()
+    return curr_dir != prod_dir and not curr_dir.is_relative_to(prod_dir)
+
+
+def _allow_isolated_replay_persistence() -> bool:
+    requested = os.environ.get("AAVIN_ALLOW_REPLAY_PERSISTENCE", "0").strip().lower() in ("1", "true", "yes")
+    if not requested:
+        return False
+    if not _is_isolated_data_dir():
+        print("[SECURITY] Ignoring AAVIN_ALLOW_REPLAY_PERSISTENCE on production data directory")
+        return False
+    return True
+
 ALLOWED_VIDEO_EXTENSIONS = {".mp4", ".avi", ".mov", ".mkv", ".webm", ".ts", ".m4v"}
 MIN_FREE_DISK_BYTES = int(os.environ.get("AAVIN_MIN_FREE_DISK_BYTES", str(2 * 1024 * 1024 * 1024)))
 MAX_UPLOAD_DIR_BYTES = int(os.environ.get("AAVIN_MAX_UPLOAD_DIR_BYTES", str(4 * 1024 * 1024 * 1024)))
@@ -246,6 +262,11 @@ def require_operator_auth(fn):
     return wrapper
 
 
+def should_allow_tta(processed_frame_idx: int) -> bool:
+    """Zero-based processed-frame TTA schedule aligned with Rust pipeline parity."""
+    return (int(processed_frame_idx) % 2) == 0
+
+
 def _resolve_upload_file(raw_name: str) -> Optional[Path]:
     name = raw_name[5:] if raw_name.startswith("file:") else raw_name
     name = name.strip()
@@ -264,7 +285,7 @@ def _resolve_upload_file(raw_name: str) -> Optional[Path]:
         return None
 
 sys.path.insert(0, str(BASE_DIR))
-from db import InspectionOutbox, ProductionDB
+from db import DataDirLock, InspectionOutbox, ProductionDB
 from performance import BoundGpuInference, CapturedFrame, LatestFrame, PipelineTimings, read_bgr_frame
 from shift_logs import (
     append_crate_to_shift_log,
@@ -274,6 +295,7 @@ from shift_logs import (
     resolve_shift_csv_path,
     sync_db_crates_to_folders,
 )
+_DATA_DIR_LOCK = DataDirLock.acquire(DATA_DIR)
 db = ProductionDB(DB_PATH)
 outbox = InspectionOutbox(DATA_DIR)
 try:
@@ -363,13 +385,10 @@ class InspectionWriter:
             print(f"[Snapshot Prune Note]: {e}")
 
     def drain_one(self, stream):
-        item = outbox.front()
+        item = outbox.next_valid_or_quarantine()
         if item is None:
             return False
-        crate_id, shift_id, observed, raw, w, h, pixels = item
-        record = json.loads(raw)
-        if record["crate_id"] != crate_id or not re.fullmatch(r"CR-[a-zA-Z0-9-]+", crate_id):
-            raise ValueError("invalid pending inspection identifier")
+        crate_id, shift_id, observed, record, w, h, pixels = item
         if not db.get_crates_by_ids([crate_id]):
             if shift_id != state.shift_id:
                 raise ValueError("pending inspection belongs to a different shift")
@@ -629,45 +648,67 @@ class ProductionState:
         self.model_mode = "GPU"  # GPU or ONNX
         self.crate_target_liters = 12.0
         self.auto_log_enabled = True
-        self.strict_counting = os.environ.get("AAVIN_STRICT_COUNTING", "0") == "1"
-        self.error_correction_enabled = os.environ.get("AAVIN_ERROR_CORRECTION", "1") != "0"
-        self.roi_margin = float(os.environ.get("AAVIN_ROI_MARGIN", "0.20"))
+        self.strict_counting = os.environ.get("AAVIN_STRICT_COUNTING", "0").strip().lower() in ("1", "true", "yes")
+        self.error_correction_enabled = os.environ.get("AAVIN_ERROR_CORRECTION", "1").strip().lower() not in ("0", "false", "no")
+        try:
+            roi_env = float(os.environ.get("AAVIN_ROI_MARGIN", "0.20"))
+        except ValueError:
+            roi_env = 0.20
+        self.roi_margin = max(0.08, min(0.35, roi_env if np.isfinite(roi_env) else 0.20))
         cfg_axis = os.environ.get("AAVIN_CONVEYOR_AXIS", "auto").strip().lower()
         self.conveyor_axis = cfg_axis if cfg_axis in ("horizontal", "vertical", "auto") else "auto"
         cfg_dir = os.environ.get("AAVIN_BELT_DIRECTION", "auto").strip().lower()
         self.belt_direction = cfg_dir if cfg_dir in ("auto", "ltr", "rtl", "ttb", "btt") else "auto"
+        self.shift_id: Optional[int] = None
+        self.shift_epoch: int = 0
+        self.settings_revision: int = 0
+        self.hydrated: bool = False
 
-        # Hydrate persisted shift, recent crates, alerts, booth state, and toggles from SQLite WAL
-        try:
-            saved_ec = db.get_setting("error_correction_enabled")
-            if saved_ec is not None:
-                self.error_correction_enabled = (saved_ec == "1")
-            saved_shift = db.get_or_create_active_shift(self.crate_variant_counts, self.variant_counts)
-            self.shift_id = int(saved_shift["shift_id"])
-            self.shift_start = datetime.fromisoformat(saved_shift["started_at"])
-            self.total_crates = saved_shift["total_crates"]
-            self.passed_crates = saved_shift["passed_crates"]
-            self.defect_crates = saved_shift["defect_crates"]
-            self.total_packets = saved_shift["total_packets"]
-            self.total_liters = saved_shift["total_liters"]
-            self.total_value_rs = saved_shift["total_value_rs"]
-            self.crate_variant_counts.update(saved_shift.get("crate_variant_counts", {}))
-            self.variant_counts.update(saved_shift.get("variant_counts", {}))
-            for cr in db.get_recent_crates(self.shift_id, limit=50):
-                self.recent_crates.append(cr)
-            for al in db.get_recent_alerts(self.shift_id, limit=40):
-                self.alerts.append(al)
-            saved_booth = db.get_or_init_booth(self.active_booth)
-            self.active_booth.update(saved_booth)
-        except Exception as e:
-            self.shift_id = 1
-            print(f"[DB Hydrate Note]: {e}")
+        # Hydrate persisted shift, recent crates, alerts, booth state, and toggles atomically from SQLite WAL.
+        # Never invent a fallback shift ID or leave partial state if hydration fails.
+        saved_ec = db.get_setting("error_correction_enabled")
+        saved_strict = db.get_setting("strict_counting")
+        saved_roi = db.get_setting("roi_margin")
+        saved_shift = db.get_or_create_active_shift(self.crate_variant_counts, self.variant_counts)
+        shift_id = int(saved_shift["shift_id"])
+        recent_crates = list(db.get_recent_crates(shift_id, limit=50))
+        recent_alerts = list(db.get_recent_alerts(shift_id, limit=40))
+        saved_booth = db.get_or_init_booth(self.active_booth)
+
+        if saved_ec is not None:
+            self.error_correction_enabled = saved_ec.strip().lower() not in ("0", "false", "no")
+        if saved_strict is not None:
+            self.strict_counting = saved_strict.strip().lower() in ("1", "true", "yes")
+        if saved_roi is not None:
+            try:
+                rv = float(saved_roi)
+                if np.isfinite(rv):
+                    self.roi_margin = max(0.08, min(0.35, rv))
+            except ValueError:
+                pass
+        self.shift_id = shift_id
+        self.shift_start = datetime.fromisoformat(saved_shift["started_at"])
+        self.total_crates = saved_shift["total_crates"]
+        self.passed_crates = saved_shift["passed_crates"]
+        self.defect_crates = saved_shift["defect_crates"]
+        self.total_packets = saved_shift["total_packets"]
+        self.total_liters = saved_shift["total_liters"]
+        self.total_value_rs = saved_shift["total_value_rs"]
+        self.crate_variant_counts.update(saved_shift.get("crate_variant_counts", {}))
+        self.variant_counts.update(saved_shift.get("variant_counts", {}))
+        self.recent_crates.extend(recent_crates)
+        self.alerts.extend(recent_alerts)
+        self.active_booth.update(saved_booth)
+        self.hydrated = True
 
     def reset_shift(self):
         with self.lock:
+            if not getattr(self, "hydrated", False) or self.shift_id is None:
+                raise sqlite3.OperationalError("Database state is not hydrated; refusing shift reset")
             zero_cv = {k: 0 for k in self.crate_variant_counts}
             zero_v = {k: 0 for k in self.variant_counts}
             new_shift = db.start_new_shift(zero_cv, zero_v)
+            self.shift_epoch += 1
             self.shift_id = int(new_shift["shift_id"])
             self.shift_start = datetime.fromisoformat(new_shift["started_at"])
             self.total_crates = 0
@@ -690,11 +731,12 @@ class ProductionState:
         alert_item = self.make_alert(message, level, crate_id)
         with self.lock:
             self.alerts.appendleft(alert_item)
-            sid = getattr(self, "shift_id", 1)
-        try:
-            db.insert_alert(sid, alert_item)
-        except Exception:
-            pass
+            sid = self.shift_id if getattr(self, "hydrated", False) else None
+        if sid is not None:
+            try:
+                db.insert_alert(sid, alert_item)
+            except Exception:
+                pass
         try:
             sse_broker.publish("alert", alert_item)
         except Exception:
@@ -801,6 +843,8 @@ def get_gpu_vram_mb(force: bool = False) -> int:
 def build_stats_payload() -> Dict[str, Any]:
     """Build the single compact snapshot shared by REST, SSE, and the kiosk."""
     vram_mb = get_gpu_vram_mb()
+    quarantined_cnt = outbox.quarantined_count()
+    unresolved_cnt = outbox.unresolved_count()
     with state.lock:
         pass_rate = (
             round((state.passed_crates / max(state.total_crates, 1)) * 100.0, 1)
@@ -809,6 +853,28 @@ def build_stats_payload() -> Dict[str, Any]:
         )
         frame = dict(state.current_frame_status)
         frame.pop("exited_crates", None)
+        if camera_stream.last_capture_at is not None:
+            age_ms = round(max(0.0, (time.perf_counter() - camera_stream.last_capture_at) * 1000.0), 1)
+            frame["frame_age_ms"] = age_ms
+        else:
+            age_ms = float(frame.get("frame_age_ms", 0.0))
+        pipe_status = str(frame.get("pipeline_status", "STANDBY"))
+        persistence_ok = (
+            getattr(state, "hydrated", False)
+            and state.shift_id is not None
+            and not snapshot_writer.failed
+            and camera_stream.pending_retry is None
+            and quarantined_cnt == 0
+            and unresolved_cnt == 0
+        )
+        cap = getattr(outbox, "CAPACITY", 128)
+        journal_paused = bool(outbox.depth >= cap or camera_stream.pending_retry is not None)
+        counting_active = bool(
+            persistence_ok
+            and pipe_status in ("LIVE", "SIM", "REPLAY")
+            and not frame.get("is_stalled")
+            and age_ms <= 5000.0
+        )
         payload = {
             "shift_start": state.shift_start.strftime("%Y-%m-%d %H:%M:%S"),
             "server_time": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
@@ -830,7 +896,19 @@ def build_stats_payload() -> Dict[str, Any]:
             "camera_index": state.camera_index,
             "confidence_threshold": float(state.confidence_threshold),
             "auto_log_enabled": bool(state.auto_log_enabled),
+            "strict_counting": bool(state.strict_counting),
             "error_correction_enabled": bool(state.error_correction_enabled),
+            "effective_error_correction": bool(state.error_correction_enabled and not state.strict_counting),
+            "settings_revision": int(getattr(state, "settings_revision", 0)),
+            "persistence_ok": persistence_ok,
+            "pending_inspections": outbox.depth,
+            "journal_blocked": journal_paused,
+            "journal_paused": journal_paused,
+            "quarantined_outbox_count": quarantined_cnt,
+            "unresolved_exits": unresolved_cnt,
+            "counting_active": counting_active,
+            "ready": bool(counting_active),
+            "source_frame_id": frame.get("source_frame_id"),
             "app_version": APP_VERSION,
         }
     return payload
@@ -1109,7 +1187,8 @@ class AIModelEngine:
         img_area = float(max(1, img_w * img_h))
 
         is_crate = (classes == 0) | (classes == 1)
-        valid_geom = (bw >= 8.0) & (bh >= 8.0)
+        finite_ok = np.all(np.isfinite(boxes), axis=1) & np.isfinite(scores)
+        valid_geom = finite_ok & (bw >= 8.0) & (bh >= 8.0)
         # Packets cannot span > 35% of the full frame; crates can span up to 99%
         valid_area = is_crate | (area <= 0.35 * img_area)
         valid_score = np.where(is_crate, scores >= crate_thresh, scores >= conf_thresh)
@@ -1606,6 +1685,8 @@ class CrateAccuracyRegulator:
         self.next_id = 1
         self.tracks: Dict[int, CrateTrackRecord] = {}
         self.pending_exits: Dict[int, Dict[str, Any]] = {}
+        self.logged_occupancy: deque = deque(maxlen=32)
+        self.frame_step: int = 0
         self.max_disappeared = max_disappeared
         self.exit_disappear_frames = max(1, int(exit_disappear_frames))
         self.iou_thresh = iou_thresh
@@ -1621,6 +1702,8 @@ class CrateAccuracyRegulator:
         self.next_id = 1
         self.tracks.clear()
         self.pending_exits.clear()
+        self.logged_occupancy.clear()
+        self.frame_step = 0
         self.motion_axis = "auto"
         self._axis_votes.clear()
         self._ref_w_samples.clear()
@@ -1628,6 +1711,37 @@ class CrateAccuracyRegulator:
         self.ref_crate_w = None
         self.ref_crate_h = None
         self._roi_span_reject_streak = 0
+
+    def on_camera_reconnect_or_stall(self, img_w: int, img_h: int, belt_direction: str = "auto") -> None:
+        """Preserve bounded logged occupancy across live camera stalls/reconnects."""
+        now_t = time.monotonic()
+        for tr in self.tracks.values():
+            if tr.is_logged and not self._has_track_exited_frame(tr, img_w, img_h, belt_direction=belt_direction):
+                self.logged_occupancy.append(self._build_logged_occupancy(tr, self.frame_step, now_t, was_stall=True))
+        self.tracks.clear()
+        self.pending_exits.clear()
+        self._roi_span_reject_streak = 0
+
+    @staticmethod
+    def _build_logged_occupancy(
+        tr: CrateTrackRecord, last_seen_step: int, last_seen_at: float, was_stall: bool
+    ) -> Dict[str, Any]:
+        lr = tr.locked_result or {}
+        return {
+            "track_id": tr.track_id,
+            "bbox": list(tr.bbox),
+            "center": tuple(tr.center),
+            "entry_center": tuple(tr.entry_center if tr.entry_center is not None else tr.center),
+            "velocity": tuple(tr.velocity),
+            "dominant_id": str(lr.get("dominant_id", "none")),
+            "packet_count": int(lr.get("verified_packets", tr.raw_optical_packets)),
+            "last_seen_step": int(last_seen_step),
+            "last_seen_at": float(last_seen_at),
+            "entered_center_gate": bool(tr.entered_center_gate),
+            "is_passed_locked": bool(tr.is_passed_locked),
+            "locked_result": dict(lr) if lr else None,
+            "was_stall": bool(was_stall),
+        }
 
     def get_reference_crate_size(self) -> Tuple[Optional[float], Optional[float]]:
         return self.ref_crate_w, self.ref_crate_h
@@ -1890,54 +2004,54 @@ class CrateAccuracyRegulator:
         net_dy = cy - entry_cy
 
         if self.motion_axis == "horizontal":
-            direction = belt_direction if belt_direction in ("ltr", "rtl") else None
-            if direction is None:
-                if net_dx >= 0.08 * img_w:
-                    direction = "ltr"
-                elif net_dx <= -0.08 * img_w:
-                    direction = "rtl"
-                elif vx >= 0.6:
-                    direction = "ltr"
-                elif vx <= -0.6:
-                    direction = "rtl"
-                else:
-                    return False
+            if belt_direction in ("ltr", "rtl"):
+                direction = belt_direction
+            elif net_dx >= 0.08 * img_w and entry_cx <= 0.62 * img_w:
+                direction = "ltr"
+            elif net_dx <= -0.08 * img_w and entry_cx >= 0.38 * img_w:
+                direction = "rtl"
+            else:
+                return False
 
             if direction == "ltr":
+                if entry_cx > 0.68 * img_w:
+                    return False
                 at_exit_side = (bx2 >= img_w - mx) or (cx >= 0.74 * img_w)
                 cleared_off_edge = (track.frames_since_seen >= self.exit_disappear_frames) and at_exit_side
                 far_past_edge = (bx1 >= 0.88 * img_w) or (cx >= 0.92 * img_w)
-                return cleared_off_edge or far_past_edge
+                return bool((cleared_off_edge or far_past_edge) and net_dx >= 0.0)
             else:
+                if entry_cx < 0.32 * img_w:
+                    return False
                 at_exit_side = (bx1 <= mx) or (cx <= 0.26 * img_w)
                 cleared_off_edge = (track.frames_since_seen >= self.exit_disappear_frames) and at_exit_side
                 far_past_edge = (bx2 <= 0.12 * img_w) or (cx <= 0.08 * img_w)
-                return cleared_off_edge or far_past_edge
+                return bool((cleared_off_edge or far_past_edge) and net_dx <= 0.0)
 
         if self.motion_axis == "vertical":
-            direction = belt_direction if belt_direction in ("ttb", "btt") else None
-            if direction is None:
-                if net_dy >= 0.08 * img_h:
-                    direction = "ttb"
-                elif net_dy <= -0.08 * img_h:
-                    direction = "btt"
-                elif vy >= 0.6:
-                    direction = "ttb"
-                elif vy <= -0.6:
-                    direction = "btt"
-                else:
-                    return False
+            if belt_direction in ("ttb", "btt"):
+                direction = belt_direction
+            elif net_dy >= 0.08 * img_h and entry_cy <= 0.62 * img_h:
+                direction = "ttb"
+            elif net_dy <= -0.08 * img_h and entry_cy >= 0.38 * img_h:
+                direction = "btt"
+            else:
+                return False
 
             if direction == "ttb":
+                if entry_cy > 0.68 * img_h:
+                    return False
                 at_exit_side = (by2 >= img_h - my) or (cy >= 0.74 * img_h)
                 cleared_off_edge = (track.frames_since_seen >= self.exit_disappear_frames) and at_exit_side
                 far_past_edge = (by1 >= 0.88 * img_h) or (cy >= 0.92 * img_h)
-                return cleared_off_edge or far_past_edge
+                return bool((cleared_off_edge or far_past_edge) and net_dy >= 0.0)
             else:
+                if entry_cy < 0.32 * img_h:
+                    return False
                 at_exit_side = (by1 <= my) or (cy <= 0.26 * img_h)
                 cleared_off_edge = (track.frames_since_seen >= self.exit_disappear_frames) and at_exit_side
                 far_past_edge = (by2 <= 0.12 * img_h) or (cy <= 0.08 * img_h)
-                return cleared_off_edge or far_past_edge
+                return bool((cleared_off_edge or far_past_edge) and net_dy <= 0.0)
 
         # Static photo / unknown axis: allow commit only for full-frame static photos after full stabilization
         bw = max(1, bx2 - bx1)
@@ -2106,6 +2220,17 @@ class CrateAccuracyRegulator:
     ) -> Tuple[List[Dict[str, Any]], List[float], List[Tuple[float, float]]]:
         if axis_hint in ("horizontal", "vertical"):
             self.motion_axis = axis_hint
+        effective_correction = bool(error_correction_enabled) and not bool(strict_mode)
+        self.frame_step += 1
+        now_t = time.monotonic()
+        self.logged_occupancy = deque(
+            (
+                occ for occ in self.logged_occupancy
+                if (self.frame_step - occ["last_seen_step"]) <= (180 if occ["was_stall"] else 150)
+                and (now_t - occ["last_seen_at"]) <= 15.0
+            ),
+            maxlen=32,
+        )
 
         # Step 1: Kalman predict all active tracks
         track_ids = list(self.tracks.keys())
@@ -2200,7 +2325,22 @@ class CrateAccuracyRegulator:
                 track.center = (cx, cy)
                 track.frames_seen += 1
                 track.frames_since_seen = 0
+                if not track.is_logged and track.frames_seen >= 3 and self.logged_occupancy:
+                    entry_c = track.entry_center if track.entry_center is not None else track.center
+                    diag_c = max(40.0, float(np.hypot(c_box[2] - c_box[0], c_box[3] - c_box[1])))
+                    self.logged_occupancy = deque(
+                        (
+                            occ for occ in self.logged_occupancy
+                            if not (
+                                (self._compute_iou(c_box, occ["bbox"]) >= 0.30
+                                 or float(np.hypot(cx - occ["center"][0], cy - occ["center"][1])) <= 0.35 * diag_c)
+                                and float(np.hypot(entry_c[0] - occ["center"][0], entry_c[1] - occ["center"][1])) >= 0.45 * diag_c
+                            )
+                        ),
+                        maxlen=32,
+                    )
             else:
+                occ_idx = self._find_matching_logged_occupancy(crate, now_t)
                 tid = self.next_id
                 self.next_id += 1
                 track = CrateTrackRecord(
@@ -2212,6 +2352,16 @@ class CrateAccuracyRegulator:
                     frames_seen=1,
                     frames_since_seen=0,
                 )
+                if occ_idx is not None:
+                    occ_list = list(self.logged_occupancy)
+                    occ = occ_list.pop(occ_idx)
+                    self.logged_occupancy = deque(occ_list, maxlen=32)
+                    track.is_logged = True
+                    track.entered_center_gate = bool(occ["entered_center_gate"])
+                    track.is_passed_locked = bool(occ["is_passed_locked"])
+                    track.locked_result = occ["locked_result"]
+                    track.entry_center = tuple(occ["entry_center"])
+                    track.velocity = tuple(occ["velocity"])
                 self.tracks[tid] = track
                 matched_track_ids.add(tid)
 
@@ -2279,6 +2429,15 @@ class CrateAccuracyRegulator:
                         self.ref_crate_w = float(np.median(self._ref_w_samples))
                         self.ref_crate_h = float(np.median(self._ref_h_samples))
                 self._roi_span_reject_streak = 0
+                # Only geometry may establish center-gate entry.
+                if self.motion_axis == "horizontal":
+                    in_center_band = (0.26 * img_w <= cx <= 0.68 * img_w)
+                elif self.motion_axis == "vertical":
+                    in_center_band = (0.26 * img_h <= cy <= 0.68 * img_h)
+                else:
+                    in_center_band = True
+                if in_center_band and track.consecutive_roi_frames >= 3:
+                    track.entered_center_gate = True
             else:
                 track.consecutive_roi_frames = 0
                 # If crate flickered at entry edge before ever reaching center gate, clear partial ROI history
@@ -2307,10 +2466,11 @@ class CrateAccuracyRegulator:
                         self.ref_crate_h = None
                         self._roi_span_reject_streak = 0
 
-            # Pass-Once-and-Move-On: once a crate passes cleanly, freeze its PASSED verdict and stop re-counting
-            if track.is_passed_locked and track.locked_result is not None:
+            # Pass-Once-and-Move-On: once a crate passes cleanly (or was already logged), freeze its verdict and stop re-counting
+            if (track.is_passed_locked or track.is_logged) and track.locked_result is not None:
                 lr = track.locked_result
-                track.raw_optical_packets = int(lr.get("raw_optical_packets", track.raw_optical_packets))
+                if track.is_passed_locked:
+                    track.raw_optical_packets = int(lr.get("raw_optical_packets", track.raw_optical_packets))
                 track.temporal_smoothed_packets = lr["temporal_smoothed_packets"]
                 track.verified_packets = lr["verified_packets"]
                 track.expected_packets = lr["expected_packets"]
@@ -2326,7 +2486,7 @@ class CrateAccuracyRegulator:
                 consensus = self._compute_pass_consensus(
                     track,
                     fallback_dom_id=fallback_dom,
-                    error_correction=error_correction_enabled,
+                    error_correction=effective_correction,
                 )
                 dom_id = consensus["dominant_id"]
                 verif_pkts = consensus["verified_packets"]
@@ -2351,7 +2511,7 @@ class CrateAccuracyRegulator:
                     and (
                         (dom_id == "blue_200" and raw_pkt_count > 0)
                         or raw_pkt_count == exp_pkts
-                        or (error_correction_enabled and raw_pkt_count > 0 and abs(raw_pkt_count - exp_pkts) == 1)
+                        or (effective_correction and raw_pkt_count > 0 and abs(raw_pkt_count - exp_pkts) == 1)
                     )
                 )
                 if frame_agrees_pass:
@@ -2359,14 +2519,15 @@ class CrateAccuracyRegulator:
                 elif in_roi:
                     track.pass_confirm_frames = max(0, track.pass_confirm_frames - 1)
 
-                lock_ready = (track.consecutive_roi_frames >= 6 or (track.entered_center_gate and track.frames_in_roi >= 6))
+                lock_ready = track.entered_center_gate and (track.consecutive_roi_frames >= 6 or track.frames_in_roi >= 6)
                 pass_lock_ready = (
                     in_roi
+                    and track.entered_center_gate
                     and dom_id != "empty_crate"
                     and is_pure_cons
                     and verif_pkts == exp_pkts
                     and track.pass_confirm_frames >= 5
-                    and (track.entered_center_gate or track.frames_in_roi >= 5)
+                    and track.frames_in_roi >= 5
                 )
 
                 if lock_ready or pass_lock_ready:
@@ -2384,7 +2545,6 @@ class CrateAccuracyRegulator:
                     }
                     if pass_lock_ready:
                         track.is_passed_locked = True
-                        track.entered_center_gate = True
 
                 crate["is_scanning"] = False
                 crate["dominant_id"] = dom_id
@@ -2458,19 +2618,13 @@ class CrateAccuracyRegulator:
             # Center-gate readiness: on moving belts wait until well centered with consecutive clean ROI frames
             if self.motion_axis == "horizontal":
                 in_band = (0.26 * img_w <= cx <= 0.68 * img_w)
-                if in_band and track.in_roi and track.consecutive_roi_frames >= 3:
-                    track.entered_center_gate = True
                 exiting_with_lock = (not track.in_roi) and track.entered_center_gate and (track.locked_result is not None)
                 crate["in_center_gate"] = bool((in_band and track.in_roi and track.consecutive_roi_frames >= 3) or exiting_with_lock)
             elif self.motion_axis == "vertical":
                 in_band = (0.26 * img_h <= cy <= 0.68 * img_h)
-                if in_band and track.in_roi and track.consecutive_roi_frames >= 3:
-                    track.entered_center_gate = True
                 exiting_with_lock = (not track.in_roi) and track.entered_center_gate and (track.locked_result is not None)
                 crate["in_center_gate"] = bool((in_band and track.in_roi and track.consecutive_roi_frames >= 3) or exiting_with_lock)
             else:
-                if track.in_roi and track.consecutive_roi_frames >= 3:
-                    track.entered_center_gate = True
                 crate["in_center_gate"] = bool(track.in_roi and track.consecutive_roi_frames >= 3)
 
         # Age unmatched tracks and prune disappeared tracks (promoting qualified exits before deletion)
@@ -2478,8 +2632,24 @@ class CrateAccuracyRegulator:
             if tid not in matched_track_ids:
                 tr = self.tracks[tid]
                 tr.frames_since_seen += 1
+                tr.in_roi = False
+                tr.consecutive_roi_frames = 0
+                if not tr.entered_center_gate and not tr.is_passed_locked:
+                    tr.frames_in_roi = 0
+                    tr.roi_history.clear()
+                    tr.roi_variant_history.clear()
+                    tr.roi_observations.clear()
+                    tr.locked_result = None
+                    tr.pass_confirm_frames = 0
+                    tr.best_snapshot_frame = None
+                    tr.best_snapshot_score = (-1, -1, -1, -1, -1e9)
                 if tr.frames_since_seen > self.max_disappeared:
-                    if (
+                    if tr.is_logged and not self._has_track_exited_frame(tr, img_w, img_h):
+                        last_seen_step = max(0, self.frame_step - tr.frames_since_seen)
+                        self.logged_occupancy.append(
+                            self._build_logged_occupancy(tr, last_seen_step, now_t, was_stall=False)
+                        )
+                    elif (
                         self._is_track_qualified_for_exit(tr)
                         and self._has_track_exited_frame(tr, img_w, img_h)
                         and tid not in self.pending_exits
@@ -2489,6 +2659,69 @@ class CrateAccuracyRegulator:
 
         # The capture loop journals qualified exits before advancing another frame.
         return segmented_crates, displacements, vectors
+
+    def _find_matching_logged_occupancy(self, crate: Dict[str, Any], now_t: float) -> Optional[int]:
+        bx1, by1, bx2, by2 = crate["bbox"]
+        cx, cy = crate["center"]
+        cr_w = float(max(1, bx2 - bx1))
+        cr_h = float(max(1, by2 - by1))
+        diag = max(40.0, float(np.hypot(cr_w, cr_h)))
+        vc = crate.get("variant_counts", {})
+        cr_dom = crate.get("dominant_id") or (max(vc.items(), key=lambda x: x[1])[0] if vc else "none")
+        raw_pkts = int(crate.get("total_optical_packets", 0))
+
+        best_idx = None
+        best_score = float("inf")
+        for idx, occ in enumerate(self.logged_occupancy):
+            ob = occ["bbox"]
+            occ_w = float(max(1, ob[2] - ob[0]))
+            occ_h = float(max(1, ob[3] - ob[1]))
+            if not (0.55 <= (cr_w / occ_w) <= 1.80 and 0.55 <= (cr_h / occ_h) <= 1.80):
+                continue
+            occ_dom = occ["dominant_id"]
+            if not (
+                occ_dom in ("none", "empty_crate")
+                or cr_dom == "none"
+                or raw_pkts < 3
+                or occ_dom == cr_dom
+            ):
+                continue
+            dt_frames = float(max(0, self.frame_step - occ["last_seen_step"]))
+            dt_secs = max(0.0, now_t - occ["last_seen_at"])
+            vx, vy = occ["velocity"]
+            v_mag = float(np.hypot(vx, vy))
+            iou_static = self._compute_iou(crate["bbox"], ob)
+            dist_static = float(np.hypot(cx - occ["center"][0], cy - occ["center"][1]))
+
+            matched = False
+            if occ["was_stall"]:
+                if iou_static >= 0.45 or dist_static <= 0.30 * diag:
+                    matched = dt_secs <= 15.0
+                elif v_mag >= 1.5 and dt_secs <= 2.5:
+                    dx = cx - occ["center"][0]
+                    dy = cy - occ["center"][1]
+                    forward_dot = dx * vx + dy * vy
+                    perp = abs(dx * vy - dy * vx) / v_mag
+                    matched = (forward_dot > 0.0) and (dist_static <= 0.85 * diag) and (perp <= 0.30 * diag)
+            elif v_mag < 2.5:
+                matched = (dt_frames <= 150.0) and (iou_static >= 0.35 or dist_static <= 0.40 * diag)
+            elif dt_frames <= 45.0:
+                pred_cx = occ["center"][0] + vx * dt_frames
+                pred_cy = occ["center"][1] + vy * dt_frames
+                sx = int(round(pred_cx - occ["center"][0]))
+                sy = int(round(pred_cy - occ["center"][1]))
+                pred_box = [ob[0] + sx, ob[1] + sy, ob[2] + sx, ob[3] + sy]
+                iou_pred = self._compute_iou(crate["bbox"], pred_box)
+                dist_pred = float(np.hypot(cx - pred_cx, cy - pred_cy))
+                forward_dot = (cx - occ["center"][0]) * vx + (cy - occ["center"][1]) * vy
+                matched = (iou_pred >= 0.25 or dist_pred <= 0.45 * diag) and (forward_dot >= -0.15 * diag * v_mag)
+
+            if matched:
+                score = dist_static - iou_static * diag
+                if score < best_score:
+                    best_score = score
+                    best_idx = idx
+        return best_idx
 
     @staticmethod
     def _compute_iou(boxA: List[int], boxB: List[int]) -> float:
@@ -2543,10 +2776,18 @@ class CameraThreadReader:
     - Oversized inputs (e.g. 4K) are downscaled to <=1280px wide once on decode."""
     MAX_WORK_WIDTH = 1280
 
-    def __init__(self, cap, is_video: bool = False, video_path: Optional[str] = None):
+    def __init__(
+        self,
+        cap,
+        is_video: bool = False,
+        video_path: Optional[str] = None,
+        read_failure_timeout_s: float = 2.5,
+    ):
         self.cap = cap
         self.is_video = is_video
         self.video_path = video_path
+        self.read_failure_timeout_s = max(0.05, float(read_failure_timeout_s))
+        self.disconnected = False
         self.lock = threading.RLock()
         self.running = True
         self.frames = LatestFrame()
@@ -2578,21 +2819,44 @@ class CameraThreadReader:
                     return
             self._video_worker()
             return
+        last_ok = time.perf_counter()
+        backoff_s = 0.02
         while self.running:
             if not self.cap or not self.cap.isOpened():
-                time.sleep(0.02)
+                if (time.perf_counter() - last_ok) >= self.read_failure_timeout_s:
+                    self.disconnected = True
+                    break
+                time.sleep(backoff_s)
+                backoff_s = min(0.25, backoff_s * 1.5)
                 continue
             try:
                 ret, frame = self.cap.read()
-                if ret and frame is not None:
+                if (
+                    ret
+                    and frame is not None
+                    and getattr(frame, "size", 0) > 0
+                    and len(frame.shape) >= 2
+                    and frame.shape[0] >= 2
+                    and frame.shape[1] >= 2
+                ):
                     captured_at = time.perf_counter()
+                    last_ok = captured_at
+                    backoff_s = 0.02
                     norm_f = self._normalize_frame(frame)
                     hq = frame if frame.shape[1] > norm_f.shape[1] else None
                     self.frames.publish(norm_f, captured_at, hq_image=hq)
                 else:
-                    time.sleep(0.015)
+                    if (time.perf_counter() - last_ok) >= self.read_failure_timeout_s:
+                        self.disconnected = True
+                        break
+                    time.sleep(backoff_s)
+                    backoff_s = min(0.25, backoff_s * 1.5)
             except Exception:
-                time.sleep(0.02)
+                if (time.perf_counter() - last_ok) >= self.read_failure_timeout_s:
+                    self.disconnected = True
+                    break
+                time.sleep(backoff_s)
+                backoff_s = min(0.25, backoff_s * 1.5)
 
     def _ffmpeg_cuda_video_worker(self) -> bool:
         """Decode video files on GPU via NVDEC (preserving full-res hq_image when oversized). Returns True if it ran frames."""
@@ -2907,6 +3171,8 @@ class VideoCameraStream:
         self.capture_errors = 0
         self.audit_errors = 0
         self.pending_retry = None
+        self._frozen_pending_exits: List[Tuple[int, datetime, Dict[str, Any], np.ndarray, Optional[int], int, Any]] = []
+        self._journal_warn_sent = False
         self.last_capture_at = None
         self.frame_lock = threading.RLock()
         self.frame_cond = threading.Condition(self.frame_lock)
@@ -3263,13 +3529,14 @@ class VideoCameraStream:
             }
 
     def stop(self):
-        """Cleanly stop background reader and capture threads and release hardware handles."""
+        """Cleanly stop background reader and capture threads, drain bounded exits, and release hardware."""
         self.is_running = False
         if hasattr(self, "_encode_event"):
             self._encode_event.set()
         with self.frame_cond:
             self.frame_cond.notify_all()
         with self.switch_lock:
+            self._flush_frozen_exits_at_shutdown()
             if self.reader is not None:
                 try:
                     self.reader.stop()
@@ -3344,6 +3611,7 @@ class VideoCameraStream:
         last_capture_time = 0.0
         last_source_timestamp = None
         last_processed_frame_id = -1
+        processed_frame_idx = 0
         last_loop_epoch = 0
         last_sse_tick = 0.0
         last_reader = None
@@ -3373,6 +3641,7 @@ class VideoCameraStream:
                     last_reader = reader
                     last_source_type = source_type
                     last_processed_frame_id = -1
+                    processed_frame_idx = 0
                     last_source_timestamp = None
                     last_capture_time = 0.0
                     last_loop_epoch = 0
@@ -3388,6 +3657,27 @@ class VideoCameraStream:
                     sample = reader.wait_for_frame(last_processed_frame_id)
                     if sample is None:
                         now = time.perf_counter()
+                        if source_type == "camera" and (
+                            getattr(reader, "disconnected", False) or (now - last_frame_received) >= 2.5
+                        ):
+                            with self.switch_lock:
+                                if reader is self.reader and self.is_running:
+                                    fh_cur, fw_cur = (640, 480)
+                                    if self.current_raw_frame is not None:
+                                        fh_cur, fw_cur = self.current_raw_frame.shape[:2]
+                                    self.accuracy_regulator.on_camera_reconnect_or_stall(
+                                        fw_cur, fh_cur, belt_direction=getattr(state, "belt_direction", "auto")
+                                    )
+                                    try:
+                                        reader.stop()
+                                    except Exception:
+                                        pass
+                                    self.reader = None
+                                    self.source_type = "standby"
+                                    self.standby_cam_id = state.camera_index if isinstance(state.camera_index, int) else 0
+                                    self.active_source_label = f"Camera {self.standby_cam_id} (Recovering)"
+                                    self._publish_stalled(reader, now - last_frame_received)
+                            continue
                         if now - last_frame_received >= 2.0 and now - last_sse_tick >= 0.25:
                             with self.switch_lock:
                                 if reader is self.reader and self.is_running:
@@ -3547,10 +3837,11 @@ class VideoCameraStream:
                     hq_frame_bgr=hq_frame,
                     locked_pass_boxes=locked_pass_boxes,
                     track_dom_hints=track_dom_hints,
-                    allow_tta=(last_processed_frame_id % 2 == 0),
+                    allow_tta=should_allow_tta(processed_frame_idx),
                 )
                 latency_ms = (time.perf_counter() - t0) * 1000.0
                 ai_engine.record_latency(latency_ms)
+                processed_frame_idx += 1
 
                 curr_time = time.perf_counter()
                 fps = 0.9 * fps + 0.1 * (1.0 / max(curr_time - prev_time, 1e-5)) if fps > 0 else (1.0 / max(curr_time - prev_time, 1e-5))
@@ -3560,7 +3851,16 @@ class VideoCameraStream:
                     if not self.is_running or reader is not self.reader or source_type != self.source_type or frame_session != self.source_session_id:
                         continue
                     if reader is not None and new_epoch:
-                        self._reset_motion_detector()
+                        if source_type == "video":
+                            self._reset_motion_detector()
+                        else:
+                            fh_cur, fw_cur = frame.shape[:2]
+                            self.accuracy_regulator.on_camera_reconnect_or_stall(
+                                fw_cur, fh_cur, belt_direction=getattr(state, "belt_direction", "auto")
+                            )
+                            if self.motion_detector is not None:
+                                self.motion_detector.prev_gray = None
+                                self.motion_detector.history.clear()
                         last_loop_epoch = sample.epoch
                     # 4. Segment Crates, Update Motion-Predicted Tracker & Motion State
                     track_start = time.perf_counter()
@@ -3601,7 +3901,7 @@ class VideoCameraStream:
                         "encode_fps": round(encode_fps, 1),
                         "stream_fps": round(encode_fps, 1) if self.stream_subscribers > 0 else 0.0,
                         "frame_age_ms": round(frame_age_s * 1000.0, 1),
-                        "pipeline_status": "STALE" if is_stalled else ("SIM" if source_type == "sim" else "LIVE"),
+                        "pipeline_status": "STALE" if is_stalled else ("SIM" if source_type == "sim" else ("REPLAY" if source_type == "video" else "LIVE")),
                         "decode_mode": decode_mode,
                         "stream_subscribers": self.stream_subscribers,
                     }
@@ -4771,6 +5071,7 @@ class VideoCameraStream:
                 "active_crate_height": float(ex.get("crate_height", 100.0)),
                 "active_track_id": ex.get("track_id"),
                 "active_source_session_id": self.source_session_id,
+                "active_shift_epoch": int(getattr(state, "shift_epoch", 0)),
                 "active_in_roi": False,
                 "active_in_gate": False,
                 "active_frames_in_roi": int(ex.get("frames_in_roi", 0)),
@@ -4784,6 +5085,8 @@ class VideoCameraStream:
         active_logged_flag = bool(active_is_logged) or self._is_track_session_logged(
             self.source_session_id, active_track_id
         )
+        logging_eligible = self._is_source_logging_eligible()
+        pipe_status = "STALE" if is_stalled else ("SIM" if self.source_type == "sim" else ("REPLAY" if self.source_type == "video" else "LIVE"))
         summary = {
             "has_crate": bool(has_crate),
             "conveyor_state": str(self.conveyor_state),
@@ -4813,9 +5116,11 @@ class VideoCameraStream:
             "active_source_session_id": self.source_session_id,
             "active_in_roi": active_in_roi,
             "active_in_gate": active_in_gate,
-            "inspection_ready": bool(active_in_gate and not active_is_scanning and not active_logged_flag
+            "inspection_ready": bool(logging_eligible and active_in_gate and not active_is_scanning and not active_logged_flag
                                      and (tr := self.accuracy_regulator.tracks.get(active_track_id))
                                      and tr.locked_result),
+            "logging_eligible": logging_eligible,
+            "pipeline_status": pipe_status,
             "active_frames_in_roi": active_frames_in_roi,
             "active_is_logged": active_logged_flag,
             "active_is_scanning": active_is_scanning,
@@ -4828,23 +5133,156 @@ class VideoCameraStream:
 
         return cv_frame, summary
 
+    def _is_source_logging_eligible(self, source_type: Optional[str] = None) -> bool:
+        st = self.source_type if source_type is None else source_type
+        if st in ("cctv", "camera"):
+            return True
+        if st in ("video", "sim"):
+            return _allow_isolated_replay_persistence()
+        return False
+
+    def _freeze_crate_record(self, summary: Dict[str, Any], now_dt: datetime) -> Dict[str, Any]:
+        tid = summary.get("active_track_id")
+        crate_id = _generate_unique_crate_id(now_dt, tid)
+        snap_filename = f"crate_{crate_id}.jpg"
+        thumb_filename = f"thumb_{crate_id}.jpg"
+        return {
+            "crate_id": crate_id,
+            "timestamp": now_dt.strftime("%H:%M:%S"),
+            "dominant_name": summary.get("dominant_name", "Standard Crate"),
+            "dominant_id": summary.get("dominant_id", "none"),
+            "raw_optical_packets": summary.get("raw_optical_packets", summary.get("total_packets", 0)),
+            "verified_packets": summary.get("verified_packets", 0),
+            "total_packets": summary.get("total_packets", 0),
+            "is_compensated": summary.get("is_compensated", False),
+            "overlap_note": summary.get("overlap_note", ""),
+            "expected_packets": summary.get("expected_packets", 24),
+            "total_liters": summary.get("total_liters", 0.0),
+            "total_value_rs": summary.get("total_value_rs", 0.0),
+            "verdict": summary.get("verdict", "INSPECTING"),
+            "verdict_level": summary.get("verdict_level", "normal"),
+            "breakdown": summary.get("breakdown", {}),
+            "snapshot_url": f"/snapshots/{snap_filename}",
+            "thumbnail_url": f"/snapshots/{thumb_filename}",
+        }
+
+    def _record_unresolved_exit(self, shift_id: int, obs_dt: datetime, crate_record: Dict[str, Any], reason: str) -> None:
+        cid = crate_record.get("crate_id", "CR-UNKNOWN")
+        try:
+            outbox.record_unresolved_exit(cid, shift_id, obs_dt, crate_record, reason)
+        except Exception as exc:
+            print(f"[CRITICAL] Failed DB unresolved_exits record for {cid}: {exc}")
+        try:
+            jsonl_path = DATA_DIR / "unresolved_exits.jsonl"
+            with open(jsonl_path, "a", encoding="utf-8") as f:
+                f.write(json.dumps({
+                    "crate_id": cid,
+                    "shift_id": shift_id,
+                    "observed": obs_dt.isoformat(),
+                    "reason": str(reason),
+                    "record": crate_record,
+                }) + "\n")
+        except Exception:
+            pass
+        try:
+            state.add_alert(f"Unresolved exit {cid} ({reason})", "defect", cid)
+        except Exception:
+            pass
+
+    def _flush_frozen_exits_at_shutdown(self) -> None:
+        if not self._frozen_pending_exits:
+            return
+        remaining = list(self._frozen_pending_exits)
+        for _ in range(5):
+            if not remaining:
+                break
+            try:
+                snapshot_writer.drain_one(self)
+            except Exception:
+                pass
+            still = []
+            for idx, item in enumerate(remaining):
+                shift_id, obs_dt, rec, snap, exit_summary, tid, sess_id, center = item
+                try:
+                    self.log_crate(
+                        {
+                            **exit_summary,
+                            "_auto_exit": True,
+                            "_frozen_shift_id": shift_id,
+                            "_frozen_observed": obs_dt,
+                            "_frozen_record": rec,
+                        },
+                        snap,
+                    )
+                    self._mark_track_session_logged(sess_id, tid)
+                    if sess_id == self.source_session_id:
+                        self.accuracy_regulator.mark_logged(tid)
+                except sqlite3.Error:
+                    still.extend(remaining[idx:])
+                    break
+            remaining = still
+            if remaining:
+                time.sleep(0.1)
+        for shift_id, obs_dt, rec, _snap, _es, _tid, _sess_id, _center in remaining:
+            self._record_unresolved_exit(shift_id, obs_dt, rec, "shutdown admission retry exhausted")
+        self._frozen_pending_exits.clear()
+        self.pending_retry = None
+
     def _handle_crate_lifecycle(self, summary: Dict[str, Any], frame_to_save: np.ndarray, now=None):
         """Auto-logs each tracked crate exactly once after it exits the camera frame."""
         now = time.monotonic() if now is None else now
+        newly_logged_this_call = set()
+        # First retry any previously frozen pending exits preserving original identity/shift/timestamp
+        if self._frozen_pending_exits:
+            remaining = []
+            for idx, item in enumerate(self._frozen_pending_exits):
+                shift_id, obs_dt, rec, snap, exit_summary, tid, sess_id, center = item
+                try:
+                    self.log_crate(
+                        {
+                            **exit_summary,
+                            "_auto_exit": True,
+                            "_frozen_shift_id": shift_id,
+                            "_frozen_observed": obs_dt,
+                            "_frozen_record": rec,
+                        },
+                        snap,
+                    )
+                    state.last_logged_time = now
+                    if center is not None:
+                        self.last_logged_crate_center = center
+                    self._mark_track_session_logged(sess_id, tid)
+                    newly_logged_this_call.add((sess_id, tid))
+                    if sess_id == self.source_session_id:
+                        self.accuracy_regulator.mark_logged(tid)
+                except sqlite3.Error as e:
+                    remaining.extend(self._frozen_pending_exits[idx:])
+                    print(f"[Log Crate Exception]: {e}")
+                    break
+            self._frozen_pending_exits = remaining
+            self.pending_retry = (summary, frame_to_save) if self._frozen_pending_exits else None
+
         exited_crates = summary.get("exited_crates")
         if not exited_crates:
             if not summary.get("has_crate", False) or summary.get("active_is_scanning", False):
                 state.steady_count_history.clear()
             return
 
-        if not state.auto_log_enabled and self.pending_retry is None:
+        if (not state.auto_log_enabled or not self._is_source_logging_eligible()) and not self._frozen_pending_exits:
             for exit_summary in exited_crates:
                 self.accuracy_regulator.mark_logged(exit_summary.get("active_track_id"))
             return
 
+        cur_epoch = int(getattr(state, "shift_epoch", 0))
         for exit_summary in exited_crates:
             track_id = exit_summary.get("active_track_id")
             session_id = int(exit_summary.get("active_source_session_id", self.source_session_id))
+            exit_epoch = exit_summary.get("active_shift_epoch")
+            if exit_epoch is not None and int(exit_epoch) != cur_epoch:
+                # Stale-epoch rejection: never write into new shift AND never mark track logged
+                continue
+            if (session_id, track_id) in newly_logged_this_call:
+                continue
             if exit_summary.get("active_is_logged", False) or self._is_track_session_logged(session_id, track_id):
                 if session_id == self.source_session_id:
                     self.accuracy_regulator.mark_logged(track_id)
@@ -4854,22 +5292,71 @@ class VideoCameraStream:
             if snap_frame is None:
                 snap_frame = frame_to_save
 
+            # Freeze identity, observation timestamp, and shift ONCE before staging attempt
+            obs_dt = datetime.now().astimezone()
+            frozen_rec = self._freeze_crate_record(exit_summary, obs_dt)
+            frozen_shift_id = int(state.shift_id) if state.shift_id is not None else -1
+            center = exit_summary.get("active_crate_center")
+
+            if self._frozen_pending_exits:
+                self._frozen_pending_exits.append(
+                    (frozen_shift_id, obs_dt, frozen_rec, snap_frame, exit_summary, track_id, session_id, center)
+                )
+                self.pending_retry = (summary, frame_to_save)
+                continue
+
             try:
-                self.log_crate({**exit_summary, "_auto_exit": True}, snap_frame)
+                self.log_crate(
+                    {
+                        **exit_summary,
+                        "_auto_exit": True,
+                        "_frozen_shift_id": frozen_shift_id,
+                        "_frozen_observed": obs_dt,
+                        "_frozen_record": frozen_rec,
+                    },
+                    snap_frame,
+                )
             except sqlite3.Error as e:
+                self._frozen_pending_exits.append(
+                    (frozen_shift_id, obs_dt, frozen_rec, snap_frame, exit_summary, track_id, session_id, center)
+                )
                 self.pending_retry = (summary, frame_to_save)
                 print(f"[Log Crate Exception]: {e}")
-                return
+                continue
+
+            warn_thresh = getattr(outbox, "WARN_THRESHOLD", 96)
+            cap = getattr(outbox, "CAPACITY", 128)
+            if outbox.depth >= warn_thresh:
+                if not self._journal_warn_sent:
+                    self._journal_warn_sent = True
+                    state.add_alert(
+                        f"Inspection journal nearing capacity ({outbox.depth}/{cap}) — pause conveyor soon",
+                        "warn",
+                    )
+            else:
+                self._journal_warn_sent = False
+
             state.last_logged_time = now
-            if exit_summary.get("active_crate_center") is not None:
-                self.last_logged_crate_center = exit_summary["active_crate_center"]
+            if center is not None:
+                self.last_logged_crate_center = center
             self._mark_track_session_logged(session_id, track_id)
             if session_id == self.source_session_id:
                 self.accuracy_regulator.mark_logged(track_id)
-        self.pending_retry = None
+        if not self._frozen_pending_exits:
+            self.pending_retry = None
 
     def log_crate(self, summary: Dict[str, Any], frame_to_save: np.ndarray) -> Dict[str, Any]:
         """Record inspected crate, persist snapshot, update shift totals, and generate alerts."""
+        if not self._is_source_logging_eligible():
+            raise PermissionError("Replay and simulation sources are not eligible for production logging")
+        if not getattr(state, "hydrated", False) or state.shift_id is None:
+            raise sqlite3.OperationalError("Database state is not hydrated; refusing persistence")
+        if summary.get("_auto_exit") and isinstance(summary.get("_frozen_record"), dict):
+            obs_dt = summary.get("_frozen_observed") or datetime.now().astimezone()
+            frozen_shift_id = int(summary.get("_frozen_shift_id") or state.shift_id)
+            crate_record = dict(summary["_frozen_record"])
+            outbox.push(frozen_shift_id, obs_dt, crate_record, frame_to_save)
+            return crate_record
         now_dt = datetime.now()
         tid = summary.get("active_track_id")
         crate_id = _generate_unique_crate_id(now_dt, tid)
@@ -4911,6 +5398,8 @@ class VideoCameraStream:
             f"Defect on {crate_id}: {crate_record['verdict']}", crate_record["verdict_level"], crate_id,
         )
         with state.lock:
+            if not getattr(state, "hydrated", False) or state.shift_id is None:
+                raise sqlite3.OperationalError("Database state is not hydrated; refusing commit")
             crate_counts = dict(state.crate_variant_counts)
             if dom_id in crate_counts:
                 crate_counts[dom_id] += 1
@@ -4971,6 +5460,8 @@ class VideoCameraStream:
                     ])
             append_crate_to_shift_log(LOGS_DIR, now_dt, crate_record)
         except Exception as e:
+            if hasattr(self, "audit_errors"):
+                self.audit_errors += 1
             print(f"[Audit CSV Write Error]: {e}")
         finally:
             pipeline_timings.record("audit_csv", csv_started)
@@ -5009,6 +5500,8 @@ def _graceful_cleanup(signum=None, frame=None):
                     nvenc_hls.stop()
                 if hasattr(snapshot_writer, "stop"):
                     snapshot_writer.stop()
+                if _DATA_DIR_LOCK is not None:
+                    _DATA_DIR_LOCK.release()
             except Exception:
                 pass
     if signum is not None:
@@ -5128,8 +5621,18 @@ def healthz():
     age_ms = (time.perf_counter() - camera_stream.last_capture_at) * 1000 if camera_stream.last_capture_at is not None else None
     inference_ready = bool(ai_engine.provider and ai_engine.provider.lower() not in
                            ("none", "disabled", "error", "initializing", "unavailable"))
-    persistence_ok = not snapshot_writer.failed and camera_stream.pending_retry is None
-    healthy = (pipeline_status in ("LIVE", "SIM") and inference_ready and persistence_ok
+    quarantined_cnt = outbox.quarantined_count()
+    corrupt_pending = outbox.list_quarantined() if quarantined_cnt else []
+    unresolved_cnt = outbox.unresolved_count()
+    persistence_ok = (
+        getattr(state, "hydrated", False)
+        and state.shift_id is not None
+        and not snapshot_writer.failed
+        and camera_stream.pending_retry is None
+        and quarantined_cnt == 0
+        and unresolved_cnt == 0
+    )
+    healthy = (pipeline_status in ("LIVE", "SIM", "REPLAY") and inference_ready and persistence_ok
                and age_ms is not None and age_ms <= 5000 and not status_summary.get("is_stalled"))
     p50_ms, p95_ms = ai_engine.get_latency_percentiles()
     rtsp_reconnects = 0
@@ -5160,18 +5663,29 @@ def healthz():
         "rtsp_reconnect_count": rtsp_reconnects,
         "snapshot_queue_depth": outbox.depth,
         "pending_inspections": outbox.depth,
+        "journal_capacity": getattr(outbox, "CAPACITY", 128),
+        "journal_warning": bool(outbox.depth >= getattr(outbox, "WARN_THRESHOLD", 96)),
+        "journal_paused": bool(outbox.depth >= getattr(outbox, "CAPACITY", 128) or camera_stream.pending_retry is not None),
+        "quarantined_outbox_count": quarantined_cnt,
+        "corrupt_pending": corrupt_pending,
+        "unresolved_exits": unresolved_cnt,
+        "settings_revision": int(getattr(state, "settings_revision", 0)),
         "persistence_ok": persistence_ok,
         "inspection_write_failures": snapshot_writer.failures,
         "db_write_ms": db.last_write_ms,
         "strict_counting": bool(state.strict_counting),
         "error_correction_enabled": bool(state.error_correction_enabled),
+        "effective_error_correction": bool(state.error_correction_enabled and not state.strict_counting),
         "roi_margin": float(state.roi_margin),
+        "conveyor_axis": str(state.conveyor_axis),
+        "belt_direction": str(state.belt_direction),
         "gpu_vram_mb": vram_mb,
         "gpu_total_mb": 8192,
         "gpu_name": "NVIDIA GeForce RTX 3050",
         "model_mode": state.model_mode,
         "subscribers": getattr(camera_stream, "stream_subscribers", 0),
         "source_kind": camera_stream.source_type,
+        "logging_eligible": camera_stream._is_source_logging_eligible(),
         "inference_ready": inference_ready,
         "active_source": camera_stream.active_source_label,
         "app_version": APP_VERSION,
@@ -5551,6 +6065,11 @@ def trigger_crate():
             frame = camera_stream.current_annotated_frame
         with state.lock:
             summary = dict(state.current_frame_status)
+        if not camera_stream._is_source_logging_eligible():
+            return jsonify({
+                "success": False,
+                "message": "Replay and simulation sources are not eligible for production logging",
+            }), 409
         if frame is None or not summary.get("has_crate", False):
             return jsonify({"success": False, "message": "No crate detected in camera view"}), 400
         if camera_stream.last_capture_at is not None and time.perf_counter() - camera_stream.last_capture_at > 2.5:
@@ -5603,44 +6122,104 @@ def reset_shift():
 @require_operator_auth
 def update_settings():
     """Update confidence threshold, camera source, ROI margin, strict/error-correction mode, or auto-log state."""
-    data = request.json or {}
-    ec_toggled_off = False
-    with state.lock:
-        if "confidence_threshold" in data:
-            state.confidence_threshold = float(data["confidence_threshold"])
-        if "auto_log_enabled" in data:
-            state.auto_log_enabled = bool(data["auto_log_enabled"])
-        if "strict_counting" in data:
-            state.strict_counting = bool(data["strict_counting"])
-        if "error_correction_enabled" in data:
-            new_ec = bool(data["error_correction_enabled"])
-            ec_toggled_off = (not new_ec) and bool(state.error_correction_enabled)
-            state.error_correction_enabled = new_ec
-            try:
-                db.set_setting("error_correction_enabled", "1" if new_ec else "0")
-            except Exception as e:
-                print(f"[Settings DB Persist Note]: {e}")
-        if "roi_margin" in data:
-            state.roi_margin = max(0.08, min(0.35, float(data["roi_margin"])))
+    data = request.get_json(silent=True)
+    if data is None:
+        data = {}
+    if not isinstance(data, dict):
+        return jsonify({"success": False, "message": "Request body must be a JSON object"}), 400
 
-    if ec_toggled_off:
+    parsed_conf: Optional[float] = None
+    parsed_roi: Optional[float] = None
+    parsed_autolog: Optional[bool] = None
+    parsed_strict: Optional[bool] = None
+    parsed_ec: Optional[bool] = None
+
+    if "confidence_threshold" in data:
+        raw_c = data["confidence_threshold"]
+        if isinstance(raw_c, bool) or not isinstance(raw_c, (int, float)) or not bool(np.isfinite(float(raw_c))):
+            return jsonify({"success": False, "message": "Invalid non-finite confidence_threshold"}), 400
+        parsed_conf = max(0.05, min(0.95, float(raw_c)))
+    if "roi_margin" in data:
+        raw_m = data["roi_margin"]
+        if isinstance(raw_m, bool) or not isinstance(raw_m, (int, float)) or not bool(np.isfinite(float(raw_m))):
+            return jsonify({"success": False, "message": "Invalid non-finite roi_margin"}), 400
+        parsed_roi = max(0.08, min(0.35, float(raw_m)))
+    if "auto_log_enabled" in data:
+        if not isinstance(data["auto_log_enabled"], bool):
+            return jsonify({"success": False, "message": "auto_log_enabled must be a boolean"}), 400
+        parsed_autolog = data["auto_log_enabled"]
+    if "strict_counting" in data:
+        if not isinstance(data["strict_counting"], bool):
+            return jsonify({"success": False, "message": "strict_counting must be a boolean"}), 400
+        parsed_strict = data["strict_counting"]
+    if "error_correction_enabled" in data:
+        if not isinstance(data["error_correction_enabled"], bool):
+            return jsonify({"success": False, "message": "error_correction_enabled must be a boolean"}), 400
+        parsed_ec = data["error_correction_enabled"]
+
+    db_pairs: List[tuple[str, str]] = []
+    if parsed_strict is not None:
+        db_pairs.append(("strict_counting", "1" if parsed_strict else "0"))
+    if parsed_ec is not None:
+        db_pairs.append(("error_correction_enabled", "1" if parsed_ec else "0"))
+    if parsed_roi is not None:
+        db_pairs.append(("roi_margin", f"{parsed_roi:.4f}"))
+
+    unlock_needed = False
+    with state.lock:
+        if db_pairs:
+            try:
+                db.set_settings_batch(db_pairs)
+            except sqlite3.Error as e:
+                print(f"[Settings DB Persist Error]: {e}")
+                return jsonify({
+                    "success": False,
+                    "durable_settings_saved": False,
+                    "message": "Could not persist settings to database",
+                }), 503
+
+        prev_effective = bool(state.error_correction_enabled) and not bool(state.strict_counting)
+        if parsed_conf is not None:
+            state.confidence_threshold = parsed_conf
+        if parsed_autolog is not None:
+            state.auto_log_enabled = parsed_autolog
+        if parsed_strict is not None:
+            state.strict_counting = parsed_strict
+        if parsed_ec is not None:
+            state.error_correction_enabled = parsed_ec
+        if parsed_roi is not None:
+            state.roi_margin = parsed_roi
+        state.settings_revision = int(getattr(state, "settings_revision", 0)) + 1
+        rev = state.settings_revision
+        new_effective = bool(state.error_correction_enabled) and not bool(state.strict_counting)
+        unlock_needed = prev_effective and not new_effective
+
+    if unlock_needed:
         with camera_stream.switch_lock:
             camera_stream.accuracy_regulator.unlock_tolerance_tracks()
 
     success = True
     msg = "Settings updated successfully"
+    source_switched = None
     if "camera_index" in data:
         success, msg = camera_stream.switch_source(data["camera_index"])
+        source_switched = bool(success)
 
     return jsonify({
         "success": success,
+        "durable_settings_saved": True,
+        "source_switched": source_switched,
+        "settings_revision": rev,
         "message": msg,
         "settings": {
             "confidence_threshold": state.confidence_threshold,
             "auto_log_enabled": state.auto_log_enabled,
             "strict_counting": state.strict_counting,
             "error_correction_enabled": state.error_correction_enabled,
+            "effective_error_correction": bool(state.error_correction_enabled and not state.strict_counting),
             "roi_margin": state.roi_margin,
+            "conveyor_axis": state.conveyor_axis,
+            "belt_direction": state.belt_direction,
             "camera_index": state.camera_index,
         }
     }), (200 if success else 400)
@@ -5670,6 +6249,40 @@ def manage_booth():
 
     with state.lock:
         return jsonify(state.active_booth)
+
+
+@app.route("/api/outbox/quarantine", methods=["GET"])
+@require_operator_auth
+def get_quarantined_outbox():
+    return jsonify({
+        "quarantined": outbox.list_quarantined(),
+        "unresolved_exits": outbox.list_unresolved_exits(),
+    })
+
+
+@app.route("/api/outbox/quarantine/<crate_id>/resolve", methods=["POST"])
+@require_operator_auth
+def resolve_quarantined_outbox(crate_id: str):
+    data = request.get_json(silent=True) or {}
+    action = str(data.get("action", "")).strip().lower()
+    if action == "replay":
+        record_json = data.get("record_json")
+        if not isinstance(record_json, str) or not record_json.strip():
+            return jsonify({"success": False, "message": "record_json string is required for replay"}), 400
+        try:
+            outbox.replay_quarantined(crate_id, record_json)
+            return jsonify({"success": True, "action": "replayed", "crate_id": crate_id})
+        except Exception as exc:
+            return jsonify({"success": False, "message": str(exc)}), 400
+    if action == "acknowledge_unresolved":
+        note = str(data.get("note", "operator acknowledged unresolved quarantine")).strip()
+        try:
+            outbox.acknowledge_unresolved_quarantined(crate_id, note)
+            state.add_alert(f"Operator acknowledged unresolved outbox entry {crate_id}: {note}", "warn", crate_id)
+            return jsonify({"success": True, "action": "acknowledged_unresolved", "crate_id": crate_id})
+        except Exception as exc:
+            return jsonify({"success": False, "message": str(exc)}), 404
+    return jsonify({"success": False, "message": "Invalid resolution action"}), 400
 
 
 @app.route("/api/export_csv")

@@ -47,11 +47,16 @@ from collections import Counter, deque
 import csv
 from dataclasses import dataclass, field
 from datetime import datetime
+from functools import wraps
 import glob
+import hashlib
+import hmac
 import io
 import json
 from pathlib import Path
 import re
+import secrets
+import shutil
 import threading
 import time
 from typing import Any, Dict, List, Optional, Tuple
@@ -115,11 +120,98 @@ except Exception as e:
 # Base Directory Paths
 BASE_DIR = Path(__file__).resolve().parent
 ROOT_DIR = BASE_DIR.parent
-SNAPSHOT_DIR = BASE_DIR / "snapshots"
+DATA_DIR = Path(os.environ.get("AAVIN_DATA_DIR", str(BASE_DIR)))
+DATA_DIR.mkdir(parents=True, exist_ok=True)
+SNAPSHOT_DIR = DATA_DIR / "snapshots"
 SNAPSHOT_DIR.mkdir(parents=True, exist_ok=True)
-UPLOAD_DIR = BASE_DIR / "uploads"
+UPLOAD_DIR = DATA_DIR / "uploads"
 UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
-AUDIT_LOG_CSV = BASE_DIR / "aavin_production_audit.csv"
+AUDIT_LOG_CSV = DATA_DIR / "aavin_production_audit.csv"
+
+ALLOWED_VIDEO_EXTENSIONS = {".mp4", ".avi", ".mov", ".mkv", ".webm", ".ts", ".m4v"}
+_SESSION_COOKIE_NAME = "aavin_session"
+_SESSION_TTL_SECONDS = 12 * 3600
+_AUTH_FAILURES_LOCK = threading.Lock()
+_AUTH_FAILURES: Dict[str, List[float]] = {}
+
+
+def _load_or_init_api_token(data_dir: Path) -> str:
+    env_tok = os.environ.get("AAVIN_API_TOKEN", "").strip()
+    if env_tok:
+        return env_tok
+    token_path = data_dir / ".aavin_api_token"
+    if token_path.is_symlink():
+        raise RuntimeError("Operator token must not be a symlink")
+    try:
+        existing = token_path.read_text(encoding="utf-8").strip()
+        if existing:
+            return existing
+    except OSError:
+        pass
+    data_dir.mkdir(parents=True, exist_ok=True)
+    generated = secrets.token_hex(32)
+    fd = os.open(str(token_path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        os.write(fd, (generated + "\n").encode("utf-8"))
+    finally:
+        os.close(fd)
+    return generated
+
+
+API_TOKEN = _load_or_init_api_token(DATA_DIR)
+_SESSION_HMAC_KEY = hashlib.sha256(f"aavin-session:{API_TOKEN}".encode("utf-8")).digest()
+
+
+def _verify_operator_token(candidate: str) -> bool:
+    cand = (candidate or "").strip()
+    return bool(cand) and hmac.compare_digest(cand.encode("utf-8"), API_TOKEN.encode("utf-8"))
+
+
+def _verify_session_cookie(raw: str) -> bool:
+    if not raw or "." not in raw:
+        return False
+    exp_str, mac_hex = raw.split(".", 1)
+    try:
+        exp = int(exp_str)
+    except ValueError:
+        return False
+    if int(time.time()) >= exp:
+        return False
+    expected = hmac.new(_SESSION_HMAC_KEY, exp_str.encode("utf-8"), hashlib.sha256).hexdigest()
+    return hmac.compare_digest(mac_hex.strip(), expected)
+
+
+def _mint_session_cookie_value() -> str:
+    exp_str = str(int(time.time()) + _SESSION_TTL_SECONDS)
+    mac_hex = hmac.new(_SESSION_HMAC_KEY, exp_str.encode("utf-8"), hashlib.sha256).hexdigest()
+    return f"{exp_str}.{mac_hex}"
+
+
+def is_operator_authorized() -> bool:
+    auth_hdr = (request.headers.get("Authorization") or "").strip()
+    if len(auth_hdr) >= 7 and auth_hdr[:7].lower() == "bearer ":
+        if _verify_operator_token(auth_hdr[7:]):
+            return True
+    tok_hdr = request.headers.get("X-Aavin-Token") or ""
+    if _verify_operator_token(tok_hdr):
+        return True
+    sess = request.cookies.get(_SESSION_COOKIE_NAME) or ""
+    if _verify_session_cookie(sess):
+        return True
+    return False
+
+
+def require_operator_auth(fn):
+    @wraps(fn)
+    def wrapper(*args, **kwargs):
+        if not is_operator_authorized():
+            return jsonify({
+                "success": False,
+                "auth_required": True,
+                "message": "Operator authentication required",
+            }), 401
+        return fn(*args, **kwargs)
+    return wrapper
 
 # Import Conveyor Tracking & Motion Detector Engine
 sys.path.insert(0, str(ROOT_DIR / "scripts"))
@@ -1240,51 +1332,99 @@ class VideoCameraStream:
         crates_data = []
 
         if raw_crates:
-            # 1. If explicit crate boxes were detected by the model
-            assigned_pkt_indices = set()
+            # 1. Assign each packet exclusively to the closest enclosing explicit crate box
+            crate_rects = []
             for c_box, c_score, c_cid in raw_crates:
-                cx1, cy1, cx2, cy2 = [int(v) for v in c_box]
-                cy1 = max(hud_height + 2, cy1)
+                cx1, cy1_raw, cx2, cy2 = [int(v) for v in c_box]
+                cy1 = max(hud_height + 2, cy1_raw)
                 cw = max(1, cx2 - cx1)
-                ch = max(1, cy2 - cy1)
-                margin_x = cw * 0.05
-                margin_y = ch * 0.05
+                ch = max(1, cy2 - cy1_raw)
+                crate_rects.append({
+                    "bbox": [int(cx1), int(cy1), int(cx2), int(cy2)],
+                    "raw_bbox": [int(cx1), int(cy1_raw), int(cx2), int(cy2)],
+                    "center": (float((cx1 + cx2) / 2.0), float((cy1_raw + cy2) / 2.0)),
+                    "margin_x": cw * 0.02,
+                    "margin_y": ch * 0.02,
+                    "packets": [],
+                })
 
-                c_pkts = []
-                for p_idx, p in enumerate(raw_packets):
-                    px = (p[0][0] + p[0][2]) / 2.0
-                    py = (p[0][1] + p[0][3]) / 2.0
-                    if (cx1 - margin_x <= px <= cx2 + margin_x) and (cy1 - margin_y <= py <= cy2 + margin_y):
-                        c_pkts.append(p)
-                        assigned_pkt_indices.add(p_idx)
+            unassigned_pkts = []
+            for p in raw_packets:
+                px = float((p[0][0] + p[0][2]) / 2.0)
+                py = float((p[0][1] + p[0][3]) / 2.0)
+                best_idx = None
+                best_dist = float("inf")
+                for idx, cr in enumerate(crate_rects):
+                    bx1, by1, bx2, by2 = cr["raw_bbox"]
+                    mx, my = cr["margin_x"], cr["margin_y"]
+                    if (bx1 - mx <= px <= bx2 + mx) and (by1 - my <= py <= by2 + my):
+                        d = float(np.hypot(px - cr["center"][0], py - cr["center"][1]))
+                        if d < best_dist:
+                            best_dist = d
+                            best_idx = idx
+                if best_idx is not None:
+                    crate_rects[best_idx]["packets"].append(p)
+                else:
+                    unassigned_pkts.append(p)
 
+            for cr in crate_rects:
+                c_pkts = cr["packets"]
                 counts = Counter([VARIANTS[p[2]]["id"] for p in c_pkts])
                 crates_data.append({
-                    "bbox": [int(cx1), int(cy1), int(cx2), int(cy2)],
-                    "center": (float((cx1 + cx2) / 2.0), float((cy1 + cy2) / 2.0)),
+                    "bbox": cr["bbox"],
+                    "center": (float((cr["bbox"][0] + cr["bbox"][2]) / 2.0), float((cr["bbox"][1] + cr["bbox"][3]) / 2.0)),
                     "packets": c_pkts,
                     "variant_counts": {str(k): int(v) for k, v in counts.items()},
                     "total_optical_packets": int(len(c_pkts)),
                     "is_explicit_box": True,
                 })
 
-            # Check unassigned packets
-            unassigned_pkts = [p for i, p in enumerate(raw_packets) if i not in assigned_pkt_indices]
+            # Cluster unassigned packets spatially (avoid dumping multiple missed crates into one blob)
             if len(unassigned_pkts) >= 3:
-                c_boxes = [p[0] for p in unassigned_pkts]
-                bx1 = max(0, int(min(b[0] for b in c_boxes)) - 10)
-                by1 = max(hud_height + 2, int(min(b[1] for b in c_boxes)) - 10)
-                bx2 = min(img_w, int(max(b[2] for b in c_boxes)) + 10)
-                by2 = min(img_h, int(max(b[3] for b in c_boxes)) + 10)
-                counts = Counter([VARIANTS[p[2]]["id"] for p in unassigned_pkts])
-                crates_data.append({
-                    "bbox": [int(bx1), int(by1), int(bx2), int(by2)],
-                    "center": (float((bx1 + bx2) / 2.0), float((by1 + by2) / 2.0)),
-                    "packets": unassigned_pkts,
-                    "variant_counts": {str(k): int(v) for k, v in counts.items()},
-                    "total_optical_packets": int(len(unassigned_pkts)),
-                    "is_explicit_box": False,
-                })
+                widths = [p[0][2] - p[0][0] for p in unassigned_pkts]
+                heights = [p[0][3] - p[0][1] for p in unassigned_pkts]
+                med_w = float(np.median(widths)) if widths else 80.0
+                med_h = float(np.median(heights)) if heights else 80.0
+                max_dx = max(1.0, med_w * 2.2)
+                max_dy = max(1.0, med_h * 2.2)
+                u_centers = np.array([[(p[0][0] + p[0][2]) / 2.0, (p[0][1] + p[0][3]) / 2.0] for p in unassigned_pkts])
+                n_u = len(unassigned_pkts)
+                adj = np.zeros((n_u, n_u), dtype=bool)
+                for i in range(n_u):
+                    for j in range(i + 1, n_u):
+                        dx = abs(u_centers[i, 0] - u_centers[j, 0])
+                        dy = abs(u_centers[i, 1] - u_centers[j, 1])
+                        if (dx / max_dx) ** 2 + (dy / max_dy) ** 2 <= 1.0:
+                            adj[i, j] = adj[j, i] = True
+                visited_u = [False] * n_u
+                for i in range(n_u):
+                    if not visited_u[i]:
+                        comp = []
+                        q = [i]
+                        visited_u[i] = True
+                        while q:
+                            curr = q.pop()
+                            comp.append(curr)
+                            for j in range(n_u):
+                                if adj[curr, j] and not visited_u[j]:
+                                    visited_u[j] = True
+                                    q.append(j)
+                        if len(comp) >= 3:
+                            comp_pkts = [unassigned_pkts[idx] for idx in comp]
+                            c_boxes = [p[0] for p in comp_pkts]
+                            bx1 = max(0, int(min(b[0] for b in c_boxes)) - 10)
+                            by1 = max(hud_height + 2, int(min(b[1] for b in c_boxes)) - 10)
+                            bx2 = min(img_w, int(max(b[2] for b in c_boxes)) + 10)
+                            by2 = min(img_h, int(max(b[3] for b in c_boxes)) + 10)
+                            counts = Counter([VARIANTS[p[2]]["id"] for p in comp_pkts])
+                            crates_data.append({
+                                "bbox": [int(bx1), int(by1), int(bx2), int(by2)],
+                                "center": (float((bx1 + bx2) / 2.0), float((by1 + by2) / 2.0)),
+                                "packets": comp_pkts,
+                                "variant_counts": {str(k): int(v) for k, v in counts.items()},
+                                "total_optical_packets": int(len(comp_pkts)),
+                                "is_explicit_box": False,
+                            })
 
         else:
             # 2. Adaptive Spatial Clustering on Packets (Factory Conveyor Standard)
@@ -1895,7 +2035,55 @@ def get_cameras():
     return jsonify(cameras)
 
 
+@app.route("/api/auth/status")
+def auth_status():
+    return jsonify({
+        "authenticated": is_operator_authorized(),
+        "auth_required": True,
+    })
+
+
+@app.route("/api/auth/login", methods=["POST"])
+def auth_login():
+    peer = request.remote_addr or "unknown"
+    now = time.monotonic()
+    with _AUTH_FAILURES_LOCK:
+        fails = [t for t in _AUTH_FAILURES.get(peer, []) if (now - t) < 60.0]
+        _AUTH_FAILURES[peer] = fails
+        if len(fails) >= 10:
+            return jsonify({
+                "success": False,
+                "message": "Too many failed login attempts; retry later",
+            }), 429
+
+    data = request.get_json(silent=True) or {}
+    candidate = str(data.get("token") or "").strip()
+    if not _verify_operator_token(candidate):
+        with _AUTH_FAILURES_LOCK:
+            _AUTH_FAILURES.setdefault(peer, []).append(now)
+        return jsonify({"success": False, "message": "Invalid operator token"}), 401
+
+    resp = jsonify({"success": True, "authenticated": True})
+    resp.set_cookie(
+        _SESSION_COOKIE_NAME,
+        _mint_session_cookie_value(),
+        max_age=_SESSION_TTL_SECONDS,
+        httponly=True,
+        samesite="Lax",
+        path="/",
+    )
+    return resp
+
+
+@app.route("/api/auth/logout", methods=["POST"])
+def auth_logout():
+    resp = jsonify({"success": True, "authenticated": False})
+    resp.delete_cookie(_SESSION_COOKIE_NAME, path="/")
+    return resp
+
+
 @app.route("/api/upload_video", methods=["POST"])
+@require_operator_auth
 def upload_video():
     """Upload a factory conveyor video for instant inspection testing and looping."""
     if "video" not in request.files:
@@ -1904,8 +2092,13 @@ def upload_video():
     if not file or file.filename == "":
         return jsonify({"success": False, "message": "No file selected"}), 400
 
-    clean_name = "".join(c for c in file.filename if c.isalnum() or c in (".", "_", "-")).strip()
-    target_path = UPLOAD_DIR / clean_name
+    raw_name = Path(file.filename).name
+    clean_name = "".join(c for c in raw_name if c.isalnum() or c in (".", "_", "-")).lstrip(".")
+    if not clean_name or Path(clean_name).suffix.lower() not in ALLOWED_VIDEO_EXTENSIONS:
+        return jsonify({"success": False, "message": "Invalid or unsupported video filename"}), 400
+    target_path = (UPLOAD_DIR / clean_name).resolve()
+    if not target_path.is_relative_to(UPLOAD_DIR.resolve()):
+        return jsonify({"success": False, "message": "Invalid upload target path"}), 400
     file.save(str(target_path))
     print(f"[Upload] Saved conveyor video to: {target_path}")
 
@@ -1941,6 +2134,7 @@ def get_alerts():
 
 
 @app.route("/api/trigger_crate", methods=["POST"])
+@require_operator_auth
 def trigger_crate():
     """Manual or hardware sensor trigger to log current crate."""
     with camera_stream.frame_lock:
@@ -1954,6 +2148,7 @@ def trigger_crate():
 
 
 @app.route("/api/reset_shift", methods=["POST"])
+@require_operator_auth
 def reset_shift():
     """Reset shift production counts."""
     state.reset_shift()
@@ -1961,6 +2156,7 @@ def reset_shift():
 
 
 @app.route("/api/settings", methods=["POST"])
+@require_operator_auth
 def update_settings():
     """Update confidence threshold, camera source, or auto-log state."""
     data = request.json or {}
@@ -1990,6 +2186,12 @@ def update_settings():
 def manage_booth():
     """Get or update active vehicle booth loading requirements."""
     if request.method == "POST":
+        if not is_operator_authorized():
+            return jsonify({
+                "success": False,
+                "auth_required": True,
+                "message": "Operator authentication required",
+            }), 401
         data = request.json or {}
         with state.lock:
             if "booth_id" in data:
@@ -2027,10 +2229,11 @@ def export_csv():
 # Main Application Entrypoint
 # -----------------------------------------------------------------------------
 if __name__ == "__main__":
-    port = 5000
+    host = os.environ.get("AAVIN_HOST", "127.0.0.1").strip() or "127.0.0.1"
+    port = int(os.environ.get("AAVIN_PORT", "5000"))
     print("\n" + "=" * 70)
     print("   AAVIN DAIRY CONVEYOR PACKET INSPECTION & CRATE MONITOR")
     print(f"   Localhost Dashboard:  http://localhost:{port}")
     print(f"   Overhead Kiosk View:  http://localhost:{port}/monitor")
     print("=" * 70 + "\n")
-    app.run(host="0.0.0.0", port=port, debug=False, threaded=True)
+    app.run(host=host, port=port, debug=False, threaded=True)

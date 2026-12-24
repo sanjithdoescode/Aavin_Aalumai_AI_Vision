@@ -430,3 +430,58 @@ fn work_dimensions_preserve_small_and_scale_oversized_proportionally() {
     assert_eq!(compute_work_dimensions(1280, 960), Some((960, 720)));
     assert_eq!(compute_work_dimensions(720, 1280), Some((405, 720)));
 }
+
+#[test]
+fn m14_rtsp_decoder_fallback_handles_all_plugin_combinations() {
+    use std::collections::BTreeMap;
+    use aavin_video::select_rtsp_decoder;
+
+    let caps_both = BTreeMap::from([
+        ("rtspsrc".to_string(), true),
+        ("nvh265dec".to_string(), true),
+        ("nvh264dec".to_string(), true),
+    ]);
+    let caps_h264_only = BTreeMap::from([
+        ("rtspsrc".to_string(), true),
+        ("nvh265dec".to_string(), false),
+        ("nvh264dec".to_string(), true),
+    ]);
+    let caps_h265_only = BTreeMap::from([
+        ("rtspsrc".to_string(), true),
+        ("nvh265dec".to_string(), true),
+        ("nvh264dec".to_string(), false),
+    ]);
+    let caps_neither = BTreeMap::from([
+        ("rtspsrc".to_string(), true),
+        ("nvh265dec".to_string(), false),
+        ("nvh264dec".to_string(), false),
+    ]);
+    let caps_no_src = BTreeMap::from([
+        ("rtspsrc".to_string(), false),
+        ("nvh265dec".to_string(), true),
+        ("nvh264dec".to_string(), true),
+    ]);
+
+    assert_eq!(select_rtsp_decoder(&caps_both, false, false), Some(false));
+    assert_eq!(select_rtsp_decoder(&caps_both, true, false), Some(true));
+    assert_eq!(select_rtsp_decoder(&caps_h264_only, false, false), Some(true));
+    assert_eq!(select_rtsp_decoder(&caps_h265_only, true, false), Some(false));
+    assert_eq!(select_rtsp_decoder(&caps_neither, false, false), None);
+    assert_eq!(select_rtsp_decoder(&caps_neither, true, false), None);
+    assert_eq!(select_rtsp_decoder(&caps_no_src, false, false), None);
+}
+
+#[test]
+fn m13_webcam_watchdog_expires_on_endless_truncated_buffers() {
+    use aavin_video::webcam::WebcamWatchdog;
+
+    let t0 = Instant::now();
+    let mut wd = WebcamWatchdog::new(Duration::from_millis(250), t0);
+    // Repeated truncated/invalid buffers within 100ms do not trip yet
+    assert!(!wd.on_invalid_or_empty(t0 + Duration::from_millis(100)));
+    // Valid frame refreshes deadline
+    wd.on_valid_frame(t0 + Duration::from_millis(120));
+    assert!(!wd.on_invalid_or_empty(t0 + Duration::from_millis(300)));
+    // Endless truncated buffers without any valid frame past 250ms MUST trip recovery!
+    assert!(wd.on_invalid_or_empty(t0 + Duration::from_millis(400)));
+}

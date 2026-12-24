@@ -1,14 +1,17 @@
 use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::io::Write;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use aavin_core::{
     APP_VERSION, AlertRecord, BgrImage, BoothState, CrateRecord, DiagnosticsData, FrameStatus,
     ProductionStats, ShiftTotalsUpdate, default_booth_state, default_variant_counts, py_round,
 };
 use aavin_store::{
-    AsyncSnapshotWriter, InspectionOutbox, PendingInspection, ProductionDB, append_crate_to_shift_log, classify_shift_now,
+    AsyncSnapshotWriter, DataDirLock, InspectionOutbox, OUTBOX_CAPACITY, OUTBOX_WARN_THRESHOLD,
+    PendingInspection, ProductionDB, append_crate_to_shift_log, classify_shift_now,
+    reconcile_db_to_shift_logs,
 };
 use aavin_video::{JpegStreamHub, check_gstreamer_capabilities, get_gst_diagnostics, mask_rtsp_url};
 use anyhow::Result;
@@ -17,7 +20,7 @@ use crossbeam_channel::Sender;
 use tokio::sync::{broadcast, watch};
 
 use crate::auth::OperatorAuth;
-use crate::config::ServerConfig;
+use crate::config::{ServerConfig, is_isolated_data_dir, source_is_production_eligible};
 use crate::telemetry::{GpuTelemetry, StageTimings};
 
 static CRATE_ID_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -67,6 +70,8 @@ pub enum SseEvent {
 pub enum PipelineCmd {
     SwitchSource {
         source: String,
+        generation: u64,
+        expires_at: Instant,
         reply: Sender<Result<String, String>>,
     },
     ResetShift,
@@ -82,6 +87,7 @@ pub enum PipelineCmd {
 pub enum ManualTriggerError {
     NoCrate,
     StaleFrame(String),
+    NonProductionSource(String),
     AlreadyLogged,
     DbError(anyhow::Error),
 }
@@ -121,21 +127,64 @@ pub struct RuntimeState {
     pub captured_at: Option<std::time::Instant>,
     pub rtsp_reconnect_count: u64,
     pub source_session_id: u64,
+    pub source_generation: u64,
+    pub source_state: String,
     pub active_track_id: Option<i64>,
     pub active_track_logged: bool,
+    pub source_logging_eligible: bool,
     pub logged_tracks: HashSet<(u64, i64)>,
     pub logged_tracks_order: VecDeque<(u64, i64)>,
 }
 
+#[derive(Debug, Clone)]
+pub enum AdmissionOutcome {
+    Admitted(Box<CrateRecord>),
+    StaleEpoch,
+    DuplicateTrack,
+}
+
+#[derive(Debug, Clone)]
+pub struct FrozenExit {
+    pub crate_id: String,
+    pub observed: chrono::DateTime<Local>,
+    pub shift_id: i64,
+    pub shift_epoch: u64,
+    pub session_id: u64,
+    pub exit: aavin_track::ExitRecord,
+    pub fallback_frame: Option<BgrImage>,
+}
+
+struct QuiesceState {
+    requested: bool,
+    paused: bool,
+}
+
+struct QuiesceGuard<'a>(&'a AppState);
+
+impl Drop for QuiesceGuard<'_> {
+    fn drop(&mut self) {
+        let mut qs = self.0.quiesce_state.lock().unwrap_or_else(|e| e.into_inner());
+        qs.requested = false;
+        self.0.quiesce_cv.notify_all();
+    }
+}
+
 pub struct AppState {
     pub cfg: ServerConfig,
+    _data_lock: DataDirLock,
     pub db: ProductionDB,
     pub outbox: InspectionOutbox,
     // Admission serializes auto exits against manual logging and reset. The
     // background worker only takes persist_lock, never admission.
     admission: Mutex<()>,
+    reset_lock: Mutex<()>,
     pub journal_blocked: AtomicBool,
+    journal_warn_sent: AtomicBool,
     worker_failed: AtomicBool,
+    csv_reconcile_needed: AtomicBool,
+    pub shutdown_admission_failed: AtomicBool,
+    quiesce_state: Mutex<QuiesceState>,
+    quiesce_cv: Condvar,
     pub auth: OperatorAuth,
     pub snapshot_writer: AsyncSnapshotWriter,
     pub jpeg_hub: Arc<JpegStreamHub>,
@@ -146,6 +195,10 @@ pub struct AppState {
     pub persist_lock: Mutex<()>,
     pub(crate) upload_lock: tokio::sync::Mutex<()>,
     pub shift_epoch: AtomicU64,
+    pub unlock_tolerance_epoch: AtomicU64,
+    pub settings_revision: AtomicU64,
+    pub next_source_generation: AtomicU64,
+    pub fatal_inference_exit: AtomicBool,
     pub pipeline_started: AtomicBool,
     pub pipeline_exited: AtomicBool,
     pub pipeline_error: Mutex<Option<String>>,
@@ -165,17 +218,37 @@ impl AppState {
         std::fs::create_dir_all(&cfg.upload_dir)?;
         std::fs::create_dir_all(&cfg.logs_dir)?;
 
+        let data_lock = DataDirLock::acquire(&cfg.data_dir)?;
         let db = ProductionDB::open(&cfg.db_path)?;
+        if let Err(e) = reconcile_db_to_shift_logs(&cfg.logs_dir, &db, None) {
+            eprintln!("[Startup CSV Reconcile Note]: {e}");
+        }
         let auth = OperatorAuth::load_or_init(&cfg.data_dir)?;
         let (def_cv, def_v) = ProductionDB::default_crate_and_variant_maps();
         let shift = db.get_or_create_active_shift(&def_cv, &def_v)?;
         let booth = db.get_or_init_booth(&default_booth_state())?;
         let recent_crates_vec = db.get_recent_crates(shift.shift_id, RECENT_CRATES_CAP)?;
         let recent_alerts_vec = db.get_recent_alerts(shift.shift_id, RECENT_ALERTS_CAP)?;
-        let error_correction_enabled = db
-            .get_setting("error_correction_enabled")?
-            .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
-            .unwrap_or(true);
+        let saved_ec = db.get_setting("error_correction_enabled")?;
+        let saved_strict = db.get_setting("strict_counting")?;
+        let saved_roi = db.get_setting("roi_margin")?;
+        let error_correction_enabled = saved_ec
+            .map(|v| {
+                let low = v.trim().to_ascii_lowercase();
+                low != "0" && low != "false" && low != "no"
+            })
+            .unwrap_or(cfg.error_correction_default);
+        let strict_counting = saved_strict
+            .map(|v| {
+                let low = v.trim().to_ascii_lowercase();
+                low == "1" || low == "true" || low == "yes"
+            })
+            .unwrap_or(cfg.strict_counting_default);
+        let roi_margin = saved_roi
+            .and_then(|v| v.trim().parse::<f64>().ok())
+            .filter(|v| v.is_finite())
+            .map(|v| v.clamp(0.08, 0.35))
+            .unwrap_or(cfg.roi_margin_default);
 
         let snapshot_writer =
             AsyncSnapshotWriter::start(&cfg.snapshot_dir, 7, 5 * 1024 * 1024 * 1024);
@@ -202,9 +275,9 @@ impl AppState {
             active_source_label: "Initializing...".to_string(),
             confidence_threshold: 0.40,
             auto_log_enabled: true,
-            strict_counting: false,
+            strict_counting,
             error_correction_enabled,
-            roi_margin: 0.20,
+            roi_margin,
             model_mode: if cfg.no_infer {
                 "NO-INFER (API Test)".to_string()
             } else {
@@ -231,17 +304,30 @@ impl AppState {
             captured_at: None,
             rtsp_reconnect_count: 0,
             source_session_id: 1,
+            source_generation: 0,
+            source_state: "opening".to_string(),
             active_track_id: None,
             active_track_logged: false,
+            source_logging_eligible: source_is_production_eligible(&cfg.initial_camera_source),
             logged_tracks: HashSet::new(),
             logged_tracks_order: VecDeque::with_capacity(2048),
         };
 
         Ok(Arc::new(Self {
             outbox: InspectionOutbox::open(&cfg.data_dir)?,
+            _data_lock: data_lock,
             admission: Mutex::new(()),
+            reset_lock: Mutex::new(()),
             journal_blocked: AtomicBool::new(false),
+            journal_warn_sent: AtomicBool::new(false),
             worker_failed: AtomicBool::new(false),
+            csv_reconcile_needed: AtomicBool::new(false),
+            shutdown_admission_failed: AtomicBool::new(false),
+            quiesce_state: Mutex::new(QuiesceState {
+                requested: false,
+                paused: false,
+            }),
+            quiesce_cv: Condvar::new(),
             cfg,
             db,
             auth,
@@ -254,6 +340,10 @@ impl AppState {
             persist_lock: Mutex::new(()),
             upload_lock: tokio::sync::Mutex::new(()),
             shift_epoch: AtomicU64::new(0),
+            unlock_tolerance_epoch: AtomicU64::new(0),
+            settings_revision: AtomicU64::new(0),
+            next_source_generation: AtomicU64::new(0),
+            fatal_inference_exit: AtomicBool::new(false),
             pipeline_started: AtomicBool::new(false),
             pipeline_exited: AtomicBool::new(false),
             pipeline_error: Mutex::new(None),
@@ -267,12 +357,46 @@ impl AppState {
         self.auth.token()
     }
 
+    pub fn effective_allow_replay_persistence(&self) -> bool {
+        self.cfg.allow_replay_persistence
+            && is_isolated_data_dir(&self.cfg.project_root, &self.cfg.data_dir)
+    }
+
+    pub fn is_logging_allowed(&self) -> bool {
+        let eligible = self
+            .runtime
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .source_logging_eligible;
+        eligible || self.effective_allow_replay_persistence()
+    }
+
     /// Signal SSE/MJPEG streams and pipeline workers to terminate promptly.
     pub fn request_shutdown(&self) {
         self.shutting_down.store(true, Ordering::Release);
+        {
+            let mut qs = self.quiesce_state.lock().unwrap_or_else(|e| e.into_inner());
+            qs.requested = false;
+            self.quiesce_cv.notify_all();
+        }
         let _ = self.shutdown_tx.send(true);
         self.jpeg_hub.close();
         let _ = self.cmd_tx.try_send(PipelineCmd::Shutdown);
+    }
+
+    /// Called by VisionPipeline at frame boundaries to pause cleanly during shift rotation.
+    pub fn pipeline_quiesce_checkpoint(&self) {
+        let mut qs = self.quiesce_state.lock().unwrap_or_else(|e| e.into_inner());
+        if !qs.requested {
+            return;
+        }
+        qs.paused = true;
+        self.quiesce_cv.notify_all();
+        while qs.requested && !self.shutting_down.load(Ordering::Acquire) {
+            qs = self.quiesce_cv.wait(qs).unwrap_or_else(|e| e.into_inner());
+        }
+        qs.paused = false;
+        self.quiesce_cv.notify_all();
     }
 
     pub fn make_alert(message: String, level: &str, crate_id: Option<&str>) -> AlertRecord {
@@ -303,11 +427,66 @@ impl AppState {
     }
 
     pub fn reset_shift(&self) -> Result<()> {
+        let _reset_guard = self.reset_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let pipeline_live = self.pipeline_started.load(Ordering::Acquire)
+            && !self.pipeline_exited.load(Ordering::Acquire)
+            && !self.shutting_down.load(Ordering::Acquire);
+        let _quiesce_guard = if pipeline_live {
+            let mut qs = self.quiesce_state.lock().unwrap_or_else(|e| e.into_inner());
+            qs.requested = true;
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while !qs.paused
+                && self.pipeline_started.load(Ordering::Acquire)
+                && !self.pipeline_exited.load(Ordering::Acquire)
+                && !self.shutting_down.load(Ordering::Acquire)
+            {
+                let rem = deadline.saturating_duration_since(Instant::now());
+                if rem.is_zero() {
+                    break;
+                }
+                let (next_qs, timeout) = self
+                    .quiesce_cv
+                    .wait_timeout(qs, rem)
+                    .unwrap_or_else(|e| e.into_inner());
+                qs = next_qs;
+                if timeout.timed_out() {
+                    break;
+                }
+            }
+            drop(qs);
+            Some(QuiesceGuard(self))
+        } else {
+            None
+        };
+
         let _admit = self.admission.lock().unwrap_or_else(|e| e.into_inner());
+        // If healthy in-flight exits were just staged right before quiesce, drain them
+        // cleanly into the old shift; if the DB/journal is unhealthy, fail without retrying.
+        if self.outbox.depth() > 0 && pipeline_live {
+            let db_unhealthy = self.journal_blocked.load(Ordering::Acquire)
+                || self.worker_failed.load(Ordering::Acquire)
+                || self
+                    .runtime
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .consecutive_db_failures
+                    > 0;
+            if !db_unhealthy {
+                while self.outbox.depth() > 0 {
+                    if !self.drain_one()? {
+                        break;
+                    }
+                }
+            }
+        }
         let _persist_guard = self.persist_lock.lock().unwrap_or_else(|e| e.into_inner());
         let (def_cv, def_v) = ProductionDB::default_crate_and_variant_maps();
-        anyhow::ensure!(self.outbox.depth() == 0 && !self.journal_blocked.load(Ordering::Acquire),
-                        "waiting for pending inspections before shift reset");
+        anyhow::ensure!(
+            self.outbox.depth() == 0
+                && self.outbox.quarantined_count() == 0
+                && !self.journal_blocked.load(Ordering::Acquire),
+            "waiting for pending inspections before shift reset"
+        );
         let next = self.db.start_new_shift(&def_cv, &def_v)?;
         {
             let mut rt = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
@@ -380,7 +559,14 @@ impl AppState {
             verdict_level,
             breakdown,
         ) = {
+            let allow_replay = self.effective_allow_replay_persistence();
             let rt = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
+            if !rt.source_logging_eligible && !allow_replay {
+                return Err(ManualTriggerError::NonProductionSource(
+                    "Replay and simulation sources are not eligible for production logging"
+                        .to_string(),
+                ));
+            }
             if !rt.current_frame.has_crate || rt.annotated_frame.is_none() {
                 return Err(ManualTriggerError::NoCrate);
             }
@@ -426,9 +612,10 @@ impl AppState {
         };
 
         let track_key = track_id.map(|tid| (session_id, tid));
-        let rec = self
+        let outcome = self
             .persist_crate_locked(
                 false,
+                None,
                 None,
                 track_id,
                 track_key,
@@ -446,8 +633,16 @@ impl AppState {
                 breakdown,
                 snap,
             )
-            .map_err(ManualTriggerError::DbError)?
-            .ok_or(ManualTriggerError::AlreadyLogged)?;
+            .map_err(ManualTriggerError::DbError)?;
+        let rec = match outcome {
+            AdmissionOutcome::Admitted(rec) => *rec,
+            AdmissionOutcome::DuplicateTrack => return Err(ManualTriggerError::AlreadyLogged),
+            AdmissionOutcome::StaleEpoch => {
+                return Err(ManualTriggerError::StaleFrame(
+                    "Shift rotated during manual inspection".to_string(),
+                ));
+            }
+        };
 
         if let Some(tid) = track_id {
             let _ = self.cmd_tx.try_send(PipelineCmd::MarkTrackLogged {
@@ -519,9 +714,10 @@ impl AppState {
     ) -> Result<Option<CrateRecord>> {
         let _admit = self.admission.lock().unwrap_or_else(|e| e.into_inner());
         let _persist_guard = self.persist_lock.lock().unwrap_or_else(|e| e.into_inner());
-        self.persist_crate_locked(
+        let outcome = self.persist_crate_locked(
             false,
             expected_shift_epoch,
+            None,
             track_id,
             track_session_key,
             dominant_id,
@@ -537,25 +733,133 @@ impl AppState {
             verdict_level,
             breakdown,
             snapshot_frame,
+        )?;
+        Ok(match outcome {
+            AdmissionOutcome::Admitted(rec) => Some(*rec),
+            AdmissionOutcome::StaleEpoch | AdmissionOutcome::DuplicateTrack => None,
+        })
+    }
+
+    pub fn freeze_exit(
+        &self,
+        epoch: u64,
+        session: u64,
+        ex: aavin_track::ExitRecord,
+        fallback: Option<&BgrImage>,
+    ) -> FrozenExit {
+        let now_dt = Local::now();
+        let shift_id = self.runtime.lock().unwrap_or_else(|e| e.into_inner()).shift_id;
+        let crate_id = generate_unique_crate_id(now_dt, Some(ex.track_id));
+        FrozenExit {
+            crate_id,
+            observed: now_dt,
+            shift_id,
+            shift_epoch: epoch,
+            session_id: session,
+            fallback_frame: ex.snapshot_frame.clone().or_else(|| fallback.cloned()),
+            exit: ex,
+        }
+    }
+
+    pub(crate) fn stage_frozen_exit(&self, frozen: &FrozenExit) -> Result<AdmissionOutcome> {
+        let ev = aavin_core::evaluate_crate_fields(
+            &frozen.exit.variant_counts,
+            Some(&frozen.exit.dominant_id),
+            frozen.exit.verified_packets,
+            frozen.exit.expected_packets,
+            frozen.exit.is_compensated,
+            &frozen.exit.regulation_note,
+            false,
+        );
+        let _admit = self.admission.lock().unwrap_or_else(|e| e.into_inner());
+        self.persist_crate_locked(
+            true,
+            Some(frozen.shift_epoch),
+            Some((frozen.crate_id.clone(), frozen.observed, frozen.shift_id)),
+            Some(frozen.exit.track_id),
+            Some((frozen.session_id, frozen.exit.track_id)),
+            ev.dominant_id,
+            ev.dominant_name,
+            frozen.exit.raw_optical_packets,
+            ev.verified_packets,
+            ev.expected_packets,
+            ev.total_liters,
+            ev.total_value_rs,
+            ev.is_compensated,
+            ev.overlap_note,
+            ev.verdict,
+            ev.verdict_level,
+            frozen.exit.variant_counts.clone(),
+            frozen.fallback_frame.clone(),
         )
     }
 
     pub(crate) fn stage_exit(
         &self, epoch: u64, session: u64, ex: aavin_track::ExitRecord, fallback: Option<&BgrImage>,
-    ) -> Result<()> {
+    ) -> Result<AdmissionOutcome> {
+        let frozen = self.freeze_exit(epoch, session, ex, fallback);
+        self.stage_frozen_exit(&frozen)
+    }
+
+    pub fn record_unresolved_shutdown_exit(&self, frozen: &FrozenExit, reason: &str) {
+        self.shutdown_admission_failed.store(true, Ordering::Release);
+        self.journal_blocked.store(true, Ordering::Release);
         let ev = aavin_core::evaluate_crate_fields(
-            &ex.variant_counts, Some(&ex.dominant_id), ex.verified_packets, ex.expected_packets,
-            ex.is_compensated, &ex.regulation_note, false,
+            &frozen.exit.variant_counts,
+            Some(&frozen.exit.dominant_id),
+            frozen.exit.verified_packets,
+            frozen.exit.expected_packets,
+            frozen.exit.is_compensated,
+            &frozen.exit.regulation_note,
+            false,
         );
-        let _admit = self.admission.lock().unwrap_or_else(|e| e.into_inner());
-        self.persist_crate_locked(
-            true, Some(epoch), Some(ex.track_id), Some((session, ex.track_id)),
-            ev.dominant_id, ev.dominant_name, ex.raw_optical_packets, ev.verified_packets,
-            ev.expected_packets, ev.total_liters, ev.total_value_rs, ev.is_compensated,
-            ev.overlap_note, ev.verdict, ev.verdict_level, ex.variant_counts,
-            ex.snapshot_frame.or_else(|| fallback.cloned()),
-        )?;
-        Ok(())
+        let rec = CrateRecord {
+            crate_id: frozen.crate_id.clone(),
+            timestamp: frozen.observed.format("%H:%M:%S").to_string(),
+            dominant_name: ev.dominant_name,
+            dominant_id: ev.dominant_id,
+            raw_optical_packets: frozen.exit.raw_optical_packets,
+            verified_packets: ev.verified_packets,
+            total_packets: ev.verified_packets,
+            is_compensated: ev.is_compensated,
+            overlap_note: ev.overlap_note,
+            expected_packets: ev.expected_packets,
+            total_liters: py_round(ev.total_liters, 2),
+            total_value_rs: py_round(ev.total_value_rs, 2),
+            verdict: ev.verdict,
+            verdict_level: ev.verdict_level,
+            breakdown: frozen.exit.variant_counts.clone(),
+            snapshot_url: String::new(),
+            thumbnail_url: String::new(),
+            db_row_id: None,
+            id_ambiguous: None,
+        };
+        if let Err(e) = self.outbox.record_unresolved_exit(
+            &frozen.crate_id,
+            frozen.shift_id,
+            frozen.observed,
+            &rec,
+            reason,
+        ) {
+            eprintln!("[CRITICAL] Failed writing unresolved_exits DB table for {}: {e:#}", frozen.crate_id);
+        }
+        let jsonl = self.cfg.data_dir.join("unresolved_exits.jsonl");
+        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&jsonl)
+            && let Ok(line) = serde_json::to_string(&serde_json::json!({
+                "crate_id": frozen.crate_id,
+                "shift_id": frozen.shift_id,
+                "observed": frozen.observed.to_rfc3339(),
+                "reason": reason,
+                "record": rec,
+            }))
+        {
+            let _ = writeln!(f, "{line}");
+        }
+        self.add_alert(
+            format!("Unresolved exit {} at shutdown ({reason})", frozen.crate_id),
+            "defect",
+            Some(&frozen.crate_id),
+        );
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -563,6 +867,7 @@ impl AppState {
         &self,
         defer: bool,
         expected_shift_epoch: Option<u64>,
+        frozen_identity: Option<(String, chrono::DateTime<Local>, i64)>,
         track_id: Option<i64>,
         track_session_key: Option<(u64, i64)>,
         dominant_id: String,
@@ -578,21 +883,32 @@ impl AppState {
         verdict_level: String,
         breakdown: BTreeMap<String, i64>,
         snapshot_frame: Option<BgrImage>,
-    ) -> Result<Option<CrateRecord>> {
+    ) -> Result<AdmissionOutcome> {
         if let Some(exp) = expected_shift_epoch
             && self.shift_epoch.load(Ordering::Acquire) != exp
         {
-            return Ok(None);
+            return Ok(AdmissionOutcome::StaleEpoch);
         }
-        if let Some(key) = track_session_key {
+        let allow_replay = self.effective_allow_replay_persistence();
+        {
             let rt = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
-            if rt.logged_tracks.contains(&key) {
-                return Ok(None);
+            if !rt.source_logging_eligible && !allow_replay {
+                anyhow::bail!("Refusing persistence from non-production replay/simulation source");
+            }
+            if let Some(key) = track_session_key
+                && rt.logged_tracks.contains(&key)
+            {
+                return Ok(AdmissionOutcome::DuplicateTrack);
             }
         }
 
-        let now_dt = Local::now();
-        let crate_id = generate_unique_crate_id(now_dt, track_id);
+        let (crate_id, now_dt, frozen_shift_id) = match frozen_identity {
+            Some((id, obs, sid)) => (id, obs, Some(sid)),
+            None => {
+                let obs = Local::now();
+                (generate_unique_crate_id(obs, track_id), obs, None)
+            }
+        };
         let snap_filename = format!("crate_{crate_id}.jpg");
         let thumb_filename = format!("thumb_{crate_id}.jpg");
         let rec = CrateRecord {
@@ -613,21 +929,36 @@ impl AppState {
             breakdown,
             snapshot_url: snapshot_frame.as_ref().map_or_else(String::new, |_| format!("/snapshots/{snap_filename}")),
             thumbnail_url: snapshot_frame.as_ref().map_or_else(String::new, |_| format!("/snapshots/{thumb_filename}")),
+            db_row_id: None,
+            id_ambiguous: None,
         };
 
         if defer {
-            let shift_id = self.runtime.lock().unwrap_or_else(|e| e.into_inner()).shift_id;
+            let shift_id = frozen_shift_id
+                .unwrap_or_else(|| self.runtime.lock().unwrap_or_else(|e| e.into_inner()).shift_id);
             let item = PendingInspection { shift_id, record: rec, observed: now_dt, frame: snapshot_frame };
             if let Err(e) = self.outbox.push(&item) {
                 self.journal_blocked.store(true, Ordering::Release);
                 return Err(e);
             }
             self.journal_blocked.store(false, Ordering::Release);
+            let depth = self.outbox.depth();
+            if depth >= OUTBOX_WARN_THRESHOLD {
+                if !self.journal_warn_sent.swap(true, Ordering::AcqRel) {
+                    self.add_alert(
+                        format!("Inspection journal nearing capacity ({depth}/{OUTBOX_CAPACITY}) — pause conveyor soon"),
+                        "warn",
+                        None,
+                    );
+                }
+            } else {
+                self.journal_warn_sent.store(false, Ordering::Release);
+            }
             if let Some((session, tid)) = track_session_key {
                 let mut rt = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
                 Self::record_logged_track(&mut rt, session, tid);
             }
-            return Ok(Some(item.record));
+            return Ok(AdmissionOutcome::Admitted(Box::new(item.record)));
         }
         self.write_evidence(&crate_id, snapshot_frame)?;
         let result = self.commit_record(rec, now_dt, track_session_key);
@@ -638,7 +969,10 @@ impl AppState {
                 let _ = std::fs::remove_file(self.cfg.snapshot_dir.join(format!("{prefix}_{crate_id}.jpg")));
             }
         }
-        result
+        Ok(match result? {
+            Some(r) => AdmissionOutcome::Admitted(Box::new(r)),
+            None => AdmissionOutcome::DuplicateTrack,
+        })
     }
 
     fn write_evidence(&self, id: &str, frame: Option<BgrImage>) -> Result<()> {
@@ -654,7 +988,7 @@ impl AppState {
 
     pub fn drain_one(&self) -> Result<bool> {
         let _persist = self.persist_lock.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(item) = self.outbox.front()? else { return Ok(false) };
+        let Some(item) = self.outbox.next_valid_or_quarantine()? else { return Ok(false) };
         let id = item.record.crate_id.clone();
         // A crash may leave a committed row whose journal acknowledgement was lost.
         if self.db.get_crates_by_ids(std::slice::from_ref(&id))?.is_empty() {
@@ -664,6 +998,12 @@ impl AppState {
             self.commit_record(item.record, item.observed, None)?;
         }
         self.outbox.acknowledge(&id)?;
+        if self.outbox.depth() < OUTBOX_WARN_THRESHOLD {
+            self.journal_warn_sent.store(false, Ordering::Release);
+        }
+        if self.outbox.depth() < OUTBOX_CAPACITY {
+            self.journal_blocked.store(false, Ordering::Release);
+        }
         Ok(true)
     }
 
@@ -781,9 +1121,14 @@ impl AppState {
         }
 
         if let Err(e) = append_crate_to_shift_log(&self.cfg.logs_dir, now_dt.naive_local(), &rec) {
+            self.csv_reconcile_needed.store(true, Ordering::Release);
             let mut rt = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
             rt.audit_errors += 1;
             eprintln!("[Shift CSV Log Note]: {e}");
+        } else if self.csv_reconcile_needed.load(Ordering::Acquire)
+            && reconcile_db_to_shift_logs(&self.cfg.logs_dir, &self.db, None).is_ok()
+        {
+            self.csv_reconcile_needed.store(false, Ordering::Release);
         }
 
         if let Ok(json) = serde_json::to_string(&rec) {
@@ -802,8 +1147,29 @@ impl AppState {
         let gpu = self.gpu.sample(false);
         let subs = self.jpeg_hub.subscriber_count();
         let enc_fps = self.jpeg_hub.encode_fps();
+        let allow_replay = self.effective_allow_replay_persistence();
+        let outbox_depth = self.outbox.depth();
+        let quarantined_cnt = self.outbox.quarantined_count();
+        let unresolved_cnt = self.outbox.unresolved_count();
+        let journal_blocked = self.journal_blocked.load(Ordering::Acquire);
+        let worker_failed = self.worker_failed.load(Ordering::Acquire);
+        let pipeline_exited = self.pipeline_exited.load(Ordering::Acquire);
+        let shutting_down = self.shutting_down.load(Ordering::Acquire);
+        let settings_revision = self.settings_revision.load(Ordering::Acquire);
         let rt = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
         let mut frame = rt.current_frame.clone();
+        let age_ms = rt.captured_at.map_or(rt.current_frame.frame_age_ms, |t| {
+            py_round(t.elapsed().as_secs_f64() * 1e3, 1)
+        });
+        frame.frame_age_ms = age_ms;
+        let is_active_status = matches!(
+            frame.pipeline_status.as_str(),
+            "LIVE" | "SIM" | "REPLAY"
+        );
+        if is_active_status && age_ms > 5000.0 {
+            frame.is_stalled = true;
+        }
+        frame.logging_eligible = rt.source_logging_eligible || allow_replay;
         frame.stream_subscribers = subs;
         frame.encode_fps = py_round(enc_fps, 1);
         frame.stream_fps = if subs > 0 {
@@ -811,6 +1177,26 @@ impl AppState {
         } else {
             0.0
         };
+        let journal_paused = outbox_depth >= OUTBOX_CAPACITY || journal_blocked;
+        let persistence_ok = rt.consecutive_db_failures < 3
+            && !journal_blocked
+            && !worker_failed
+            && quarantined_cnt == 0
+            && unresolved_cnt == 0;
+        let infer_ok = self.cfg.no_infer
+            || matches!(
+                rt.inference_provider.as_str(),
+                "TensorRtFp16" | "Cuda"
+            );
+        let counting_active = !shutting_down
+            && !pipeline_exited
+            && infer_ok
+            && persistence_ok
+            && !journal_paused
+            && is_active_status
+            && rt.source_frame_id.is_some()
+            && !frame.is_stalled
+            && age_ms <= 5000.0;
         let pass_rate = if rt.total_crates > 0 {
             py_round((rt.passed_crates as f64 / rt.total_crates as f64) * 100.0, 1)
         } else {
@@ -837,7 +1223,22 @@ impl AppState {
             camera_index: serde_json::Value::String(rt.camera_index.clone()),
             confidence_threshold: rt.confidence_threshold,
             auto_log_enabled: rt.auto_log_enabled,
+            strict_counting: rt.strict_counting,
             error_correction_enabled: rt.error_correction_enabled,
+            effective_error_correction: rt.error_correction_enabled && !rt.strict_counting,
+            ready: counting_active,
+            counting_active,
+            persistence_ok,
+            journal_blocked,
+            journal_paused,
+            pending_inspections: outbox_depth,
+            quarantined_outbox_count: quarantined_cnt,
+            unresolved_exits: unresolved_cnt,
+            source_frame_id: rt.source_frame_id,
+            source_generation: rt.source_generation,
+            source_state: rt.source_state.clone(),
+            inference_ready: infer_ok && !self.cfg.no_infer,
+            settings_revision,
             app_version: APP_VERSION.to_string(),
         }
     }
@@ -858,14 +1259,19 @@ impl AppState {
                 rt.inference_provider.as_str(),
                 "TensorRtFp16" | "Cuda"
             );
+        let outbox_depth = self.outbox.depth();
+        let quarantined_cnt = self.outbox.quarantined_count();
+        let unresolved_cnt = self.outbox.unresolved_count();
         let persistence_ok = rt.consecutive_db_failures < 3
             && !self.journal_blocked.load(Ordering::Acquire)
-            && !self.worker_failed.load(Ordering::Acquire);
-        let status_ok = (matches!(pipeline_status.as_str(), "LIVE" | "SIM") && rt.source_frame_id.is_some())
+            && !self.worker_failed.load(Ordering::Acquire)
+            && quarantined_cnt == 0
+            && unresolved_cnt == 0;
+        let status_ok = (matches!(pipeline_status.as_str(), "LIVE" | "SIM" | "REPLAY") && rt.source_frame_id.is_some())
             || (self.cfg.no_infer && !pipeline_started && pipeline_status == "starting");
         let age_ms = rt.captured_at.map_or(rt.current_frame.frame_age_ms, |t| t.elapsed().as_secs_f64() * 1e3);
         let frame_fresh = !rt.current_frame.is_stalled
-            && (!matches!(pipeline_status.as_str(), "LIVE" | "SIM")
+            && (!matches!(pipeline_status.as_str(), "LIVE" | "SIM" | "REPLAY")
                 || age_ms <= 5000.0);
         let healthy = !shutting_down
             && !pipeline_exited
@@ -904,7 +1310,7 @@ impl AppState {
             "inference_p95_ms": p95_ms,
             "encode_fps": enc_fps,
             "stream_fps": if subs > 0 { enc_fps } else { 0.0 },
-            "frame_age_ms": age_ms,
+            "frame_age_ms": py_round(age_ms, 1),
             "rtsp_reconnect_count": rt.rtsp_reconnect_count,
             "snapshot_queue_depth": self.snapshot_writer.queue_depth(),
             "db_write_ms": self.db.last_write_ms(),
@@ -926,9 +1332,28 @@ impl AppState {
             "active_source": rt.active_source_label,
             "app_version": APP_VERSION,
         });
-        payload["pending_inspections"] = self.outbox.depth().into();
+        payload["pending_inspections"] = outbox_depth.into();
+        payload["journal_capacity"] = OUTBOX_CAPACITY.into();
+        payload["journal_warning"] = (outbox_depth >= OUTBOX_WARN_THRESHOLD).into();
+        payload["journal_paused"] = (outbox_depth >= OUTBOX_CAPACITY || self.journal_blocked.load(Ordering::Acquire)).into();
         payload["journal_blocked"] = self.journal_blocked.load(Ordering::Acquire).into();
+        payload["quarantined_outbox_count"] = quarantined_cnt.into();
+        payload["corrupt_pending"] = if quarantined_cnt > 0 {
+            serde_json::to_value(self.outbox.list_quarantined().unwrap_or_default())
+                .unwrap_or_else(|_| serde_json::json!([]))
+        } else {
+            serde_json::json!([])
+        };
+        payload["unresolved_exits"] = unresolved_cnt.into();
+        payload["settings_revision"] = self.settings_revision.load(Ordering::Acquire).into();
+        payload["source_generation"] = rt.source_generation.into();
+        payload["source_state"] = rt.source_state.clone().into();
+        payload["counting_active"] = (healthy && matches!(pipeline_status.as_str(), "LIVE" | "SIM" | "REPLAY")).into();
         payload["snapshot_failures"] = self.snapshot_writer.failure_count().into();
+        payload["logging_eligible"] = (rt.source_logging_eligible || self.effective_allow_replay_persistence()).into();
+        payload["effective_error_correction"] = (rt.error_correction_enabled && !rt.strict_counting).into();
+        payload["conveyor_axis"] = self.cfg.conveyor_axis.clone().into();
+        payload["belt_direction"] = self.cfg.belt_direction.clone().into();
         (healthy, payload)
     }
 

@@ -119,7 +119,8 @@ async fn c3_healthz_returns_503_when_inference_fails_to_initialize() {
 #[test]
 fn c1_auto_log_preserves_and_retries_pending_exit_on_sqlite_lock() {
     let data_dir = temp_data_dir("c1_lock");
-    let cfg = ServerConfig::for_test(data_dir.clone(), real_frontend_dist());
+    let mut cfg = ServerConfig::for_test(data_dir.clone(), real_frontend_dist());
+    cfg.initial_camera_source = "cctv".to_string();
     let mut encoder = MjpegEncoder::start(DEFAULT_JPEG_QUALITY);
     let jpeg_hub = encoder.hub();
     let (cmd_tx, _cmd_rx) = bounded::<PipelineCmd>(16);
@@ -218,7 +219,8 @@ fn c1_auto_log_preserves_and_retries_pending_exit_on_sqlite_lock() {
 #[tokio::test]
 async fn c3_persistent_db_failures_degrade_readiness_while_livez_stays_ok() {
     let data_dir = temp_data_dir("c3_db_fail");
-    let cfg = ServerConfig::for_test(data_dir.clone(), real_frontend_dist());
+    let mut cfg = ServerConfig::for_test(data_dir.clone(), real_frontend_dist());
+    cfg.initial_camera_source = "cctv".to_string();
     let mut encoder = MjpegEncoder::start(DEFAULT_JPEG_QUALITY);
     let jpeg_hub = encoder.hub();
     let (cmd_tx, _cmd_rx) = bounded::<PipelineCmd>(16);
@@ -346,7 +348,8 @@ async fn h2_h3_h4_reset_atomicity_manual_dedup_and_reconnect_stale_guard() {
 
     // Server tests for H2, H3, H4
     let data_dir = temp_data_dir("h234");
-    let cfg = ServerConfig::for_test(data_dir.clone(), real_frontend_dist());
+    let mut cfg = ServerConfig::for_test(data_dir.clone(), real_frontend_dist());
+    cfg.initial_camera_source = "cctv".to_string();
     let mut encoder = MjpegEncoder::start(DEFAULT_JPEG_QUALITY);
     let jpeg_hub = encoder.hub();
     let (cmd_tx, cmd_rx) = bounded::<PipelineCmd>(16);
@@ -500,7 +503,8 @@ async fn h2_h3_h4_reset_atomicity_manual_dedup_and_reconnect_stale_guard() {
 #[test]
 fn h1_concurrent_inspections_never_overwrite_shift_totals() {
     let data_dir = temp_data_dir("h1_conc");
-    let cfg = ServerConfig::for_test(data_dir.clone(), real_frontend_dist());
+    let mut cfg = ServerConfig::for_test(data_dir.clone(), real_frontend_dist());
+    cfg.initial_camera_source = "cctv".to_string();
     let mut encoder = MjpegEncoder::start(DEFAULT_JPEG_QUALITY);
     let jpeg_hub = encoder.hub();
     let (cmd_tx, _cmd_rx) = bounded::<PipelineCmd>(16);
@@ -638,7 +642,8 @@ fn h8_non_720p_software_frame_uses_actual_dimensions_for_gate_roi_and_exit() {
     assert!((gy - 249.6).abs() < 1e-6);
 
     let data_dir = temp_data_dir("h8_640x480");
-    let cfg = ServerConfig::for_test(data_dir.clone(), real_frontend_dist());
+    let mut cfg = ServerConfig::for_test(data_dir.clone(), real_frontend_dist());
+    cfg.allow_replay_persistence = true;
     let mut encoder = MjpegEncoder::start(DEFAULT_JPEG_QUALITY);
     let jpeg_hub = encoder.hub();
     let (cmd_tx, _cmd_rx) = bounded::<PipelineCmd>(16);

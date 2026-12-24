@@ -12,6 +12,8 @@ from __future__ import annotations
 from collections import Counter, deque
 from dataclasses import dataclass, field
 from enum import Enum
+import json
+from pathlib import Path
 import time
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -41,7 +43,7 @@ class CrateTrack:
     bbox: np.ndarray          # [x1, y1, x2, y2]
     centroid: Tuple[float, float]
     history_centroids: deque = field(default_factory=lambda: deque(maxlen=30))
-    packet_observations: List[Dict[str, int]] = field(default_factory=list)
+    packet_observations: deque = field(default_factory=lambda: deque(maxlen=60))
     frames_since_seen: int = 0
     is_counted: bool = False
     first_seen_time: float = field(default_factory=time.time)
@@ -171,11 +173,13 @@ class ConveyorCrateTracker:
         trigger_margin_px: int = 50,
         max_disappeared_frames: int = 15,
         iou_threshold: float = 0.35,
+        event_sink_path: Optional[Path] = None,
     ):
         self.trigger_line_ratio = trigger_line_ratio
         self.trigger_margin_px = trigger_margin_px
         self.max_disappeared_frames = max_disappeared_frames
         self.iou_threshold = iou_threshold
+        self.event_sink_path = Path(event_sink_path) if event_sink_path is not None else None
 
         self.next_track_id = 1
         self.active_tracks: Dict[int, CrateTrack] = {}
@@ -185,7 +189,7 @@ class ConveyorCrateTracker:
         self.lifetime_crates_counted = 0
         self.lifetime_packets_counted = 0
         self.lifetime_liters_counted = 0.0
-        self.logged_crate_events: List[Dict[str, Any]] = []
+        self.logged_crate_events: deque = deque(maxlen=500)
 
     def update(
         self,
@@ -350,6 +354,10 @@ class ConveyorCrateTracker:
                     "breakdown": track.verified_packets,
                 }
                 self.logged_crate_events.append(event)
+                if self.event_sink_path is not None:
+                    self.event_sink_path.parent.mkdir(parents=True, exist_ok=True)
+                    with open(self.event_sink_path, "a", encoding="utf-8") as sink_f:
+                        sink_f.write(json.dumps(event) + "\n")
                 newly_logged_crates.append(event)
                 print(f"[CONVEYOR GATE] Logged Crate #{self.lifetime_crates_counted}: {track.crate_verdict} | Vol: {vol_l}L")
 
@@ -388,7 +396,7 @@ class ConveyorCrateTracker:
         if not observations:
             return {}
         # Take the most recent 15 observations and use median count per variant
-        recent = observations[-15:]
+        recent = list(observations)[-15:]
         all_variants = set().union(*recent)
         result = {}
         for var in all_variants:

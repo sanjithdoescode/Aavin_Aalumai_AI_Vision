@@ -17,7 +17,7 @@ const verdictStyles = {
 };
 
 export function KioskApp() {
-  const { stats, live, connectionLabel } = useSSE({ monitor: true });
+  const { stats, live, persistenceOk, journalPaused, pipelineError, countingActive, connectionLabel } = useSSE({ monitor: true });
   const { unavailable: cameraUnavailable, imageProps } = useCameraFeed();
   const [fullscreen, setFullscreen] = useState(false);
 
@@ -41,22 +41,33 @@ export function KioskApp() {
 
   const frame = live ? stats?.current_frame : undefined;
   const inferenceFps = frame?.inference_fps ?? frame?.fps;
-  const cameraPaused = frame?.pipeline_status === 'STALE' || frame?.is_stalled;
+  const persistenceDegraded = Boolean(live && (!persistenceOk || journalPaused));
+  const frameAgeStale = Boolean(
+    frame && (frame.frame_age_ms ?? 0) > 5000 && ['LIVE', 'SIM', 'REPLAY'].includes(frame.pipeline_status),
+  );
+  const cameraError = Boolean(pipelineError || frame?.pipeline_status === 'ERROR');
+  const cameraPaused = frame?.pipeline_status === 'STALE' || frame?.is_stalled || frameAgeStale;
   const cameraStandby = frame?.pipeline_status === 'STANDBY';
   const cameraStarting = frame?.pipeline_status === 'INIT';
-  const hasCrate = Boolean(frame?.has_crate && !cameraUnavailable && !cameraPaused && !cameraStandby && !cameraStarting);
-  const verdictLevel = !live || cameraUnavailable || cameraPaused || cameraStandby
+  const hasCrate = Boolean(
+    frame?.has_crate && !persistenceDegraded && !cameraError && !cameraUnavailable && !cameraPaused && !cameraStandby && !cameraStarting,
+  );
+  const verdictLevel = !live || cameraUnavailable || cameraPaused || cameraStandby || persistenceDegraded
     ? 'warn'
-    : hasCrate ? frame?.verdict_level ?? 'normal' : 'normal';
+    : cameraError
+      ? 'defect'
+      : hasCrate ? frame?.verdict_level ?? 'normal' : 'normal';
   const verdictStyle = verdictStyles[verdictLevel];
   const VerdictIcon = verdictStyle.icon;
   const ConnectionIcon = live ? Wifi : WifiOff;
-  const conveyorState = cameraUnavailable || cameraPaused || cameraStandby || cameraStarting
+  const conveyorState = persistenceDegraded || cameraError || cameraUnavailable || cameraPaused || cameraStandby || cameraStarting
     ? undefined
     : frame?.conveyor_state;
 
   let verdict = 'Awaiting crate';
   if (!live) verdict = 'Waiting for live data';
+  else if (persistenceDegraded) verdict = 'Persistence degraded';
+  else if (cameraError) verdict = 'Vision pipeline error';
   else if (cameraUnavailable) verdict = 'Camera feed unavailable';
   else if (cameraPaused) verdict = 'Camera feed paused';
   else if (cameraStandby) verdict = 'Camera standby';
@@ -82,7 +93,7 @@ export function KioskApp() {
             </div>
           </div>
           <div className="flex items-center gap-2 sm:gap-3">
-            <span role="status" className={`inline-flex items-center gap-2 rounded-full border px-3 py-1.5 text-sm font-bold sm:text-base ${live ? 'border-emerald-200 bg-emerald-50 text-emerald-800' : 'border-amber-200 bg-amber-50 text-amber-900'}`}>
+            <span role="status" className={`inline-flex items-center gap-2 rounded-full border px-3 py-1.5 text-sm font-bold sm:text-base ${countingActive ? 'border-emerald-200 bg-emerald-50 text-emerald-800' : 'border-amber-200 bg-amber-50 text-amber-900'}`}>
               <ConnectionIcon aria-hidden="true" className="size-4" />
               {connectionLabel}
             </span>
@@ -110,7 +121,7 @@ export function KioskApp() {
                 Conveyor camera
               </h2>
               <span className={`rounded-full border px-3 py-1 text-sm font-bold ${conveyorState === 'MOVING' ? 'border-emerald-200 bg-emerald-50 text-emerald-800' : 'border-slate-200 bg-slate-50 text-slate-700'}`}>
-                {(frame?.decode_mode === 'SIM' || frame?.pipeline_status === 'SIM') && 'Simulation · '}{conveyorState ? `Belt ${conveyorState.toLowerCase()}` : 'Belt status unavailable'}
+                {(frame?.decode_mode === 'SIM' || frame?.pipeline_status === 'SIM') ? 'Simulation · ' : frame?.pipeline_status === 'REPLAY' ? 'Replay · ' : ''}{conveyorState ? `Belt ${conveyorState.toLowerCase()}` : 'Belt status unavailable'}
               </span>
             </div>
             <div className="relative aspect-video min-w-0 flex-1 bg-slate-950 lg:aspect-auto lg:min-h-[clamp(12rem,35dvh,20rem)]">
@@ -140,7 +151,11 @@ export function KioskApp() {
                     <span className="rounded-full bg-emerald-700 px-3 py-0.5 text-xs font-bold tracking-wide text-white uppercase xl:text-sm">Pass Locked</span>
                   )}
                   <span className="rounded-full border border-current/20 bg-white/75 px-3 py-0.5 text-xs font-bold tracking-wide uppercase xl:text-sm">
-                    {stats?.error_correction_enabled === false ? 'Pure Vision' : '±1 Precision'}
+                    {stats?.strict_counting
+                      ? 'Strict Pure Vision'
+                      : (stats?.effective_error_correction === false || stats?.error_correction_enabled === false)
+                        ? 'Pure Vision'
+                        : '±1 Precision'}
                   </span>
                 </div>
               </div>

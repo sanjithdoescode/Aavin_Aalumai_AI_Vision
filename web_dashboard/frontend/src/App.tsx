@@ -32,7 +32,7 @@ async function mutate<T>(request: Promise<T>, pending: string, success: string |
 export function App() {
   const path = useDashboardPath();
   const showTelemetry = path !== '/audit';
-  const { stats, crates, cratesLoaded, alerts, errors, live, connectionLabel, refreshCrates, retry } = useSSE({ showTelemetry });
+  const { stats, crates, cratesLoaded, alerts, errors, live, persistenceOk, journalPaused, pipelineError, countingActive, connectionLabel, refreshCrates, retry } = useSSE({ showTelemetry });
   const [authenticated, setAuthenticated] = useState(false);
   const [showAuthModal, setShowAuthModal] = useState(false);
   const [tokenInput, setTokenInput] = useState('');
@@ -75,9 +75,19 @@ export function App() {
   }
 
   async function handleLogout() {
-    await logoutOperator().catch(() => {});
-    setAuthenticated(false);
-    toast.success('Operator session locked.');
+    try {
+      const res = await logoutOperator();
+      const stillAuthed = Boolean(res?.authenticated);
+      setAuthenticated(stillAuthed);
+      if (stillAuthed) {
+        toast.error('Server did not confirm logout. Operator session remains unlocked.');
+      } else {
+        toast.success('Operator session locked.');
+      }
+    } catch (error) {
+      const message = error instanceof Error ? error.message : 'Unable to reach server.';
+      toast.error(`Server logout failed (${message}). Operator session may still be active — retry.`);
+    }
   }
 
   async function inspect() {
@@ -96,6 +106,7 @@ export function App() {
     return result;
   }
 
+  const persistenceDegraded = Boolean(stats && (!persistenceOk || journalPaused));
   const dataFailed = (path === '/audit' && errors.crates)
     || (['/', '/quality', '/analytics', '/settings'].includes(path) && !live && errors.stats);
 
@@ -119,7 +130,7 @@ export function App() {
   );
 
   return (
-    <Navbar path={path} live={live} connectionLabel={connectionLabel} authControls={authControls}>
+    <Navbar path={path} live={live} degraded={!countingActive} connectionLabel={connectionLabel} authControls={authControls}>
       {showAuthModal && (
         <div role="dialog" aria-modal="true" aria-labelledby="operator-auth-title" className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/50 p-4">
           <form onSubmit={submitOperatorToken} className="w-full max-w-md space-y-4 rounded-xl border border-slate-200 bg-white p-6 shadow-xl">
@@ -154,6 +165,21 @@ export function App() {
         <div role="status" className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-300 bg-amber-50 p-3 text-sm text-amber-950">
           <span>Some dashboard data could not be refreshed.</span>
           <Button variant="secondary" size="sm" onClick={retry}>Retry</Button>
+        </div>
+      )}
+      {persistenceDegraded && (
+        <div role="alert" className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-rose-300 bg-rose-50 p-3 text-sm font-semibold text-rose-950">
+          <span>
+            Persistence degraded: automated crate logging is paused until storage/outbox health recovers
+            {(stats?.quarantined_outbox_count ?? 0) > 0 ? ` · ${stats?.quarantined_outbox_count} quarantined` : ''}
+            {(stats?.unresolved_exits ?? 0) > 0 ? ` · ${stats?.unresolved_exits} unresolved exits` : ''}
+            {(stats?.pending_inspections ?? 0) > 0 ? ` · ${stats?.pending_inspections} pending` : ''}.
+          </span>
+        </div>
+      )}
+      {pipelineError && (
+        <div role="alert" className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-rose-300 bg-rose-50 p-3 text-sm font-semibold text-rose-950">
+          <span>Vision pipeline error: automated inspection is paused while recovery runs.</span>
         </div>
       )}
       <Suspense fallback={<p role="status" className="rounded-xl border border-slate-200 bg-white p-5">Loading view…</p>}>

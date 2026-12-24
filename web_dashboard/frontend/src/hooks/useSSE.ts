@@ -162,9 +162,38 @@ export function useSSE({ monitor = false, showTelemetry = true } = {}) {
   }, [monitor, statsStore]);
 
   const live = connected && receivedTick && !tickExpired;
-  const connectionLabel = live ? 'Live data' : streamError ? 'Reconnecting' : receivedTick ? 'Data delayed' : 'Connecting';
+  const frame = stats?.current_frame;
+  const frameAgeStale = Boolean(
+    frame && (frame.frame_age_ms ?? 0) > 5000 && ['LIVE', 'SIM', 'REPLAY'].includes(frame.pipeline_status),
+  );
+  const pipelineError = frame?.pipeline_status === 'ERROR';
+  const persistenceOk = stats?.persistence_ok ?? true;
+  const journalPaused = Boolean(
+    stats?.journal_paused
+    || stats?.journal_blocked
+    || (stats?.quarantined_outbox_count ?? 0) > 0
+    || (stats?.unresolved_exits ?? 0) > 0,
+  );
+  const cameraStalled = Boolean(frame?.is_stalled || frame?.pipeline_status === 'STALE' || frameAgeStale);
+  const cameraStandby = frame?.pipeline_status === 'STANDBY' || frame?.pipeline_status === 'INIT';
+  const countingActive = live && (stats?.counting_active ?? (
+    persistenceOk && !journalPaused && !pipelineError && !cameraStalled && !cameraStandby
+  ));
+  const connectionLabel = !live
+    ? (streamError ? 'Reconnecting' : receivedTick ? 'Data delayed' : 'Connecting')
+    : !persistenceOk || journalPaused
+      ? 'Persistence degraded'
+      : pipelineError
+        ? 'Pipeline error'
+        : cameraStalled
+          ? 'Camera paused'
+          : cameraStandby
+            ? 'Camera standby'
+            : 'Live data';
   return {
-    stats, crates, cratesLoaded, alerts, errors, live, connectionLabel,
+    stats, crates, cratesLoaded, alerts, errors, live,
+    persistenceOk, journalPaused, pipelineError, countingActive,
+    connectionLabel,
     refreshCrates: useCallback(() => refresh.current('crates'), []),
     retry: useCallback(() => refresh.current(), []),
   };

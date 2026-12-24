@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, VecDeque};
+use std::time::Instant;
 
 use aavin_core::{BgrImage, expected_crate_pkts, resolve_crate_capacity};
 
@@ -161,11 +162,30 @@ fn median_f64(vals: &mut [f64]) -> f64 {
     }
 }
 
+#[derive(Debug, Clone)]
+pub struct LoggedOccupancy {
+    pub track_id: i64,
+    pub bbox: [i32; 4],
+    pub center: (f64, f64),
+    pub entry_center: (f64, f64),
+    pub velocity: (f64, f64),
+    pub dominant_id: String,
+    pub packet_count: i64,
+    pub last_seen_step: u64,
+    pub last_seen_at: Instant,
+    pub entered_center_gate: bool,
+    pub is_passed_locked: bool,
+    pub locked_result: Option<LockedResult>,
+    pub was_stall: bool,
+}
+
 /// Exact port of `web_dashboard/app.py:CrateAccuracyRegulator`.
 pub struct CrateAccuracyRegulator {
     pub next_id: i64,
     pub tracks: BTreeMap<i64, CrateTrackRecord>,
     pub pending_exits: BTreeMap<i64, ExitRecord>,
+    pub logged_occupancy: VecDeque<LoggedOccupancy>,
+    pub frame_step: u64,
     pub max_disappeared: i64,
     pub exit_disappear_frames: i64,
     pub iou_thresh: f64,
@@ -190,6 +210,8 @@ impl CrateAccuracyRegulator {
             next_id: 1,
             tracks: BTreeMap::new(),
             pending_exits: BTreeMap::new(),
+            logged_occupancy: VecDeque::with_capacity(32),
+            frame_step: 0,
             max_disappeared,
             exit_disappear_frames: exit_disappear_frames.max(1),
             iou_thresh,
@@ -207,6 +229,8 @@ impl CrateAccuracyRegulator {
         self.next_id = 1;
         self.tracks.clear();
         self.pending_exits.clear();
+        self.logged_occupancy.clear();
+        self.frame_step = 0;
         self.motion_axis = "auto".to_string();
         self.axis_votes.clear();
         self.ref_w_samples.clear();
@@ -214,6 +238,57 @@ impl CrateAccuracyRegulator {
         self.ref_crate_w = None;
         self.ref_crate_h = None;
         self.roi_span_reject_streak = 0;
+    }
+
+    /// Preserve bounded logged occupancy across live camera stalls/reconnects while
+    /// discarding transient unlogged tracks and keeping monotonic track IDs.
+    pub fn on_camera_reconnect_or_stall(&mut self, img_w: usize, img_h: usize, belt_direction: &str) {
+        let now = Instant::now();
+        let mut to_archive = Vec::new();
+        for tr in self.tracks.values() {
+            if tr.is_logged && !self.has_track_exited_frame(tr, img_w, img_h, belt_direction) {
+                to_archive.push(Self::build_logged_occupancy(tr, self.frame_step, now, true));
+            }
+        }
+        for occ in to_archive {
+            push_bounded(&mut self.logged_occupancy, occ, 32);
+        }
+        self.tracks.clear();
+        self.pending_exits.clear();
+        self.roi_span_reject_streak = 0;
+    }
+
+    fn build_logged_occupancy(
+        tr: &CrateTrackRecord,
+        last_seen_step: u64,
+        last_seen_at: Instant,
+        was_stall: bool,
+    ) -> LoggedOccupancy {
+        let dom = tr
+            .locked_result
+            .as_ref()
+            .map(|l| l.dominant_id.clone())
+            .unwrap_or_else(|| "none".to_string());
+        let pkts = tr
+            .locked_result
+            .as_ref()
+            .map(|l| l.verified_packets)
+            .unwrap_or(tr.raw_optical_packets);
+        LoggedOccupancy {
+            track_id: tr.track_id,
+            bbox: tr.bbox,
+            center: tr.center,
+            entry_center: tr.entry_center.unwrap_or(tr.center),
+            velocity: tr.velocity,
+            dominant_id: dom,
+            packet_count: pkts,
+            last_seen_step,
+            last_seen_at,
+            entered_center_gate: tr.entered_center_gate,
+            is_passed_locked: tr.is_passed_locked,
+            locked_result: tr.locked_result.clone(),
+            was_stall,
+        }
     }
 
     pub fn get_reference_crate_size(&self) -> (Option<f64>, Option<f64>) {
@@ -575,7 +650,7 @@ impl CrateAccuracyRegulator {
         let my = ((fh * 0.045) as i32).max(20);
         let [bx1, by1, bx2, by2] = track.bbox;
         let (cx, cy) = track.center;
-        let (vx, vy) = track.velocity;
+        let (_vx, _vy) = track.velocity;
         let (entry_cx, entry_cy) = track.entry_center.unwrap_or(track.center);
         let net_dx = cx - entry_cx;
         let net_dy = cy - entry_cy;
@@ -583,53 +658,57 @@ impl CrateAccuracyRegulator {
         if self.motion_axis == "horizontal" {
             let dir = if belt_direction == "ltr" || belt_direction == "rtl" {
                 belt_direction
-            } else if net_dx >= 0.08 * fw {
+            } else if net_dx >= 0.08 * fw && entry_cx <= 0.62 * fw {
                 "ltr"
-            } else if net_dx <= -0.08 * fw {
-                "rtl"
-            } else if vx >= 0.6 {
-                "ltr"
-            } else if vx <= -0.6 {
+            } else if net_dx <= -0.08 * fw && entry_cx >= 0.38 * fw {
                 "rtl"
             } else {
                 return false;
             };
             if dir == "ltr" {
+                if entry_cx > 0.68 * fw {
+                    return false;
+                }
                 let at_exit = bx2 >= img_w as i32 - mx || cx >= 0.74 * fw;
                 let cleared = track.frames_since_seen >= self.exit_disappear_frames && at_exit;
                 let far = bx1 as f64 >= 0.88 * fw || cx >= 0.92 * fw;
-                return cleared || far;
+                return (cleared || far) && net_dx >= 0.0;
+            }
+            if entry_cx < 0.32 * fw {
+                return false;
             }
             let at_exit = bx1 <= mx || cx <= 0.26 * fw;
             let cleared = track.frames_since_seen >= self.exit_disappear_frames && at_exit;
             let far = bx2 as f64 <= 0.12 * fw || cx <= 0.08 * fw;
-            return cleared || far;
+            return (cleared || far) && net_dx <= 0.0;
         }
 
         if self.motion_axis == "vertical" {
             let dir = if belt_direction == "ttb" || belt_direction == "btt" {
                 belt_direction
-            } else if net_dy >= 0.08 * fh {
+            } else if net_dy >= 0.08 * fh && entry_cy <= 0.62 * fh {
                 "ttb"
-            } else if net_dy <= -0.08 * fh {
-                "btt"
-            } else if vy >= 0.6 {
-                "ttb"
-            } else if vy <= -0.6 {
+            } else if net_dy <= -0.08 * fh && entry_cy >= 0.38 * fh {
                 "btt"
             } else {
                 return false;
             };
             if dir == "ttb" {
+                if entry_cy > 0.68 * fh {
+                    return false;
+                }
                 let at_exit = by2 >= img_h as i32 - my || cy >= 0.74 * fh;
                 let cleared = track.frames_since_seen >= self.exit_disappear_frames && at_exit;
                 let far = by1 as f64 >= 0.88 * fh || cy >= 0.92 * fh;
-                return cleared || far;
+                return (cleared || far) && net_dy >= 0.0;
+            }
+            if entry_cy < 0.32 * fh {
+                return false;
             }
             let at_exit = by1 <= my || cy <= 0.26 * fh;
             let cleared = track.frames_since_seen >= self.exit_disappear_frames && at_exit;
             let far = by2 as f64 <= 0.12 * fh || cy <= 0.08 * fh;
-            return cleared || far;
+            return (cleared || far) && net_dy <= 0.0;
         }
 
         let bw = (bx2 - bx1).max(1) as f64;
@@ -834,6 +913,13 @@ impl CrateAccuracyRegulator {
         if axis_hint == "horizontal" || axis_hint == "vertical" {
             self.motion_axis = axis_hint.to_string();
         }
+        self.frame_step += 1;
+        let now_instant = Instant::now();
+        self.logged_occupancy.retain(|occ| {
+            let max_frames = if occ.was_stall { 180 } else { 150 };
+            self.frame_step.saturating_sub(occ.last_seen_step) <= max_frames
+                && now_instant.duration_since(occ.last_seen_at).as_secs_f64() <= 15.0
+        });
 
         // Step 1: Kalman predict all active tracks
         let track_ids: Vec<i64> = self.tracks.keys().copied().collect();
@@ -949,11 +1035,39 @@ impl CrateAccuracyRegulator {
                 tr.center = (cx, cy);
                 tr.frames_seen += 1;
                 tr.frames_since_seen = 0;
+
+                // If a genuinely new unlogged track from upstream traverses into an old logged
+                // occupancy zone, clear that old occupancy so consecutive crates are never masked.
+                if !tr.is_logged && tr.frames_seen >= 3 {
+                    let entry_c = tr.entry_center.unwrap_or(tr.center);
+                    let diag_c = ((c_box[2] - c_box[0]) as f64)
+                        .hypot((c_box[3] - c_box[1]) as f64)
+                        .max(40.0);
+                    self.logged_occupancy.retain(|occ| {
+                        let overlaps = Self::compute_iou(c_box, occ.bbox) >= 0.30
+                            || (cx - occ.center.0).hypot(cy - occ.center.1) <= 0.35 * diag_c;
+                        let distinct_origin =
+                            (entry_c.0 - occ.center.0).hypot(entry_c.1 - occ.center.1) >= 0.45 * diag_c;
+                        !(overlaps && distinct_origin)
+                    });
+                }
                 matched_tid
             } else {
+                let matched_occ_idx = self.find_matching_logged_occupancy(cr, now_instant);
                 let new_tid = self.next_id;
                 self.next_id += 1;
-                self.tracks.insert(new_tid, CrateTrackRecord::new(new_tid, c_box, (cx, cy)));
+                let mut new_tr = CrateTrackRecord::new(new_tid, c_box, (cx, cy));
+                if let Some(occ_idx) = matched_occ_idx
+                    && let Some(occ) = self.logged_occupancy.remove(occ_idx)
+                {
+                    new_tr.is_logged = true;
+                    new_tr.entered_center_gate = occ.entered_center_gate;
+                    new_tr.is_passed_locked = occ.is_passed_locked;
+                    new_tr.locked_result = occ.locked_result;
+                    new_tr.entry_center = Some(occ.entry_center);
+                    new_tr.velocity = occ.velocity;
+                }
+                self.tracks.insert(new_tid, new_tr);
                 matched_track_ids.insert(new_tid);
                 new_tid
             };
@@ -1038,6 +1152,17 @@ impl CrateAccuracyRegulator {
                         }
                     }
                     self.roi_span_reject_streak = 0;
+                    // Only geometry may establish center-gate entry.
+                    let in_center_band = if self.motion_axis == "horizontal" {
+                        cx >= 0.26 * img_w as f64 && cx <= 0.68 * img_w as f64
+                    } else if self.motion_axis == "vertical" {
+                        cy >= 0.26 * img_h as f64 && cy <= 0.68 * img_h as f64
+                    } else {
+                        true
+                    };
+                    if in_center_band && tr.consecutive_roi_frames >= 3 {
+                        tr.entered_center_gate = true;
+                    }
                 } else {
                     tr.consecutive_roi_frames = 0;
                     if !tr.entered_center_gate && !tr.is_passed_locked {
@@ -1075,15 +1200,18 @@ impl CrateAccuracyRegulator {
 
             let is_passed_locked_with_result = {
                 let tr = &self.tracks[&tid];
-                tr.is_passed_locked && tr.locked_result.is_some()
+                (tr.is_passed_locked || tr.is_logged) && tr.locked_result.is_some()
             };
             let has_roi_obs = !self.tracks[&tid].roi_observations.is_empty();
             let has_locked_result = self.tracks[&tid].locked_result.is_some();
 
             if is_passed_locked_with_result {
+                let is_strict_pass_lock = self.tracks[&tid].is_passed_locked;
                 let tr = self.tracks.get_mut(&tid).unwrap();
                 let lr = tr.locked_result.as_ref().unwrap().clone();
-                tr.raw_optical_packets = lr.raw_optical_packets;
+                if is_strict_pass_lock {
+                    tr.raw_optical_packets = lr.raw_optical_packets;
+                }
                 tr.temporal_smoothed_packets = lr.temporal_smoothed_packets;
                 tr.verified_packets = lr.verified_packets;
                 tr.expected_packets = lr.expected_packets;
@@ -1135,14 +1263,15 @@ impl CrateAccuracyRegulator {
                     tr.pass_confirm_frames = (tr.pass_confirm_frames - 1).max(0);
                 }
 
-                let lock_ready = tr.consecutive_roi_frames >= 6
-                    || (tr.entered_center_gate && tr.frames_in_roi >= 6);
+                let lock_ready = tr.entered_center_gate
+                    && (tr.consecutive_roi_frames >= 6 || tr.frames_in_roi >= 6);
                 let pass_lock_ready = in_roi
+                    && tr.entered_center_gate
                     && consensus.dominant_id != "empty_crate"
                     && is_pure_cons
                     && consensus.verified_packets == consensus.expected_packets
                     && tr.pass_confirm_frames >= 5
-                    && (tr.entered_center_gate || tr.frames_in_roi >= 5);
+                    && tr.frames_in_roi >= 5;
 
                 if lock_ready || pass_lock_ready {
                     tr.locked_result = Some(LockedResult {
@@ -1159,7 +1288,6 @@ impl CrateAccuracyRegulator {
                     });
                     if pass_lock_ready {
                         tr.is_passed_locked = true;
-                        tr.entered_center_gate = true;
                     }
                 }
 
@@ -1241,22 +1369,13 @@ impl CrateAccuracyRegulator {
 
             if self.motion_axis == "horizontal" {
                 let in_band = cx >= 0.26 * img_w as f64 && cx <= 0.68 * img_w as f64;
-                if in_band && tr.in_roi && tr.consecutive_roi_frames >= 3 {
-                    tr.entered_center_gate = true;
-                }
                 let exiting_with_lock = !tr.in_roi && tr.entered_center_gate && tr.locked_result.is_some();
                 cr.in_center_gate = (in_band && tr.in_roi && tr.consecutive_roi_frames >= 3) || exiting_with_lock;
             } else if self.motion_axis == "vertical" {
                 let in_band = cy >= 0.26 * img_h as f64 && cy <= 0.68 * img_h as f64;
-                if in_band && tr.in_roi && tr.consecutive_roi_frames >= 3 {
-                    tr.entered_center_gate = true;
-                }
                 let exiting_with_lock = !tr.in_roi && tr.entered_center_gate && tr.locked_result.is_some();
                 cr.in_center_gate = (in_band && tr.in_roi && tr.consecutive_roi_frames >= 3) || exiting_with_lock;
             } else {
-                if tr.in_roi && tr.consecutive_roi_frames >= 3 {
-                    tr.entered_center_gate = true;
-                }
                 cr.in_center_gate = tr.in_roi && tr.consecutive_roi_frames >= 3;
             }
         }
@@ -1270,13 +1389,29 @@ impl CrateAccuracyRegulator {
                 {
                     let tr = self.tracks.get_mut(&tid).unwrap();
                     tr.frames_since_seen += 1;
+                    tr.in_roi = false;
+                    tr.consecutive_roi_frames = 0;
+                    if !tr.entered_center_gate && !tr.is_passed_locked {
+                        tr.frames_in_roi = 0;
+                        tr.roi_history.clear();
+                        tr.roi_variant_history.clear();
+                        tr.roi_observations.clear();
+                        tr.locked_result = None;
+                        tr.pass_confirm_frames = 0;
+                        tr.best_snapshot_frame = None;
+                        tr.best_snapshot_score = (-1, -1, -1, -1, -1e9);
+                    }
                     if tr.frames_since_seen > self.max_disappeared {
                         should_delete = true;
                     }
                 }
                 if should_delete {
                     let tr = &self.tracks[&tid];
-                    if self.is_track_qualified_for_exit(tr, 6)
+                    if tr.is_logged && !self.has_track_exited_frame(tr, img_w, img_h, "auto") {
+                        let last_seen_step = self.frame_step.saturating_sub(tr.frames_since_seen as u64);
+                        let occ = Self::build_logged_occupancy(tr, last_seen_step, now_instant, false);
+                        push_bounded(&mut self.logged_occupancy, occ, 32);
+                    } else if self.is_track_qualified_for_exit(tr, 6)
                         && self.has_track_exited_frame(tr, img_w, img_h, "auto")
                         && !self.pending_exits.contains_key(&tid)
                     {
@@ -1294,5 +1429,87 @@ impl CrateAccuracyRegulator {
         // journal. Evicting here could drop a qualified exit before it is staged.
 
         (displacements, vectors)
+    }
+
+    fn find_matching_logged_occupancy(&self, cr: &SegmentedCrate, now: Instant) -> Option<usize> {
+        let cr_w = (cr.bbox[2] - cr.bbox[0]).max(1) as f64;
+        let cr_h = (cr.bbox[3] - cr.bbox[1]).max(1) as f64;
+        let diag = cr_w.hypot(cr_h).max(40.0);
+        let cr_dom = if !cr.dominant_id.is_empty() {
+            cr.dominant_id.as_str()
+        } else {
+            cr.variant_counts
+                .iter()
+                .max_by_key(|&(_, v)| *v)
+                .map(|(k, _)| k.as_str())
+                .unwrap_or("none")
+        };
+
+        let mut best: Option<(usize, f64)> = None;
+        for (idx, occ) in self.logged_occupancy.iter().enumerate() {
+            let occ_w = (occ.bbox[2] - occ.bbox[0]).max(1) as f64;
+            let occ_h = (occ.bbox[3] - occ.bbox[1]).max(1) as f64;
+            let w_ratio = cr_w / occ_w;
+            let h_ratio = cr_h / occ_h;
+            if !(0.55..=1.80).contains(&w_ratio) || !(0.55..=1.80).contains(&h_ratio) {
+                continue;
+            }
+            let appearance_ok = occ.dominant_id == "none"
+                || occ.dominant_id == "empty_crate"
+                || cr_dom == "none"
+                || cr.total_optical_packets < 3
+                || occ.dominant_id == cr_dom;
+            if !appearance_ok {
+                continue;
+            }
+
+            let dt_frames = self.frame_step.saturating_sub(occ.last_seen_step) as f64;
+            let dt_secs = now.duration_since(occ.last_seen_at).as_secs_f64();
+            let v_mag = occ.velocity.0.hypot(occ.velocity.1);
+            let iou_static = Self::compute_iou(cr.bbox, occ.bbox);
+            let dist_static = (cr.center.0 - occ.center.0).hypot(cr.center.1 - occ.center.1);
+
+            let matched = if occ.was_stall {
+                if iou_static >= 0.45 || dist_static <= 0.30 * diag {
+                    dt_secs <= 15.0
+                } else if v_mag >= 1.5 && dt_secs <= 2.5 {
+                    let dx = cr.center.0 - occ.center.0;
+                    let dy = cr.center.1 - occ.center.1;
+                    let forward_dot = dx * occ.velocity.0 + dy * occ.velocity.1;
+                    let perp = ((dx * occ.velocity.1 - dy * occ.velocity.0).abs()) / v_mag;
+                    forward_dot > 0.0 && dist_static <= 0.85 * diag && perp <= 0.30 * diag
+                } else {
+                    false
+                }
+            } else if v_mag < 2.5 {
+                dt_frames <= 150.0 && (iou_static >= 0.35 || dist_static <= 0.40 * diag)
+            } else if dt_frames <= 45.0 {
+                let pred_cx = occ.center.0 + occ.velocity.0 * dt_frames;
+                let pred_cy = occ.center.1 + occ.velocity.1 * dt_frames;
+                let sx = (pred_cx - occ.center.0).round() as i32;
+                let sy = (pred_cy - occ.center.1).round() as i32;
+                let pred_box = [
+                    occ.bbox[0] + sx,
+                    occ.bbox[1] + sy,
+                    occ.bbox[2] + sx,
+                    occ.bbox[3] + sy,
+                ];
+                let iou_pred = Self::compute_iou(cr.bbox, pred_box);
+                let dist_pred = (cr.center.0 - pred_cx).hypot(cr.center.1 - pred_cy);
+                let forward_dot =
+                    (cr.center.0 - occ.center.0) * occ.velocity.0 + (cr.center.1 - occ.center.1) * occ.velocity.1;
+                (iou_pred >= 0.25 || dist_pred <= 0.45 * diag) && forward_dot >= -0.15 * diag * v_mag
+            } else {
+                false
+            };
+
+            if matched {
+                let score = dist_static - iou_static * diag;
+                if best.is_none_or(|(_, best_score)| score < best_score) {
+                    best = Some((idx, score));
+                }
+            }
+        }
+        best.map(|(idx, _)| idx)
     }
 }

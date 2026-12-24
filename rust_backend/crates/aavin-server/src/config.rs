@@ -1,7 +1,37 @@
 use std::env;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 pub const MAX_UPLOAD_BYTES: usize = 512 * 1024 * 1024; // 512 MiB
+
+/// Return true when `source_id` names a real production line camera (RTSP CCTV or USB/V4L2 webcam).
+pub fn source_is_production_eligible(source_id: &str) -> bool {
+    let lower = source_id.trim().to_ascii_lowercase();
+    if lower.is_empty()
+        || matches!(lower.as_str(), "-1" | "sim" | "simulation")
+        || lower.starts_with("file:")
+    {
+        return false;
+    }
+    matches!(lower.as_str(), "cctv" | "rtsp" | "network" | "hipc")
+        || lower.starts_with("rtsp://")
+        || lower.parse::<u32>().is_ok()
+}
+
+/// Return true only when `data_dir` is distinct from the default production `web_dashboard/` folder.
+pub fn is_isolated_data_dir(project_root: &Path, data_dir: &Path) -> bool {
+    let prod_dir = project_root.join("web_dashboard");
+    let prod_canon = std::fs::canonicalize(&prod_dir).unwrap_or(prod_dir);
+    let data_canon = std::fs::canonicalize(data_dir).unwrap_or_else(|_| {
+        if data_dir.is_absolute() {
+            data_dir.to_path_buf()
+        } else {
+            env::current_dir()
+                .unwrap_or_else(|_| PathBuf::from("."))
+                .join(data_dir)
+        }
+    });
+    data_canon != prod_canon && !data_canon.starts_with(&prod_canon)
+}
 
 #[derive(Debug, Clone)]
 pub struct ServerConfig {
@@ -29,6 +59,13 @@ pub struct ServerConfig {
     pub cors_allowed_origins: Vec<String>,
     pub min_free_disk_bytes: u64,
     pub max_upload_dir_bytes: u64,
+    pub allow_replay_persistence: bool,
+    pub video_max_loops: Option<u64>,
+    pub strict_counting_default: bool,
+    pub error_correction_default: bool,
+    pub roi_margin_default: f64,
+    pub conveyor_axis: String,
+    pub belt_direction: String,
 }
 
 impl ServerConfig {
@@ -102,6 +139,67 @@ impl ServerConfig {
             .ok()
             .and_then(|s| s.parse().ok())
             .unwrap_or(4 * 1024 * 1024 * 1024);
+        let requested_replay_persist = matches!(
+            env::var("AAVIN_ALLOW_REPLAY_PERSISTENCE").as_deref(),
+            Ok("1") | Ok("true") | Ok("TRUE") | Ok("yes") | Ok("YES")
+        );
+        let allow_replay_persistence = if requested_replay_persist {
+            if is_isolated_data_dir(&project_root, &data_dir) {
+                true
+            } else {
+                eprintln!(
+                    "[SECURITY] Ignoring AAVIN_ALLOW_REPLAY_PERSISTENCE on production data_dir {}",
+                    data_dir.display()
+                );
+                false
+            }
+        } else {
+            false
+        };
+        let video_max_loops: Option<u64> = env::var("AAVIN_VIDEO_MAX_LOOPS")
+            .ok()
+            .and_then(|s| s.parse::<u64>().ok())
+            .filter(|&n| n > 0);
+        let strict_counting_default = matches!(
+            env::var("AAVIN_STRICT_COUNTING")
+                .unwrap_or_default()
+                .trim()
+                .to_ascii_lowercase()
+                .as_str(),
+            "1" | "true" | "yes"
+        );
+        let error_correction_default = !matches!(
+            env::var("AAVIN_ERROR_CORRECTION")
+                .unwrap_or_else(|_| "1".to_string())
+                .trim()
+                .to_ascii_lowercase()
+                .as_str(),
+            "0" | "false" | "no"
+        );
+        let roi_margin_default = env::var("AAVIN_ROI_MARGIN")
+            .ok()
+            .and_then(|s| s.trim().parse::<f64>().ok())
+            .filter(|v| v.is_finite())
+            .map(|v| v.clamp(0.08, 0.35))
+            .unwrap_or(0.20);
+        let cfg_axis = env::var("AAVIN_CONVEYOR_AXIS")
+            .unwrap_or_else(|_| "auto".to_string())
+            .trim()
+            .to_ascii_lowercase();
+        let conveyor_axis = if matches!(cfg_axis.as_str(), "horizontal" | "vertical" | "auto") {
+            cfg_axis
+        } else {
+            "auto".to_string()
+        };
+        let cfg_dir = env::var("AAVIN_BELT_DIRECTION")
+            .unwrap_or_else(|_| "auto".to_string())
+            .trim()
+            .to_ascii_lowercase();
+        let belt_direction = if matches!(cfg_dir.as_str(), "auto" | "ltr" | "rtl" | "ttb" | "btt") {
+            cfg_dir
+        } else {
+            "auto".to_string()
+        };
 
         let args: Vec<String> = env::args().skip(1).collect();
         let mut i = 0;
@@ -186,6 +284,13 @@ impl ServerConfig {
             cors_allowed_origins,
             min_free_disk_bytes,
             max_upload_dir_bytes,
+            allow_replay_persistence,
+            video_max_loops,
+            strict_counting_default,
+            error_correction_default,
+            roi_margin_default,
+            conveyor_axis,
+            belt_direction,
         }
     }
 
@@ -223,6 +328,13 @@ impl ServerConfig {
             cors_allowed_origins: Vec::new(),
             min_free_disk_bytes: 64 * 1024 * 1024,
             max_upload_dir_bytes: 512 * 1024 * 1024,
+            allow_replay_persistence: false,
+            video_max_loops: None,
+            strict_counting_default: false,
+            error_correction_default: true,
+            roi_margin_default: 0.20,
+            conveyor_axis: "auto".to_string(),
+            belt_direction: "auto".to_string(),
         }
     }
 }

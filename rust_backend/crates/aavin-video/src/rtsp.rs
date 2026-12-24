@@ -57,6 +57,33 @@ pub struct GstRTSPReader {
     worker: Option<JoinHandle<()>>,
 }
 
+/// Select an installed RTSP NVDEC decoder, falling back cleanly when preferred
+/// decoder plugin is absent, or returning `None` if neither plugin or `rtspsrc` exists.
+pub fn select_rtsp_decoder(
+    caps: &std::collections::BTreeMap<String, bool>,
+    try_h264: bool,
+    alternate_already_failed: bool,
+) -> Option<bool> {
+    if !caps.get("rtspsrc").copied().unwrap_or(false) {
+        return None;
+    }
+    let has_265 = caps.get("nvh265dec").copied().unwrap_or(false);
+    let has_264 = caps.get("nvh264dec").copied().unwrap_or(false);
+    let desired_ok = if try_h264 { has_264 } else { has_265 };
+    if desired_ok && !alternate_already_failed {
+        return Some(try_h264);
+    }
+    let alt_h264 = !try_h264;
+    let alt_ok = if alt_h264 { has_264 } else { has_265 };
+    if alt_ok {
+        return Some(alt_h264);
+    }
+    if desired_ok {
+        return Some(try_h264);
+    }
+    None
+}
+
 impl GstRTSPReader {
     pub fn start(rtsp_url: String, cfg: RtspConfig) -> Self {
         let caps = check_gstreamer_capabilities();
@@ -65,13 +92,12 @@ impl GstRTSPReader {
         let frame_id = Arc::new(AtomicU64::new(0));
         let reconnect_count = Arc::new(AtomicU64::new(0));
         let last_frame_ms_epoch = Arc::new(Mutex::new(None));
-        let decode_mode = Arc::new(Mutex::new(
-            if caps.get("nvh265dec").copied().unwrap_or(false) {
-                "PROBING".to_string()
-            } else {
-                "UNAVAILABLE".to_string()
-            },
-        ));
+        let initial_mode = if select_rtsp_decoder(&caps, cfg.use_h264, false).is_some() {
+            "PROBING".to_string()
+        } else {
+            "UNSUPPORTED".to_string()
+        };
+        let decode_mode = Arc::new(Mutex::new(initial_mode));
         let slot = Arc::new(LatestFrameSlot::new());
 
         let r_run = Arc::clone(&running);
@@ -87,19 +113,22 @@ impl GstRTSPReader {
             .name("GstRTSPReader".to_string())
             .spawn(move || {
                 let mut try_h264 = cfg.use_h264;
+                let mut logged_unsupported = false;
                 while r_run.load(Ordering::Acquire) {
                     let caps = check_gstreamer_capabilities();
-                    let has_dec = if try_h264 {
-                        caps.get("nvh264dec").copied().unwrap_or(false)
-                    } else {
-                        caps.get("nvh265dec").copied().unwrap_or(false)
-                    };
-                    if !has_dec {
-                        *r_mode.lock().unwrap_or_else(|e| e.into_inner()) = "UNAVAILABLE".to_string();
-                        record_gst_diagnostic("NVDEC plugin unavailable for RTSP pipeline");
-                        sleep_interruptible(&r_run, cfg.reconnect_delay);
+                    let Some(selected_h264) = select_rtsp_decoder(&caps, try_h264, false) else {
+                        *r_mode.lock().unwrap_or_else(|e| e.into_inner()) = "UNSUPPORTED".to_string();
+                        if !logged_unsupported {
+                            logged_unsupported = true;
+                            record_gst_diagnostic(
+                                "Unsupported RTSP decoder configuration: neither nvh265dec nor nvh264dec (or rtspsrc) is installed",
+                            );
+                        }
+                        sleep_interruptible(&r_run, cfg.reconnect_delay.max(Duration::from_secs(2)));
                         continue;
-                    }
+                    };
+                    logged_unsupported = false;
+                    try_h264 = selected_h264;
 
                     *r_mode.lock().unwrap_or_else(|e| e.into_inner()) = if try_h264 {
                         "NVDEC-H264".to_string()

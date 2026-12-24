@@ -74,6 +74,9 @@ if [[ "$BACKEND" == "rust" ]]; then
     fi
 fi
 
+# Restrict newly created database, upload, log, and runtime file modes
+umask 0007
+
 # Open browser only for interactive desktop launches (skip under systemd / Unix socket mode)
 if [[ "${AAVIN_USE_SOCKET:-0}" != "1" && -n "${DISPLAY:-${WAYLAND_DISPLAY:-}}" && "${AAVIN_NO_BROWSER:-0}" != "1" ]]; then
     (

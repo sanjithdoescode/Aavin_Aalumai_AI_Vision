@@ -105,6 +105,7 @@ def test_auto_inspection_retries_a_failed_commit(monkeypatch):
     import app
 
     stream = app.VideoCameraStream(start_capture=False)
+    stream.source_type = "cctv"
     marked = []
     monkeypatch.setattr(stream.accuracy_regulator, "mark_logged", marked.append)
     monkeypatch.setattr(app.state, "last_logged_time", 0.0)
@@ -1370,7 +1371,7 @@ def test_manual_trigger_and_auto_exit_do_not_double_count_same_crate(monkeypatch
 
     blank = np.full((720, 1280, 3), 120, dtype=np.uint8)
     with app.camera_stream.switch_lock:
-        app.camera_stream.source_type = "sim"
+        app.camera_stream.source_type = "cctv"
         app.camera_stream._reset_motion_detector()
     monkeypatch.setattr(app.state, "auto_log_enabled", True)
     monkeypatch.setattr(app.state, "error_correction_enabled", False)
@@ -1594,6 +1595,7 @@ def test_inspection_journal_recovers_after_database_failure(tmp_path, monkeypatc
     from db import InspectionOutbox
 
     stream = app.VideoCameraStream(start_capture=False)
+    stream.source_type = "cctv"
     writer = app.InspectionWriter(tmp_path / "shots")
     monkeypatch.setattr(app, "snapshot_writer", writer)
     monkeypatch.setattr(app, "outbox", InspectionOutbox(tmp_path))
