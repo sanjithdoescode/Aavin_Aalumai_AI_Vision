@@ -214,15 +214,15 @@ const fades = (reduced: boolean) => ({
   exit: { opacity: 0, transition: reduced ? INSTANT : LEAVE },
 });
 
-function Fixed({ children, ...slot }: SlotProps & { children: ReactNode }) {
+const Fixed = memo(function Fixed({ children, ...slot }: SlotProps & { children: ReactNode }) {
   return (
     <motion.span {...shifts(slot)} className="inline-block">
       {children}
     </motion.span>
   );
-}
+});
 
-function Mark({
+const Mark = memo(function Mark({
   char,
   ref,
   ...slot
@@ -238,7 +238,7 @@ function Mark({
       {char}
     </motion.span>
   );
-}
+});
 
 const Digit = memo(function Digit({
   digit,
@@ -300,7 +300,7 @@ export type AnimatedCounterProps = Omit<
   suffix?: ReactNode;
 };
 
-export function AnimatedCounter({
+export const AnimatedCounter = memo(function AnimatedCounter({
   value,
   decimals = 0,
   duration = 0.6,
@@ -341,7 +341,10 @@ export function AnimatedCounter({
     [reduced, shape.pace],
   );
 
-  const slot: SlotProps = { reduced, dep: chars.length, shift };
+  const slot = useMemo<SlotProps>(
+    () => ({ reduced, dep: chars.length, shift }),
+    [reduced, chars.length, shift],
+  );
 
   return (
     <span
@@ -379,6 +382,6 @@ export function AnimatedCounter({
       {suffix != null && <Fixed {...slot}>{suffix}</Fixed>}
     </span>
   );
-}
+});
 
 export default AnimatedCounter;

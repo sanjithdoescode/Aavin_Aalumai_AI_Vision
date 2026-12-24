@@ -1,8 +1,10 @@
+import { memo } from 'react';
 import { Package, CheckCircle2, Droplets, IndianRupee, Layers } from 'lucide-react';
 import { AnimatedCounter } from '@/components/ui/animated-counter';
-import type { ProductionStats } from '../types';
+import { selectShiftKpis, useStatsSelector, type StatsStore } from '../hooks/useSSE';
 
-export function KpiStrip({ stats }: { stats: ProductionStats | null }) {
+export const KpiStrip = memo(function KpiStrip({ statsStore }: { statsStore: StatsStore }) {
+  const stats = useStatsSelector(statsStore, selectShiftKpis);
   const metrics = [
     {
       label: 'Crates inspected',
@@ -51,4 +53,4 @@ export function KpiStrip({ stats }: { stats: ProductionStats | null }) {
       ))}
     </dl>
   );
-}
+});

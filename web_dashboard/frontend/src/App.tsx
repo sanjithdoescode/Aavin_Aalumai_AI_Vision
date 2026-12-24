@@ -1,4 +1,4 @@
-import { lazy, Suspense, useEffect, useState, type FormEvent } from 'react';
+import { lazy, memo, Suspense, useCallback, useEffect, useMemo, useState, type FormEvent } from 'react';
 import { KeyRound, LogOut } from 'lucide-react';
 import { Navbar, navigateTo, useDashboardPath } from './components/Navbar';
 import { KpiStrip } from './components/KpiStrip';
@@ -6,7 +6,14 @@ import { LiveOperations } from './views/LiveOperations';
 import { Button } from '@/components/motion/button/base';
 import { NotificationStack, type NotificationStackItem } from '@/components/motion/notification-stack';
 import { Toaster, toast } from '@/components/ui/toast';
-import { useSSE } from './hooks/useSSE';
+import {
+  deriveConnectionInfo,
+  selectConnectionSlice,
+  selectHealthBannerState,
+  useSSE,
+  useStatsSelector,
+  type StatsStore,
+} from './hooks/useSSE';
 import { getAuthStatus, loginOperator, logoutOperator, postJson } from './lib/api';
 import { alertKey } from './lib/format';
 import type { CrateRecord } from './types';
@@ -29,10 +36,49 @@ async function mutate<T>(request: Promise<T>, pending: string, success: string |
   }
 }
 
+const HealthBanners = memo(function HealthBanners({
+  statsStore,
+  showTelemetry,
+}: {
+  statsStore: StatsStore;
+  showTelemetry: boolean;
+}) {
+  const {
+    persistenceDegraded,
+    pipelineError,
+    quarantinedOutboxCount,
+    unresolvedExits,
+    pendingInspections,
+  } = useStatsSelector(statsStore, selectHealthBannerState, { enabled: showTelemetry });
+
+  return (
+    <>
+      {persistenceDegraded && (
+        <div role="alert" className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-rose-300 bg-rose-50 p-3 text-sm font-semibold text-rose-950">
+          <span>
+            Persistence degraded: automated crate logging is paused until storage/outbox health recovers
+            {quarantinedOutboxCount > 0 ? ` · ${quarantinedOutboxCount} quarantined` : ''}
+            {unresolvedExits > 0 ? ` · ${unresolvedExits} unresolved exits` : ''}
+            {pendingInspections > 0 ? ` · ${pendingInspections} pending` : ''}.
+          </span>
+        </div>
+      )}
+      {pipelineError && (
+        <div role="alert" className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-rose-300 bg-rose-50 p-3 text-sm font-semibold text-rose-950">
+          <span>Vision pipeline error: automated inspection is paused while recovery runs.</span>
+        </div>
+      )}
+    </>
+  );
+});
+
 export function App() {
   const path = useDashboardPath();
   const showTelemetry = path !== '/audit';
-  const { stats, crates, cratesLoaded, alerts, errors, live, persistenceOk, journalPaused, pipelineError, countingActive, connectionLabel, refreshCrates, retry } = useSSE({ showTelemetry });
+  const { statsStore, crates, cratesLoaded, alerts, errors, live, streamError, receivedTick, refreshCrates, retry } = useSSE({ showTelemetry });
+  const connectionSlice = useStatsSelector(statsStore, selectConnectionSlice, { enabled: showTelemetry });
+  const { countingActive, connectionLabel } = deriveConnectionInfo(connectionSlice, live, streamError, receivedTick);
+
   const [authenticated, setAuthenticated] = useState(false);
   const [showAuthModal, setShowAuthModal] = useState(false);
   const [tokenInput, setTokenInput] = useState('');
@@ -74,7 +120,7 @@ export function App() {
     }
   }
 
-  async function handleLogout() {
+  const handleLogout = useCallback(async () => {
     try {
       const res = await logoutOperator();
       const stillAuthed = Boolean(res?.authenticated);
@@ -88,46 +134,54 @@ export function App() {
       const message = error instanceof Error ? error.message : 'Unable to reach server.';
       toast.error(`Server logout failed (${message}). Operator session may still be active — retry.`);
     }
-  }
+  }, []);
 
-  async function inspect() {
+  const openAuthModal = useCallback(() => setShowAuthModal(true), []);
+
+  const inspect = useCallback(async () => {
     const result = await mutate(postJson<{ crate: CrateRecord }>('/api/trigger_crate'), 'Inspecting crate…', (data) => `Crate ${data.crate.crate_id} inspected.`);
     if (result.ok) refreshCrates();
-  }
+  }, [refreshCrates]);
 
-  async function resetShift() {
+  const resetShift = useCallback(async () => {
     const result = await mutate(postJson('/api/reset_shift'), 'Resetting shift…', 'Shift counters reset.');
     if (result.ok) retry();
-  }
+  }, [retry]);
 
-  async function updateSettings(settings: { confidence_threshold?: number; auto_log_enabled?: boolean; error_correction_enabled?: boolean; camera_index?: string | number }) {
+  const updateSettings = useCallback(async (settings: { confidence_threshold?: number; auto_log_enabled?: boolean; error_correction_enabled?: boolean; camera_index?: string | number }) => {
     const result = await mutate(postJson('/api/settings', settings), 'Saving settings…', 'Settings saved.');
     if (result.ok) retry();
     return result;
-  }
+  }, [retry]);
 
-  const persistenceDegraded = Boolean(stats && (!persistenceOk || journalPaused));
+  const handleTogglePrecision = useCallback(
+    (enabled: boolean) => updateSettings({ error_correction_enabled: enabled }),
+    [updateSettings],
+  );
+
+  const handleViewAudit = useCallback(() => navigateTo('/audit'), []);
+
   const dataFailed = (path === '/audit' && errors.crates)
     || (['/', '/quality', '/analytics', '/settings'].includes(path) && !live && errors.stats);
 
-  const alertItems: NotificationStackItem[] = alerts.map((alert) => ({
+  const alertItems: NotificationStackItem[] = useMemo(() => alerts.map((alert) => ({
     id: alertKey(alert),
     title: alert.message,
     description: alert.crate_id && alert.crate_id !== 'N/A' ? `Crate ${alert.crate_id}` : undefined,
     trailing: alert.timestamp,
-  }));
+  })), [alerts]);
 
-  const authControls = authenticated ? (
+  const authControls = useMemo(() => (authenticated ? (
     <Button variant="secondary" size="sm" onClick={() => void handleLogout()} aria-label="Lock operator session">
       <LogOut aria-hidden="true" className="size-4" />
       <span className="hidden sm:inline">Lock</span>
     </Button>
   ) : (
-    <Button variant="secondary" size="sm" onClick={() => setShowAuthModal(true)} aria-label="Unlock operator controls">
+    <Button variant="secondary" size="sm" onClick={openAuthModal} aria-label="Unlock operator controls">
       <KeyRound aria-hidden="true" className="size-4" />
       <span className="hidden sm:inline">Unlock</span>
     </Button>
-  );
+  )), [authenticated, handleLogout, openAuthModal]);
 
   return (
     <Navbar path={path} live={live} degraded={!countingActive} connectionLabel={connectionLabel} authControls={authControls}>
@@ -167,39 +221,25 @@ export function App() {
           <Button variant="secondary" size="sm" onClick={retry}>Retry</Button>
         </div>
       )}
-      {persistenceDegraded && (
-        <div role="alert" className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-rose-300 bg-rose-50 p-3 text-sm font-semibold text-rose-950">
-          <span>
-            Persistence degraded: automated crate logging is paused until storage/outbox health recovers
-            {(stats?.quarantined_outbox_count ?? 0) > 0 ? ` · ${stats?.quarantined_outbox_count} quarantined` : ''}
-            {(stats?.unresolved_exits ?? 0) > 0 ? ` · ${stats?.unresolved_exits} unresolved exits` : ''}
-            {(stats?.pending_inspections ?? 0) > 0 ? ` · ${stats?.pending_inspections} pending` : ''}.
-          </span>
-        </div>
-      )}
-      {pipelineError && (
-        <div role="alert" className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-rose-300 bg-rose-50 p-3 text-sm font-semibold text-rose-950">
-          <span>Vision pipeline error: automated inspection is paused while recovery runs.</span>
-        </div>
-      )}
+      <HealthBanners statsStore={statsStore} showTelemetry={showTelemetry} />
       <Suspense fallback={<p role="status" className="rounded-xl border border-slate-200 bg-white p-5">Loading view…</p>}>
         {path === '/' && <>
           <LiveOperations
-            stats={stats}
+            statsStore={statsStore}
             live={live}
             onTriggerInspection={inspect}
             onResetShift={resetShift}
-            onTogglePrecision={(enabled) => updateSettings({ error_correction_enabled: enabled })}
+            onTogglePrecision={handleTogglePrecision}
           />
           <section aria-labelledby="shift-summary">
             <h2 id="shift-summary" className="mb-3 text-lg font-bold">{live ? 'Shift summary' : 'Last reported shift summary'}</h2>
-            <KpiStrip stats={stats} />
+            <KpiStrip statsStore={statsStore} />
           </section>
         </>}
-        {path === '/quality' && <QualityControl stats={stats} crates={crates} live={live} recordsState={errors.crates ? 'unavailable' : cratesLoaded ? 'loaded' : 'loading'} />}
+        {path === '/quality' && <QualityControl statsStore={statsStore} crates={crates} live={live} recordsState={errors.crates ? 'unavailable' : cratesLoaded ? 'loaded' : 'loading'} />}
         {path === '/audit' && <AuditLog crates={crates} loaded={cratesLoaded} unavailable={Boolean(errors.crates)} />}
-        {path === '/analytics' && <AnalyticsView stats={stats} live={live} />}
-        {path === '/settings' && <SettingsView stats={stats} live={live} onUpdateSettings={updateSettings} />}
+        {path === '/analytics' && <AnalyticsView statsStore={statsStore} live={live} />}
+        {path === '/settings' && <SettingsView statsStore={statsStore} live={live} onUpdateSettings={updateSettings} />}
       </Suspense>
       <div className="fixed bottom-4 right-4 z-40 w-[min(22rem,calc(100vw-2rem))]">
         <NotificationStack
@@ -208,7 +248,7 @@ export function App() {
           collapsedLabel="Recent alerts"
           expandedLabel="View audit log"
           emptyLabel={errors.alerts ? 'Alerts unavailable' : 'All caught up'}
-          onViewAll={() => navigateTo('/audit')}
+          onViewAll={handleViewAudit}
           className="shadow-lg"
         />
       </div>

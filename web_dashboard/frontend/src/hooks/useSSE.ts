@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from 'react';
 import { getJson } from '../lib/api';
 import { alertKey } from '../lib/format';
-import type { ProductionStats, CrateRecord, AlertItem } from '../types';
+import type { ProductionStats, CrateRecord, AlertItem, FrameStatus } from '../types';
 
 const LIVE_TIMEOUT_MS = 3500;
 
@@ -16,17 +16,80 @@ function mergeRecent<T>(newer: T[], older: T[], id: (item: T) => string, limit: 
 }
 
 const crateId = (crate: CrateRecord) => crate.crate_id;
-
-const noStats = () => null;
 const skipSubscription = () => () => {};
 
-function createStatsStore() {
-  let value: ProductionStats | null = null;
+export function shallowEqual<T>(a: T, b: T): boolean {
+  if (Object.is(a, b)) return true;
+  if (typeof a !== 'object' || a === null || typeof b !== 'object' || b === null) {
+    return false;
+  }
+  if (Array.isArray(a) || Array.isArray(b)) {
+    if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
+    for (let i = 0; i < a.length; i++) {
+      if (!Object.is(a[i], b[i])) return false;
+    }
+    return true;
+  }
+  const keysA = Object.keys(a as Record<string, unknown>);
+  const keysB = Object.keys(b as Record<string, unknown>);
+  if (keysA.length !== keysB.length) return false;
+  for (let i = 0; i < keysA.length; i++) {
+    const key = keysA[i];
+    if (
+      !Object.prototype.hasOwnProperty.call(b, key)
+      || !Object.is((a as Record<string, unknown>)[key], (b as Record<string, unknown>)[key])
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function stabilizeRecord<T extends Record<string, unknown> | undefined>(prev: T, next: T): T {
+  if (!prev || !next) return next;
+  return shallowEqual(prev, next) ? prev : next;
+}
+
+function stabilizeFrame(prev: FrameStatus | undefined, next: FrameStatus | undefined): FrameStatus | undefined {
+  if (!prev || !next) return next;
+  const breakdown = stabilizeRecord(prev.breakdown, next.breakdown);
+  const candidate = breakdown === next.breakdown ? next : { ...next, breakdown };
+  return shallowEqual(prev, candidate) ? prev : candidate;
+}
+
+function stabilizeStats(prev: ProductionStats | null, next: ProductionStats | null): ProductionStats | null {
+  if (!prev || !next) return next;
+  const variant_counts = stabilizeRecord(prev.variant_counts, next.variant_counts);
+  const crate_variant_counts = stabilizeRecord(prev.crate_variant_counts, next.crate_variant_counts);
+  const current_shift = prev.current_shift && next.current_shift && shallowEqual(prev.current_shift, next.current_shift)
+    ? prev.current_shift
+    : next.current_shift;
+  const current_frame = stabilizeFrame(prev.current_frame, next.current_frame) ?? next.current_frame;
+  const candidate: ProductionStats =
+    variant_counts === next.variant_counts
+    && crate_variant_counts === next.crate_variant_counts
+    && current_shift === next.current_shift
+    && current_frame === next.current_frame
+      ? next
+      : { ...next, variant_counts, crate_variant_counts, current_shift, current_frame };
+  return shallowEqual(prev, candidate) ? prev : candidate;
+}
+
+export interface StatsStore {
+  get: () => ProductionStats | null;
+  set: (next: ProductionStats | null) => void;
+  subscribe: (listener: () => void) => () => void;
+}
+
+export function createStatsStore(initial: ProductionStats | null = null): StatsStore {
+  let value: ProductionStats | null = initial;
   const listeners = new Set<() => void>();
   return {
     get: () => value,
     set(next: ProductionStats | null) {
-      value = next;
+      const stabilized = stabilizeStats(value, next);
+      if (Object.is(value, stabilized)) return;
+      value = stabilized;
       listeners.forEach((listener) => listener());
     },
     subscribe(listener: () => void) {
@@ -36,12 +99,204 @@ function createStatsStore() {
   };
 }
 
-export function useSSE({ monitor = false, showTelemetry = true } = {}) {
-  const [statsStore] = useState(createStatsStore);
-  const stats = useSyncExternalStore(
-    showTelemetry ? statsStore.subscribe : skipSubscription,
-    showTelemetry ? statsStore.get : noStats,
+export function useStatsSelector<T>(
+  store: StatsStore,
+  selector: (stats: ProductionStats | null) => T,
+  options?: { enabled?: boolean; equalityFn?: (a: T, b: T) => boolean },
+): T {
+  const enabled = options?.enabled ?? true;
+  const equalityFn = options?.equalityFn ?? shallowEqual;
+  const selectorRef = useRef(selector);
+  selectorRef.current = selector;
+  const equalityRef = useRef(equalityFn);
+  equalityRef.current = equalityFn;
+
+  const cacheRef = useRef<{
+    hasValue: boolean;
+    store: StatsStore | null;
+    enabled: boolean;
+    stats: ProductionStats | null;
+    selector: ((stats: ProductionStats | null) => T) | null;
+    value: T;
+  }>({
+    hasValue: false,
+    store: null,
+    enabled: true,
+    stats: null,
+    selector: null,
+    value: undefined as T,
+  });
+
+  const getSnapshot = useCallback(() => {
+    const currentStats = enabled ? store.get() : null;
+    const cache = cacheRef.current;
+    if (
+      cache.hasValue
+      && cache.store === store
+      && cache.enabled === enabled
+      && Object.is(cache.stats, currentStats)
+      && Object.is(cache.selector, selectorRef.current)
+    ) {
+      return cache.value;
+    }
+    const nextValue = selectorRef.current(currentStats);
+    if (cache.hasValue && equalityRef.current(cache.value, nextValue)) {
+      cache.store = store;
+      cache.enabled = enabled;
+      cache.stats = currentStats;
+      cache.selector = selectorRef.current;
+      return cache.value;
+    }
+    cache.hasValue = true;
+    cache.store = store;
+    cache.enabled = enabled;
+    cache.stats = currentStats;
+    cache.selector = selectorRef.current;
+    cache.value = nextValue;
+    return nextValue;
+  }, [store, enabled]);
+
+  return useSyncExternalStore(
+    enabled ? store.subscribe : skipSubscription,
+    getSnapshot,
+    getSnapshot,
   );
+}
+
+export function isFrameAgeStale(frame: FrameStatus | undefined | null): boolean {
+  return Boolean(
+    frame && (frame.frame_age_ms ?? 0) > 5000 && ['LIVE', 'SIM', 'REPLAY'].includes(frame.pipeline_status),
+  );
+}
+
+export function isJournalPaused(stats: ProductionStats | null): boolean {
+  return Boolean(
+    stats?.journal_paused
+    || stats?.journal_blocked
+    || (stats?.quarantined_outbox_count ?? 0) > 0
+    || (stats?.unresolved_exits ?? 0) > 0,
+  );
+}
+
+export function selectConnectionSlice(stats: ProductionStats | null) {
+  const frame = stats?.current_frame;
+  const frameAgeStale = isFrameAgeStale(frame);
+  const pipelineError = frame?.pipeline_status === 'ERROR';
+  const persistenceOk = stats?.persistence_ok ?? true;
+  const journalPaused = isJournalPaused(stats);
+  const cameraStalled = Boolean(frame?.is_stalled || frame?.pipeline_status === 'STALE' || frameAgeStale);
+  const cameraStandby = frame?.pipeline_status === 'STANDBY' || frame?.pipeline_status === 'INIT';
+  return {
+    persistenceOk,
+    journalPaused,
+    pipelineError,
+    cameraStalled,
+    cameraStandby,
+    countingActiveOverride: stats?.counting_active,
+  };
+}
+
+export function deriveConnectionInfo(
+  slice: ReturnType<typeof selectConnectionSlice>,
+  live: boolean,
+  streamError: boolean,
+  receivedTick: boolean,
+) {
+  const { persistenceOk, journalPaused, pipelineError, cameraStalled, cameraStandby, countingActiveOverride } = slice;
+  const countingActive = live && (countingActiveOverride ?? (
+    persistenceOk && !journalPaused && !pipelineError && !cameraStalled && !cameraStandby
+  ));
+  const connectionLabel = !live
+    ? (streamError ? 'Reconnecting' : receivedTick ? 'Data delayed' : 'Connecting')
+    : !persistenceOk || journalPaused
+      ? 'Persistence degraded'
+      : pipelineError
+        ? 'Pipeline error'
+        : cameraStalled
+          ? 'Camera paused'
+          : cameraStandby
+            ? 'Camera standby'
+            : 'Live data';
+  return { countingActive, connectionLabel };
+}
+
+export function selectHealthBannerState(stats: ProductionStats | null) {
+  const persistenceOk = stats?.persistence_ok ?? true;
+  const journalPaused = isJournalPaused(stats);
+  const persistenceDegraded = Boolean(stats && (!persistenceOk || journalPaused));
+  const pipelineError = stats?.current_frame?.pipeline_status === 'ERROR';
+  return {
+    persistenceDegraded,
+    pipelineError,
+    quarantinedOutboxCount: stats?.quarantined_outbox_count ?? 0,
+    unresolvedExits: stats?.unresolved_exits ?? 0,
+    pendingInspections: stats?.pending_inspections ?? 0,
+  };
+}
+
+export function selectShiftKpis(stats: ProductionStats | null) {
+  if (!stats) return null;
+  return {
+    total_crates: stats.total_crates,
+    passed_crates: stats.passed_crates,
+    defect_crates: stats.defect_crates,
+    pass_rate_pct: stats.pass_rate_pct,
+    total_packets: stats.total_packets,
+    total_liters: stats.total_liters,
+    total_value_rs: stats.total_value_rs,
+  };
+}
+
+export function selectQualityShift(stats: ProductionStats | null) {
+  if (!stats) return null;
+  return {
+    total_crates: stats.total_crates,
+    passed_crates: stats.passed_crates,
+    defect_crates: stats.defect_crates,
+    pass_rate_pct: stats.pass_rate_pct,
+    variant_counts: stats.variant_counts,
+    crate_variant_counts: stats.crate_variant_counts,
+  };
+}
+
+export function selectAnalyticsShift(stats: ProductionStats | null) {
+  if (!stats) return null;
+  return {
+    shift_start: stats.shift_start,
+    server_time: stats.server_time,
+    total_crates: stats.total_crates,
+    total_liters: stats.total_liters,
+    variant_counts: stats.variant_counts,
+  };
+}
+
+export function selectSettingsSlice(stats: ProductionStats | null) {
+  return {
+    camera_index: stats?.camera_index,
+    confidence_threshold: stats?.confidence_threshold,
+    auto_log_enabled: stats?.auto_log_enabled,
+    error_correction_enabled: stats?.error_correction_enabled,
+    model_mode: stats?.model_mode,
+    app_version: stats?.app_version,
+  };
+}
+
+export function selectPrecisionSettings(stats: ProductionStats | null) {
+  const strictCounting = stats?.strict_counting ?? false;
+  const errorCorrection = stats?.effective_error_correction ?? ((stats?.error_correction_enabled ?? true) && !strictCounting);
+  return {
+    hasStats: stats !== null,
+    strictCounting,
+    errorCorrection,
+  };
+}
+
+export function selectHasStats(stats: ProductionStats | null): boolean {
+  return stats !== null;
+}
+
+export function useSSE({ monitor = false }: { monitor?: boolean; showTelemetry?: boolean } = {}) {
+  const [statsStore] = useState(() => createStatsStore());
   const [cratesLoaded, setCratesLoaded] = useState(false);
   const [crates, setCrates] = useState<CrateRecord[]>([]);
   const [alerts, setAlerts] = useState<AlertItem[]>([]);
@@ -59,9 +314,38 @@ export function useSSE({ monitor = false, showTelemetry = true } = {}) {
     let refreshOnOpen = false;
     let tickVersion = 0;
     let tickTimer: number | undefined;
+    let isConnected = false;
+    let hasReceivedTick = false;
+    let hasStreamError = false;
+    let isTickExpired = false;
     let crateEvents: CrateRecord[] = [];
     let alertEvents: AlertItem[] = [];
     const requestIds = { stats: 0, crates: 0, alerts: 0 };
+
+    const updateConnected = (next: boolean) => {
+      if (isConnected !== next) {
+        isConnected = next;
+        setConnected(next);
+      }
+    };
+    const updateReceivedTick = (next: boolean) => {
+      if (hasReceivedTick !== next) {
+        hasReceivedTick = next;
+        setReceivedTick(next);
+      }
+    };
+    const updateStreamError = (next: boolean) => {
+      if (hasStreamError !== next) {
+        hasStreamError = next;
+        setStreamError(next);
+      }
+    };
+    const updateTickExpired = (next: boolean) => {
+      if (isTickExpired !== next) {
+        isTickExpired = next;
+        setTickExpired(next);
+      }
+    };
 
     async function read<T>(part: keyof typeof requestIds, path: string, accept: (data: T) => void) {
       const request = ++requestIds[part];
@@ -71,10 +355,10 @@ export function useSSE({ monitor = false, showTelemetry = true } = {}) {
         const data = await getJson<T>(path, { signal: controller.signal, cache: 'no-store' });
         if (isCurrent()) {
           accept(data);
-          setErrors((prev) => ({ ...prev, [part]: false }));
+          setErrors((prev) => (prev[part] === false ? prev : { ...prev, [part]: false }));
         }
       } catch {
-        if (isCurrent()) setErrors((prev) => ({ ...prev, [part]: true }));
+        if (isCurrent()) setErrors((prev) => (prev[part] === true ? prev : { ...prev, [part]: true }));
       }
     }
 
@@ -111,24 +395,24 @@ export function useSSE({ monitor = false, showTelemetry = true } = {}) {
     }
 
     es.onopen = () => {
-      setConnected(true);
+      updateConnected(true);
       if (refreshOnOpen) hydrate();
       refreshOnOpen = true;
     };
     es.onerror = () => {
       refreshOnOpen = true;
-      setConnected(false);
-      setReceivedTick(false);
-      setStreamError(true);
+      updateConnected(false);
+      updateReceivedTick(false);
+      updateStreamError(true);
     };
     listen<ProductionStats>('tick', (data) => {
       tickVersion++;
       statsStore.set(data);
-      setReceivedTick(true);
-      setStreamError(false);
-      setTickExpired(false);
+      updateReceivedTick(true);
+      updateStreamError(false);
+      updateTickExpired(false);
       window.clearTimeout(tickTimer);
-      tickTimer = window.setTimeout(() => setTickExpired(true), LIVE_TIMEOUT_MS);
+      tickTimer = window.setTimeout(() => updateTickExpired(true), LIVE_TIMEOUT_MS);
     });
     if (!monitor) {
       listen<CrateRecord>('crate', (crate) => {
@@ -142,8 +426,8 @@ export function useSSE({ monitor = false, showTelemetry = true } = {}) {
     }
     es.addEventListener('reset', () => {
       shift++;
-      setReceivedTick(false);
-      setTickExpired(false);
+      updateReceivedTick(false);
+      updateTickExpired(false);
       window.clearTimeout(tickTimer);
       statsStore.set(null);
       setCrates([]);
@@ -162,38 +446,15 @@ export function useSSE({ monitor = false, showTelemetry = true } = {}) {
   }, [monitor, statsStore]);
 
   const live = connected && receivedTick && !tickExpired;
-  const frame = stats?.current_frame;
-  const frameAgeStale = Boolean(
-    frame && (frame.frame_age_ms ?? 0) > 5000 && ['LIVE', 'SIM', 'REPLAY'].includes(frame.pipeline_status),
-  );
-  const pipelineError = frame?.pipeline_status === 'ERROR';
-  const persistenceOk = stats?.persistence_ok ?? true;
-  const journalPaused = Boolean(
-    stats?.journal_paused
-    || stats?.journal_blocked
-    || (stats?.quarantined_outbox_count ?? 0) > 0
-    || (stats?.unresolved_exits ?? 0) > 0,
-  );
-  const cameraStalled = Boolean(frame?.is_stalled || frame?.pipeline_status === 'STALE' || frameAgeStale);
-  const cameraStandby = frame?.pipeline_status === 'STANDBY' || frame?.pipeline_status === 'INIT';
-  const countingActive = live && (stats?.counting_active ?? (
-    persistenceOk && !journalPaused && !pipelineError && !cameraStalled && !cameraStandby
-  ));
-  const connectionLabel = !live
-    ? (streamError ? 'Reconnecting' : receivedTick ? 'Data delayed' : 'Connecting')
-    : !persistenceOk || journalPaused
-      ? 'Persistence degraded'
-      : pipelineError
-        ? 'Pipeline error'
-        : cameraStalled
-          ? 'Camera paused'
-          : cameraStandby
-            ? 'Camera standby'
-            : 'Live data';
   return {
-    stats, crates, cratesLoaded, alerts, errors, live,
-    persistenceOk, journalPaused, pipelineError, countingActive,
-    connectionLabel,
+    statsStore,
+    crates,
+    cratesLoaded,
+    alerts,
+    errors,
+    live,
+    streamError,
+    receivedTick,
     refreshCrates: useCallback(() => refresh.current('crates'), []),
     retry: useCallback(() => refresh.current(), []),
   };

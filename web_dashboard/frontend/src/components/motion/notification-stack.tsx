@@ -6,6 +6,7 @@ import { motion, type Transition, useReducedMotion } from "motion/react";
 import {
   type FocusEvent,
   type KeyboardEvent,
+  memo,
   type PointerEvent,
   type ReactNode,
   useCallback,
@@ -115,7 +116,7 @@ function useControllableExpanded({
   return [value, setValue] as const;
 }
 
-function NotificationCardContent({
+const NotificationCardContent = memo(function NotificationCardContent({
   item,
   classNames,
 }: {
@@ -158,9 +159,9 @@ function NotificationCardContent({
       ) : null}
     </span>
   );
-}
+});
 
-export function NotificationStack({
+export const NotificationStack = memo(function NotificationStack({
   items,
   expanded,
   defaultExpanded = false,
@@ -420,4 +421,4 @@ export function NotificationStack({
       </span>
     </motion.button>
   );
-}
+});

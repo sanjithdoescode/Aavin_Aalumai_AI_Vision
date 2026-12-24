@@ -1,7 +1,9 @@
+import { memo, useMemo } from 'react';
 import { AlertTriangle, CheckCircle2, ShieldCheck } from 'lucide-react';
 import { AnimatedCounter } from '@/components/ui/animated-counter';
+import { selectQualityShift, useStatsSelector, type StatsStore } from '../hooks/useSSE';
 import { milkVariants } from '../lib/variants';
-import type { CrateRecord, ProductionStats } from '../types';
+import type { CrateRecord } from '../types';
 
 function reasonFor(crate: CrateRecord) {
   const verdict = crate.verdict.toUpperCase();
@@ -11,19 +13,47 @@ function reasonFor(crate: CrateRecord) {
   return 'Other';
 }
 
-export function QualityControl({ stats, crates, live, recordsState }: {
-  stats: ProductionStats | null;
+export interface CrateSummary {
+  defectCount: number;
+  sortedReasons: [string, number][];
+  byVariant: Record<string, { total: number; passed: number; issues: number }>;
+}
+
+export function summarizeCrates(crates: CrateRecord[]): CrateSummary {
+  const reasonTotals: Record<string, number> = {};
+  const byVariant: Record<string, { total: number; passed: number; issues: number }> = {};
+  let defectCount = 0;
+
+  for (let i = 0; i < crates.length; i++) {
+    const crate = crates[i];
+    const isIssue = crate.verdict_level === 'warn' || crate.verdict_level === 'defect';
+    const isPass = crate.verdict_level === 'pass';
+
+    if (isIssue) {
+      defectCount++;
+      const reason = reasonFor(crate);
+      reasonTotals[reason] = (reasonTotals[reason] ?? 0) + 1;
+    }
+
+    const bucket = byVariant[crate.dominant_id] ?? (byVariant[crate.dominant_id] = { total: 0, passed: 0, issues: 0 });
+    bucket.total++;
+    if (isPass) bucket.passed++;
+    if (isIssue) bucket.issues++;
+  }
+
+  const sortedReasons = Object.entries(reasonTotals).sort((a, b) => b[1] - a[1]);
+  return { defectCount, sortedReasons, byVariant };
+}
+
+export const QualityControl = memo(function QualityControl({ statsStore, crates, live, recordsState }: {
+  statsStore: StatsStore;
   crates: CrateRecord[];
   live: boolean;
   recordsState: 'loading' | 'loaded' | 'unavailable';
 }) {
+  const stats = useStatsSelector(statsStore, selectQualityShift);
   const recordsMessage = recordsState === 'unavailable' ? 'Recent inspections unavailable.' : 'Loading recent inspections…';
-  const defects = crates.filter((crate) => crate.verdict_level === 'warn' || crate.verdict_level === 'defect');
-  const reasons = defects.reduce<Record<string, number>>((totals, crate) => {
-    const reason = reasonFor(crate);
-    totals[reason] = (totals[reason] ?? 0) + 1;
-    return totals;
-  }, {});
+  const { defectCount, sortedReasons, byVariant } = useMemo(() => summarizeCrates(crates), [crates]);
 
   return (
     <div className="space-y-5">
@@ -50,9 +80,10 @@ export function QualityControl({ stats, crates, live, recordsState }: {
           {milkVariants.map((sku) => {
             const pouches = stats ? stats.variant_counts[sku.id] ?? 0 : undefined;
             const totalCrates = stats ? stats.crate_variant_counts[sku.id] ?? 0 : undefined;
-            const recent = crates.filter((crate) => crate.dominant_id === sku.id);
-            const passed = recent.filter((crate) => crate.verdict_level === 'pass').length;
-            const issues = recent.filter((crate) => crate.verdict_level === 'warn' || crate.verdict_level === 'defect').length;
+            const variantStats = byVariant[sku.id];
+            const recentCount = variantStats?.total ?? 0;
+            const passed = variantStats?.passed ?? 0;
+            const issues = variantStats?.issues ?? 0;
             return (
               <article key={sku.id} className={`rounded-xl border p-4 ${sku.color}`}>
                 <h3 className="text-base font-bold text-slate-900">{sku.name}</h3>
@@ -60,13 +91,13 @@ export function QualityControl({ stats, crates, live, recordsState }: {
                 <dl className="mt-3 grid grid-cols-3 gap-2 border-t border-slate-200 pt-3 text-sm text-slate-700">
                   <div><dt>Crates</dt><dd className="font-bold">{totalCrates != null ? <AnimatedCounter value={totalCrates} grouping="indian" /> : '—'}</dd></div>
                   <div><dt>Pouches</dt><dd className="font-bold">{pouches != null ? <AnimatedCounter value={pouches} grouping="indian" /> : '—'}</dd></div>
-                  <div><dt>Recent issues</dt><dd className="font-bold">{(recordsState === 'loaded' || recent.length) ? <AnimatedCounter value={issues} grouping="indian" /> : '—'}</dd></div>
+                  <div><dt>Recent issues</dt><dd className="font-bold">{(recordsState === 'loaded' || recentCount) ? <AnimatedCounter value={issues} grouping="indian" /> : '—'}</dd></div>
                 </dl>
                 <p className="mt-3 flex items-center gap-2 border-t border-slate-200 pt-3 text-sm text-slate-700">
                   <CheckCircle2 aria-hidden="true" className="size-4 shrink-0 text-emerald-800" />
-                  {recent.length ? (
+                  {recentCount ? (
                     <>
-                      <AnimatedCounter value={passed} grouping="indian" /> of <AnimatedCounter value={recent.length} grouping="indian" /> recent inspections passed
+                      <AnimatedCounter value={passed} grouping="indian" /> of <AnimatedCounter value={recentCount} grouping="indian" /> recent inspections passed
                     </>
                   ) : recordsState === 'loaded' ? 'No recent inspections for this variant' : recordsMessage}
                 </p>
@@ -79,9 +110,9 @@ export function QualityControl({ stats, crates, live, recordsState }: {
         <h2 id="quality-defects" className="flex items-center gap-2 text-lg font-bold">
           <AlertTriangle aria-hidden="true" className="size-5 text-amber-800" />Warnings and defects in recent inspections
         </h2>
-        {defects.length ? (
+        {defectCount ? (
           <dl className="mt-2 divide-y divide-slate-200">
-            {Object.entries(reasons).sort((a, b) => b[1] - a[1]).map(([reason, total]) => (
+            {sortedReasons.map(([reason, total]) => (
               <div key={reason} className="flex justify-between gap-3 py-2 text-sm"><dt>{reason}</dt><dd className="font-bold"><AnimatedCounter value={total} grouping="indian" /></dd></div>
             ))}
           </dl>
@@ -89,4 +120,4 @@ export function QualityControl({ stats, crates, live, recordsState }: {
       </section>
     </div>
   );
-}
+});
