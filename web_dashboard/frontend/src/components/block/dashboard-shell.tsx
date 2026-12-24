@@ -7,7 +7,7 @@ import * as PopoverPrimitive from "@radix-ui/react-popover";
 import * as TabsPrimitive from "@radix-ui/react-tabs";
 import { cva, type VariantProps } from "class-variance-authority";
 import { Check, ChevronDown, Menu, X } from "lucide-react";
-import { animate, AnimatePresence, motion, useMotionValue, useReducedMotion } from "motion/react";
+import { animate, AnimatePresence, m, useMotionValue, useReducedMotion } from "motion/react";
 import { createContext, createElement, forwardRef, memo, useCallback, useContext, useEffect, useId, useMemo, useRef, useState } from "react";
 import type { ComponentProps, CSSProperties, ElementType, FocusEvent, KeyboardEvent, PointerEvent, ReactNode, Ref, RefObject } from "react";
 import { Button, type ButtonProps, type ButtonVariant } from "@/components/motion/button/base";
@@ -148,7 +148,7 @@ export function DashboardMenuContent({ className, children, sideOffset = 6, ...p
       {isOpen && (
         <DropdownMenuPrimitive.Portal forceMount>
           <DropdownMenuPrimitive.Content forceMount asChild sideOffset={sideOffset} {...props}>
-            <motion.div
+            <m.div
               {...layerMotion(reduceMotion)}
               className={cn(
                 layerClassName,
@@ -158,7 +158,7 @@ export function DashboardMenuContent({ className, children, sideOffset = 6, ...p
               )}
             >
               <HoverHighlightList highlightClassName="rounded-md bg-(--obsidian-dashboard-shell-menu-highlight)">{children}</HoverHighlightList>
-            </motion.div>
+            </m.div>
           </DropdownMenuPrimitive.Content>
         </DropdownMenuPrimitive.Portal>
       )}
@@ -245,12 +245,12 @@ export function DashboardPopoverContent({ className, children, align = "center",
       {isOpen && (
         <PopoverPrimitive.Portal forceMount>
           <PopoverPrimitive.Content forceMount asChild align={align} sideOffset={sideOffset} {...props}>
-            <motion.div
+            <m.div
               {...layerMotion(reduceMotion)}
               className={cn(layerClassName, isDark && "dark", "w-72 origin-(--radix-popover-content-transform-origin)", className)}
             >
               {children}
-            </motion.div>
+            </m.div>
           </PopoverPrimitive.Content>
         </PopoverPrimitive.Portal>
       )}
@@ -291,7 +291,7 @@ export function DashboardConfirmDialog({
         {open && (
           <AlertDialogPrimitive.Portal forceMount>
             <AlertDialogPrimitive.Overlay forceMount asChild>
-              <motion.div
+              <m.div
                 initial={{ opacity: 0 }}
                 animate={{ opacity: 1 }}
                 exit={{ opacity: 0 }}
@@ -301,7 +301,7 @@ export function DashboardConfirmDialog({
             </AlertDialogPrimitive.Overlay>
             <div className="pointer-events-none fixed inset-0 z-50 grid place-items-center p-4">
               <AlertDialogPrimitive.Content forceMount asChild onCloseAutoFocus={onCloseAutoFocus}>
-                <motion.div
+                <m.div
                   initial={reduceMotion ? { opacity: 0 } : { opacity: 0, scale: 0.94, y: 6, filter: "blur(6px)" }}
                   animate={{ opacity: 1, scale: 1, y: 0, filter: "blur(0px)", transition: reduceMotion ? { duration: 0 } : { ...LAYER_SPRING, opacity: { duration: 0.16, ease: EASE_OUT }, filter: { duration: 0.2, ease: EASE_OUT } } }}
                   exit={reduceMotion ? { opacity: 0, transition: { duration: 0 } } : { opacity: 0, scale: 0.97, y: 4, filter: "blur(4px)", transition: { duration: 0.14, ease: EASE_OUT } }}
@@ -330,7 +330,7 @@ export function DashboardConfirmDialog({
                       </DashboardButton>
                     </AlertDialogPrimitive.Action>
                   </div>
-                </motion.div>
+                </m.div>
               </AlertDialogPrimitive.Content>
             </div>
           </AlertDialogPrimitive.Portal>
@@ -771,7 +771,7 @@ export function DashboardShell({
 
           <AnimatePresence>
             {isDrawerOpen && (
-              <motion.div
+              <m.div
                 key="drawer"
                 className="absolute inset-0 z-30 @2xl/dashboard-shell:hidden"
                 initial={{ opacity: 0 }}
@@ -780,7 +780,7 @@ export function DashboardShell({
                 transition={{ duration: reduceMotion ? 0 : 0.2, ease: EASE_OUT }}
               >
                 <div aria-hidden className="absolute inset-0 bg-black/40" onClick={closeDrawer} />
-                <motion.div
+                <m.div
                   id={drawerId}
                   role="dialog"
                   aria-modal="true"
@@ -800,8 +800,8 @@ export function DashboardShell({
                   transition={{ duration: reduceMotion ? 0 : 0.28, ease: EASE_OUT }}
                 >
                   <SidebarContent {...sidebarProps} onSelect={selectItemFromDrawer} onClose={closeDrawer} closeButtonRef={closeButtonRef} />
-                </motion.div>
-              </motion.div>
+                </m.div>
+              </m.div>
             )}
           </AnimatePresence>
         </div>
@@ -874,7 +874,7 @@ function HoverHighlightList({
   return (
     <HoverHighlightContext.Provider value={highlight}>
       <div ref={listRef} className={cn("relative", className)} onPointerLeave={hide}>
-        <motion.span
+        <m.span
           aria-hidden
           className={cn("pointer-events-none absolute left-0 top-0", highlightClassName)}
           style={{ x, y, width, height }}
@@ -933,7 +933,7 @@ const SidebarContent = memo(function SidebarContent({
         )}
       </div>
 
-      <motion.nav
+      <m.nav
         layoutScroll
         aria-label={navigationLabel}
         className="obsidian-dashboard-shell-scroll min-h-0 flex-1 overflow-y-auto overflow-x-hidden overscroll-contain"
@@ -955,7 +955,7 @@ const SidebarContent = memo(function SidebarContent({
             ))}
           </HoverHighlightList>
         )}
-      </motion.nav>
+      </m.nav>
 
       {secondaryNavigation && secondaryNavigation.length > 0 && (
         <HoverHighlightList className="shrink-0 border-t border-(--obsidian-dashboard-shell-border)">
@@ -1030,7 +1030,7 @@ function NavItem({ item, isActive, isQuiet, pillId, onSelect }: NavItemProps) {
   const content = (
     <>
       {isActive && (
-        <motion.span
+        <m.span
           layoutId={pillId}
           aria-hidden
           className="absolute inset-0 rounded-lg bg-(--obsidian-dashboard-shell-muted) shadow-(--obsidian-dashboard-shell-control-shadow)"
@@ -1082,7 +1082,7 @@ function ShellTab({ item, isActive, pillId }: ShellTabProps) {
       className="group relative grid h-7 cursor-pointer select-none place-items-center rounded-md px-2.5 text-xs leading-none text-(--obsidian-dashboard-shell-text-subtle) outline-none transition-[color,scale] duration-200 ease-[cubic-bezier(0.25,1,0.5,1)] hover:text-(--obsidian-dashboard-shell-foreground) focus-visible:ring-2 focus-visible:ring-(--obsidian-dashboard-shell-ring) active:scale-[0.97] active:duration-75 data-[state=active]:text-(--obsidian-dashboard-shell-foreground)"
     >
       {isActive && (
-        <motion.span
+        <m.span
           layoutId={pillId}
           aria-hidden
           className="absolute inset-0 rounded-md bg-(--obsidian-dashboard-shell-muted) shadow-(--obsidian-dashboard-shell-control-shadow)"

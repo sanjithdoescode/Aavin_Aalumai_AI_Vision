@@ -1,7 +1,7 @@
 "use client";
 
 import React, { useState } from "react";
-import { motion } from "motion/react";
+import { m } from "motion/react";
 import { cn } from "@/lib/utils";
 
 const themes = {
@@ -120,7 +120,7 @@ const FolderComponent = ({
           </div>
 
           <div className="absolute top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 flex items-center justify-center">
-            <motion.div
+            <m.div
               className="absolute"
               animate={{
                 y: isOpen ? -160 : isHovered ? -30 : -10,
@@ -135,8 +135,8 @@ const FolderComponent = ({
               }}
             >
               <Card id={1} theme={theme} />
-            </motion.div>
-            <motion.div
+            </m.div>
+            <m.div
               className="absolute"
               animate={{
                 y: isOpen ? -180 : isHovered ? -35 : -20,
@@ -151,8 +151,8 @@ const FolderComponent = ({
               }}
             >
               <Card id={2} theme={theme} />
-            </motion.div>
-            <motion.div
+            </m.div>
+            <m.div
               className="absolute"
               animate={{
                 y: isOpen ? -170 : isHovered ? -44 : -22,
@@ -167,10 +167,10 @@ const FolderComponent = ({
               }}
             >
               <Card id={3} theme={theme} />
-            </motion.div>
+            </m.div>
           </div>
 
-          <motion.div
+          <m.div
             className="absolute top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 mt-4"
             style={{
               transformOrigin: "bottom center",
@@ -253,7 +253,7 @@ const FolderComponent = ({
                 </filter>
               </defs>
             </svg>
-          </motion.div>
+          </m.div>
         </div>
       </div>
     </div>

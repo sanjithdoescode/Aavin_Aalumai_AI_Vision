@@ -11,7 +11,7 @@ import {
 } from "react";
 import { createPortal } from "react-dom";
 import { getSvgPath } from "figma-squircle";
-import { AnimatePresence, motion, useReducedMotion } from "motion/react";
+import { AnimatePresence, m, useReducedMotion } from "motion/react";
 import {
   Toaster as Sonner,
   toast as sonner,
@@ -137,23 +137,23 @@ function Glyph({
       strokeLinecap="round"
       strokeLinejoin="round"
     >
-      {type === "success" && <motion.path d="M6 12.5l4 4 8-9" {...stroke} />}
+      {type === "success" && <m.path d="M6 12.5l4 4 8-9" {...stroke} />}
       {type === "error" && (
         <>
-          <motion.path d="M7.5 7.5l9 9" {...stroke} />
-          <motion.path d="M16.5 7.5l-9 9" {...stroke} />
+          <m.path d="M7.5 7.5l9 9" {...stroke} />
+          <m.path d="M16.5 7.5l-9 9" {...stroke} />
         </>
       )}
       {type === "warning" && (
         <>
-          <motion.path d="M12 6v7" {...stroke} />
+          <m.path d="M12 6v7" {...stroke} />
           <circle cx="12" cy="18" r="1.6" fill="currentColor" stroke="none" />
         </>
       )}
       {type === "info" && (
         <>
           <circle cx="12" cy="6.25" r="1.6" fill="currentColor" stroke="none" />
-          <motion.path d="M12 11v7" {...stroke} />
+          <m.path d="M12 11v7" {...stroke} />
         </>
       )}
     </svg>
@@ -168,7 +168,7 @@ function ToastIcon({ type }: { type: Exclude<ToastType, "default"> }) {
   const delay = settled ? 0 : ARRIVAL;
 
   return (
-    <motion.span
+    <m.span
       aria-hidden
       data-slot="toast-icon"
       initial={reduced ? false : { scale: 0.85, opacity: 0 }}
@@ -187,7 +187,7 @@ function ToastIcon({ type }: { type: Exclude<ToastType, "default"> }) {
       )}
     >
       <AnimatePresence initial={!reduced} mode="wait">
-        <motion.span
+        <m.span
           key={type}
           initial={{ scale: 0.4, opacity: 0 }}
           animate={{ scale: 1, opacity: 1 }}
@@ -200,9 +200,9 @@ function ToastIcon({ type }: { type: Exclude<ToastType, "default"> }) {
           className="absolute inset-0 grid place-items-center"
         >
           <Glyph type={type} reduced={reduced} delay={delay} />
-        </motion.span>
+        </m.span>
       </AnimatePresence>
-    </motion.span>
+    </m.span>
   );
 }
 

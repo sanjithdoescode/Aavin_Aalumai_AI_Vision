@@ -2,7 +2,7 @@
 // beui.dev/components/blocks/notification-stack
 
 import { ArrowUpRight, BellOff } from "lucide-react";
-import { motion, type Transition, useReducedMotion } from "motion/react";
+import { m, type Transition, useReducedMotion } from "motion/react";
 import {
   type FocusEvent,
   type KeyboardEvent,
@@ -273,7 +273,7 @@ export const NotificationStack = memo(function NotificationStack({
   };
 
   return (
-    <motion.button
+    <m.button
       ref={rootRef}
       type="button"
       initial={false}
@@ -331,7 +331,7 @@ export const NotificationStack = memo(function NotificationStack({
       </span>
 
       <span className="absolute inset-x-0 bottom-0 block p-3">
-        <motion.span
+        <m.span
           aria-hidden="true"
           layout
           initial={false}
@@ -349,7 +349,7 @@ export const NotificationStack = memo(function NotificationStack({
             const isPrimary = index === 0;
 
             return (
-              <motion.span
+              <m.span
                 key={item.id}
                 layout="position"
                 initial={false}
@@ -381,12 +381,12 @@ export const NotificationStack = memo(function NotificationStack({
                     classNames={classNames}
                   />
                 </span>
-              </motion.span>
+              </m.span>
             );
           })}
         </span>
 
-        <motion.span
+        <m.span
           layout="position"
           transition={transition}
           className={cn(
@@ -417,8 +417,8 @@ export const NotificationStack = memo(function NotificationStack({
               )}
             </ActionSwapText>
           </span>
-        </motion.span>
+        </m.span>
       </span>
-    </motion.button>
+    </m.button>
   );
 });
