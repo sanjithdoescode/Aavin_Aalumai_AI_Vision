@@ -1,7 +1,8 @@
-use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs::{self, OpenOptions};
 use std::path::{Component, Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{LazyLock, Mutex};
+use std::time::SystemTime;
 
 use aavin_core::{
     CrateRecord, DayFolderNode, FolderMetrics, LogsHierarchy, MonthFolderNode, ShiftFolderNode,
@@ -24,6 +25,56 @@ pub const CSV_HEADER: [&str; 8] = [
 ];
 
 static LOG_WRITE_LOCK: Mutex<()> = Mutex::new(());
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct CsvFileMeta {
+    modified: SystemTime,
+    size: u64,
+}
+
+#[derive(Debug, Clone)]
+struct CachedCsvSummary {
+    meta: CsvFileMeta,
+    metrics: FolderMetrics,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CsvSummaryLookupStats {
+    pub hits: usize,
+    pub misses: usize,
+    pub pruned: usize,
+}
+
+static CSV_SUMMARY_CACHE: LazyLock<Mutex<HashMap<PathBuf, CachedCsvSummary>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn csv_file_meta(meta: &fs::Metadata) -> Option<CsvFileMeta> {
+    Some(CsvFileMeta {
+        modified: meta.modified().ok()?,
+        size: meta.len(),
+    })
+}
+
+fn invalidate_csv_summary_cache(csv_path: &Path) {
+    let mut cache = CSV_SUMMARY_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    cache.remove(csv_path);
+}
+
+pub fn clear_csv_summary_cache_for_dir(logs_dir: &Path) {
+    if logs_dir.as_os_str().is_empty() {
+        return;
+    }
+    let mut cache = CSV_SUMMARY_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    cache.retain(|path, _| !path.starts_with(logs_dir));
+}
+
+pub fn csv_summary_cache_entry_count_for_dir(logs_dir: &Path) -> usize {
+    if logs_dir.as_os_str().is_empty() {
+        return 0;
+    }
+    let cache = CSV_SUMMARY_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    cache.keys().filter(|path| path.starts_with(logs_dir)).count()
+}
 
 #[derive(Debug, Clone, Copy)]
 struct ShiftDef {
@@ -249,6 +300,7 @@ pub fn append_crate_to_shift_log(
         serde_json::to_string(&rec.breakdown)?,
     ])?;
     wtr.flush()?;
+    invalidate_csv_summary_cache(&csv_path);
     Ok(csv_path)
 }
 
@@ -379,6 +431,7 @@ pub fn reconcile_db_to_shift_logs(
             appended += 1;
         }
         wtr.flush()?;
+        invalidate_csv_summary_cache(&csv_path);
     }
     Ok(appended)
 }
@@ -449,9 +502,51 @@ fn sorted_subdirs_desc(dir: &Path) -> Vec<(String, PathBuf)> {
     dirs
 }
 
-pub fn build_logs_hierarchy(logs_dir: &Path, now: NaiveDateTime) -> LogsHierarchy {
+fn summarize_csv_cached(
+    csv_path: &Path,
+    stats: &mut CsvSummaryLookupStats,
+) -> Option<FolderMetrics> {
+    let fs_meta = fs::metadata(csv_path).ok()?;
+    let Some(meta_key) = csv_file_meta(&fs_meta) else {
+        stats.misses += 1;
+        return Some(summarize_csv(csv_path));
+    };
+
+    {
+        let cache = CSV_SUMMARY_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = cache.get(csv_path)
+            && entry.meta == meta_key
+        {
+            stats.hits += 1;
+            return Some(entry.metrics.clone());
+        }
+    }
+
+    stats.misses += 1;
+    let metrics = summarize_csv(csv_path);
+
+    {
+        let mut cache = CSV_SUMMARY_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        cache.insert(
+            csv_path.to_path_buf(),
+            CachedCsvSummary {
+                meta: meta_key,
+                metrics: metrics.clone(),
+            },
+        );
+    }
+
+    Some(metrics)
+}
+
+pub fn build_logs_hierarchy_with_stats(
+    logs_dir: &Path,
+    now: NaiveDateTime,
+) -> (LogsHierarchy, CsvSummaryLookupStats) {
     let current = classify_shift(now);
     let mut months = Vec::new();
+    let mut stats = CsvSummaryLookupStats::default();
+    let mut live_paths = HashSet::new();
 
     if logs_dir.exists() {
         for (month_name, month_dir) in sorted_subdirs_desc(logs_dir) {
@@ -462,11 +557,11 @@ pub fn build_logs_hierarchy(logs_dir: &Path, now: NaiveDateTime) -> LogsHierarch
                     let mut shifts = Vec::new();
                     for defn in ALL_SHIFTS {
                         let csv_path = day_dir.join(defn.folder).join("audit_log.csv");
-                        if !csv_path.exists() {
+                        let Some(metrics) = summarize_csv_cached(&csv_path, &mut stats) else {
                             continue;
-                        }
+                        };
+                        live_paths.insert(csv_path);
                         let def_info = shift_by_folder(defn.folder);
-                        let metrics = summarize_csv(&csv_path);
                         let is_current = month_name == current.month
                             && week_name == current.week
                             && day_name == current.day
@@ -513,10 +608,24 @@ pub fn build_logs_hierarchy(logs_dir: &Path, now: NaiveDateTime) -> LogsHierarch
         }
     }
 
-    LogsHierarchy {
-        current_shift: current,
-        months,
+    if !logs_dir.as_os_str().is_empty() {
+        let mut cache = CSV_SUMMARY_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        let before = cache.len();
+        cache.retain(|path, _| !path.starts_with(logs_dir) || live_paths.contains(path));
+        stats.pruned = before - cache.len();
     }
+
+    (
+        LogsHierarchy {
+            current_shift: current,
+            months,
+        },
+        stats,
+    )
+}
+
+pub fn build_logs_hierarchy(logs_dir: &Path, now: NaiveDateTime) -> LogsHierarchy {
+    build_logs_hierarchy_with_stats(logs_dir, now).0
 }
 
 fn title_case_id(id: &str) -> String {
