@@ -11,9 +11,11 @@ from __future__ import annotations
 import collections
 import logging
 import os
+from pathlib import Path
 import re
 import socket
 import subprocess
+import sys
 import threading
 import time
 from typing import Any, Dict, List, Optional, Tuple
@@ -201,8 +203,7 @@ class GstRTSPReader:
             self.decode_mode = "NVDEC"
 
             cmd = [
-                "gst-launch-1.0", "-q",
-                "rtspsrc", f"location={self.rtsp_url}", "protocols=tcp", "latency=50", "drop-on-latency=true",
+                "rtspsrc", "name=camera", "protocols=tcp", "latency=50", "drop-on-latency=true",
                 "!", "rtph265depay",
                 "!", "h265parse",
                 "!", decoder_elem,
@@ -215,12 +216,17 @@ class GstRTSPReader:
             record_gst_diagnostic(f"Launching pipeline: decoder={decoder_elem}, target={mask_rtsp_url(self.rtsp_url)}")
 
             try:
+                py_exe = "/usr/bin/python3" if Path("/usr/bin/python3").exists() else sys.executable
                 self.proc = subprocess.Popen(
-                    cmd,
+                    [py_exe, "-I", str(Path(__file__).with_name("gst_worker.py")), " ".join(cmd)],
+                    stdin=subprocess.PIPE,
+                    env={**{k: v for k, v in os.environ.items() if not k.startswith("AAVIN_")}, "GST_DEBUG": "0"},
                     stdout=subprocess.PIPE,
                     stderr=subprocess.PIPE,
                     bufsize=self.frame_bytes * 2
                 )
+                with self.proc.stdin as control:
+                    control.write(self.rtsp_url.encode("utf-8"))
                 self._connected = True
 
                 # Start stderr reader

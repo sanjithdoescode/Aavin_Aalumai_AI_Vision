@@ -4,12 +4,59 @@ from __future__ import annotations
 
 from contextlib import closing
 from datetime import datetime
+import fcntl
 import json
+import os
 from pathlib import Path
+import re
 import sqlite3
 import threading
 import time
 from typing import Any, Dict, List, Optional
+
+DATA_DIR_LOCK_FILENAME = ".aavin_data_dir.lock"
+
+
+class DataDirLock:
+    """Exclusive OS flock guard on `<canonical_data_dir>/.aavin_data_dir.lock`."""
+
+    def __init__(self, fd: int, lock_path: Path):
+        self.fd: Optional[int] = fd
+        self.lock_path = lock_path
+
+    @classmethod
+    def acquire(cls, directory: Path) -> "DataDirLock":
+        target = Path(directory)
+        target.mkdir(parents=True, exist_ok=True)
+        canonical = target.resolve()
+        lock_path = canonical / DATA_DIR_LOCK_FILENAME
+        fd = os.open(str(lock_path), os.O_RDWR | os.O_CREAT, 0o644)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            os.ftruncate(fd, 0)
+            os.write(fd, f"pid={os.getpid()}\n".encode("utf-8"))
+        except OSError as exc:
+            os.close(fd)
+            raise RuntimeError(
+                f"Another backend process already owns data directory {canonical}"
+            ) from exc
+        return cls(fd, lock_path)
+
+    def release(self) -> None:
+        fd = self.fd
+        if fd is not None:
+            self.fd = None
+            try:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+    def __del__(self):
+        self.release()
 
 
 class ProductionDB:
@@ -204,10 +251,12 @@ class ProductionDB:
     ) -> None:
         started_at = time.perf_counter()
         with self._lock, closing(self._connect()) as conn, conn:
-            self._update_shift_totals(
+            changed = self._update_shift_totals(
                 conn, shift_id, total_crates, passed_crates, defect_crates, total_packets,
                 total_liters, total_value_rs, crate_variant_counts, variant_counts,
             )
+            if changed != 1:
+                raise sqlite3.IntegrityError(f"Shift {shift_id} is inactive or no longer exists")
         self.last_write_ms = round((time.perf_counter() - started_at) * 1000, 2)
 
     @staticmethod
@@ -221,7 +270,7 @@ class ProductionDB:
             SET total_crates = ?, passed_crates = ?, defect_crates = ?,
                 total_packets = ?, total_liters = ?, total_value_rs = ?,
                 crate_variant_counts = ?, variant_counts = ?
-            WHERE id = ?
+            WHERE id = ? AND is_active = 1
             """,
             (
                 int(total_crates),
@@ -285,8 +334,19 @@ class ProductionDB:
                     "SELECT * FROM crates WHERE shift_id = ? ORDER BY id DESC LIMIT ?",
                     (int(shift_id), int(limit)),
                 ).fetchall()
-                return [
-                    {
+                dup_ids: set[str] = set()
+                cids = sorted({str(r["crate_id"]) for r in rows if r["crate_id"]})
+                for idx in range(0, len(cids), 400):
+                    chunk = cids[idx : idx + 400]
+                    placeholders = ",".join("?" for _ in chunk)
+                    dups = conn.execute(
+                        f"SELECT crate_id FROM crates WHERE crate_id IN ({placeholders}) GROUP BY crate_id HAVING COUNT(*) > 1",
+                        chunk,
+                    ).fetchall()
+                    dup_ids.update(str(d["crate_id"]) for d in dups)
+                out = []
+                for r in rows:
+                    item = {
                         "crate_id": r["crate_id"],
                         "timestamp": r["timestamp_str"],
                         "dominant_name": r["dominant_name"],
@@ -304,9 +364,12 @@ class ProductionDB:
                         "breakdown": json.loads(r["breakdown_json"] or "{}"),
                         "snapshot_url": r["snapshot_url"],
                         "thumbnail_url": r["thumbnail_url"],
+                        "db_row_id": int(r["id"]),
                     }
-                    for r in rows
-                ]
+                    if r["crate_id"] in dup_ids:
+                        item["id_ambiguous"] = True
+                    out.append(item)
+                return out
 
     def insert_alert(self, shift_id: int, alert: Dict[str, Any]) -> None:
         with self._lock, closing(self._connect()) as conn, conn:
@@ -441,13 +504,21 @@ class ProductionDB:
                             "breakdown": json.loads(r["breakdown_json"] or "{}"),
                             "snapshot_url": r["snapshot_url"],
                             "thumbnail_url": r["thumbnail_url"],
+                            "db_row_id": int(r["id"]),
                         }
                         result.setdefault(r["crate_id"], []).append({
+                            "id": int(r["id"]),
                             "db_id": int(r["id"]),
                             "shift_id": int(r["shift_id"]),
                             "created_at": str(r["created_at"]),
                             "record": rec,
                         })
+        for items in result.values():
+            ambiguous = len(items) > 1
+            for item in items:
+                item["id_ambiguous"] = ambiguous
+                if ambiguous:
+                    item["record"]["id_ambiguous"] = True
         return result
 
     def iter_shift_crates_for_csv(self, shift_id: Optional[int] = None) -> List[Dict[str, Any]]:
@@ -469,39 +540,100 @@ class ProductionDB:
                 return str(row["value"]) if row is not None else default
 
     def set_setting(self, key: str, value: str) -> None:
+        self.set_settings_batch([(key, value)])
+
+    def set_settings_batch(self, pairs: List[tuple[str, str]]) -> None:
+        if not pairs:
+            return
+        now_iso = datetime.now().isoformat()
         with self._lock, closing(self._connect()) as conn, conn:
-            conn.execute(
-                """
-                INSERT INTO app_settings (key, value, updated_at) VALUES (?, ?, ?)
-                ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at
-                """,
-                (str(key), str(value), datetime.now().isoformat()),
-            )
+            for key, value in pairs:
+                conn.execute(
+                    """
+                    INSERT INTO app_settings (key, value, updated_at) VALUES (?, ?, ?)
+                    ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at
+                    """,
+                    (str(key), str(value), now_iso),
+                )
 
 
 class InspectionOutbox:
     """Single-backend FIFO shared with aavin-store for restart and rollback."""
 
+    CAPACITY = 128
+    WARN_THRESHOLD = 96
+
     def __init__(self, directory):
+        Path(directory).mkdir(parents=True, exist_ok=True)
         self.path = Path(directory) / "pending_inspections.db"
         self._lock = threading.Lock()
-        with closing(sqlite3.connect(self.path)) as conn:
+        with closing(sqlite3.connect(self.path, timeout=10.0)) as conn:
             conn.executescript("""
                 PRAGMA journal_mode=WAL;
+                PRAGMA busy_timeout=5000;
                 CREATE TABLE IF NOT EXISTS pending (
                     id INTEGER PRIMARY KEY, crate_id TEXT NOT NULL UNIQUE,
                     shift_id INTEGER NOT NULL, observed TEXT NOT NULL, record TEXT NOT NULL,
                     width INTEGER NOT NULL, height INTEGER NOT NULL, bgr BLOB
                 );
+                CREATE TABLE IF NOT EXISTS quarantined_pending (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    crate_id TEXT NOT NULL,
+                    shift_id INTEGER NOT NULL,
+                    observed TEXT NOT NULL,
+                    raw_record TEXT NOT NULL,
+                    width INTEGER NOT NULL,
+                    height INTEGER NOT NULL,
+                    bgr BLOB,
+                    reason TEXT NOT NULL,
+                    quarantined_at TEXT NOT NULL,
+                    resolved_at TEXT,
+                    resolution TEXT
+                );
+                CREATE TABLE IF NOT EXISTS unresolved_exits (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    crate_id TEXT NOT NULL,
+                    shift_id INTEGER NOT NULL,
+                    observed TEXT NOT NULL,
+                    record TEXT NOT NULL,
+                    reason TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    resolved_at TEXT
+                );
             """)
             self.depth = conn.execute("SELECT COUNT(*) FROM pending").fetchone()[0]
+            self._quarantined = conn.execute(
+                "SELECT COUNT(*) FROM quarantined_pending WHERE resolved_at IS NULL"
+            ).fetchone()[0]
+            self._unresolved = conn.execute(
+                "SELECT COUNT(*) FROM unresolved_exits WHERE resolved_at IS NULL"
+            ).fetchone()[0]
+
+    def _sync_counts_locked(self, conn) -> None:
+        self.depth = conn.execute("SELECT COUNT(*) FROM pending").fetchone()[0]
+        self._quarantined = conn.execute(
+            "SELECT COUNT(*) FROM quarantined_pending WHERE resolved_at IS NULL"
+        ).fetchone()[0]
+        self._unresolved = conn.execute(
+            "SELECT COUNT(*) FROM unresolved_exits WHERE resolved_at IS NULL"
+        ).fetchone()[0]
+
+    def quarantined_count(self) -> int:
+        with self._lock:
+            return int(self._quarantined)
+
+    def unresolved_count(self) -> int:
+        with self._lock:
+            return int(self._unresolved)
 
     def push(self, shift_id, observed, record, frame):
         h, w = frame.shape[:2]
         if frame.shape != (h, w, 3) or frame.dtype != "uint8":
             raise ValueError("Expected BGR24 evidence")
-        with self._lock, closing(sqlite3.connect(self.path)) as conn:
-            if self.depth >= 128:
+        with self._lock, closing(sqlite3.connect(self.path, timeout=10.0)) as conn:
+            conn.execute("PRAGMA busy_timeout=5000;")
+            self._sync_counts_locked(conn)
+            if self.depth >= self.CAPACITY:
                 raise sqlite3.OperationalError("inspection journal full")
             conn.execute("PRAGMA synchronous=FULL")
             with conn:
@@ -511,17 +643,154 @@ class InspectionOutbox:
                     (record["crate_id"], shift_id, observed.isoformat(), json.dumps(record),
                      w, h, frame.tobytes()),
                 )
-            self.depth += 1
+            self._sync_counts_locked(conn)
 
     def front(self):
-        with self._lock, closing(sqlite3.connect(self.path)) as conn:
+        with self._lock, closing(sqlite3.connect(self.path, timeout=10.0)) as conn:
             return conn.execute(
                 "SELECT crate_id, shift_id, observed, record, width, height, bgr FROM pending ORDER BY id LIMIT 1"
             ).fetchone()
 
+    def next_valid_or_quarantine(self):
+        """Return head pending row + decoded record, atomically quarantining corrupt rows."""
+        with self._lock, closing(sqlite3.connect(self.path, timeout=10.0)) as conn:
+            conn.execute("PRAGMA busy_timeout=5000;")
+            while True:
+                row = conn.execute(
+                    "SELECT id, crate_id, shift_id, observed, record, width, height, bgr FROM pending ORDER BY id LIMIT 1"
+                ).fetchone()
+                if row is None:
+                    return None
+                row_id, crate_id, shift_id, observed, raw_record, width, height, pixels = row
+                reason = None
+                parsed_record = None
+                try:
+                    parsed_record = json.loads(raw_record)
+                    if not isinstance(parsed_record, dict):
+                        raise ValueError("pending record JSON must be an object")
+                    if parsed_record.get("crate_id") != crate_id or not re.fullmatch(
+                        r"CR-[a-zA-Z0-9-]+", str(crate_id)
+                    ):
+                        raise ValueError("invalid pending inspection identifier")
+                    datetime.fromisoformat(str(observed))
+                    if pixels is not None:
+                        if int(width) <= 0 or int(height) <= 0 or int(width) * int(height) * 3 != len(pixels):
+                            raise ValueError("invalid pending snapshot dimensions")
+                except (ValueError, TypeError, KeyError, json.JSONDecodeError) as exc:
+                    reason = str(exc)
+
+                if reason is None:
+                    return crate_id, int(shift_id), str(observed), parsed_record, int(width), int(height), pixels
+
+                with conn:
+                    conn.execute(
+                        """INSERT INTO quarantined_pending
+                           (crate_id, shift_id, observed, raw_record, width, height, bgr, reason, quarantined_at)
+                           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                        (crate_id, shift_id, observed, raw_record, width, height, pixels, reason, datetime.now().astimezone().isoformat()),
+                    )
+                    cur = conn.execute("DELETE FROM pending WHERE id = ?", (row_id,))
+                if cur.rowcount == 1:
+                    self._sync_counts_locked(conn)
+
+    def list_quarantined(self) -> List[Dict[str, Any]]:
+        now = datetime.now().astimezone()
+        with self._lock, closing(sqlite3.connect(self.path, timeout=10.0)) as conn:
+            conn.row_factory = sqlite3.Row
+            rows = conn.execute(
+                "SELECT id, crate_id, shift_id, observed, raw_record, width, height, reason, quarantined_at "
+                "FROM quarantined_pending WHERE resolved_at IS NULL ORDER BY id ASC"
+            ).fetchall()
+            out = []
+            for r in rows:
+                age_s = 0
+                try:
+                    dt = datetime.fromisoformat(str(r["quarantined_at"]))
+                    if dt.tzinfo is None:
+                        dt = dt.astimezone()
+                    age_s = max(0, int((now - dt).total_seconds()))
+                except Exception:
+                    pass
+                out.append({
+                    "id": int(r["id"]),
+                    "crate_id": str(r["crate_id"]),
+                    "shift_id": int(r["shift_id"]),
+                    "observed": str(r["observed"]),
+                    "raw_record": str(r["raw_record"]),
+                    "width": int(r["width"]),
+                    "height": int(r["height"]),
+                    "reason": str(r["reason"]),
+                    "quarantined_at": str(r["quarantined_at"]),
+                    "age_seconds": age_s,
+                    "unresolved": True,
+                })
+            return out
+
+    def replay_quarantined(self, crate_id: str, repaired_json: str) -> None:
+        parsed = json.loads(repaired_json)
+        if not isinstance(parsed, dict) or parsed.get("crate_id") != crate_id or not re.fullmatch(
+            r"CR-[a-zA-Z0-9-]+", str(crate_id)
+        ):
+            raise ValueError("repaired record crate_id must match quarantined identifier")
+        with self._lock, closing(sqlite3.connect(self.path, timeout=10.0)) as conn:
+            self._sync_counts_locked(conn)
+            if self.depth >= self.CAPACITY:
+                raise sqlite3.OperationalError("inspection journal full")
+            row = conn.execute(
+                "SELECT id, shift_id, observed, width, height, bgr FROM quarantined_pending "
+                "WHERE crate_id = ? AND resolved_at IS NULL ORDER BY id ASC LIMIT 1",
+                (crate_id,),
+            ).fetchone()
+            if row is None:
+                raise ValueError(f"missing quarantined inspection {crate_id}")
+            q_id, shift_id, observed, width, height, pixels = row
+            with conn:
+                conn.execute(
+                    """INSERT INTO pending(crate_id, shift_id, observed, record, width, height, bgr)
+                       VALUES (?, ?, ?, ?, ?, ?, ?)""",
+                    (crate_id, shift_id, observed, json.dumps(parsed), width, height, pixels),
+                )
+                conn.execute(
+                    "UPDATE quarantined_pending SET resolved_at = ?, resolution = 'replayed' WHERE id = ?",
+                    (datetime.now().astimezone().isoformat(), q_id),
+                )
+            self._sync_counts_locked(conn)
+
+    def acknowledge_unresolved_quarantined(self, crate_id: str, note: str) -> None:
+        with self._lock, closing(sqlite3.connect(self.path, timeout=10.0)) as conn:
+            with conn:
+                cur = conn.execute(
+                    "UPDATE quarantined_pending SET resolved_at = ?, resolution = ? "
+                    "WHERE id = (SELECT id FROM quarantined_pending WHERE crate_id = ? AND resolved_at IS NULL ORDER BY id ASC LIMIT 1)",
+                    (datetime.now().astimezone().isoformat(), str(note), crate_id),
+                )
+            if cur.rowcount != 1:
+                raise ValueError(f"missing quarantined inspection {crate_id}")
+            self._sync_counts_locked(conn)
+
+    def record_unresolved_exit(self, crate_id: str, shift_id: int, observed, record: Dict[str, Any], reason: str) -> None:
+        with self._lock, closing(sqlite3.connect(self.path, timeout=10.0)) as conn:
+            with conn:
+                conn.execute(
+                    """INSERT INTO unresolved_exits (crate_id, shift_id, observed, record, reason, created_at)
+                       VALUES (?, ?, ?, ?, ?, ?)""",
+                    (crate_id, int(shift_id), observed.isoformat(), json.dumps(record), str(reason),
+                     datetime.now().astimezone().isoformat()),
+                )
+            self._sync_counts_locked(conn)
+
+    def list_unresolved_exits(self) -> List[Dict[str, Any]]:
+        with self._lock, closing(sqlite3.connect(self.path, timeout=10.0)) as conn:
+            conn.row_factory = sqlite3.Row
+            rows = conn.execute(
+                "SELECT id, crate_id, shift_id, observed, reason, created_at "
+                "FROM unresolved_exits WHERE resolved_at IS NULL ORDER BY id ASC"
+            ).fetchall()
+            return [dict(r) for r in rows]
+
     def acknowledge(self, crate_id):
-        with self._lock, closing(sqlite3.connect(self.path)) as conn:
+        with self._lock, closing(sqlite3.connect(self.path, timeout=10.0)) as conn:
             with conn:
                 if conn.execute("DELETE FROM pending WHERE crate_id=?", (crate_id,)).rowcount != 1:
                     raise sqlite3.IntegrityError("missing pending inspection")
-            self.depth -= 1
+            self._sync_counts_locked(conn)

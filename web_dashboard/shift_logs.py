@@ -204,53 +204,82 @@ def _parse_breakdown(raw: Any) -> Dict[str, int]:
 
 
 def _verdict_level_from_text(verdict: str) -> str:
-    upper = verdict.upper()
+    upper = verdict.strip().upper()
     if upper.startswith("PASS"):
         return "pass"
     if upper.startswith(("UNDERFILLED", "OVERFILLED", "DEFECT")):
         return "defect"
-    if upper.startswith(("MIXED", "WARN")):
+    if upper.startswith(("EMPTY", "MIXED", "WARN")):
         return "warn"
     return "normal"
 
 
-def sync_db_crates_to_folders(logs_dir: Path, db: Any) -> int:
-    """Backfill hierarchical shift CSVs from SQLite crates if logs_dir has no CSVs yet."""
-    logs_root = Path(logs_dir)
-    if logs_root.exists() and any(logs_root.rglob("audit_log.csv")):
-        return 0
+def _is_recognized_verdict_text(verdict: str) -> bool:
+    upper = verdict.strip().upper()
+    return upper.startswith((
+        "PASS", "UNDERFILLED", "OVERFILLED", "DEFECT",
+        "EMPTY", "MIXED", "WARN", "WAITING", "SCANNING", "INSPECTING",
+    ))
 
-    rows = db.iter_shift_crates_for_csv(None)
+
+def sync_db_crates_to_folders(logs_dir: Path, db: Any, shift_id: Optional[int] = None) -> int:
+    """Idempotently backfill/repair hierarchical shift CSVs from authoritative SQLite rows."""
+    logs_root = Path(logs_dir)
+    rows = db.iter_shift_crates_for_csv(shift_id)
     if not rows:
         return 0
 
-    grouped: Dict[Path, List[List[Any]]] = {}
+    grouped: Dict[Path, List[tuple[str, str, List[Any]]]] = {}
     for r in rows:
         dt = _parse_timestamp(str(r.get("created_at", "")))
         if dt is None:
             continue
+        ts_str = dt.strftime("%Y-%m-%d %H:%M:%S")
+        cid = str(r.get("crate_id", ""))
         info = classify_shift(dt)
         csv_path = logs_root / info.rel_dir / "audit_log.csv"
-        grouped.setdefault(csv_path, []).append([
-            dt.strftime("%Y-%m-%d %H:%M:%S"),
-            r.get("crate_id", ""),
+        grouped.setdefault(csv_path, []).append((ts_str, cid, [
+            ts_str,
+            cid,
             info.label,
             r.get("verdict", ""),
             r.get("verified_packets", 0),
             r.get("total_liters", 0.0),
             r.get("total_value_rs", 0.0),
             r.get("breakdown_json", "{}"),
-        ])
+        ]))
 
     written = 0
     with _log_write_lock:
         for csv_path, file_rows in grouped.items():
+            existing_keys: set[tuple[str, str]] = set()
+            file_exists_nonempty = csv_path.exists() and csv_path.stat().st_size > 0
+            if file_exists_nonempty:
+                try:
+                    with open(csv_path, "r", encoding="utf-8", newline="") as rf:
+                        reader = csv.DictReader(rf)
+                        for row in reader:
+                            ts = str(row.get("Timestamp", "")).strip()
+                            cid = str(row.get("Crate_ID", "")).strip()
+                            if ts and cid:
+                                existing_keys.add((ts, cid))
+                except Exception:
+                    pass
+            missing = []
+            for ts_str, cid, csv_row in file_rows:
+                if (ts_str, cid) not in existing_keys:
+                    existing_keys.add((ts_str, cid))
+                    missing.append(csv_row)
+            if not missing:
+                continue
             csv_path.parent.mkdir(parents=True, exist_ok=True)
-            with open(csv_path, "w", newline="", encoding="utf-8") as f:
+            mode = "a" if file_exists_nonempty else "w"
+            with open(csv_path, mode, newline="", encoding="utf-8") as f:
                 writer = csv.writer(f)
-                writer.writerow(CSV_HEADER)
-                writer.writerows(file_rows)
-            written += len(file_rows)
+                if not file_exists_nonempty:
+                    writer.writerow(CSV_HEADER)
+                writer.writerows(missing)
+            written += len(missing)
     return written
 
 
@@ -261,6 +290,7 @@ def _summarize_csv(csv_path: Path) -> Dict[str, Any]:
     packets = 0
     liters = 0.0
     value_rs = 0.0
+    unrecognized = 0
 
     with open(csv_path, "r", encoding="utf-8", newline="") as f:
         reader = csv.DictReader(f)
@@ -272,6 +302,8 @@ def _summarize_csv(csv_path: Path) -> Dict[str, Any]:
                 passed += 1
             elif level in ("defect", "warn"):
                 defects += 1
+            elif not _is_recognized_verdict_text(verdict):
+                unrecognized += 1
             try:
                 packets += int(float(row.get("Total_Packets") or 0))
             except ValueError:
@@ -292,6 +324,7 @@ def _summarize_csv(csv_path: Path) -> Dict[str, Any]:
         "total_packets": packets,
         "total_liters": round(liters, 2),
         "total_value_rs": round(value_rs, 2),
+        "unrecognized_count": unrecognized,
     }
 
 
@@ -330,6 +363,7 @@ def _sum_metrics(children: List[Dict[str, Any]]) -> Dict[str, Any]:
         "total_packets": sum(c["total_packets"] for c in children),
         "total_liters": round(sum(c["total_liters"] for c in children), 2),
         "total_value_rs": round(sum(c["total_value_rs"] for c in children), 2),
+        "unrecognized_count": sum(c.get("unrecognized_count", 0) for c in children),
     }
 
 
