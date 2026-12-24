@@ -44,6 +44,8 @@ pub struct FrameStatus {
     pub active_is_logged: bool,
     #[serde(default)]
     pub inspection_ready: bool,
+    #[serde(default)]
+    pub logging_eligible: bool,
 }
 
 impl Default for FrameStatus {
@@ -86,6 +88,7 @@ impl Default for FrameStatus {
             active_track_id: None,
             active_is_logged: false,
             inspection_ready: false,
+            logging_eligible: false,
         }
     }
 }
@@ -110,6 +113,8 @@ pub struct FolderMetrics {
     pub total_packets: i64,
     pub total_liters: f64,
     pub total_value_rs: f64,
+    #[serde(default)]
+    pub unrecognized_count: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -179,7 +184,37 @@ pub struct ProductionStats {
     pub camera_index: serde_json::Value,
     pub confidence_threshold: f64,
     pub auto_log_enabled: bool,
+    #[serde(default)]
+    pub strict_counting: bool,
     pub error_correction_enabled: bool,
+    #[serde(default)]
+    pub effective_error_correction: bool,
+    #[serde(default)]
+    pub ready: bool,
+    #[serde(default)]
+    pub counting_active: bool,
+    #[serde(default)]
+    pub persistence_ok: bool,
+    #[serde(default)]
+    pub journal_blocked: bool,
+    #[serde(default)]
+    pub journal_paused: bool,
+    #[serde(default)]
+    pub pending_inspections: usize,
+    #[serde(default)]
+    pub quarantined_outbox_count: usize,
+    #[serde(default)]
+    pub unresolved_exits: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_frame_id: Option<u64>,
+    #[serde(default)]
+    pub source_generation: u64,
+    #[serde(default)]
+    pub source_state: String,
+    #[serde(default)]
+    pub inference_ready: bool,
+    #[serde(default)]
+    pub settings_revision: u64,
     pub app_version: String,
 }
 
@@ -202,6 +237,10 @@ pub struct CrateRecord {
     pub breakdown: BTreeMap<String, i64>,
     pub snapshot_url: String,
     pub thumbnail_url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub db_row_id: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id_ambiguous: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

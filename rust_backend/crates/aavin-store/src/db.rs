@@ -408,6 +408,7 @@ impl ProductionDB {
         let verified_packets: i64 = r.get("verified_packets")?;
         let is_comp: i64 = r.get("is_compensated")?;
         let breakdown_raw: Option<String> = r.get("breakdown_json")?;
+        let db_row_id: Option<i64> = r.get("id").ok();
         Ok(CrateRecord {
             crate_id: r.get("crate_id")?,
             timestamp: r.get("timestamp_str")?,
@@ -426,6 +427,8 @@ impl ProductionDB {
             breakdown: Self::parse_map(breakdown_raw),
             snapshot_url: r.get("snapshot_url")?,
             thumbnail_url: r.get("thumbnail_url")?,
+            db_row_id,
+            id_ambiguous: None,
         })
     }
 
@@ -436,6 +439,30 @@ impl ProductionDB {
         let mut out = Vec::new();
         for r in rows {
             out.push(r?);
+        }
+        if !out.is_empty() {
+            let mut ids: Vec<String> = out.iter().map(|c| c.crate_id.clone()).collect();
+            ids.sort();
+            ids.dedup();
+            let mut dup_ids = std::collections::HashSet::new();
+            for chunk in ids.chunks(400) {
+                let placeholders = std::iter::repeat_n("?", chunk.len())
+                    .collect::<Vec<_>>()
+                    .join(",");
+                let sql = format!(
+                    "SELECT crate_id FROM crates WHERE crate_id IN ({placeholders}) GROUP BY crate_id HAVING COUNT(*) > 1"
+                );
+                let mut dstmt = conn.prepare(&sql)?;
+                let drows = dstmt.query_map(params_from_iter(chunk.iter()), |r| r.get::<_, String>(0))?;
+                for d in drows {
+                    dup_ids.insert(d?);
+                }
+            }
+            for rec in &mut out {
+                if dup_ids.contains(&rec.crate_id) {
+                    rec.id_ambiguous = Some(true);
+                }
+            }
         }
         Ok(out)
     }
@@ -510,6 +537,13 @@ impl ProductionDB {
                     .entry(cand.record.crate_id.clone())
                     .or_default()
                     .push(cand);
+            }
+        }
+        for cands in result.values_mut() {
+            if cands.len() > 1 {
+                for cand in cands.iter_mut() {
+                    cand.record.id_ambiguous = Some(true);
+                }
             }
         }
         Ok(result)
@@ -595,13 +629,24 @@ impl ProductionDB {
     }
 
     pub fn set_setting(&self, key: &str, value: &str) -> Result<()> {
-        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        self.set_settings_batch(&[(key, value)])
+    }
+
+    pub fn set_settings_batch(&self, pairs: &[(&str, &str)]) -> Result<()> {
+        if pairs.is_empty() {
+            return Ok(());
+        }
+        let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let tx = conn.transaction()?;
         let now_iso = Local::now().format("%Y-%m-%dT%H:%M:%S%.6f").to_string();
-        conn.execute(
-            "INSERT INTO app_settings (key, value, updated_at) VALUES (?, ?, ?)
-             ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
-            params![key, value, now_iso],
-        )?;
+        for (key, value) in pairs {
+            tx.execute(
+                "INSERT INTO app_settings (key, value, updated_at) VALUES (?, ?, ?)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+                params![key, value, now_iso],
+            )?;
+        }
+        tx.commit()?;
         Ok(())
     }
 

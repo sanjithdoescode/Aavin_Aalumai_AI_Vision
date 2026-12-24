@@ -84,6 +84,8 @@ fn golden_shift_logs_hierarchy_and_traversal() {
         breakdown: BTreeMap::from([("blue_500".to_string(), 24)]),
         snapshot_url: "/snapshots/crate_CR-TEST-001.jpg".to_string(),
         thumbnail_url: "/snapshots/thumb_CR-TEST-001.jpg".to_string(),
+        db_row_id: None,
+        id_ambiguous: None,
     };
     let csv_path = append_crate_to_shift_log(&tmp, dt, &rec).unwrap();
     assert!(csv_path.exists());
@@ -235,6 +237,8 @@ fn isolated_schema_and_legacy_db_compatibility() {
         breakdown: BTreeMap::from([("blue_500".to_string(), 24)]),
         snapshot_url: "/snapshots/crate_RS-PARITY-001.jpg".to_string(),
         thumbnail_url: "/snapshots/thumb_RS-PARITY-001.jpg".to_string(),
+        db_row_id: None,
+        id_ambiguous: None,
     };
     let totals = ShiftTotalsUpdate {
         total_crates: shift.total_crates + 1,
@@ -283,6 +287,8 @@ fn isolated_schema_and_legacy_db_compatibility() {
         breakdown: BTreeMap::from([("blue_200".to_string(), 60)]),
         snapshot_url: "/snapshots/crate_CR-005937-014.jpg".to_string(),
         thumbnail_url: "/snapshots/thumb_CR-005937-014.jpg".to_string(),
+        db_row_id: None,
+        id_ambiguous: None,
     };
     let dt_dec7 = parse_timestamp("2026-12-07T00:59:37").unwrap();
     let rec_dec7 = CrateRecord {
@@ -303,6 +309,8 @@ fn isolated_schema_and_legacy_db_compatibility() {
         breakdown: BTreeMap::from([("blue_500".to_string(), 10)]),
         snapshot_url: "/snapshots/crate_CR-005937-014.jpg".to_string(),
         thumbnail_url: "/snapshots/thumb_CR-005937-014.jpg".to_string(),
+        db_row_id: None,
+        id_ambiguous: None,
     };
     append_crate_to_shift_log(&logs_dir, dt_dec2, &rec_dec2).unwrap();
     append_crate_to_shift_log(&logs_dir, dt_dec7, &rec_dec7).unwrap();
@@ -369,6 +377,8 @@ fn isolated_production_db_copy_compatibility() {
         breakdown: BTreeMap::from([("blue_500".to_string(), 24)]),
         snapshot_url: "/snapshots/crate_RS-PARITY-001.jpg".to_string(),
         thumbnail_url: "/snapshots/thumb_RS-PARITY-001.jpg".to_string(),
+        db_row_id: None,
+        id_ambiguous: None,
     };
     let totals = ShiftTotalsUpdate {
         total_crates: shift.total_crates + 1,
