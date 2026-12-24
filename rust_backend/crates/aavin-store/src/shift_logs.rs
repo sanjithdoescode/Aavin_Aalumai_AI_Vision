@@ -309,12 +309,12 @@ pub fn reconcile_db_to_shift_logs(
     db: &ProductionDB,
     shift_id: Option<i64>,
 ) -> Result<usize> {
-    let rows = db.iter_shift_crates_for_csv(shift_id)?;
+    let rows = db.iter_shift_crates_for_csv_export(shift_id)?;
     if rows.is_empty() {
         return Ok(0);
     }
 
-    let mut grouped: BTreeMap<PathBuf, Vec<(String, String, crate::db::CsvCrateRow, ShiftInfo)>> =
+    let mut grouped: BTreeMap<PathBuf, Vec<(String, String, crate::db::CsvExportRow, ShiftInfo)>> =
         BTreeMap::new();
     for r in rows {
         let Some(dt) = parse_timestamp(&r.created_at) else {

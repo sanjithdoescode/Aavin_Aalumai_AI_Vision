@@ -1,5 +1,7 @@
 use std::collections::BTreeMap;
+use std::ops::{Deref, DerefMut};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -9,7 +11,22 @@ use aavin_core::{
 };
 use anyhow::{Context, Result};
 use chrono::Local;
-use rusqlite::{Connection, OptionalExtension, params, params_from_iter};
+use crossbeam_channel::{Receiver, Sender, bounded};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, params, params_from_iter};
+
+const DEFAULT_BUSY_TIMEOUT_MS: u64 = 5000;
+const READER_POOL_SIZE: usize = 4;
+
+#[derive(Debug, Clone)]
+pub struct CsvExportRow {
+    pub created_at: String,
+    pub crate_id: String,
+    pub verdict: String,
+    pub verified_packets: i64,
+    pub total_liters: f64,
+    pub total_value_rs: f64,
+    pub breakdown_json: String,
+}
 
 #[derive(Debug, Clone)]
 pub struct CsvCrateRow {
@@ -34,10 +51,122 @@ pub struct CsvCrateRow {
     pub thumbnail_url: String,
 }
 
+struct PooledReader {
+    conn: Connection,
+    busy_timeout_ms: u64,
+}
+
+struct ReaderPool {
+    tx: Sender<PooledReader>,
+    rx: Receiver<PooledReader>,
+    busy_timeout_ms: AtomicU64,
+    size: usize,
+}
+
+struct ReaderGuard<'a> {
+    pool: &'a ReaderPool,
+    reader: Option<PooledReader>,
+}
+
+impl Deref for ReaderGuard<'_> {
+    type Target = Connection;
+
+    fn deref(&self) -> &Self::Target {
+        &self.reader.as_ref().expect("reader present").conn
+    }
+}
+
+impl DerefMut for ReaderGuard<'_> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.reader.as_mut().expect("reader present").conn
+    }
+}
+
+impl Drop for ReaderGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(reader) = self.reader.take() {
+            let _ = self.pool.tx.send(reader);
+        }
+    }
+}
+
+impl ReaderPool {
+    fn open(db_path: &Path, size: usize, busy_timeout_ms: u64) -> Result<Self> {
+        let size = size.max(1);
+        let (tx, rx) = bounded(size);
+        for _ in 0..size {
+            let conn = Connection::open_with_flags(
+                db_path,
+                OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+            )
+            .with_context(|| format!("open read-only SQLite DB {}", db_path.display()))?;
+            conn.pragma_update(None, "query_only", "ON")?;
+            conn.pragma_update(None, "busy_timeout", busy_timeout_ms)?;
+            tx.send(PooledReader {
+                conn,
+                busy_timeout_ms,
+            })
+            .map_err(|_| anyhow::anyhow!("reader pool channel closed during initialization"))?;
+        }
+        Ok(Self {
+            tx,
+            rx,
+            busy_timeout_ms: AtomicU64::new(busy_timeout_ms),
+            size,
+        })
+    }
+
+    fn acquire(&self) -> Result<ReaderGuard<'_>> {
+        let mut reader = self
+            .rx
+            .recv()
+            .map_err(|_| anyhow::anyhow!("reader pool closed"))?;
+        let target_ms = self.busy_timeout_ms.load(Ordering::Acquire);
+        if reader.busy_timeout_ms != target_ms {
+            if let Err(err) = reader.conn.pragma_update(None, "busy_timeout", target_ms) {
+                let _ = self.tx.send(reader);
+                return Err(err.into());
+            }
+            reader.busy_timeout_ms = target_ms;
+        }
+        Ok(ReaderGuard {
+            pool: self,
+            reader: Some(reader),
+        })
+    }
+
+    fn set_busy_timeout_ms(&self, ms: u64) -> Result<()> {
+        self.busy_timeout_ms.store(ms, Ordering::Release);
+        let mut drained = Vec::with_capacity(self.size);
+        for _ in 0..self.size {
+            match self.rx.try_recv() {
+                Ok(reader) => drained.push(reader),
+                Err(_) => break,
+            }
+        }
+        let mut first_err: Option<anyhow::Error> = None;
+        for mut reader in drained {
+            if let Err(err) = reader.conn.pragma_update(None, "busy_timeout", ms) {
+                if first_err.is_none() {
+                    first_err = Some(err.into());
+                }
+            } else {
+                reader.busy_timeout_ms = ms;
+            }
+            let _ = self.tx.send(reader);
+        }
+        if let Some(err) = first_err {
+            return Err(err);
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone)]
 pub struct ProductionDB {
     db_path: PathBuf,
-    conn: Arc<Mutex<Connection>>,
+    writer: Arc<Mutex<Connection>>,
+    readers: Arc<ReaderPool>,
     last_write_ms: Arc<Mutex<f64>>,
 }
 
@@ -56,21 +185,23 @@ impl ProductionDB {
             std::fs::create_dir_all(parent)
                 .with_context(|| format!("create DB dir {}", parent.display()))?;
         }
-        let conn = Connection::open(&db_path)
+        let writer = Connection::open(&db_path)
             .with_context(|| format!("open SQLite DB {}", db_path.display()))?;
         // The worker may delete its journal entry immediately after commit.
         // Flush the production WAL before acknowledging the separate outbox.
-        conn.execute_batch(
+        writer.execute_batch(
             "PRAGMA journal_mode=WAL;
              PRAGMA synchronous=FULL;
              PRAGMA busy_timeout=5000;",
         )?;
+        Self::init_schema_on(&writer)?;
+        let readers = ReaderPool::open(&db_path, READER_POOL_SIZE, DEFAULT_BUSY_TIMEOUT_MS)?;
         let db = Self {
             db_path,
-            conn: Arc::new(Mutex::new(conn)),
+            writer: Arc::new(Mutex::new(writer)),
+            readers: Arc::new(readers),
             last_write_ms: Arc::new(Mutex::new(0.0)),
         };
-        db.init_schema()?;
         Ok(db)
     }
 
@@ -79,8 +210,11 @@ impl ProductionDB {
     }
 
     pub fn set_busy_timeout_ms(&self, ms: u64) -> Result<()> {
-        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-        conn.pragma_update(None, "busy_timeout", ms)?;
+        {
+            let writer = self.writer.lock().unwrap_or_else(|e| e.into_inner());
+            writer.pragma_update(None, "busy_timeout", ms)?;
+        }
+        self.readers.set_busy_timeout_ms(ms)?;
         Ok(())
     }
 
@@ -93,8 +227,7 @@ impl ProductionDB {
         *self.last_write_ms.lock().unwrap_or_else(|e| e.into_inner()) = ms;
     }
 
-    fn init_schema(&self) -> Result<()> {
-        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+    fn init_schema_on(conn: &Connection) -> Result<()> {
         conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS shifts (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -185,7 +318,7 @@ impl ProductionDB {
         default_crate_variants: &BTreeMap<String, i64>,
         default_variants: &BTreeMap<String, i64>,
     ) -> Result<ActiveShiftState> {
-        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.writer.lock().unwrap_or_else(|e| e.into_inner());
         let row = conn
             .query_row(
                 "SELECT id, started_at, total_crates, passed_crates, defect_crates,
@@ -243,7 +376,7 @@ impl ProductionDB {
         default_crate_variants: &BTreeMap<String, i64>,
         default_variants: &BTreeMap<String, i64>,
     ) -> Result<ActiveShiftState> {
-        let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let mut conn = self.writer.lock().unwrap_or_else(|e| e.into_inner());
         let tx = conn.transaction()?;
         tx.execute("UPDATE shifts SET is_active = 0 WHERE is_active = 1", [])?;
         let now_iso = Local::now().format("%Y-%m-%dT%H:%M:%S%.6f").to_string();
@@ -389,7 +522,7 @@ impl ProductionDB {
         observed: chrono::DateTime<Local>,
     ) -> Result<()> {
         let started = Instant::now();
-        let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let mut conn = self.writer.lock().unwrap_or_else(|e| e.into_inner());
         let tx = conn.transaction()?;
         Self::insert_crate_tx(&tx, shift_id, crate_rec, observed)?;
         if Self::update_shift_totals_tx(&tx, shift_id, totals)? != 1 {
@@ -433,7 +566,7 @@ impl ProductionDB {
     }
 
     pub fn get_recent_crates(&self, shift_id: i64, limit: usize) -> Result<Vec<CrateRecord>> {
-        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.readers.acquire()?;
         let mut stmt = conn.prepare("SELECT * FROM crates WHERE shift_id = ? ORDER BY id DESC LIMIT ?")?;
         let rows = stmt.query_map(params![shift_id, limit as i64], Self::map_crate_row)?;
         let mut out = Vec::new();
@@ -468,7 +601,7 @@ impl ProductionDB {
     }
 
     pub fn get_recent_alerts(&self, shift_id: i64, limit: usize) -> Result<Vec<AlertRecord>> {
-        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.readers.acquire()?;
         let mut stmt = conn.prepare(
             "SELECT timestamp_str, message, level, crate_id
              FROM alerts WHERE shift_id = ? ORDER BY id DESC LIMIT ?",
@@ -514,7 +647,7 @@ impl ProductionDB {
         unique_ids.sort();
         unique_ids.dedup();
 
-        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.readers.acquire()?;
         for chunk in unique_ids.chunks(400) {
             let placeholders = std::iter::repeat_n("?", chunk.len()).collect::<Vec<_>>().join(",");
             let sql = format!("SELECT * FROM crates WHERE crate_id IN ({placeholders}) ORDER BY id ASC");
@@ -550,7 +683,7 @@ impl ProductionDB {
     }
 
     pub fn iter_shift_crates_for_csv(&self, shift_id: Option<i64>) -> Result<Vec<CsvCrateRow>> {
-        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.readers.acquire()?;
         let map_row = |r: &rusqlite::Row<'_>| -> rusqlite::Result<CsvCrateRow> {
             Ok(CsvCrateRow {
                 id: r.get("id")?,
@@ -589,13 +722,47 @@ impl ProductionDB {
         Ok(out)
     }
 
+    pub fn iter_shift_crates_for_csv_export(&self, shift_id: Option<i64>) -> Result<Vec<CsvExportRow>> {
+        let conn = self.readers.acquire()?;
+        let map_row = |r: &rusqlite::Row<'_>| -> rusqlite::Result<CsvExportRow> {
+            Ok(CsvExportRow {
+                created_at: r.get(0)?,
+                crate_id: r.get(1)?,
+                verdict: r.get(2)?,
+                verified_packets: r.get(3)?,
+                total_liters: r.get(4)?,
+                total_value_rs: r.get(5)?,
+                breakdown_json: r.get(6)?,
+            })
+        };
+        let mut out = Vec::new();
+        if let Some(sid) = shift_id {
+            let mut stmt = conn.prepare(
+                "SELECT created_at, crate_id, verdict, verified_packets, total_liters, total_value_rs, breakdown_json
+                 FROM crates WHERE shift_id = ? ORDER BY id ASC",
+            )?;
+            for r in stmt.query_map(params![sid], map_row)? {
+                out.push(r?);
+            }
+        } else {
+            let mut stmt = conn.prepare(
+                "SELECT created_at, crate_id, verdict, verified_packets, total_liters, total_value_rs, breakdown_json
+                 FROM crates ORDER BY id ASC",
+            )?;
+            for r in stmt.query_map([], map_row)? {
+                out.push(r?);
+            }
+        }
+        Ok(out)
+    }
+
     pub fn count_all_crates(&self) -> Result<i64> {
-        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.readers.acquire()?;
         Ok(conn.query_row("SELECT COUNT(*) FROM crates", [], |r| r.get(0))?)
     }
 
     pub fn get_or_init_booth(&self, default_booth: &BoothState) -> Result<BoothState> {
-        let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let mut conn = self.writer.lock().unwrap_or_else(|e| e.into_inner());
         let row = conn
             .query_row(
                 "SELECT booth_id, name, vehicle_no, requirements_json, loaded_json
@@ -622,7 +789,7 @@ impl ProductionDB {
     }
 
     pub fn get_setting(&self, key: &str) -> Result<Option<String>> {
-        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.readers.acquire()?;
         Ok(conn
             .query_row("SELECT value FROM app_settings WHERE key = ?", params![key], |r| r.get(0))
             .optional()?)
@@ -636,7 +803,7 @@ impl ProductionDB {
         if pairs.is_empty() {
             return Ok(());
         }
-        let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let mut conn = self.writer.lock().unwrap_or_else(|e| e.into_inner());
         let tx = conn.transaction()?;
         let now_iso = Local::now().format("%Y-%m-%dT%H:%M:%S%.6f").to_string();
         for (key, value) in pairs {
@@ -651,7 +818,7 @@ impl ProductionDB {
     }
 
     pub fn insert_alert(&self, shift_id: i64, alert: &AlertRecord) -> Result<()> {
-        let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let mut conn = self.writer.lock().unwrap_or_else(|e| e.into_inner());
         let tx = conn.transaction()?;
         Self::insert_alert_tx(&tx, shift_id, alert)?;
         tx.commit()?;
@@ -662,3 +829,82 @@ impl ProductionDB {
         (default_variant_counts(), default_variant_counts())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn writer_and_reader_pool_pragmas_and_busy_timeout_propagation() {
+        let dir = std::env::temp_dir().join(format!(
+            "aavin_db_pragmas_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = ProductionDB::open(dir.join("prod.db")).unwrap();
+
+        {
+            let writer = db.writer.lock().unwrap();
+            let journal_mode: String = writer
+                .pragma_query_value(None, "journal_mode", |r| r.get(0))
+                .unwrap();
+            let synchronous: i64 = writer
+                .pragma_query_value(None, "synchronous", |r| r.get(0))
+                .unwrap();
+            let timeout: i64 = writer
+                .pragma_query_value(None, "busy_timeout", |r| r.get(0))
+                .unwrap();
+            assert_eq!(journal_mode.to_ascii_lowercase(), "wal");
+            assert_eq!(synchronous, 2, "PRAGMA synchronous must remain FULL (2)");
+            assert_eq!(timeout, 5000);
+        }
+
+        // Hold one reader checked out while updating busy_timeout to verify lazy sync on re-acquire.
+        let held_reader = db.readers.acquire().unwrap();
+        let query_only: i64 = held_reader
+            .pragma_query_value(None, "query_only", |r| r.get(0))
+            .unwrap();
+        assert_eq!(query_only, 1, "pooled readers must enforce PRAGMA query_only=ON");
+        assert!(
+            held_reader
+                .execute(
+                    "INSERT INTO app_settings (key, value, updated_at) VALUES ('k', 'v', 'now')",
+                    [],
+                )
+                .is_err(),
+            "read-only pooled connection must reject writes"
+        );
+
+        db.set_busy_timeout_ms(42).unwrap();
+        drop(held_reader);
+
+        // Writer must reflect updated timeout.
+        {
+            let writer = db.writer.lock().unwrap();
+            let timeout: i64 = writer
+                .pragma_query_value(None, "busy_timeout", |r| r.get(0))
+                .unwrap();
+            assert_eq!(timeout, 42);
+        }
+
+        // Every pooled reader (including the one previously checked out) must reflect 42ms.
+        let mut guards = Vec::new();
+        for _ in 0..READER_POOL_SIZE {
+            let g = db.readers.acquire().unwrap();
+            let timeout: i64 = g
+                .pragma_query_value(None, "busy_timeout", |r| r.get(0))
+                .unwrap();
+            let qonly: i64 = g
+                .pragma_query_value(None, "query_only", |r| r.get(0))
+                .unwrap();
+            assert_eq!(timeout, 42);
+            assert_eq!(qonly, 1);
+            guards.push(g);
+        }
+        drop(guards);
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
