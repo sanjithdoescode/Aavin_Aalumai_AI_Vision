@@ -1,11 +1,15 @@
+use std::fmt::Write as _;
+use std::future::Future;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
+use std::task::{Context, Poll, Wake, Waker};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use aavin_core::BgrImage;
 use anyhow::Result;
-use bytes::Bytes;
+use bytes::{BufMut, Bytes, BytesMut};
+use tokio::sync::watch;
 
 use crate::diagnostics::record_gst_diagnostic;
 
@@ -13,7 +17,10 @@ pub const DEFAULT_JPEG_QUALITY: i32 = 82;
 
 #[derive(Debug, Clone)]
 pub struct EncodedFrame {
+    /// Raw JPEG payload (zero-copy sub-slice of `multipart_chunk`).
     pub bytes: Bytes,
+    /// Pre-framed HTTP `multipart/x-mixed-replace` chunk ready to stream directly.
+    pub multipart_chunk: Bytes,
     pub seq: u64,
     pub width: usize,
     pub height: usize,
@@ -21,24 +28,70 @@ pub struct EncodedFrame {
 }
 
 #[derive(Default)]
-struct HubState {
-    latest: Option<EncodedFrame>,
+struct HubMetrics {
     seq: u64,
     encode_fps: f64,
     last_encode_at: Option<Instant>,
+}
+
+#[derive(Debug, Clone, Default)]
+struct WatchState {
+    latest: Option<EncodedFrame>,
     closed: bool,
 }
 
-/// Shared zero-copy MJPEG broadcast hub (`bytes::Bytes`) with RAII subscriber gating.
-pub struct JpegStreamHub {
-    subscribers: AtomicUsize,
-    state: Mutex<HubState>,
-    cv: Condvar,
+struct ThreadWaker(thread::Thread);
+
+impl Wake for ThreadWaker {
+    fn wake(self: Arc<Self>) {
+        self.0.unpark();
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+        self.0.unpark();
+    }
 }
 
-/// RAII guard that keeps `stream_subscribers` accurate across Axum client disconnects.
+/// Shared zero-copy MJPEG broadcast hub (`tokio::sync::watch` + pre-framed `bytes::Bytes`)
+/// with RAII subscriber gating.
+pub struct JpegStreamHub {
+    subscribers: AtomicUsize,
+    metrics: Mutex<HubMetrics>,
+    tx: watch::Sender<WatchState>,
+}
+
+/// RAII guard and async receiver that keeps `stream_subscribers` accurate across
+/// Axum client disconnects.
 pub struct SubscriberGuard {
     hub: Arc<JpegStreamHub>,
+    rx: watch::Receiver<WatchState>,
+    last_seq: u64,
+}
+
+impl SubscriberGuard {
+    /// Asynchronously wait for the next unpublished frame without blocking OS threads.
+    ///
+    /// Slow subscribers automatically skip superseded frames and receive only the latest
+    /// published frame. Returns `None` immediately when `JpegStreamHub::close` is called.
+    pub async fn recv(&mut self) -> Option<EncodedFrame> {
+        loop {
+            {
+                let state = self.rx.borrow_and_update();
+                if state.closed {
+                    return None;
+                }
+                if let Some(ref frame) = state.latest
+                    && frame.seq > self.last_seq
+                {
+                    self.last_seq = frame.seq;
+                    return Some(frame.clone());
+                }
+            }
+            if self.rx.changed().await.is_err() {
+                return None;
+            }
+        }
+    }
 }
 
 impl Drop for SubscriberGuard {
@@ -55,17 +108,21 @@ impl Default for JpegStreamHub {
 
 impl JpegStreamHub {
     pub fn new() -> Self {
+        let (tx, _rx) = watch::channel(WatchState::default());
         Self {
             subscribers: AtomicUsize::new(0),
-            state: Mutex::new(HubState::default()),
-            cv: Condvar::new(),
+            metrics: Mutex::new(HubMetrics::default()),
+            tx,
         }
     }
 
     pub fn subscribe(self: &Arc<Self>) -> SubscriberGuard {
         self.subscribers.fetch_add(1, Ordering::AcqRel);
+        let rx = self.tx.subscribe();
         SubscriberGuard {
             hub: Arc::clone(self),
+            rx,
+            last_seq: 0,
         }
     }
 
@@ -80,20 +137,33 @@ impl JpegStreamHub {
     }
 
     pub fn encode_fps(&self) -> f64 {
-        self.state.lock().unwrap_or_else(|e| e.into_inner()).encode_fps
+        self.metrics
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .encode_fps
     }
 
     pub fn latest(&self) -> Option<EncodedFrame> {
-        self.state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .latest
-            .clone()
+        self.tx.borrow().latest.clone()
     }
 
     pub fn publish(&self, bytes: Bytes, width: usize, height: usize, captured_at: Instant) {
+        let jpeg_len = bytes.len();
+        // "--frame\r\nContent-Type: image/jpeg\r\nContent-Length: " (51) + decimal len (<=20) + "\r\n\r\n" (4) + "\r\n" (2) = <=77 bytes.
+        let mut buf = BytesMut::with_capacity(80 + jpeg_len);
+        buf.put_slice(b"--frame\r\nContent-Type: image/jpeg\r\nContent-Length: ");
+        let _ = write!(&mut buf, "{jpeg_len}");
+        buf.put_slice(b"\r\n\r\n");
+        let jpeg_start = buf.len();
+        buf.put_slice(&bytes);
+        let jpeg_end = buf.len();
+        buf.put_slice(b"\r\n");
+
+        let multipart_chunk = buf.freeze();
+        let raw_jpeg = multipart_chunk.slice(jpeg_start..jpeg_end);
+
         let now = Instant::now();
-        let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut g = self.metrics.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(prev) = g.last_encode_at {
             let dt = now.duration_since(prev).as_secs_f64();
             if dt > 0.0 {
@@ -107,48 +177,62 @@ impl JpegStreamHub {
         }
         g.last_encode_at = Some(now);
         g.seq += 1;
-        g.latest = Some(EncodedFrame {
-            bytes,
+        let frame = EncodedFrame {
+            bytes: raw_jpeg,
+            multipart_chunk,
             seq: g.seq,
             width,
             height,
             captured_at,
+        };
+        self.tx.send_modify(|s| {
+            s.latest = Some(frame);
         });
-        self.cv.notify_all();
     }
 
+    /// Synchronous helper for non-async callers and tests, backed by `tokio::sync::watch`.
     pub fn wait_next(&self, after_seq: u64, timeout: Duration) -> Option<EncodedFrame> {
-        let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut rx = self.tx.subscribe();
         let deadline = Instant::now() + timeout;
+        let waker = Waker::from(Arc::new(ThreadWaker(thread::current())));
+        let mut cx = Context::from_waker(&waker);
         loop {
-            if let Some(ref f) = g.latest
-                && f.seq > after_seq
             {
-                return Some(f.clone());
+                let state = rx.borrow_and_update();
+                if let Some(ref f) = state.latest
+                    && f.seq > after_seq
+                {
+                    return Some(f.clone());
+                }
+                if state.closed {
+                    return None;
+                }
             }
-            if g.closed {
-                return None;
+            let mut fut = std::pin::pin!(rx.changed());
+            loop {
+                match fut.as_mut().poll(&mut cx) {
+                    Poll::Ready(Ok(())) => break,
+                    Poll::Ready(Err(_)) => return None,
+                    Poll::Pending => {
+                        let now = Instant::now();
+                        if now >= deadline {
+                            return None;
+                        }
+                        thread::park_timeout(deadline - now);
+                    }
+                }
             }
-            let now = Instant::now();
-            if now >= deadline {
-                return None;
-            }
-            let (ng, _) = self
-                .cv
-                .wait_timeout(g, deadline - now)
-                .unwrap_or_else(|e| e.into_inner());
-            g = ng;
         }
     }
 
     pub fn close(&self) {
-        let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        g.closed = true;
-        self.cv.notify_all();
+        self.tx.send_modify(|s| {
+            s.closed = true;
+        });
     }
 
     pub fn is_closed(&self) -> bool {
-        self.state.lock().unwrap_or_else(|e| e.into_inner()).closed
+        self.tx.borrow().closed
     }
 }
 

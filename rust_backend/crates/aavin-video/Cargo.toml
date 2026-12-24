@@ -19,4 +19,12 @@ image.workspace = true
 imageproc.workspace = true
 libloading.workspace = true
 serde.workspace = true
+tokio = { workspace = true, features = ["sync"] }
 turbojpeg.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time"] }
+
+[[bench]]
+name = "jpeg_fanout_bench"
+harness = false

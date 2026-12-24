@@ -115,6 +115,7 @@ dependencies = [
  "imageproc",
  "libloading 0.9.1",
  "serde",
+ "tokio",
  "turbojpeg",
 ]
 
