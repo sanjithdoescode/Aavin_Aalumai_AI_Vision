@@ -240,6 +240,8 @@ fn c1_ten_replay_loops_zero_prod_writes_and_ten_isolated_writes_and_restore_on_c
     }
     reg.reset();
     assert!(drive_one_pass_and_flush(&state, &mut reg, &mut motion).unwrap());
+    assert_eq!(state.staging_depth(), 1);
+    state.flush_staging_to_outbox().unwrap();
     assert_eq!(state.outbox.depth(), 1);
     while state.drain_one().unwrap() {}
     assert_eq!(state.db.count_all_crates().unwrap(), 1);
@@ -266,6 +268,8 @@ fn c1_ten_replay_loops_zero_prod_writes_and_ten_isolated_writes_and_restore_on_c
         iso_state.runtime.lock().unwrap().source_session_id += 1;
         assert!(drive_one_pass_and_flush(&iso_state, &mut reg2, &mut motion2).unwrap());
     }
+    assert_eq!(iso_state.staging_depth(), 10);
+    iso_state.flush_staging_to_outbox().unwrap();
     assert_eq!(iso_state.outbox.depth(), 10);
     while iso_state.drain_one().unwrap() {}
     assert_eq!(iso_state.db.count_all_crates().unwrap(), 10);

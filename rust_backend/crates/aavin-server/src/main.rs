@@ -104,13 +104,23 @@ async fn main() -> Result<()> {
 
     tick_task.abort();
     state.request_shutdown();
+    let shutdown_state = state.clone();
     let join_res = tokio::time::timeout(
         Duration::from_secs(3),
         tokio::task::spawn_blocking(move || {
             let result = pipeline.join();
+            // Flush any exits staged right before VisionPipeline stopped into pending_inspections.db
+            // before joining InspectionWriter so graceful shutdown leaves zero unpersisted exits.
+            if let Err(e) = shutdown_state.flush_staging_to_outbox() {
+                eprintln!("[Shutdown Staging Flush Warning]: {e:#}");
+            }
+            shutdown_state.wake_persistence_worker();
             persistence
                 .join()
                 .map_err(|_| anyhow::anyhow!("inspection writer panicked"))?;
+            if let Err(e) = shutdown_state.flush_staging_to_outbox() {
+                eprintln!("[Shutdown Final Staging Flush Warning]: {e:#}");
+            }
             result
         }),
     )

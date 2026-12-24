@@ -1,5 +1,11 @@
 //! FIFO journal independent of the production DB's writer lock. Only the server
 //! process owns this file. Acknowledge after both evidence and totals are durable.
+//!
+//! Durability note: When callers stage exits through an in-memory bounded channel
+//! before the background worker calls `push_entry`, an abrupt process kill (`SIGKILL`)
+//! or power loss before the staging worker flushes the channel can lose exits staged
+//! in the last few milliseconds. Graceful shutdown drains the staging channel into
+//! `pending_inspections.db` before exiting.
 use std::path::Path;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -18,6 +24,28 @@ pub struct PendingInspection {
     pub observed: DateTime<Local>,
     pub record: CrateRecord,
     pub frame: Option<BgrImage>,
+}
+
+/// Frame payload stored in `InspectionOutbox`. New rows store compact TurboJPEG
+/// payloads (`CompressedJpeg`) encoded off the vision thread; legacy rows created
+/// before schema migration decode as `RawBgr`.
+#[derive(Debug, Clone)]
+pub enum OutboxFrame {
+    RawBgr(BgrImage),
+    CompressedJpeg {
+        width: usize,
+        height: usize,
+        snap_jpeg: Vec<u8>,
+        thumb_jpeg: Vec<u8>,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub struct PendingOutboxEntry {
+    pub shift_id: i64,
+    pub observed: DateTime<Local>,
+    pub record: CrateRecord,
+    pub frame: Option<OutboxFrame>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -55,6 +83,20 @@ pub struct InspectionOutbox {
 }
 
 impl InspectionOutbox {
+    fn ensure_column(conn: &Connection, table: &str, column: &str, col_type: &str) -> Result<()> {
+        let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
+        let exists = stmt
+            .query_map([], |r| r.get::<_, String>(1))?
+            .filter_map(Result::ok)
+            .any(|name| name == column);
+        if !exists {
+            conn.execute_batch(&format!(
+                "ALTER TABLE {table} ADD COLUMN {column} {col_type};"
+            ))?;
+        }
+        Ok(())
+    }
+
     pub fn open(dir: &Path) -> Result<Self> {
         let conn = Connection::open(dir.join("pending_inspections.db"))?;
         conn.execute_batch(
@@ -64,7 +106,8 @@ impl InspectionOutbox {
              CREATE TABLE IF NOT EXISTS pending (
                 id INTEGER PRIMARY KEY, crate_id TEXT NOT NULL UNIQUE,
                 shift_id INTEGER NOT NULL, observed TEXT NOT NULL, record TEXT NOT NULL,
-                width INTEGER NOT NULL, height INTEGER NOT NULL, bgr BLOB
+                width INTEGER NOT NULL, height INTEGER NOT NULL, bgr BLOB,
+                snap_jpeg BLOB, thumb_jpeg BLOB
              );
              CREATE TABLE IF NOT EXISTS quarantined_pending (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -75,6 +118,8 @@ impl InspectionOutbox {
                 width INTEGER NOT NULL,
                 height INTEGER NOT NULL,
                 bgr BLOB,
+                snap_jpeg BLOB,
+                thumb_jpeg BLOB,
                 reason TEXT NOT NULL,
                 quarantined_at TEXT NOT NULL,
                 resolved_at TEXT,
@@ -91,6 +136,12 @@ impl InspectionOutbox {
                 resolved_at TEXT
              );",
         )?;
+        // Idempotent schema migration for pre-existing databases created before compact JPEG outbox rows.
+        Self::ensure_column(&conn, "pending", "snap_jpeg", "BLOB")?;
+        Self::ensure_column(&conn, "pending", "thumb_jpeg", "BLOB")?;
+        Self::ensure_column(&conn, "quarantined_pending", "snap_jpeg", "BLOB")?;
+        Self::ensure_column(&conn, "quarantined_pending", "thumb_jpeg", "BLOB")?;
+
         let n: usize = conn.query_row("SELECT count(*) FROM pending", [], |r| r.get(0))?;
         let q: usize = conn.query_row(
             "SELECT count(*) FROM quarantined_pending WHERE resolved_at IS NULL",
@@ -150,8 +201,8 @@ impl InspectionOutbox {
             (frame.width, frame.height, Some(frame.data.as_slice()))
         });
         conn.execute(
-            "INSERT INTO pending(crate_id, shift_id, observed, record, width, height, bgr)
-             VALUES (?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO pending(crate_id, shift_id, observed, record, width, height, bgr, snap_jpeg, thumb_jpeg)
+             VALUES (?, ?, ?, ?, ?, ?, ?, NULL, NULL)",
             params![
                 item.record.crate_id,
                 item.shift_id,
@@ -166,7 +217,50 @@ impl InspectionOutbox {
         Ok(())
     }
 
-    fn decode_pending_row(row: &rusqlite::Row<'_>) -> Result<PendingInspection> {
+    /// Persist a pending inspection entry, storing compact TurboJPEG payloads in `snap_jpeg`/`thumb_jpeg`
+    /// when `OutboxFrame::CompressedJpeg` is supplied (avoiding 2.76 MB raw BGR BLOBs in SQLite).
+    pub fn push_entry(&self, item: &PendingOutboxEntry) -> Result<()> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let (n, _, _) = self.sync_counts_locked(&conn)?;
+        ensure!(n < OUTBOX_CAPACITY, "inspection journal full");
+        let (w, h, bgr, snap_jpeg, thumb_jpeg) = match item.frame.as_ref() {
+            None => (0, 0, None::<&[u8]>, None::<&[u8]>, None::<&[u8]>),
+            Some(OutboxFrame::RawBgr(frame)) => {
+                (frame.width, frame.height, Some(frame.data.as_slice()), None, None)
+            }
+            Some(OutboxFrame::CompressedJpeg {
+                width,
+                height,
+                snap_jpeg,
+                thumb_jpeg,
+            }) => (
+                *width,
+                *height,
+                None,
+                Some(snap_jpeg.as_slice()),
+                Some(thumb_jpeg.as_slice()),
+            ),
+        };
+        conn.execute(
+            "INSERT INTO pending(crate_id, shift_id, observed, record, width, height, bgr, snap_jpeg, thumb_jpeg)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            params![
+                item.record.crate_id,
+                item.shift_id,
+                item.observed.to_rfc3339(),
+                serde_json::to_string(&item.record)?,
+                w,
+                h,
+                bgr,
+                snap_jpeg,
+                thumb_jpeg
+            ],
+        )?;
+        let _ = self.sync_counts_locked(&conn)?;
+        Ok(())
+    }
+
+    fn decode_pending_entry_row(row: &rusqlite::Row<'_>) -> Result<PendingOutboxEntry> {
         let crate_id: String = row.get("crate_id")?;
         let shift_id: i64 = row.get("shift_id")?;
         let obs_raw: String = row.get("observed")?;
@@ -182,7 +276,24 @@ impl InspectionOutbox {
             "invalid pending inspection identifier"
         );
         let observed: DateTime<Local> = obs_raw.parse()?;
-        let frame = if let Some(data) = row.get::<_, Option<Vec<u8>>>("bgr")? {
+        let snap_jpeg: Option<Vec<u8>> = row.get("snap_jpeg")?;
+        let thumb_jpeg: Option<Vec<u8>> = row.get("thumb_jpeg")?;
+        let frame = if let Some(snap) = snap_jpeg {
+            let thumb = thumb_jpeg.ok_or_else(|| anyhow::anyhow!("missing pending thumbnail jpeg"))?;
+            let width: usize = row.get("width")?;
+            let height: usize = row.get("height")?;
+            ensure!(
+                snap.len() >= 2 && snap[0] == 0xFF && snap[1] == 0xD8
+                    && thumb.len() >= 2 && thumb[0] == 0xFF && thumb[1] == 0xD8,
+                "invalid pending jpeg payload"
+            );
+            Some(OutboxFrame::CompressedJpeg {
+                width,
+                height,
+                snap_jpeg: snap,
+                thumb_jpeg: thumb,
+            })
+        } else if let Some(data) = row.get::<_, Option<Vec<u8>>>("bgr")? {
             let width: usize = row.get("width")?;
             let height: usize = row.get("height")?;
             ensure!(
@@ -191,20 +302,33 @@ impl InspectionOutbox {
                     && width.checked_mul(height).and_then(|v| v.checked_mul(3)) == Some(data.len()),
                 "invalid pending snapshot"
             );
-            Some(BgrImage {
+            Some(OutboxFrame::RawBgr(BgrImage {
                 width,
                 height,
                 data,
-            })
+            }))
         } else {
             None
         };
-        Ok(PendingInspection {
+        Ok(PendingOutboxEntry {
             shift_id,
             observed,
             record,
             frame,
         })
+    }
+
+    fn entry_to_legacy(entry: PendingOutboxEntry) -> PendingInspection {
+        let frame = match entry.frame {
+            Some(OutboxFrame::RawBgr(img)) => Some(img),
+            Some(OutboxFrame::CompressedJpeg { .. }) | None => None,
+        };
+        PendingInspection {
+            shift_id: entry.shift_id,
+            observed: entry.observed,
+            record: entry.record,
+            frame,
+        }
     }
 
     pub fn front(&self) -> Result<Option<PendingInspection>> {
@@ -214,13 +338,30 @@ impl InspectionOutbox {
         let Some(row) = rows.next()? else {
             return Ok(None);
         };
-        Self::decode_pending_row(row).map(Some)
+        Self::decode_pending_entry_row(row).map(|e| Some(Self::entry_to_legacy(e)))
+    }
+
+    pub fn front_entry(&self) -> Result<Option<PendingOutboxEntry>> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let mut stmt = conn.prepare("SELECT * FROM pending ORDER BY id LIMIT 1")?;
+        let mut rows = stmt.query([])?;
+        let Some(row) = rows.next()? else {
+            return Ok(None);
+        };
+        Self::decode_pending_entry_row(row).map(Some)
     }
 
     /// Fetch the head pending item, atomically quarantining malformed/corrupt rows
     /// (never silently deleting them) so valid tail records continue draining while
     /// keeping readiness degraded until operator reconciliation.
     pub fn next_valid_or_quarantine(&self) -> Result<Option<PendingInspection>> {
+        self.next_valid_entry_or_quarantine()
+            .map(|opt| opt.map(Self::entry_to_legacy))
+    }
+
+    /// Fetch the head pending entry (preserving compact JPEG or legacy raw BGR payloads),
+    /// atomically quarantining malformed/corrupt rows without deleting data.
+    pub fn next_valid_entry_or_quarantine(&self) -> Result<Option<PendingOutboxEntry>> {
         type NextPendingRow = (
             i64,
             String,
@@ -230,7 +371,9 @@ impl InspectionOutbox {
             i64,
             i64,
             Option<Vec<u8>>,
-            Result<PendingInspection>,
+            Option<Vec<u8>>,
+            Option<Vec<u8>>,
+            Result<PendingOutboxEntry>,
         );
         let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         loop {
@@ -246,18 +389,31 @@ impl InspectionOutbox {
                     let width: i64 = row.get("width")?;
                     let height: i64 = row.get("height")?;
                     let bgr: Option<Vec<u8>> = row.get("bgr")?;
-                    let decoded = Self::decode_pending_row(row);
+                    let snap_jpeg: Option<Vec<u8>> = row.get("snap_jpeg")?;
+                    let thumb_jpeg: Option<Vec<u8>> = row.get("thumb_jpeg")?;
+                    let decoded = Self::decode_pending_entry_row(row);
                     Some((
                         row_id, crate_id, shift_id, observed, raw_record, width, height, bgr,
-                        decoded,
+                        snap_jpeg, thumb_jpeg, decoded,
                     ))
                 } else {
                     None
                 }
             };
 
-            let Some((row_id, crate_id, shift_id, observed, raw_record, width, height, bgr, decoded)) =
-                candidate
+            let Some((
+                row_id,
+                crate_id,
+                shift_id,
+                observed,
+                raw_record,
+                width,
+                height,
+                bgr,
+                snap_jpeg,
+                thumb_jpeg,
+                decoded,
+            )) = candidate
             else {
                 return Ok(None);
             };
@@ -268,8 +424,8 @@ impl InspectionOutbox {
                     let tx = conn.transaction()?;
                     tx.execute(
                         "INSERT INTO quarantined_pending
-                         (crate_id, shift_id, observed, raw_record, width, height, bgr, reason, quarantined_at)
-                         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                         (crate_id, shift_id, observed, raw_record, width, height, bgr, snap_jpeg, thumb_jpeg, reason, quarantined_at)
+                         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                         params![
                             crate_id,
                             shift_id,
@@ -278,6 +434,8 @@ impl InspectionOutbox {
                             width,
                             height,
                             bgr,
+                            snap_jpeg,
+                            thumb_jpeg,
                             reason.to_string(),
                             Local::now().to_rfc3339(),
                         ],
@@ -341,16 +499,37 @@ impl InspectionOutbox {
         let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let (n, _, _) = self.sync_counts_locked(&conn)?;
         ensure!(n < OUTBOX_CAPACITY, "inspection journal full");
-        let row: (i64, i64, String, i64, i64, Option<Vec<u8>>) = conn.query_row(
-            "SELECT id, shift_id, observed, width, height, bgr FROM quarantined_pending
+        type QuarantinedMediaRow = (
+            i64,
+            i64,
+            String,
+            i64,
+            i64,
+            Option<Vec<u8>>,
+            Option<Vec<u8>>,
+            Option<Vec<u8>>,
+        );
+        let row: QuarantinedMediaRow = conn.query_row(
+            "SELECT id, shift_id, observed, width, height, bgr, snap_jpeg, thumb_jpeg FROM quarantined_pending
              WHERE crate_id = ? AND resolved_at IS NULL ORDER BY id ASC LIMIT 1",
             params![crate_id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                    r.get(6)?,
+                    r.get(7)?,
+                ))
+            },
         )?;
         let tx = conn.transaction()?;
         tx.execute(
-            "INSERT INTO pending(crate_id, shift_id, observed, record, width, height, bgr)
-             VALUES (?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO pending(crate_id, shift_id, observed, record, width, height, bgr, snap_jpeg, thumb_jpeg)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
             params![
                 crate_id,
                 row.1,
@@ -359,6 +538,8 @@ impl InspectionOutbox {
                 row.3,
                 row.4,
                 row.5,
+                row.6,
+                row.7,
             ],
         )?;
         tx.execute(

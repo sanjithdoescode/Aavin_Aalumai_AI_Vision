@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, VecDeque};
+use std::sync::Arc;
 use std::time::Instant;
 
 use aavin_core::{BgrImage, expected_crate_pkts, resolve_crate_capacity};
@@ -62,7 +63,7 @@ pub struct ExitRecord {
     pub regulation_note: String,
     pub regulation_confidence: f64,
     pub variant_counts: BTreeMap<String, i64>,
-    pub snapshot_frame: Option<BgrImage>,
+    pub snapshot_frame: Option<Arc<BgrImage>>,
 }
 
 #[derive(Debug, Clone)]
@@ -98,7 +99,7 @@ pub struct CrateTrackRecord {
     pub regulation_note: String,
     pub regulation_confidence: f64,
     pub locked_result: Option<LockedResult>,
-    pub best_snapshot_frame: Option<BgrImage>,
+    pub best_snapshot_frame: Option<Arc<BgrImage>>,
     pub best_snapshot_score: (i64, i64, i64, i64, f64),
 }
 
