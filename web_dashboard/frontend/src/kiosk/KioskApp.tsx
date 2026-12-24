@@ -4,7 +4,6 @@ import {
   Gauge, Maximize, Minimize, Package, ScanLine, Wifi, WifiOff,
 } from 'lucide-react';
 import logo from '../assets/aavin_aalumai_logo.jpg';
-import { Button } from '@/components/motion/button/base';
 import { AnimatedCounter } from '@/components/ui/animated-counter';
 import {
   deriveConnectionInfo,
@@ -328,15 +327,14 @@ export function KioskApp() {
           <div className="flex items-center gap-2 sm:gap-3">
             <KioskConnectionBadge statsStore={statsStore} live={live} streamError={streamError} receivedTick={receivedTick} />
             {document.fullscreenEnabled && (
-              <Button
-                variant="outline"
-                size="md"
+              <button
+                type="button"
                 onClick={toggleFullscreen}
-                className="rounded-lg border-sky-200 bg-sky-50 px-3 text-sm font-semibold text-sky-900 hover:bg-sky-100 sm:text-base"
+                className="inline-flex h-10 select-none items-center justify-center gap-2 rounded-lg border border-sky-200 bg-sky-50 px-3 text-sm font-semibold text-sky-900 transition-[color,background-color,border-color,transform] hover:bg-sky-100 active:scale-[0.97] disabled:pointer-events-none disabled:opacity-50 sm:text-base"
               >
                 {fullscreen ? <Minimize aria-hidden="true" className="size-4" /> : <Maximize aria-hidden="true" className="size-4" />}
                 {fullscreen ? 'Exit fullscreen' : 'Fullscreen'}
-              </Button>
+              </button>
             )}
           </div>
         </div>

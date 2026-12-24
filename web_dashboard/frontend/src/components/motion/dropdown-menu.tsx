@@ -2,7 +2,7 @@
 // beui.dev/components/motion/dropdown-menu
 
 import { Check, ChevronRight } from "lucide-react";
-import { AnimatePresence, motion, useReducedMotion } from "motion/react";
+import { AnimatePresence, m, useReducedMotion } from "motion/react";
 import {
   cloneElement,
   createContext,
@@ -301,7 +301,7 @@ export function DropdownMenuCheckboxItem({
       <span aria-hidden="true" className="ml-auto flex size-4 shrink-0 items-center justify-center">
         <AnimatePresence initial={false}>
           {checked ? (
-            <motion.span
+            <m.span
               key="check"
               initial={root.reduce ? { opacity: 0 } : { opacity: 0, scale: 0.6 }}
               animate={{ opacity: 1, scale: 1 }}
@@ -310,7 +310,7 @@ export function DropdownMenuCheckboxItem({
               className="flex"
             >
               <Check className="size-3.5 text-foreground" strokeWidth={2.4} />
-            </motion.span>
+            </m.span>
           ) : null}
         </AnimatePresence>
       </span>
@@ -370,14 +370,14 @@ export function DropdownMenuRadioItem({ value, closeOnSelect = false, children, 
       {children}
       {/* The mark sits at the end of the row, never before the label. */}
       <span aria-hidden="true" className="ml-auto flex size-4 shrink-0 items-center justify-center">
-        <motion.span
+        <m.span
           initial={false}
           animate={root.reduce ? { opacity: checked ? 1 : 0 } : { opacity: checked ? 1 : 0, scale: checked ? 1 : 0.6 }}
           transition={root.reduce ? { duration: 0.1 } : SPRING_PANEL}
           className="flex"
         >
           <Check className="size-3.5 text-foreground" strokeWidth={2.4} />
-        </motion.span>
+        </m.span>
       </span>
     </ItemBase>
   );

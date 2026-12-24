@@ -1,6 +1,6 @@
 "use client";
 
-import { motion, type Variants } from "motion/react";
+import { m, type Variants } from "motion/react";
 import {
   type MutableRefObject,
   type KeyboardEvent as ReactKeyboardEvent,
@@ -190,7 +190,7 @@ export function MenuPanel({
       };
 
   return createPortal(
-    <motion.div
+    <m.div
       {...gate}
       ref={panelRef}
       id={id}
@@ -237,7 +237,7 @@ export function MenuPanel({
       )}
     >
       <LevelContext.Provider value={level}>{children}</LevelContext.Provider>
-    </motion.div>,
+    </m.div>,
     document.body,
   );
 }

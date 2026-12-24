@@ -1,6 +1,6 @@
 "use client";
 
-import { motion } from "motion/react";
+import { m } from "motion/react";
 import { SPRING_LAYOUT } from "@/lib/ease";
 import { cn } from "@/lib/utils";
 
@@ -28,7 +28,7 @@ export function MenuItemHighlight({
   instant = false,
 }: MenuItemHighlightProps) {
   return (
-    <motion.span
+    <m.span
       aria-hidden="true"
       layoutId={layoutId}
       className={cn(

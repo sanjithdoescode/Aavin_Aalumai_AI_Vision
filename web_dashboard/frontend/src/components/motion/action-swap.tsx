@@ -1,6 +1,6 @@
 "use client";
 
-import { AnimatePresence, type HTMLMotionProps, motion, useReducedMotion, type Variants } from "motion/react";
+import { AnimatePresence, type HTMLMotionProps, m, useReducedMotion, type Variants } from "motion/react";
 import type { ReactNode } from "react";
 import { useState } from "react";
 import { EASE_OUT, SPRING_LAYOUT, SPRING_PRESS, SPRING_SWAP } from "@/lib/ease";
@@ -228,7 +228,7 @@ export function ActionSwapText({
           {/* Letters are decorative fragments; readers get the whole label. */}
           <span className="sr-only">{label}</span>
           <AnimatePresence initial={false}>
-            <motion.span
+            <m.span
               key={`cascade-${value}`}
               aria-hidden
               initial="initial"
@@ -237,7 +237,7 @@ export function ActionSwapText({
               className="absolute left-0 top-[0.08em] inline-block whitespace-pre"
             >
               {label.split("").map((char, i) => (
-                <motion.span
+                <m.span
                   // biome-ignore lint/suspicious/noArrayIndexKey: position is the slot identity - the letter at a position is exactly what rolls.
                   key={i}
                   custom={i * CASCADE_STAGGER}
@@ -250,14 +250,14 @@ export function ActionSwapText({
                   className="inline-block whitespace-pre will-change-[opacity,filter,transform]"
                 >
                   {char}
-                </motion.span>
+                </m.span>
               ))}
-            </motion.span>
+            </m.span>
           </AnimatePresence>
         </>
       ) : (
         <AnimatePresence initial={false}>
-          <motion.span
+          <m.span
             key={`${animation}-${value}`}
             variants={TEXT_VARIANTS[coreAnimation]}
             initial={reduce ? false : "initial"}
@@ -268,7 +268,7 @@ export function ActionSwapText({
             className="absolute left-0 top-[0.08em] inline-block max-w-full truncate will-change-[opacity,filter,transform]"
           >
             {children}
-          </motion.span>
+          </m.span>
         </AnimatePresence>
       )}
     </span>
@@ -289,7 +289,7 @@ export function ActionSwapIcon({
   return (
     <span className={cn("relative inline-grid shrink-0 place-items-center overflow-hidden", className)}>
       <AnimatePresence mode="popLayout" initial={false}>
-        <motion.span
+        <m.span
           key={`${animation}-${value}`}
           aria-hidden
           variants={ICON_VARIANTS[coreAnimation]}
@@ -299,7 +299,7 @@ export function ActionSwapIcon({
           className="col-start-1 row-start-1 inline-flex items-center justify-center will-change-[opacity,filter,transform]"
         >
           {children}
-        </motion.span>
+        </m.span>
       </AnimatePresence>
     </span>
   );
@@ -335,7 +335,7 @@ export function ActionSwapButton({
   const layoutTransition = reduce ? { duration: 0 } : SPRING_LAYOUT;
 
   return (
-    <motion.button
+    <m.button
       type="button"
       disabled={disabled}
       // A label of a different length resizes the button: glide the width on
@@ -366,7 +366,7 @@ export function ActionSwapButton({
       {/* Position-only layout keeps the contents from stretching with the
           button while its width glides. */}
       {hasIcon ? (
-        <motion.span
+        <m.span
           layout="position"
           layoutDependency={activeItem.id}
           transition={layoutTransition}
@@ -375,10 +375,10 @@ export function ActionSwapButton({
           <ActionSwapIcon value={activeItem.id} animation={animation} className="h-4 w-4">
             {activeItem.icon ?? null}
           </ActionSwapIcon>
-        </motion.span>
+        </m.span>
       ) : null}
       {!iconOnly ? (
-        <motion.span
+        <m.span
           layout="position"
           layoutDependency={activeItem.id}
           transition={layoutTransition}
@@ -387,8 +387,8 @@ export function ActionSwapButton({
           <ActionSwapText value={activeItem.id} animation={animation}>
             {activeItem.label}
           </ActionSwapText>
-        </motion.span>
+        </m.span>
       ) : null}
-    </motion.button>
+    </m.button>
   );
 }

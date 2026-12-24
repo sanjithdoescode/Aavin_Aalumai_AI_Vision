@@ -4,7 +4,7 @@ import { Navbar, navigateTo, useDashboardPath } from './components/Navbar';
 import { KpiStrip } from './components/KpiStrip';
 import { LiveOperations } from './views/LiveOperations';
 import { Button } from '@/components/motion/button/base';
-import { NotificationStack, type NotificationStackItem } from '@/components/motion/notification-stack';
+import type { NotificationStackItem } from '@/components/motion/notification-stack';
 import { Toaster, toast } from '@/components/ui/toast';
 import {
   deriveConnectionInfo,
@@ -22,6 +22,9 @@ const QualityControl = lazy(() => import('./views/QualityControl').then((module)
 const AuditLog = lazy(() => import('./views/AuditLog').then((module) => ({ default: module.AuditLog })));
 const AnalyticsView = lazy(() => import('./views/AnalyticsView').then((module) => ({ default: module.AnalyticsView })));
 const SettingsView = lazy(() => import('./views/SettingsView').then((module) => ({ default: module.SettingsView })));
+const NotificationStack = lazy(() =>
+  import('@/components/motion/notification-stack').then((module) => ({ default: module.NotificationStack })),
+);
 
 async function mutate<T>(request: Promise<T>, pending: string, success: string | ((data: T) => string)) {
   const id = toast.loading(pending);
@@ -242,15 +245,17 @@ export function App() {
         {path === '/settings' && <SettingsView statsStore={statsStore} live={live} onUpdateSettings={updateSettings} />}
       </Suspense>
       <div className="fixed bottom-4 right-4 z-40 w-[min(22rem,calc(100vw-2rem))]">
-        <NotificationStack
-          items={alertItems}
-          maxVisible={3}
-          collapsedLabel="Recent alerts"
-          expandedLabel="View audit log"
-          emptyLabel={errors.alerts ? 'Alerts unavailable' : 'All caught up'}
-          onViewAll={handleViewAudit}
-          className="shadow-lg"
-        />
+        <Suspense fallback={null}>
+          <NotificationStack
+            items={alertItems}
+            maxVisible={3}
+            collapsedLabel="Recent alerts"
+            expandedLabel="View audit log"
+            emptyLabel={errors.alerts ? 'Alerts unavailable' : 'All caught up'}
+            onViewAll={handleViewAudit}
+            className="shadow-lg"
+          />
+        </Suspense>
       </div>
       <Toaster position="bottom-center" />
     </Navbar>
