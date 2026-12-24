@@ -9,9 +9,11 @@ from __future__ import annotations
 
 import logging
 import os
+from pathlib import Path
 import re
 import socket
 import subprocess
+import sys
 import threading
 import time
 from typing import Optional, Tuple
@@ -35,6 +37,20 @@ DEFAULT_CCTV_RTSP = os.environ.get(
         else f"rtsp://{DEFAULT_CCTV_HOST}:{DEFAULT_CCTV_PORT}/{DEFAULT_CCTV_PATH}"
     ),
 )
+
+
+def mask_rtsp_url(url: str) -> str:
+    """Mask password from RTSP URL for safe telemetry display and logging."""
+    if url and url.lower().startswith(("rtsp://", "rtsps://")):
+        url = re.split(r"[?#]", url, maxsplit=1)[0]
+    if not url or "://" not in url or "@" not in url.split("://", 1)[1]:
+        return url
+    scheme, rest = url.split("://", 1)
+    userinfo, host_part = rest.rsplit("@", 1)
+    if ":" in userinfo:
+        user, _ = userinfo.split(":", 1)
+        return f"{scheme}://{user}:****@{host_part}"
+    return f"{scheme}://****@{host_part}"
 
 
 def parse_rtsp_host_port(url: str) -> Tuple[str, int]:
@@ -116,17 +132,16 @@ class GstRTSPReader:
             return False
 
     def _worker(self):
-        """Worker thread executing gst-launch-1.0 with hardware acceleration and reading raw BGR frames."""
+        """Worker thread launching the isolated GStreamer worker with RTSP URI over stdin."""
         while self.running:
             if not self._has_nvdec():
                 logger.warning("[GstRTSPReader] NVDEC (nvh265dec) plugin is unavailable")
                 time.sleep(self.reconnect_delay)
                 continue
 
-            # Pure GPU hardware decoding via NVIDIA NVDEC (zero CPU decoding load)
+            # Pure GPU hardware decoding via NVIDIA NVDEC (URI passed via private stdin pipe)
             cmd = [
-                "gst-launch-1.0", "-q",
-                "rtspsrc", f"location={self.rtsp_url}", "protocols=tcp", "latency=50", "drop-on-latency=true",
+                "rtspsrc", "name=camera", "protocols=tcp", "latency=50", "drop-on-latency=true",
                 "!", "rtph265depay",
                 "!", "h265parse",
                 "!", "nvh265dec",
@@ -137,12 +152,17 @@ class GstRTSPReader:
             ]
 
             try:
+                py_exe = "/usr/bin/python3" if Path("/usr/bin/python3").exists() else sys.executable
                 self.proc = subprocess.Popen(
-                    cmd,
+                    [py_exe, "-I", str(Path(__file__).with_name("gst_worker.py")), " ".join(cmd)],
+                    stdin=subprocess.PIPE,
+                    env={**{k: v for k, v in os.environ.items() if not k.startswith("AAVIN_")}, "GST_DEBUG": "0"},
                     stdout=subprocess.PIPE,
                     stderr=subprocess.DEVNULL,
                     bufsize=self.frame_bytes * 2
                 )
+                with self.proc.stdin as control:
+                    control.write(self.rtsp_url.encode("utf-8"))
                 self._connected = True
 
                 frame_count_session = 0

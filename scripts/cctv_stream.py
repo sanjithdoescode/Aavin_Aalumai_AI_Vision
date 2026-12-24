@@ -51,6 +51,8 @@ _GST_DIAGNOSTICS_LOCK = threading.Lock()
 def record_gst_diagnostic(line: str) -> None:
     """Record a timestamped GStreamer stderr/diagnostic line."""
     clean_line = line.strip()
+    if "rtsp://" in clean_line.lower() or "rtsps://" in clean_line.lower():
+        clean_line = "[RTSP source details redacted]"
     if clean_line:
         ts = time.strftime("%H:%M:%S")
         with _GST_DIAGNOSTICS_LOCK:
@@ -94,7 +96,16 @@ def check_gstreamer_capabilities(force_refresh: bool = False) -> Dict[str, bool]
 
 def mask_rtsp_url(url: str) -> str:
     """Mask password from RTSP URL for safe telemetry display and logging."""
-    return re.sub(r":([^:@]+)@", r":****@", url)
+    if url and url.lower().startswith(("rtsp://", "rtsps://")):
+        url = re.split(r"[?#]", url, maxsplit=1)[0]
+    if not url or "://" not in url or "@" not in url.split("://", 1)[1]:
+        return url
+    scheme, rest = url.split("://", 1)
+    userinfo, host_part = rest.rsplit("@", 1)
+    if ":" in userinfo:
+        user, _ = userinfo.split(":", 1)
+        return f"{scheme}://{user}:****@{host_part}"
+    return f"{scheme}://****@{host_part}"
 
 
 def parse_rtsp_host_port(url: str) -> Tuple[str, int]:
@@ -189,7 +200,7 @@ class GstRTSPReader:
             pass
 
     def _worker(self):
-        """Worker thread executing gst-launch-1.0 and reading raw BGR frames."""
+        """Worker thread launching the isolated GStreamer worker with RTSP URI over stdin."""
         while self.running:
             caps = check_gstreamer_capabilities()
             if not caps.get("nvh265dec", False):
