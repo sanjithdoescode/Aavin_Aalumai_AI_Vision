@@ -330,7 +330,7 @@ impl CrateAccuracyRegulator {
             let b = tr.kf.as_ref().map(|k| k.get_bbox()).unwrap_or(tr.bbox);
             let cx = ((b[0] + b[2]) as f64 * 0.5) as i32;
             let cy = ((b[1] + b[3]) as f64 * 0.5) as i32;
-            if tr.is_passed_locked {
+            if tr.is_passed_locked || tr.is_logged || tr.locked_result.is_some() {
                 locked.push(b);
             }
             if let Some(lr) = &tr.locked_result
@@ -1511,5 +1511,137 @@ impl CrateAccuracyRegulator {
             }
         }
         best.map(|(idx, _)| idx)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_locked_result(dominant_id: &str, verified: i64, expected: i64) -> LockedResult {
+        let mut variant_counts = BTreeMap::new();
+        variant_counts.insert(dominant_id.to_string(), verified);
+        LockedResult {
+            dominant_id: dominant_id.to_string(),
+            raw_optical_packets: verified,
+            temporal_smoothed_packets: verified,
+            verified_packets: verified,
+            expected_packets: expected,
+            is_compensated: false,
+            compensation_type: "DIRECT".to_string(),
+            regulation_note: "Test".to_string(),
+            regulation_confidence: 1.0,
+            variant_counts,
+        }
+    }
+
+    #[test]
+    fn get_locked_and_dom_hints_exports_terminal_tracks_and_keeps_active_eligible() {
+        let mut reg = CrateAccuracyRegulator::default();
+
+        // 1. Active un-locked ROI track -> must NOT be exported as locked.
+        let mut active = CrateTrackRecord::new(1, [400, 200, 700, 500], (550.0, 350.0));
+        active.in_roi = true;
+        active.frames_in_roi = 3;
+        active.consecutive_roi_frames = 3;
+        reg.tracks.insert(1, active);
+
+        // 2. Pass-locked track -> must be exported.
+        let mut pass_locked = CrateTrackRecord::new(2, [420, 200, 720, 500], (570.0, 350.0));
+        pass_locked.is_passed_locked = true;
+        pass_locked.locked_result = Some(sample_locked_result("blue_500", 24, 24));
+        reg.tracks.insert(2, pass_locked);
+
+        // 3. Stabilized locked-defect track (not pass-locked, not logged yet) -> must be exported.
+        let mut defect_locked = CrateTrackRecord::new(3, [440, 200, 740, 500], (590.0, 350.0));
+        defect_locked.entered_center_gate = true;
+        defect_locked.frames_in_roi = 6;
+        defect_locked.locked_result = Some(sample_locked_result("blue_500", 20, 24));
+        reg.tracks.insert(3, defect_locked);
+
+        // 4. Logged non-passed track (even without locked_result) -> must be exported.
+        let mut logged_only = CrateTrackRecord::new(4, [460, 200, 760, 500], (610.0, 350.0));
+        logged_only.is_logged = true;
+        reg.tracks.insert(4, logged_only);
+
+        // 5. Stale track (frames_since_seen > 2) -> must NOT be exported.
+        let mut stale = CrateTrackRecord::new(5, [480, 200, 780, 500], (630.0, 350.0));
+        stale.is_passed_locked = true;
+        stale.frames_since_seen = 3;
+        reg.tracks.insert(5, stale);
+
+        let (locked, hints) = reg.get_locked_and_dom_hints();
+        assert_eq!(locked.len(), 3, "expected pass-locked, defect-locked, and logged tracks");
+        assert!(locked.contains(&[420, 200, 720, 500]));
+        assert!(locked.contains(&[440, 200, 740, 500]));
+        assert!(locked.contains(&[460, 200, 760, 500]));
+        assert!(!locked.contains(&[400, 200, 700, 500]), "active un-locked track must remain eligible");
+        assert!(!locked.contains(&[480, 200, 780, 500]), "stale track must be omitted");
+
+        // Dominant hints should still be emitted for tracks with locked_result.
+        assert_eq!(hints.get(&(570, 350)).map(String::as_str), Some("blue_500"));
+        assert_eq!(hints.get(&(590, 350)).map(String::as_str), Some("blue_500"));
+    }
+
+    #[test]
+    fn defect_track_remains_eligible_until_consensus_locks_at_six_roi_frames() {
+        let mut reg = CrateAccuracyRegulator::new(12, 0.25, 3);
+        reg.motion_axis = "horizontal".to_string();
+
+        let make_defect_crate = |x1: i32| -> SegmentedCrate {
+            let mut variant_counts = BTreeMap::new();
+            variant_counts.insert("blue_500".to_string(), 19);
+            let mut weighted_variants = BTreeMap::new();
+            weighted_variants.insert("blue_500".to_string(), 19.0 * 0.9);
+            let bbox = [x1, 180, x1 + 320, 520];
+            SegmentedCrate {
+                bbox,
+                raw_bbox: bbox,
+                center: ((bbox[0] + bbox[2]) as f64 * 0.5, (bbox[1] + bbox[3]) as f64 * 0.5),
+                is_explicit_box: true,
+                dominant_id: "blue_500".to_string(),
+                variant_counts,
+                weighted_variants,
+                total_optical_packets: 19,
+                track_id: 0,
+                raw_optical_packets: 19,
+                temporal_smoothed_packets: 19,
+                verified_packets: 19,
+                expected_packets: 24,
+                is_compensated: false,
+                compensation_type: String::new(),
+                regulation_note: String::new(),
+                regulation_confidence: 1.0,
+                frames_seen: 0,
+                frames_in_roi: 0,
+                in_roi: false,
+                in_center_gate: false,
+                is_edge_clipped: false,
+                is_logged: false,
+                is_passed_locked: false,
+                is_scanning: true,
+                velocity: (0.0, 0.0),
+                packets: Vec::new(),
+            }
+        };
+
+        // Frames 1..=5 inside ROI center gate: consensus not locked yet -> track stays eligible.
+        for step in 0..5 {
+            let mut crates = vec![make_defect_crate(420 + step * 8)];
+            reg.update_and_regulate(&mut crates, 1280, 720, "horizontal", 0.20, true);
+            let (locked, _) = reg.get_locked_and_dom_hints();
+            assert!(
+                locked.is_empty(),
+                "frame {}: active un-locked defect track must remain eligible for Pass-2",
+                step + 1
+            );
+        }
+
+        // Frame 6 inside ROI center gate: locked_result stabilizes -> track is now exported.
+        let mut crates = vec![make_defect_crate(460)];
+        reg.update_and_regulate(&mut crates, 1280, 720, "horizontal", 0.20, true);
+        let (locked, _) = reg.get_locked_and_dom_hints();
+        assert_eq!(locked.len(), 1, "frame 6: stabilized locked-defect track must be exported");
+        assert!(!crates[0].is_passed_locked, "defect track should not be pass-locked");
     }
 }

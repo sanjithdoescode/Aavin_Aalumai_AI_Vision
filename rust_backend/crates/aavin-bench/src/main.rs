@@ -5,8 +5,8 @@ use std::time::Instant;
 
 use aavin_core::{BgrImage, evaluate_crate_fields};
 use aavin_infer::{
-    EngineConfig, InferenceEngine, Nv12ColorSpec, RefineOptions, refine_small_crates_bgr,
-    refine_small_crates_nv12,
+    EngineConfig, InferenceEngine, MotionAxis, Nv12ColorSpec, RefineOptions,
+    refine_small_crates_bgr, refine_small_crates_nv12,
 };
 use aavin_track::{
     ConveyorMotionDetector, CrateAccuracyRegulator, Detections,
@@ -366,6 +366,8 @@ fn run_oracle_clip(engine: Option<&mut InferenceEngine>, root: &Path, name: &str
                 enable_tta: true,
                 allow_tta: i % 2 == 0,
                 disable_refine: false,
+                roi_margin: 0.20,
+                motion_axis: MotionAxis::from_axis_str(&reg.motion_axis),
             },
         )?;
         let dt_p2 = t1.elapsed().as_secs_f64() * 1000.0;
@@ -502,6 +504,8 @@ fn run_nvdec_5mp_bench(engine: &mut InferenceEngine, root: &Path, clip: &ClipOra
                     enable_tta: true,
                     allow_tta: frame_idx.is_multiple_of(2),
                     disable_refine: false,
+                    roi_margin: 0.20,
+                    motion_axis: MotionAxis::from_axis_str(&reg.motion_axis),
                 },
             )?;
             let dt_p2 = t1.elapsed().as_secs_f64() * 1000.0;

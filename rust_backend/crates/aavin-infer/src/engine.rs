@@ -391,35 +391,53 @@ impl InferenceEngine {
 
         let mut pass2_session = None;
         let mut pass2_io_b2 = None;
-        if let Some(dyn_path) = &cfg.dyn_pass2_onnx
-            && dyn_path.exists()
-        {
-            let p2_cache = cfg
-                .dyn_pass2_cache_dir
-                .as_deref()
-                .unwrap_or(cfg.trt_cache_dir.as_path());
-            let (s2, _p2) = create_trt_session(
-                env,
-                dyn_path,
-                p2_cache,
-                cfg.device_id,
-                &stream,
-                Some((2, 2)),
-            )?;
-            let alloc2 = Allocator::new(
-                &s2,
-                MemoryInfo::new(
-                    AllocationDevice::CUDA,
-                    cfg.device_id,
-                    AllocatorType::Device,
-                    MemoryType::Default,
-                )
-                .map_err(|e| anyhow::anyhow!("{e}"))?,
-            )
-            .map_err(|e| anyhow::anyhow!("{e}"))?;
-            let io2 = BoundIo::new(&ctx, &s2, &alloc2, 2)?;
-            pass2_session = Some(s2);
-            pass2_io_b2 = Some(io2);
+        if let Some(dyn_path) = &cfg.dyn_pass2_onnx {
+            if dyn_path.exists() {
+                let p2_cache = cfg
+                    .dyn_pass2_cache_dir
+                    .as_deref()
+                    .unwrap_or(cfg.trt_cache_dir.as_path());
+                let init_b2 = (|| -> Result<(Session, BoundIo)> {
+                    let (s2, _p2) = create_trt_session(
+                        env,
+                        dyn_path,
+                        p2_cache,
+                        cfg.device_id,
+                        &stream,
+                        Some((2, 2)),
+                    )?;
+                    let alloc2 = Allocator::new(
+                        &s2,
+                        MemoryInfo::new(
+                            AllocationDevice::CUDA,
+                            cfg.device_id,
+                            AllocatorType::Device,
+                            MemoryType::Default,
+                        )
+                        .map_err(|e| anyhow::anyhow!("{e}"))?,
+                    )
+                    .map_err(|e| anyhow::anyhow!("{e}"))?;
+                    let io2 = BoundIo::new(&ctx, &s2, &alloc2, 2)?;
+                    Ok((s2, io2))
+                })();
+                match init_b2 {
+                    Ok((s2, io2)) => {
+                        pass2_session = Some(s2);
+                        pass2_io_b2 = Some(io2);
+                    }
+                    Err(e) => {
+                        eprintln!(
+                            "[WARN] Dynamic batch=2 TTA session init failed for {}; falling back to sequential batch=1 TTA: {e:#}",
+                            dyn_path.display()
+                        );
+                    }
+                }
+            } else {
+                eprintln!(
+                    "[WARN] Dynamic batch=2 TTA model not found at {}; falling back to sequential batch=1 TTA",
+                    dyn_path.display()
+                );
+            }
         }
 
         let mut run_opts = RunOptions::new().map_err(|e| anyhow::anyhow!("{e}"))?;
