@@ -451,3 +451,174 @@ async fn full_react_api_contract_sse_mjpeg_and_unix_socket() {
     let _ = cmd_thread.join();
     let _ = std::fs::remove_dir_all(&data_dir);
 }
+
+#[test]
+fn video_feed_16_concurrent_subscribers_zero_blocking_pool_tasks() {
+    use aavin_video::{JpegStreamHub, encode_bgr_jpeg};
+    use std::sync::Arc;
+
+    // Build a runtime with ONLY 1 blocking thread and intentionally occupy it for the
+    // entire duration of the /video_feed fan-out test. Any `spawn_blocking` inside
+    // `/video_feed` would starve and time out.
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .max_blocking_threads(1)
+        .enable_all()
+        .build()
+        .expect("build test tokio runtime");
+
+    let (block_ready_tx, block_ready_rx) = std::sync::mpsc::channel::<()>();
+    let (block_release_tx, block_release_rx) = std::sync::mpsc::channel::<()>();
+    let blocking_hog = rt.spawn_blocking(move || {
+        let _ = block_ready_tx.send(());
+        let _ = block_release_rx.recv();
+    });
+    block_ready_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("blocking thread should be occupied");
+
+    rt.block_on(async {
+        let data_dir = temp_data_dir("mjpeg_16");
+        let dist = real_frontend_dist();
+        let cfg = ServerConfig::for_test(data_dir.clone(), dist);
+        let jpeg_hub = Arc::new(JpegStreamHub::new());
+        let (cmd_tx, _cmd_rx) = bounded::<PipelineCmd>(8);
+        let state = AppState::init(cfg, jpeg_hub.clone(), cmd_tx).expect("AppState::init");
+        let app = build_router(state.clone());
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (srv_stop_tx, srv_stop_rx) = tokio::sync::oneshot::channel::<()>();
+        let srv = tokio::spawn(async move {
+            axum::serve(listener, app)
+                .with_graceful_shutdown(async move {
+                    let _ = srv_stop_rx.await;
+                })
+                .await
+                .unwrap();
+        });
+
+        let sample_jpeg =
+            encode_bgr_jpeg(&BgrImage::new(320, 180, 96), DEFAULT_JPEG_QUALITY).expect("jpeg");
+        assert_eq!(&sample_jpeg[..2], &[0xFF, 0xD8]);
+        assert_eq!(&sample_jpeg[sample_jpeg.len() - 2..], &[0xFF, 0xD9]);
+
+        const NUM_CLIENTS: usize = 16;
+        let mut clients = Vec::with_capacity(NUM_CLIENTS);
+        for _ in 0..NUM_CLIENTS {
+            let mut sock = tokio::net::TcpStream::connect(("127.0.0.1", port))
+                .await
+                .unwrap();
+            sock.write_all(b"GET /video_feed HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                .await
+                .unwrap();
+            clients.push(sock);
+        }
+
+        let wait_sub = Instant::now() + Duration::from_secs(3);
+        while jpeg_hub.subscriber_count() < NUM_CLIENTS && Instant::now() < wait_sub {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(jpeg_hub.subscriber_count(), NUM_CLIENTS);
+
+        // Publish a frame while the single blocking thread is completely occupied.
+        jpeg_hub.publish(sample_jpeg.clone(), 320, 180, Instant::now());
+
+        let mut read_tasks = Vec::with_capacity(NUM_CLIENTS);
+        for mut sock in clients {
+            read_tasks.push(tokio::spawn(async move {
+                let mut buf = vec![0u8; 32768];
+                let mut total = 0usize;
+                let deadline = Instant::now() + Duration::from_secs(3);
+                while Instant::now() < deadline && total < buf.len() {
+                    match tokio::time::timeout(
+                        Duration::from_millis(300),
+                        sock.read(&mut buf[total..]),
+                    )
+                    .await
+                    {
+                        Ok(Ok(0)) => break,
+                        Ok(Ok(n)) => {
+                            total += n;
+                            if buf[..total].windows(2).any(|w| w == [0xFF, 0xD9]) {
+                                break;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                let slice = &buf[..total];
+                let text = String::from_utf8_lossy(slice);
+                assert!(text.starts_with("HTTP/1.1 200 OK"), "{text}");
+                assert!(
+                    text.contains("multipart/x-mixed-replace; boundary=frame"),
+                    "{text}"
+                );
+                assert!(text.contains("--frame\r\nContent-Type: image/jpeg"), "{text}");
+                assert!(slice.windows(2).any(|w| w == [0xFF, 0xD8]));
+                assert!(slice.windows(2).any(|w| w == [0xFF, 0xD9]));
+                drop(sock);
+            }));
+        }
+
+        for t in read_tasks {
+            t.await.expect("client task panicked");
+        }
+
+        // After all 16 clients disconnect, subscriber_count must return to 0.
+        let wait_unsub = Instant::now() + Duration::from_secs(3);
+        while jpeg_hub.subscriber_count() > 0 && Instant::now() < wait_unsub {
+            jpeg_hub.publish(sample_jpeg.clone(), 320, 180, Instant::now());
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        assert_eq!(jpeg_hub.subscriber_count(), 0);
+
+        // Verify hub.close() terminates active /video_feed streams cleanly without polling.
+        let mut close_clients = Vec::new();
+        for _ in 0..4 {
+            let mut sock = tokio::net::TcpStream::connect(("127.0.0.1", port))
+                .await
+                .unwrap();
+            sock.write_all(
+                b"GET /video_feed HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+            )
+            .await
+            .unwrap();
+            close_clients.push(sock);
+        }
+        let wait_c = Instant::now() + Duration::from_secs(2);
+        while jpeg_hub.subscriber_count() < 4 && Instant::now() < wait_c {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(jpeg_hub.subscriber_count(), 4);
+
+        jpeg_hub.close();
+        for mut sock in close_clients {
+            let mut drain = vec![0u8; 4096];
+            let res = tokio::time::timeout(Duration::from_secs(2), async {
+                loop {
+                    let n = sock.read(&mut drain).await.unwrap();
+                    if n == 0 {
+                        break;
+                    }
+                }
+            })
+            .await;
+            assert!(res.is_ok(), "stream did not close promptly on hub.close()");
+        }
+        let wait_zero = Instant::now() + Duration::from_secs(2);
+        while jpeg_hub.subscriber_count() > 0 && Instant::now() < wait_zero {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(jpeg_hub.subscriber_count(), 0);
+
+        let _ = srv_stop_tx.send(());
+        let _ = srv.await;
+        let _ = std::fs::remove_dir_all(&data_dir);
+    });
+
+    let _ = block_release_tx.send(());
+    rt.block_on(async {
+        let _ = blocking_hog.await;
+    });
+}

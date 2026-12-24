@@ -9,7 +9,7 @@ use aavin_store::{
     build_logs_hierarchy, free_disk_bytes, read_shift_folder_records, reconcile_db_to_shift_logs,
     resolve_shift_csv_path,
 };
-use aavin_video::{SubscriberGuard, check_cctv_online, default_cctv_rtsp, detect_hardware_cameras};
+use aavin_video::{check_cctv_online, default_cctv_rtsp, detect_hardware_cameras};
 use axum::Router;
 use axum::body::Body;
 use axum::extract::{DefaultBodyLimit, Multipart, Path as AxumPath, Query, State};
@@ -309,62 +309,31 @@ async fn spa_fallback(State(state): State<Arc<AppState>>, uri: Uri) -> Response 
 }
 
 async fn video_feed(State(state): State<Arc<AppState>>) -> Response {
-    let hub = Arc::clone(&state.jpeg_hub);
-    let guard = hub.subscribe();
+    let sub = state.jpeg_hub.subscribe();
     let shutdown_rx = state.shutdown_tx.subscribe();
     let stream = stream::unfold(
-        (hub, guard, shutdown_rx, 0u64, true),
-        |(hub, guard, mut shutdown_rx, after_seq, first)| async move {
-            if *shutdown_rx.borrow() || hub.is_closed() {
-                return None;
-            }
-            let mut next_frame = if first {
-                hub.latest().filter(|f| f.seq > after_seq)
-            } else {
-                None
-            };
-            if next_frame.is_none() {
-                let h = Arc::clone(&hub);
-                let mut wait_fut = std::pin::pin!(tokio::task::spawn_blocking(move || {
-                    h.wait_next(after_seq, Duration::from_millis(500))
-                }));
-                next_frame = tokio::select! {
+        (sub, shutdown_rx),
+        |(mut sub, mut shutdown_rx)| async move {
+            loop {
+                if *shutdown_rx.borrow() {
+                    return None;
+                }
+                tokio::select! {
                     biased;
                     changed = shutdown_rx.changed() => {
                         if changed.is_err() || *shutdown_rx.borrow() {
                             return None;
                         }
-                        None
                     }
-                    res = &mut wait_fut => res.ok().flatten(),
-                };
+                    frame = sub.recv() => {
+                        let frame = frame?;
+                        return Some((
+                            Ok::<Bytes, Infallible>(frame.multipart_chunk),
+                            (sub, shutdown_rx),
+                        ));
+                    }
+                }
             }
-            if *shutdown_rx.borrow() || hub.is_closed() {
-                return None;
-            }
-            if let Some(frame) = next_frame {
-                let mut part = Vec::with_capacity(96 + frame.bytes.len());
-                let header_bytes = format!(
-                    "--frame\r\nContent-Type: image/jpeg\r\nContent-Length: {}\r\n\r\n",
-                    frame.bytes.len()
-                );
-                part.extend_from_slice(header_bytes.as_bytes());
-                part.extend_from_slice(&frame.bytes);
-                part.extend_from_slice(b"\r\n");
-                return Some((
-                    Ok::<Bytes, Infallible>(Bytes::from(part)),
-                    (hub, guard, shutdown_rx, frame.seq, false),
-                ));
-            }
-            // Keep polling until closed; returning None closes stream when server shuts down.
-            if *shutdown_rx.borrow() || hub.is_closed() {
-                return None;
-            }
-            let _keep: &SubscriberGuard = &guard;
-            Some((
-                Ok::<Bytes, Infallible>(Bytes::new()),
-                (hub, guard, shutdown_rx, after_seq, false),
-            ))
         },
     );
 

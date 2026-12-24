@@ -485,3 +485,107 @@ fn m13_webcam_watchdog_expires_on_endless_truncated_buffers() {
     // Endless truncated buffers without any valid frame past 250ms MUST trip recovery!
     assert!(wd.on_invalid_or_empty(t0 + Duration::from_millis(400)));
 }
+
+#[test]
+fn jpeg_stream_hub_preframed_bytes_zero_copy_slice() {
+    use aavin_video::JpegStreamHub;
+    use bytes::Bytes;
+    use std::sync::Arc;
+
+    let hub = Arc::new(JpegStreamHub::new());
+    let mut raw = vec![0xFF, 0xD8, 0xFF, 0xE0];
+    raw.extend_from_slice(&[0x42; 1024]);
+    raw.extend_from_slice(&[0xFF, 0xD9]);
+    let expected_len = raw.len();
+
+    hub.publish(Bytes::from(raw.clone()), 640, 360, Instant::now());
+    let frame = hub.latest().expect("published frame");
+    assert_eq!(frame.seq, 1);
+    assert_eq!(frame.bytes.as_ref(), raw.as_slice());
+
+    let expected_header = format!(
+        "--frame\r\nContent-Type: image/jpeg\r\nContent-Length: {expected_len}\r\n\r\n"
+    );
+    assert!(frame.multipart_chunk.starts_with(expected_header.as_bytes()));
+    assert!(frame.multipart_chunk.ends_with(b"\r\n"));
+    assert_eq!(
+        frame.multipart_chunk.len(),
+        expected_header.len() + expected_len + 2
+    );
+
+    // Verify `frame.bytes` is a zero-copy sub-slice inside `frame.multipart_chunk`.
+    let chunk_start = frame.multipart_chunk.as_ptr() as usize;
+    let chunk_end = chunk_start + frame.multipart_chunk.len();
+    let jpeg_start = frame.bytes.as_ptr() as usize;
+    let jpeg_end = jpeg_start + frame.bytes.len();
+    assert!(
+        jpeg_start >= chunk_start && jpeg_end <= chunk_end,
+        "expected frame.bytes to be a zero-copy slice of frame.multipart_chunk"
+    );
+}
+
+#[tokio::test]
+async fn jpeg_stream_hub_watch_slow_subscriber_skips_superseded_and_wakes_on_close() {
+    use aavin_video::JpegStreamHub;
+    use bytes::Bytes;
+    use std::sync::Arc;
+
+    let hub = Arc::new(JpegStreamHub::new());
+    assert_eq!(hub.subscriber_count(), 0);
+    assert!(!hub.should_encode(false));
+
+    let mut sub_fast = hub.subscribe();
+    let mut sub_slow = hub.subscribe();
+    assert_eq!(hub.subscriber_count(), 2);
+    assert!(hub.should_encode(false));
+
+    // Publish 4 frames before slow subscriber reads: slow must skip 1..=3 and get seq=4.
+    for i in 1u8..=4u8 {
+        hub.publish(Bytes::from(vec![0xFF, 0xD8, i, 0xFF, 0xD9]), 320, 180, Instant::now());
+    }
+    let slow_frame = tokio::time::timeout(Duration::from_millis(500), sub_slow.recv())
+        .await
+        .expect("slow recv timed out")
+        .expect("slow frame");
+    assert_eq!(slow_frame.seq, 4);
+    assert_eq!(slow_frame.bytes.as_ref(), &[0xFF, 0xD8, 4, 0xFF, 0xD9]);
+
+    let fast_frame = tokio::time::timeout(Duration::from_millis(500), sub_fast.recv())
+        .await
+        .expect("fast recv timed out")
+        .expect("fast frame");
+    assert_eq!(fast_frame.seq, 4);
+    // Both subscribers share the exact same underlying multipart allocation.
+    assert_eq!(
+        slow_frame.multipart_chunk.as_ptr(),
+        fast_frame.multipart_chunk.as_ptr()
+    );
+
+    // Waiting subscriber wakes immediately on hub.close() without polling.
+    let waiter = tokio::spawn(async move {
+        let res = sub_fast.recv().await;
+        (res, sub_fast)
+    });
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    let t_close = Instant::now();
+    hub.close();
+    assert!(hub.is_closed());
+
+    let (closed_res, sub_fast) = tokio::time::timeout(Duration::from_millis(500), waiter)
+        .await
+        .expect("close wake timed out")
+        .expect("waiter join");
+    assert!(closed_res.is_none(), "expected None after hub.close()");
+    assert!(
+        t_close.elapsed() < Duration::from_millis(200),
+        "close wake took too long: {:?}",
+        t_close.elapsed()
+    );
+    assert!(sub_slow.recv().await.is_none());
+
+    drop(sub_fast);
+    assert_eq!(hub.subscriber_count(), 1);
+    drop(sub_slow);
+    assert_eq!(hub.subscriber_count(), 0);
+    assert!(!hub.should_encode(false));
+}
