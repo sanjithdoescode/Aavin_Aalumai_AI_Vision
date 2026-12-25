@@ -1,15 +1,21 @@
+use std::collections::{BTreeSet, HashMap};
 use std::ffi::CString;
 use std::fs;
+use std::io::ErrorKind;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use aavin_core::BgrImage;
-use crossbeam_channel::{Sender, bounded};
+use crossbeam_channel::{RecvTimeoutError, Sender, bounded};
 use fast_image_resize::{PixelType, Resizer, images::{Image as FirImage, ImageRef as FirImageRef}};
+
+const PRUNER_CHANNEL_CAPACITY: usize = 256;
+const DEFAULT_RECONCILE_INTERVAL: Duration = Duration::from_secs(300);
+const PRUNE_TARGET_RATIO: f64 = 0.85;
 
 pub enum SnapshotPayload {
     RawBgr(Arc<BgrImage>),
@@ -93,11 +99,13 @@ pub fn new_snapshot_compressors() -> anyhow::Result<(turbojpeg::Compressor, turb
     Ok((comp_snap, comp_thumb))
 }
 
-/// Background disk writer & retention pruner (7 days / 5 GiB) matching `AsyncSnapshotWriter`.
+/// Background disk writer & incremental retention pruner (7 days / 5 GiB) matching `AsyncSnapshotWriter`.
 pub struct AsyncSnapshotWriter {
     tx: Option<Sender<SnapshotJob>>,
     failures: Arc<AtomicUsize>,
+    shutdown: Arc<AtomicBool>,
     handle: Option<JoinHandle<()>>,
+    pruner_handle: Option<JoinHandle<()>>,
 }
 
 pub fn free_disk_bytes(path: &Path) -> Option<u64> {
@@ -111,43 +119,180 @@ pub fn free_disk_bytes(path: &Path) -> Option<u64> {
     }
 }
 
-fn prune_old_files(dir: &Path, max_age: Duration, max_bytes: u64) {
-    let Ok(rd) = fs::read_dir(dir) else {
-        return;
-    };
-    let now = SystemTime::now();
-    let mut files = Vec::new();
-    let mut total_size = 0u64;
+struct WrittenFile {
+    path: PathBuf,
+    mtime: SystemTime,
+    size: u64,
+}
 
-    for entry in rd.flatten() {
-        let p = entry.path();
-        if p.extension().and_then(|e| e.to_str()) != Some("jpg") {
-            continue;
+struct PruneEvent {
+    files: [WrittenFile; 2],
+}
+
+#[derive(Default)]
+struct SnapshotIndex {
+    by_time: BTreeSet<(SystemTime, Arc<Path>)>,
+    by_path: HashMap<Arc<Path>, (SystemTime, u64)>,
+    total_bytes: u64,
+}
+
+impl SnapshotIndex {
+    fn insert(&mut self, path: PathBuf, mtime: SystemTime, size: u64) {
+        let key: Arc<Path> = Arc::from(path.into_boxed_path());
+        if let Some((old_mtime, old_size)) = self.by_path.insert(Arc::clone(&key), (mtime, size)) {
+            self.by_time.remove(&(old_mtime, Arc::clone(&key)));
+            self.total_bytes = self.total_bytes.saturating_sub(old_size);
         }
-        let Ok(meta) = entry.metadata() else {
-            continue;
-        };
-        let mtime = meta.modified().unwrap_or(now);
-        if now.duration_since(mtime).unwrap_or_default() > max_age {
-            let _ = fs::remove_file(&p);
-            continue;
-        }
-        let sz = meta.len();
-        total_size += sz;
-        files.push((mtime, sz, p));
+        self.by_time.insert((mtime, key));
+        self.total_bytes = self.total_bytes.saturating_add(size);
     }
 
-    if total_size > max_bytes {
-        files.sort_by_key(|(mtime, _, _)| *mtime);
-        let target = (max_bytes as f64 * 0.85) as u64;
-        for (_, sz, p) in files {
-            if total_size <= target {
-                break;
-            }
-            if fs::remove_file(&p).is_ok() {
-                total_size = total_size.saturating_sub(sz);
+    fn record_written(&mut self, event: PruneEvent, dir: &Path) {
+        for file in event.files {
+            if file.path.parent() == Some(dir)
+                && file.path.extension().and_then(|e| e.to_str()) == Some("jpg")
+            {
+                self.insert(file.path, file.mtime, file.size);
             }
         }
+    }
+
+    /// Rebuilds the in-memory chronological index from `dir`.
+    /// Returns `false` if `shutdown` was signaled mid-scan.
+    fn reconcile(&mut self, dir: &Path, shutdown: &AtomicBool) -> bool {
+        self.by_time.clear();
+        self.by_path.clear();
+        self.total_bytes = 0;
+
+        let Ok(rd) = fs::read_dir(dir) else {
+            return !shutdown.load(Ordering::Acquire);
+        };
+        let now = SystemTime::now();
+
+        for entry in rd.flatten() {
+            if shutdown.load(Ordering::Relaxed) {
+                return false;
+            }
+            let p = entry.path();
+            if p.extension().and_then(|e| e.to_str()) != Some("jpg") {
+                continue;
+            }
+            let Ok(meta) = entry.metadata() else {
+                continue;
+            };
+            let mtime = meta.modified().unwrap_or(now);
+            let sz = meta.len();
+            self.insert(p, mtime, sz);
+        }
+
+        !shutdown.load(Ordering::Acquire)
+    }
+
+    fn evict(
+        &mut self,
+        now: SystemTime,
+        max_age: Duration,
+        max_bytes: u64,
+        dirty: &AtomicBool,
+        shutdown: &AtomicBool,
+    ) {
+        // 1. Evict expired files older than `max_age` from the oldest end of the index.
+        while !shutdown.load(Ordering::Relaxed) {
+            let Some((mtime, _)) = self.by_time.first() else {
+                break;
+            };
+            if now.duration_since(*mtime).unwrap_or_default() <= max_age {
+                break;
+            }
+            let Some((_, path)) = self.by_time.pop_first() else {
+                break;
+            };
+            let Some((_, sz)) = self.by_path.remove(&path) else {
+                continue;
+            };
+            match fs::remove_file(path.as_ref()) {
+                Ok(()) => {
+                    self.total_bytes = self.total_bytes.saturating_sub(sz);
+                }
+                Err(e) if e.kind() == ErrorKind::NotFound => {
+                    self.total_bytes = self.total_bytes.saturating_sub(sz);
+                }
+                Err(_) => {
+                    dirty.store(true, Ordering::Release);
+                }
+            }
+        }
+
+        // 2. Evict oldest files when tracked bytes exceed `max_bytes`, trimming down to 85%.
+        if self.total_bytes > max_bytes {
+            let target = (max_bytes as f64 * PRUNE_TARGET_RATIO) as u64;
+            while !shutdown.load(Ordering::Relaxed) && self.total_bytes > target {
+                let Some((_, path)) = self.by_time.pop_first() else {
+                    break;
+                };
+                let Some((_, sz)) = self.by_path.remove(&path) else {
+                    continue;
+                };
+                match fs::remove_file(path.as_ref()) {
+                    Ok(()) => {
+                        self.total_bytes = self.total_bytes.saturating_sub(sz);
+                    }
+                    Err(e) if e.kind() == ErrorKind::NotFound => {
+                        self.total_bytes = self.total_bytes.saturating_sub(sz);
+                    }
+                    Err(_) => {
+                        dirty.store(true, Ordering::Release);
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn run_pruner_loop(
+    dir: PathBuf,
+    pruner_rx: crossbeam_channel::Receiver<PruneEvent>,
+    dirty: Arc<AtomicBool>,
+    shutdown: Arc<AtomicBool>,
+    max_age: Duration,
+    max_bytes: u64,
+    reconcile_interval: Duration,
+) {
+    let mut index = SnapshotIndex::default();
+    if !index.reconcile(&dir, &shutdown) {
+        return;
+    }
+    let mut last_reconcile = Instant::now();
+    index.evict(SystemTime::now(), max_age, max_bytes, &dirty, &shutdown);
+
+    loop {
+        if shutdown.load(Ordering::Acquire) {
+            break;
+        }
+        let timeout = reconcile_interval.saturating_sub(last_reconcile.elapsed());
+        match pruner_rx.recv_timeout(timeout) {
+            Ok(event) => {
+                index.record_written(event, &dir);
+                while let Ok(more) = pruner_rx.try_recv() {
+                    index.record_written(more, &dir);
+                }
+            }
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => break,
+        }
+
+        if shutdown.load(Ordering::Acquire) {
+            break;
+        }
+
+        if dirty.swap(false, Ordering::AcqRel) || last_reconcile.elapsed() >= reconcile_interval {
+            if !index.reconcile(&dir, &shutdown) {
+                break;
+            }
+            last_reconcile = Instant::now();
+        }
+
+        index.evict(SystemTime::now(), max_age, max_bytes, &dirty, &shutdown);
     }
 }
 
@@ -166,14 +311,15 @@ fn write_snapshot_and_thumb(
     job: &SnapshotJob,
     comp_snap: Option<&mut turbojpeg::Compressor>,
     comp_thumb: Option<&mut turbojpeg::Compressor>,
-) -> anyhow::Result<()> {
-    match &job.payload {
+) -> anyhow::Result<(u64, u64)> {
+    let sizes = match &job.payload {
         SnapshotPayload::RawBgr(frame) => {
             let cs = comp_snap.ok_or_else(|| anyhow::anyhow!("JPEG compressor unavailable"))?;
             let ct = comp_thumb.ok_or_else(|| anyhow::anyhow!("JPEG compressor unavailable"))?;
             let (snap_jpeg, thumb_jpeg) = encode_snapshot_and_thumb(frame, cs, ct)?;
             publish(&job.snap_path, &snap_jpeg)?;
             publish(&job.thumb_path, &thumb_jpeg)?;
+            (snap_jpeg.len() as u64, thumb_jpeg.len() as u64)
         }
         SnapshotPayload::Precompressed {
             snap_jpeg,
@@ -181,22 +327,57 @@ fn write_snapshot_and_thumb(
         } => {
             publish(&job.snap_path, snap_jpeg)?;
             publish(&job.thumb_path, thumb_jpeg)?;
+            (snap_jpeg.len() as u64, thumb_jpeg.len() as u64)
         }
-    }
+    };
     if let Some(dir) = job.snap_path.parent() {
         fs::File::open(dir)?.sync_all()?;
     }
-    Ok(())
+    Ok(sizes)
 }
 
 impl AsyncSnapshotWriter {
     pub fn start(snapshot_dir: impl AsRef<Path>, max_age_days: u64, max_bytes: u64) -> Self {
+        Self::start_with_config(
+            snapshot_dir,
+            Duration::from_secs(max_age_days.saturating_mul(86_400)),
+            max_bytes,
+            DEFAULT_RECONCILE_INTERVAL,
+        )
+    }
+
+    fn start_with_config(
+        snapshot_dir: impl AsRef<Path>,
+        max_age: Duration,
+        max_bytes: u64,
+        reconcile_interval: Duration,
+    ) -> Self {
         let dir = snapshot_dir.as_ref().to_path_buf();
         let _ = fs::create_dir_all(&dir);
-        let max_age = Duration::from_secs(max_age_days * 86_400);
         let (tx, rx) = bounded::<SnapshotJob>(32);
+        let (pruner_tx, pruner_rx) = bounded::<PruneEvent>(PRUNER_CHANNEL_CAPACITY);
         let failures = Arc::new(AtomicUsize::new(0));
         let failures_worker = Arc::clone(&failures);
+        let dirty = Arc::new(AtomicBool::new(false));
+        let writer_dirty = Arc::clone(&dirty);
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let pruner_shutdown = Arc::clone(&shutdown);
+        let pruner_dir = dir.clone();
+
+        let pruner_handle = thread::Builder::new()
+            .name("SnapshotPruner".to_string())
+            .spawn(move || {
+                run_pruner_loop(
+                    pruner_dir,
+                    pruner_rx,
+                    dirty,
+                    pruner_shutdown,
+                    max_age,
+                    max_bytes,
+                    reconcile_interval,
+                );
+            })
+            .ok();
 
         let handle = thread::Builder::new()
             .name("SnapshotWriter".to_string())
@@ -209,25 +390,44 @@ impl AsyncSnapshotWriter {
                 if let Some(c) = comp_thumb.as_mut() {
                     let _ = c.set_quality(80);
                 }
-                let mut writes_since_prune = 0u32;
 
                 while let Ok(job) = rx.recv() {
                     let has_space = free_disk_bytes(&dir)
                         .map(|b| b >= 500 * 1024 * 1024)
                         .unwrap_or(true);
-                    let result = if has_space {
+                    let write_outcome = if has_space {
                         write_snapshot_and_thumb(&job, comp_snap.as_mut(), comp_thumb.as_mut())
                     } else {
                         Err(anyhow::anyhow!("snapshot disk reserve reached"))
                     };
-                    if result.is_err() {
-                        failures_worker.fetch_add(1, Ordering::Relaxed);
-                    }
-                    let _ = job.reply.send(result);
-                    writes_since_prune += 1;
-                    if writes_since_prune >= 25 {
-                        writes_since_prune = 0;
-                        prune_old_files(&dir, max_age, max_bytes);
+                    let sizes = match &write_outcome {
+                        Ok(sizes) => Some(*sizes),
+                        Err(_) => {
+                            failures_worker.fetch_add(1, Ordering::Relaxed);
+                            None
+                        }
+                    };
+                    let _ = job.reply.send(write_outcome.map(|_| ()));
+
+                    if let Some((snap_size, thumb_size)) = sizes {
+                        let mtime = SystemTime::now();
+                        let event = PruneEvent {
+                            files: [
+                                WrittenFile {
+                                    path: job.snap_path,
+                                    mtime,
+                                    size: snap_size,
+                                },
+                                WrittenFile {
+                                    path: job.thumb_path,
+                                    mtime,
+                                    size: thumb_size,
+                                },
+                            ],
+                        };
+                        if pruner_tx.try_send(event).is_err() {
+                            writer_dirty.store(true, Ordering::Release);
+                        }
                     }
                 }
             })
@@ -236,7 +436,9 @@ impl AsyncSnapshotWriter {
         Self {
             tx: Some(tx),
             failures,
+            shutdown,
             handle,
+            pruner_handle,
         }
     }
 
@@ -300,9 +502,181 @@ impl AsyncSnapshotWriter {
 
 impl Drop for AsyncSnapshotWriter {
     fn drop(&mut self) {
+        self.shutdown.store(true, Ordering::Release);
         self.tx.take();
         if let Some(h) = self.handle.take() {
             let _ = h.join();
         }
+        if let Some(h) = self.pruner_handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_dir(tag: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "aavin_snapshots_unit_{tag}_{}_{nanos}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create test dir");
+        dir
+    }
+
+    #[test]
+    fn snapshot_index_deduplicates_overwrites_and_tracks_bytes() {
+        let mut idx = SnapshotIndex::default();
+        let t1 = SystemTime::UNIX_EPOCH + Duration::from_secs(100);
+        let t2 = SystemTime::UNIX_EPOCH + Duration::from_secs(200);
+        let p = PathBuf::from("/tmp/crate_1.jpg");
+
+        idx.insert(p.clone(), t1, 1_000);
+        assert_eq!(idx.total_bytes, 1_000);
+        assert_eq!(idx.by_time.len(), 1);
+        assert_eq!(idx.by_path.len(), 1);
+
+        idx.insert(p, t2, 2_500);
+        assert_eq!(idx.total_bytes, 2_500);
+        assert_eq!(idx.by_time.len(), 1);
+        assert_eq!(idx.by_path.len(), 1);
+        assert_eq!(idx.by_time.first().unwrap().0, t2);
+    }
+
+    #[test]
+    fn periodic_reconciliation_prunes_externally_added_and_aged_files() {
+        let dir = test_dir("reconcile");
+        let max_bytes = 20 * 1024;
+        let target_85 = (max_bytes as f64 * PRUNE_TARGET_RATIO) as u64;
+
+        let writer = AsyncSnapshotWriter::start_with_config(
+            &dir,
+            Duration::from_secs(60),
+            max_bytes,
+            Duration::from_millis(50),
+        );
+
+        // Externally drop 6 files of 5 KiB each (30 KiB > 20 KiB cap) without going through writer.
+        let base_time = SystemTime::now() - Duration::from_secs(30);
+        for i in 0..6u64 {
+            let p = dir.join(format!("external_{i:02}.jpg"));
+            fs::write(&p, vec![0x77u8; 5 * 1024]).expect("write external file");
+            let f = fs::OpenOptions::new().write(true).open(&p).expect("open");
+            f.set_modified(base_time + Duration::from_secs(i))
+                .expect("set mtime");
+        }
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut converged = false;
+        while Instant::now() < deadline {
+            let total: u64 = fs::read_dir(&dir)
+                .unwrap()
+                .flatten()
+                .filter(|e| e.path().extension().and_then(|s| s.to_str()) == Some("jpg"))
+                .filter_map(|e| e.metadata().ok().map(|m| m.len()))
+                .sum();
+            if total <= target_85 {
+                converged = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+
+        assert!(
+            converged,
+            "periodic reconciliation did not prune externally added files down to <= 85% cap"
+        );
+        assert!(!dir.join("external_00.jpg").exists());
+        assert!(dir.join("external_05.jpg").exists());
+
+        drop(writer);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dirty_flag_triggers_reconciliation_after_dropped_notifications() {
+        let dir = test_dir("dirty");
+        let dirty = Arc::new(AtomicBool::new(true));
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = bounded::<PruneEvent>(1);
+
+        let pruner_dir = dir.clone();
+        let pruner_dirty = Arc::clone(&dirty);
+        let pruner_shutdown = Arc::clone(&shutdown);
+        let handle = thread::spawn(move || {
+            run_pruner_loop(
+                pruner_dir,
+                rx,
+                pruner_dirty,
+                pruner_shutdown,
+                Duration::from_secs(3600),
+                10 * 1024,
+                Duration::from_secs(300),
+            );
+        });
+
+        // Write external files exceeding 10 KiB cap, then send a single notification while dirty=true.
+        let base_time = SystemTime::now() - Duration::from_secs(60);
+        for i in 0..4u64 {
+            let p = dir.join(format!("missed_{i}.jpg"));
+            fs::write(&p, vec![0x99u8; 4 * 1024]).expect("write missed file");
+            let f = fs::OpenOptions::new().write(true).open(&p).expect("open");
+            f.set_modified(base_time + Duration::from_secs(i))
+                .expect("set mtime");
+        }
+        let trigger_snap = dir.join("crate_trigger.jpg");
+        let trigger_thumb = dir.join("thumb_trigger.jpg");
+        fs::write(&trigger_snap, vec![0x11u8; 512]).unwrap();
+        fs::write(&trigger_thumb, vec![0x22u8; 128]).unwrap();
+        dirty.store(true, Ordering::Release);
+        tx.send(PruneEvent {
+            files: [
+                WrittenFile {
+                    path: trigger_snap,
+                    mtime: SystemTime::now(),
+                    size: 512,
+                },
+                WrittenFile {
+                    path: trigger_thumb,
+                    mtime: SystemTime::now(),
+                    size: 128,
+                },
+            ],
+        })
+        .unwrap();
+
+        let target_85 = ((10 * 1024) as f64 * PRUNE_TARGET_RATIO) as u64;
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut reconciled = false;
+        while Instant::now() < deadline {
+            let total: u64 = fs::read_dir(&dir)
+                .unwrap()
+                .flatten()
+                .filter(|e| e.path().extension().and_then(|s| s.to_str()) == Some("jpg"))
+                .filter_map(|e| e.metadata().ok().map(|m| m.len()))
+                .sum();
+            if total <= target_85 && !dirty.load(Ordering::Acquire) {
+                reconciled = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(15));
+        }
+
+        shutdown.store(true, Ordering::Release);
+        drop(tx);
+        handle.join().unwrap();
+
+        assert!(
+            reconciled,
+            "dirty flag did not trigger reconciliation and pruning"
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 }
