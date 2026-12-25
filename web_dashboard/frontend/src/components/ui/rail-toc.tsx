@@ -1,11 +1,4 @@
 import * as React from "react"
-import {
-  m,
-  useMotionValue,
-  useMotionValueEvent,
-  useReducedMotion,
-  useSpring,
-} from "motion/react"
 
 import { Button } from "@/components/motion/button/base"
 import { cn } from "@/lib/utils"
@@ -15,7 +8,7 @@ export type RailTocItem = { id: string; label: string; depth?: number; badge?: s
 const RAIL_X = 5
 const LABEL_GAP = 14
 const TRAVEL_SPRING = { stiffness: 140, damping: 26, mass: 0.6 }
-const TURN_SPRING = { stiffness: 260, damping: 30 }
+const TURN_SPRING = { stiffness: 260, damping: 30, mass: 1 }
 // rail length the plane must back up before it turns around, so scroll jitter can't flip it
 const TURN_SLACK = 2
 
@@ -28,6 +21,51 @@ const useIsoLayoutEffect =
 
 type Point = { x: number; y: number }
 type Geometry = { nodes: Point[]; d: string; width: number; height: number }
+
+type SpringState = {
+  value: number
+  velocity: number
+  target: number
+}
+
+function stepSpring(
+  state: SpringState,
+  config: { stiffness: number; damping: number; mass: number },
+  dt: number,
+  restDelta = 0.05,
+  restSpeed = 0.05,
+): boolean {
+  const displacement = state.value - state.target
+  const springForce = -config.stiffness * displacement
+  const dampingForce = -config.damping * state.velocity
+  const acceleration = (springForce + dampingForce) / config.mass
+  state.velocity += acceleration * dt
+  state.value += state.velocity * dt
+  if (Math.abs(state.target - state.value) <= restDelta && Math.abs(state.velocity) <= restSpeed) {
+    state.value = state.target
+    state.velocity = 0
+    return true
+  }
+  return false
+}
+
+function usePrefersReducedMotion(): boolean {
+  const [reduced, setReduced] = React.useState(() => {
+    if (typeof window === "undefined" || typeof window.matchMedia !== "function") return false
+    return window.matchMedia("(prefers-reduced-motion: reduce)").matches
+  })
+
+  React.useEffect(() => {
+    if (typeof window === "undefined" || typeof window.matchMedia !== "function") return
+    const mq = window.matchMedia("(prefers-reduced-motion: reduce)")
+    const update = () => setReduced(mq.matches)
+    update()
+    mq.addEventListener?.("change", update)
+    return () => mq.removeEventListener?.("change", update)
+  }, [])
+
+  return reduced
+}
 
 function buildPath(nodes: Point[]) {
   const points: Point[] = [{ x: nodes[0].x, y: 0 }, nodes[0]]
@@ -76,12 +114,14 @@ const RailToc = ({
   onSelectItem,
   ...props
 }: RailTocProps) => {
-  const reduceMotion = useReducedMotion()
+  const reduceMotion = usePrefersReducedMotion()
   const maskId = `rail-toc-${React.useId().replace(/[^\w-]/g, "")}`
 
   const listRef = React.useRef<HTMLUListElement>(null)
   const rowRefs = React.useRef<(HTMLLIElement | null)[]>([])
   const pathRef = React.useRef<SVGPathElement>(null)
+  const filledPathRef = React.useRef<SVGPathElement>(null)
+  const planeRef = React.useRef<HTMLDivElement>(null)
   const holeRefs = React.useRef<(SVGCircleElement | null)[]>([])
 
   const [geometry, setGeometry] = React.useState<Geometry>()
@@ -95,56 +135,115 @@ const RailToc = ({
   const facing = React.useRef<1 | -1>(1)
   const turnFrom = React.useRef(0)
 
-  const target = useMotionValue(0)
-  const travel = useSpring(target, TRAVEL_SPRING)
-  const distance = reduceMotion ? target : travel
+  const travelState = React.useRef<SpringState>({ value: 0, velocity: 0, target: 0 })
+  const turnState = React.useRef<SpringState>({ value: 180, velocity: 0, target: 180 })
+  const rafRef = React.useRef<number | null>(null)
+  const lastFrameRef = React.useRef<number | null>(null)
 
-  const x = useMotionValue(0)
-  const y = useMotionValue(0)
-  const heading = useMotionValue(180)
-  const turn = useSpring(heading, TURN_SPRING)
-  const filled = useMotionValue(0)
+  const applyPose = React.useCallback((l: number, angleOverride?: number) => {
+    const path = pathRef.current
+    const length = total.current
+    if (!path || !length) return
 
-  const pose = React.useCallback(
-    (l: number) => {
-      const path = pathRef.current
-      const length = total.current
-      if (!path || !length) return
-      const at = path.getPointAtLength(l)
-      const behind = path.getPointAtLength(Math.max(0, l - 1))
-      const ahead = path.getPointAtLength(Math.min(length, l + 1))
-      x.set(at.x)
-      holeRefs.current.forEach((hole) => {
-        hole?.setAttribute("cx", `${at.x}`)
-        hole?.setAttribute("cy", `${at.y}`)
-      })
-      y.set(at.y)
-      const angle =
-        (Math.atan2(ahead.y - behind.y, ahead.x - behind.x) * 180) / Math.PI +
-        90 +
-        (facing.current < 0 ? 180 : 0)
-      // unwrapped against the current heading so the turn spring takes the short way round
-      const prev = heading.get()
-      heading.set(angle + 360 * Math.round((prev - angle) / 360))
-      filled.set(l / length)
-      setReached(lengths.current.filter((n) => n <= l + 0.5).length)
-    },
-    [x, y, heading, filled],
-  )
+    const clamped = Math.max(0, Math.min(length, l))
+    const at = path.getPointAtLength(clamped)
+    const behind = path.getPointAtLength(Math.max(0, clamped - 1))
+    const ahead = path.getPointAtLength(Math.min(length, clamped + 1))
 
-  useMotionValueEvent(distance, "change", pose)
+    holeRefs.current.forEach((hole) => {
+      hole?.setAttribute("cx", `${at.x}`)
+      hole?.setAttribute("cy", `${at.y}`)
+    })
+
+    const rawAngle =
+      (Math.atan2(ahead.y - behind.y, ahead.x - behind.x) * 180) / Math.PI +
+      90 +
+      (facing.current < 0 ? 180 : 0)
+    // unwrapped against the current heading so the turn spring takes the short way round
+    const prev = turnState.current.target
+    const nextHeading = rawAngle + 360 * Math.round((prev - rawAngle) / 360)
+    turnState.current.target = nextHeading
+
+    const renderAngle = angleOverride ?? turnState.current.value
+    if (planeRef.current) {
+      planeRef.current.style.transform = `translate3d(${at.x}px, ${at.y}px, 0) rotate(${renderAngle}deg)`
+    }
+
+    if (filledPathRef.current) {
+      const fraction = Math.max(0, Math.min(1, clamped / length))
+      filledPathRef.current.style.strokeDashoffset = `${1 - fraction}`
+    }
+
+    const nextReached = lengths.current.filter((n) => n <= clamped + 0.5).length
+    setReached((prevReached) => (prevReached === nextReached ? prevReached : nextReached))
+  }, [])
+
+  const stopLoop = React.useCallback(() => {
+    if (rafRef.current !== null && typeof window !== "undefined") {
+      window.cancelAnimationFrame(rafRef.current)
+      rafRef.current = null
+    }
+    lastFrameRef.current = null
+  }, [])
+
+  const startLoop = React.useCallback(() => {
+    if (typeof window === "undefined" || typeof window.requestAnimationFrame !== "function") {
+      travelState.current.value = travelState.current.target
+      travelState.current.velocity = 0
+      applyPose(travelState.current.value)
+      turnState.current.value = turnState.current.target
+      turnState.current.velocity = 0
+      applyPose(travelState.current.value, turnState.current.value)
+      return
+    }
+    if (rafRef.current !== null) return
+
+    const tick = (now: number) => {
+      const prevTime = lastFrameRef.current ?? now
+      lastFrameRef.current = now
+      const dt = Math.min(0.05, Math.max(0.001, (now - prevTime) / 1000))
+
+      const travelDone = stepSpring(travelState.current, TRAVEL_SPRING, dt)
+      applyPose(travelState.current.value)
+      const turnDone = stepSpring(turnState.current, TURN_SPRING, dt, 0.1, 0.1)
+      applyPose(travelState.current.value, turnState.current.value)
+
+      if (travelDone && turnDone) {
+        rafRef.current = null
+        lastFrameRef.current = null
+      } else {
+        rafRef.current = window.requestAnimationFrame(tick)
+      }
+    }
+
+    rafRef.current = window.requestAnimationFrame(tick)
+  }, [applyPose])
+
+  React.useEffect(() => stopLoop, [stopLoop])
 
   const aim = React.useCallback(
-    (next: number) => {
+    (next: number, snap = false) => {
       const from = turnFrom.current
       if ((next - from) * facing.current > 0) turnFrom.current = next
       else if (Math.abs(next - from) > TURN_SLACK) {
         facing.current = facing.current > 0 ? -1 : 1
         turnFrom.current = next
       }
-      target.set(next)
+
+      travelState.current.target = next
+      if (snap || reduceMotion) {
+        stopLoop()
+        travelState.current.value = next
+        travelState.current.velocity = 0
+        applyPose(next)
+        turnState.current.value = turnState.current.target
+        turnState.current.velocity = 0
+        applyPose(next, turnState.current.value)
+      } else {
+        startLoop()
+      }
     },
-    [target],
+    [applyPose, reduceMotion, startLoop, stopLoop],
   )
 
   const sync = React.useCallback(() => {
@@ -154,13 +253,9 @@ const RailToc = ({
     if (activeId !== undefined) {
       const idx = items.findIndex((item) => item.id === activeId)
       const next = nodes[idx >= 0 ? idx : 0]
-      aim(next)
-      if (!placed.current) {
-        placed.current = true
-        travel.jump(next)
-        pose(next)
-        turn.jump(heading.get())
-      }
+      const isInitial = !placed.current
+      placed.current = true
+      aim(next, isInitial)
       return
     }
 
@@ -206,14 +301,10 @@ const RailToc = ({
         Math.min(1, Math.max(0, progress)) * (nodes[index + 1] - nodes[index])
     }
 
-    aim(next)
-    if (!placed.current) {
-      placed.current = true
-      travel.jump(next)
-      pose(next)
-      turn.jump(heading.get())
-    }
-  }, [activeId, containerRef, items, offset, aim, travel, turn, heading, pose])
+    const isInitial = !placed.current
+    placed.current = true
+    aim(next, isInitial)
+  }, [activeId, containerRef, items, offset, aim])
 
   useIsoLayoutEffect(() => {
     const list = listRef.current
@@ -250,8 +341,8 @@ const RailToc = ({
       lengthAtY(path, total.current, n.y),
     )
     sync()
-    pose(distance.get())
-  }, [geometry, sync, pose, distance])
+    applyPose(travelState.current.value)
+  }, [geometry, sync, applyPose])
 
   React.useEffect(() => {
     if (activeId !== undefined) {
@@ -416,13 +507,16 @@ const RailToc = ({
                 strokeLinejoin="round"
                 className="stroke-foreground/25"
               />
-              <m.path
+              <path
+                ref={filledPathRef}
                 d={geometry.d}
                 fill="none"
                 strokeWidth="1.25"
                 stroke="var(--rail)"
                 strokeLinejoin="round"
-                style={{ pathLength: filled }}
+                pathLength={1}
+                strokeDasharray={1}
+                strokeDashoffset={1}
               />
             </g>
             <g mask={`url(#${maskId}-nodes)`}>
@@ -449,10 +543,10 @@ const RailToc = ({
         )}
 
         {geometry && (
-          <m.div
+          <div
+            ref={planeRef}
             data-slot="rail-toc-plane"
-            className="pointer-events-none absolute left-0 top-0 -ml-2 -mt-2 h-4 w-4 text-foreground [filter:drop-shadow(0_0_2px_rgb(0_0_0/0.35))]"
-            style={{ x, y, rotate: reduceMotion ? heading : turn }}
+            className="pointer-events-none absolute left-0 top-0 -ml-2 -mt-2 h-4 w-4 text-foreground will-change-transform [filter:drop-shadow(0_0_2px_rgb(0_0_0/0.35))]"
             aria-hidden
           >
             <svg viewBox="0 0 24 24" className="h-4 w-4 overflow-visible">
@@ -464,7 +558,7 @@ const RailToc = ({
                 strokeLinejoin="round"
               />
             </svg>
-          </m.div>
+          </div>
         )}
 
         {items.map((item, i) => {

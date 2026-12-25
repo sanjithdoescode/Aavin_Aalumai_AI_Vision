@@ -5,7 +5,7 @@ import { KpiStrip } from './components/KpiStrip';
 import { LiveOperations } from './views/LiveOperations';
 import { Button } from '@/components/motion/button/base';
 import type { NotificationStackItem } from '@/components/motion/notification-stack';
-import { Toaster, toast } from '@/components/ui/toast';
+import { LazyToaster, toast } from '@/lib/toast';
 import {
   deriveConnectionInfo,
   selectConnectionSlice,
@@ -18,12 +18,36 @@ import { getAuthStatus, loginOperator, logoutOperator, postJson } from './lib/ap
 import { alertKey } from './lib/format';
 import type { CrateRecord } from './types';
 
-const QualityControl = lazy(() => import('./views/QualityControl').then((module) => ({ default: module.QualityControl })));
-const AuditLog = lazy(() => import('./views/AuditLog').then((module) => ({ default: module.AuditLog })));
-const AnalyticsView = lazy(() => import('./views/AnalyticsView').then((module) => ({ default: module.AnalyticsView })));
-const SettingsView = lazy(() => import('./views/SettingsView').then((module) => ({ default: module.SettingsView })));
+const loadMotionProvider = () =>
+  import('@/components/motion/motion-provider').then(async (mod) => {
+    await mod.loadMotionFeatures();
+    return mod;
+  });
+
+const QualityControl = lazy(() =>
+  Promise.all([import('./views/QualityControl'), loadMotionProvider()]).then(
+    ([module, { withMotion }]) => ({ default: withMotion(module.QualityControl) }),
+  ),
+);
+const AuditLog = lazy(() =>
+  Promise.all([import('./views/AuditLog'), loadMotionProvider()]).then(
+    ([module, { withMotion }]) => ({ default: withMotion(module.AuditLog) }),
+  ),
+);
+const AnalyticsView = lazy(() =>
+  Promise.all([import('./views/AnalyticsView'), loadMotionProvider()]).then(
+    ([module, { withMotion }]) => ({ default: withMotion(module.AnalyticsView) }),
+  ),
+);
+const SettingsView = lazy(() =>
+  Promise.all([import('./views/SettingsView'), loadMotionProvider()]).then(
+    ([module, { withMotion }]) => ({ default: withMotion(module.SettingsView) }),
+  ),
+);
 const NotificationStack = lazy(() =>
-  import('@/components/motion/notification-stack').then((module) => ({ default: module.NotificationStack })),
+  Promise.all([import('@/components/motion/notification-stack'), loadMotionProvider()]).then(
+    ([module, { withMotion }]) => ({ default: withMotion(module.NotificationStack) }),
+  ),
 );
 
 async function mutate<T>(request: Promise<T>, pending: string, success: string | ((data: T) => string)) {
@@ -257,7 +281,7 @@ export function App() {
           />
         </Suspense>
       </div>
-      <Toaster position="bottom-center" />
+      <LazyToaster position="bottom-center" />
     </Navbar>
   );
 }

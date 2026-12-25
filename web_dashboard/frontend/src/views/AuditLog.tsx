@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import * as Dialog from '@radix-ui/react-dialog';
 import { ArrowLeft, ChevronRight, Clock, Download, FolderOpen, ImageOff, RefreshCw, X } from 'lucide-react';
-import { DashboardFilterMenu } from '@/components/block/dashboard-shell';
+import { DashboardFilterMenu } from '@/components/block/dashboard-filter-menu';
 import { DiscoverButton } from '@/components/block/discover-button';
 import { Button } from '@/components/motion/button/base';
 import { AnimatedCounter } from '@/components/ui/animated-counter';
