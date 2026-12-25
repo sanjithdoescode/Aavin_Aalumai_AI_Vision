@@ -205,7 +205,9 @@ pub struct AppState {
     pub journal_blocked: AtomicBool,
     journal_warn_sent: AtomicBool,
     worker_failed: AtomicBool,
-    csv_reconcile_needed: AtomicBool,
+    csv_reconcile_dirty_gen: AtomicU64,
+    csv_reconcile_reconciled_gen: AtomicU64,
+    csv_reconcile_lock: Mutex<()>,
     pub shutdown_admission_failed: AtomicBool,
     quiesce_state: Mutex<QuiesceState>,
     quiesce_cv: Condvar,
@@ -244,7 +246,9 @@ impl AppState {
 
         let data_lock = DataDirLock::acquire(&cfg.data_dir)?;
         let db = ProductionDB::open(&cfg.db_path)?;
+        let mut startup_csv_reconcile_failed = false;
         if let Err(e) = reconcile_db_to_shift_logs(&cfg.logs_dir, &db, None) {
+            startup_csv_reconcile_failed = true;
             eprintln!("[Startup CSV Reconcile Note]: {e}");
         }
         let auth = OperatorAuth::load_or_init(&cfg.data_dir)?;
@@ -357,7 +361,9 @@ impl AppState {
             journal_blocked: AtomicBool::new(false),
             journal_warn_sent: AtomicBool::new(false),
             worker_failed: AtomicBool::new(false),
-            csv_reconcile_needed: AtomicBool::new(false),
+            csv_reconcile_dirty_gen: AtomicU64::new(u64::from(startup_csv_reconcile_failed)),
+            csv_reconcile_reconciled_gen: AtomicU64::new(0),
+            csv_reconcile_lock: Mutex::new(()),
             shutdown_admission_failed: AtomicBool::new(false),
             quiesce_state: Mutex::new(QuiesceState {
                 requested: false,
@@ -391,6 +397,44 @@ impl AppState {
 
     pub fn api_token(&self) -> &str {
         self.auth.token()
+    }
+
+    pub fn is_csv_reconcile_needed(&self) -> bool {
+        let reconciled = self.csv_reconcile_reconciled_gen.load(Ordering::Acquire);
+        let dirty = self.csv_reconcile_dirty_gen.load(Ordering::Acquire);
+        dirty != reconciled
+    }
+
+    pub fn mark_csv_reconcile_needed(&self) {
+        self.csv_reconcile_dirty_gen.fetch_add(1, Ordering::AcqRel);
+    }
+
+    pub fn reconcile_shift_logs_if_needed(&self) -> Result<usize> {
+        self.reconcile_shift_logs_if_needed_with(|| {
+            reconcile_db_to_shift_logs(&self.cfg.logs_dir, &self.db, None)
+        })
+    }
+
+    fn reconcile_shift_logs_if_needed_with<F>(&self, reconcile_fn: F) -> Result<usize>
+    where
+        F: FnOnce() -> Result<usize>,
+    {
+        if !self.is_csv_reconcile_needed() {
+            return Ok(0);
+        }
+        let _guard = self
+            .csv_reconcile_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let target_gen = self.csv_reconcile_dirty_gen.load(Ordering::Acquire);
+        let done_gen = self.csv_reconcile_reconciled_gen.load(Ordering::Acquire);
+        if target_gen == done_gen {
+            return Ok(0);
+        }
+        let repaired = reconcile_fn()?;
+        self.csv_reconcile_reconciled_gen
+            .store(target_gen, Ordering::Release);
+        Ok(repaired)
     }
 
     pub fn effective_allow_replay_persistence(&self) -> bool {
@@ -1079,53 +1123,64 @@ impl AppState {
         breakdown: BTreeMap<String, i64>,
         snapshot_frame: Option<BgrImage>,
     ) -> Result<AdmissionOutcome> {
-        let _persist_guard = self.persist_lock.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(exp) = expected_shift_epoch
-            && self.shift_epoch.load(Ordering::Acquire) != exp
-        {
-            return Ok(AdmissionOutcome::StaleEpoch);
-        }
-
-        let now_dt = Local::now();
-        let crate_id = generate_unique_crate_id(now_dt, track_id);
-        let snap_filename = format!("crate_{crate_id}.jpg");
-        let thumb_filename = format!("thumb_{crate_id}.jpg");
-        let rec = CrateRecord {
-            crate_id: crate_id.clone(),
-            timestamp: now_dt.format("%H:%M:%S").to_string(),
-            dominant_name,
-            dominant_id,
-            raw_optical_packets,
-            verified_packets,
-            total_packets: verified_packets,
-            is_compensated,
-            overlap_note,
-            expected_packets,
-            total_liters: py_round(total_liters, 2),
-            total_value_rs: py_round(total_value_rs, 2),
-            verdict,
-            verdict_level,
-            breakdown,
-            snapshot_url: snapshot_frame
-                .as_ref()
-                .map_or_else(String::new, |_| format!("/snapshots/{snap_filename}")),
-            thumbnail_url: snapshot_frame
-                .as_ref()
-                .map_or_else(String::new, |_| format!("/snapshots/{thumb_filename}")),
-            db_row_id: None,
-            id_ambiguous: None,
-        };
-
-        self.write_evidence(&crate_id, snapshot_frame)?;
-        let result = self.commit_record(rec, now_dt, track_session_key);
-        // A manual retry gets a new ID. Do not retain unreferenced photos if
-        // the transaction failed. Automatic retries keep the same journal ID.
-        if result.is_err() {
-            for prefix in ["crate", "thumb"] {
-                let _ = std::fs::remove_file(
-                    self.cfg.snapshot_dir.join(format!("{prefix}_{crate_id}.jpg")),
-                );
+        let (result, should_reconcile) = {
+            let _persist_guard = self.persist_lock.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(exp) = expected_shift_epoch
+                && self.shift_epoch.load(Ordering::Acquire) != exp
+            {
+                return Ok(AdmissionOutcome::StaleEpoch);
             }
+
+            let now_dt = Local::now();
+            let crate_id = generate_unique_crate_id(now_dt, track_id);
+            let snap_filename = format!("crate_{crate_id}.jpg");
+            let thumb_filename = format!("thumb_{crate_id}.jpg");
+            let rec = CrateRecord {
+                crate_id: crate_id.clone(),
+                timestamp: now_dt.format("%H:%M:%S").to_string(),
+                dominant_name,
+                dominant_id,
+                raw_optical_packets,
+                verified_packets,
+                total_packets: verified_packets,
+                is_compensated,
+                overlap_note,
+                expected_packets,
+                total_liters: py_round(total_liters, 2),
+                total_value_rs: py_round(total_value_rs, 2),
+                verdict,
+                verdict_level,
+                breakdown,
+                snapshot_url: snapshot_frame
+                    .as_ref()
+                    .map_or_else(String::new, |_| format!("/snapshots/{snap_filename}")),
+                thumbnail_url: snapshot_frame
+                    .as_ref()
+                    .map_or_else(String::new, |_| format!("/snapshots/{thumb_filename}")),
+                db_row_id: None,
+                id_ambiguous: None,
+            };
+
+            self.write_evidence(&crate_id, snapshot_frame)?;
+            let result = self.commit_record(rec, now_dt, track_session_key);
+            // A manual retry gets a new ID. Do not retain unreferenced photos if
+            // the transaction failed. Automatic retries keep the same journal ID.
+            if result.is_err() {
+                for prefix in ["crate", "thumb"] {
+                    let _ = std::fs::remove_file(
+                        self.cfg.snapshot_dir.join(format!("{prefix}_{crate_id}.jpg")),
+                    );
+                }
+            }
+            match result {
+                Ok((rec_opt, csv_ok)) => (Ok(rec_opt), csv_ok),
+                Err(e) => (Err(e), false),
+            }
+        };
+        if should_reconcile
+            && let Err(e) = self.reconcile_shift_logs_if_needed()
+        {
+            eprintln!("[Shift CSV Reconcile Note]: {e}");
         }
         Ok(match result? {
             Some(r) => AdmissionOutcome::Admitted(Box::new(r)),
@@ -1272,24 +1327,34 @@ impl AppState {
         if self.staging_depth() > 0 {
             self.flush_staging_to_outbox()?;
         }
-        let _persist = self.persist_lock.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(item) = self.outbox.next_valid_entry_or_quarantine()? else {
-            return Ok(false);
+        let should_reconcile = {
+            let _persist = self.persist_lock.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(item) = self.outbox.next_valid_entry_or_quarantine()? else {
+                return Ok(false);
+            };
+            let id = item.record.crate_id.clone();
+            let mut csv_ok = false;
+            // A crash may leave a committed row whose journal acknowledgement was lost.
+            if self.db.get_crates_by_ids(std::slice::from_ref(&id))?.is_empty() {
+                let shift = self.runtime.lock().unwrap_or_else(|e| e.into_inner()).shift_id;
+                anyhow::ensure!(shift == item.shift_id, "pending inspection belongs to a different shift");
+                self.write_evidence_entry(&id, item.frame)?;
+                let (_, appended) = self.commit_record(item.record, item.observed, None)?;
+                csv_ok = appended;
+            }
+            self.outbox.acknowledge(&id)?;
+            if self.outbox.depth() < OUTBOX_WARN_THRESHOLD {
+                self.journal_warn_sent.store(false, Ordering::Release);
+            }
+            if self.outbox.depth() < OUTBOX_CAPACITY && self.staging_tx.len() < STAGING_CAPACITY {
+                self.journal_blocked.store(false, Ordering::Release);
+            }
+            csv_ok
         };
-        let id = item.record.crate_id.clone();
-        // A crash may leave a committed row whose journal acknowledgement was lost.
-        if self.db.get_crates_by_ids(std::slice::from_ref(&id))?.is_empty() {
-            let shift = self.runtime.lock().unwrap_or_else(|e| e.into_inner()).shift_id;
-            anyhow::ensure!(shift == item.shift_id, "pending inspection belongs to a different shift");
-            self.write_evidence_entry(&id, item.frame)?;
-            self.commit_record(item.record, item.observed, None)?;
-        }
-        self.outbox.acknowledge(&id)?;
-        if self.outbox.depth() < OUTBOX_WARN_THRESHOLD {
-            self.journal_warn_sent.store(false, Ordering::Release);
-        }
-        if self.outbox.depth() < OUTBOX_CAPACITY && self.staging_tx.len() < STAGING_CAPACITY {
-            self.journal_blocked.store(false, Ordering::Release);
+        if should_reconcile
+            && let Err(e) = self.reconcile_shift_logs_if_needed()
+        {
+            eprintln!("[Shift CSV Reconcile Note]: {e}");
         }
         Ok(true)
     }
@@ -1385,7 +1450,7 @@ impl AppState {
 
     fn commit_record(
         &self, rec: CrateRecord, now_dt: chrono::DateTime<Local>, track_session_key: Option<(u64, i64)>,
-    ) -> Result<Option<CrateRecord>> {
+    ) -> Result<(Option<CrateRecord>, bool)> {
         let crate_id = &rec.crate_id;
         let verdict = &rec.verdict;
         let verdict_level = &rec.verdict_level;
@@ -1474,16 +1539,16 @@ impl AppState {
             }
         }
 
-        if let Err(e) = append_crate_to_shift_log(&self.cfg.logs_dir, now_dt.naive_local(), &rec) {
-            self.csv_reconcile_needed.store(true, Ordering::Release);
-            let mut rt = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
-            rt.audit_errors += 1;
-            eprintln!("[Shift CSV Log Note]: {e}");
-        } else if self.csv_reconcile_needed.load(Ordering::Acquire)
-            && reconcile_db_to_shift_logs(&self.cfg.logs_dir, &self.db, None).is_ok()
-        {
-            self.csv_reconcile_needed.store(false, Ordering::Release);
-        }
+        let csv_append_ok = match append_crate_to_shift_log(&self.cfg.logs_dir, now_dt.naive_local(), &rec) {
+            Ok(_) => true,
+            Err(e) => {
+                self.mark_csv_reconcile_needed();
+                let mut rt = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
+                rt.audit_errors += 1;
+                eprintln!("[Shift CSV Log Note]: {e}");
+                false
+            }
+        };
 
         if let Ok(json) = serde_json::to_string(&rec) {
             let _ = self.sse_tx.send(SseEvent::Crate(json));
@@ -1494,7 +1559,7 @@ impl AppState {
             let _ = self.sse_tx.send(SseEvent::Alert(json));
         }
 
-        Ok(Some(rec))
+        Ok((Some(rec), csv_append_ok))
     }
 
     pub fn build_stats_payload(&self) -> ProductionStats {
@@ -1748,5 +1813,138 @@ impl Drop for AppState {
         if self.staging_depth() > 0 {
             let _ = self.flush_staging_to_outbox();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+    use std::sync::Barrier;
+
+    fn test_state(tag: &str) -> (Arc<AppState>, PathBuf) {
+        let dir = std::env::temp_dir().join(format!(
+            "aavin_state_unit_{tag}_{}_{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg = ServerConfig::for_test(dir.clone(), dir.clone());
+        let hub = Arc::new(JpegStreamHub::new());
+        let (cmd_tx, _cmd_rx) = bounded::<PipelineCmd>(4);
+        let state = AppState::init(cfg, hub, cmd_tx).expect("AppState::init");
+        (state, dir)
+    }
+
+    #[test]
+    fn reconcile_helper_skips_when_healthy() {
+        let (state, dir) = test_state("healthy");
+        assert!(!state.is_csv_reconcile_needed());
+        let calls = AtomicUsize::new(0);
+        let repaired = state
+            .reconcile_shift_logs_if_needed_with(|| {
+                calls.fetch_add(1, Ordering::SeqCst);
+                Ok(5)
+            })
+            .unwrap();
+        assert_eq!(repaired, 0);
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        drop(state);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reconcile_helper_serializes_concurrent_repairs() {
+        let (state, dir) = test_state("serialize");
+        state.mark_csv_reconcile_needed();
+        assert!(state.is_csv_reconcile_needed());
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let entered = Arc::new(Barrier::new(2));
+        let release = Arc::new(Barrier::new(2));
+
+        let s1 = state.clone();
+        let c1 = calls.clone();
+        let e1 = entered.clone();
+        let r1 = release.clone();
+        let t1 = std::thread::spawn(move || {
+            s1.reconcile_shift_logs_if_needed_with(|| {
+                c1.fetch_add(1, Ordering::SeqCst);
+                e1.wait();
+                r1.wait();
+                Ok(3)
+            })
+            .unwrap()
+        });
+
+        entered.wait();
+        let s2 = state.clone();
+        let c2 = calls.clone();
+        let t2 = std::thread::spawn(move || {
+            s2.reconcile_shift_logs_if_needed_with(|| {
+                c2.fetch_add(1, Ordering::SeqCst);
+                Ok(99)
+            })
+            .unwrap()
+        });
+
+        std::thread::sleep(Duration::from_millis(25));
+        release.wait();
+
+        let r_first = t1.join().unwrap();
+        let r_second = t2.join().unwrap();
+        assert_eq!(r_first, 3);
+        assert_eq!(r_second, 0);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(!state.is_csv_reconcile_needed());
+
+        drop(state);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reconcile_helper_preserves_dirty_state_on_concurrent_failure_or_error() {
+        let (state, dir) = test_state("concurrent_fail");
+        state.mark_csv_reconcile_needed();
+
+        // Failing reconciliation must keep dirty state set
+        let err = state.reconcile_shift_logs_if_needed_with(|| Err(anyhow::anyhow!("disk full")));
+        assert!(err.is_err());
+        assert!(state.is_csv_reconcile_needed());
+
+        // New failure during an in-flight reconciliation must not be erased
+        let entered = Arc::new(Barrier::new(2));
+        let release = Arc::new(Barrier::new(2));
+        let s1 = state.clone();
+        let e1 = entered.clone();
+        let r1 = release.clone();
+        let t1 = std::thread::spawn(move || {
+            s1.reconcile_shift_logs_if_needed_with(|| {
+                e1.wait();
+                r1.wait();
+                Ok(1)
+            })
+            .unwrap()
+        });
+
+        entered.wait();
+        state.mark_csv_reconcile_needed();
+        release.wait();
+        assert_eq!(t1.join().unwrap(), 1);
+        assert!(
+            state.is_csv_reconcile_needed(),
+            "dirty state must stay set when a second failure occurred during reconciliation"
+        );
+
+        let second = state.reconcile_shift_logs_if_needed_with(|| Ok(1)).unwrap();
+        assert_eq!(second, 1);
+        assert!(!state.is_csv_reconcile_needed());
+
+        drop(state);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
