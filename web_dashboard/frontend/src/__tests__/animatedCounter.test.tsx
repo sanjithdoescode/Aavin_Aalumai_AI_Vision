@@ -123,7 +123,9 @@ describe('LazyMotion strict mode across dashboard routes', () => {
     vi.stubGlobal('fetch', vi.fn(async (url: string) => {
       const data = url.includes('/api/crates') || url.includes('/api/alerts')
         ? []
-        : url.includes('/api/auth/status')
+        : url.includes('/api/logs/hierarchy')
+          ? { months: [] }
+          : url.includes('/api/auth/status')
           ? { authenticated: false }
           : {
               shift_start: '2026-12-24 06:00:00',

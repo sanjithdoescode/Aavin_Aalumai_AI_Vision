@@ -1362,7 +1362,10 @@ def test_l3_frontend_logout_preserves_auth_on_failure():
         "handleLogout must not swallow logoutOperator rejection"
     )
     assert "try {" in app_tsx and "catch" in app_tsx
-    idx_fn = app_tsx.index("async function handleLogout()")
+    if "async function handleLogout()" in app_tsx:
+        idx_fn = app_tsx.index("async function handleLogout()")
+    else:
+        idx_fn = app_tsx.index("const handleLogout = useCallback(async () =>")
     fn_block = app_tsx[idx_fn:idx_fn + 650]
     assert ".catch(() => {})" not in fn_block
     assert "toast.error" in fn_block
