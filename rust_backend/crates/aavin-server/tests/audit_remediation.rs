@@ -81,7 +81,7 @@ async fn c1_replay_and_sim_sources_block_manual_trigger_and_report_distinct_stat
     // Inject a ready crate on SIM source -> manual trigger MUST be rejected (409)
     {
         let mut rt = state.runtime.lock().unwrap();
-        rt.annotated_frame = Some(BgrImage::new(320, 180, 96));
+        rt.annotated_frame = Some(std::sync::Arc::new(BgrImage::new(320, 180, 96)));
         rt.current_frame.has_crate = true;
         rt.active_track_id = Some(1);
         rt.current_frame.inspection_ready = true;
@@ -537,7 +537,7 @@ fn c3_server_stall_recovery_prevents_recount_of_logged_parked_crate() {
     {
         let mut rt = state.runtime.lock().unwrap();
         rt.source_logging_eligible = true;
-        rt.annotated_frame = Some(blank.clone());
+        rt.annotated_frame = Some(std::sync::Arc::new(blank.clone()));
         rt.active_track_id = Some(1);
         rt.captured_at = Some(Instant::now());
         rt.current_frame.has_crate = true;

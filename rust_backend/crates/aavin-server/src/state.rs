@@ -115,7 +115,7 @@ pub struct RuntimeState {
     pub recent_crates: VecDeque<CrateRecord>,
     pub alerts: VecDeque<AlertRecord>,
     pub current_frame: FrameStatus,
-    pub annotated_frame: Option<BgrImage>,
+    pub annotated_frame: Option<Arc<BgrImage>>,
     pub camera_index: String,
     pub active_source_label: String,
     pub confidence_threshold: f64,
@@ -888,7 +888,7 @@ impl AppState {
             verdict,
             verdict_level,
             breakdown,
-            snapshot_frame,
+            snapshot_frame.map(Arc::new),
         );
         match res {
             Ok(AdmissionOutcome::Admitted(rec)) => Ok(Some(*rec)),
@@ -1121,7 +1121,7 @@ impl AppState {
         verdict: String,
         verdict_level: String,
         breakdown: BTreeMap<String, i64>,
-        snapshot_frame: Option<BgrImage>,
+        snapshot_frame: Option<Arc<BgrImage>>,
     ) -> Result<AdmissionOutcome> {
         let (result, should_reconcile) = {
             let _persist_guard = self.persist_lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -1188,7 +1188,7 @@ impl AppState {
         })
     }
 
-    fn write_evidence(&self, id: &str, frame: Option<BgrImage>) -> Result<()> {
+    fn write_evidence(&self, id: &str, frame: Option<Arc<BgrImage>>) -> Result<()> {
         if let Some(frame) = frame {
             self.snapshot_writer.write(
                 self.cfg.snapshot_dir.join(format!("crate_{id}.jpg")),
@@ -1202,7 +1202,7 @@ impl AppState {
     fn write_evidence_entry(&self, id: &str, frame: Option<OutboxFrame>) -> Result<()> {
         match frame {
             None => Ok(()),
-            Some(OutboxFrame::RawBgr(img)) => self.write_evidence(id, Some(img)),
+            Some(OutboxFrame::RawBgr(img)) => self.write_evidence(id, Some(Arc::new(img))),
             Some(OutboxFrame::CompressedJpeg {
                 snap_jpeg,
                 thumb_jpeg,
