@@ -3,4 +3,4 @@
 onnxruntime>=1.16.0
 opencv-python>=4.8.0
 numpy>=1.26.4
-pillow>=9.5.0
+pillow>=13.0.0
