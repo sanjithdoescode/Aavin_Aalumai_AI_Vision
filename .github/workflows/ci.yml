@@ -21,7 +21,7 @@ jobs:
     timeout-minutes: 15
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
 
       - name: Install system runtime libraries
         run: |
@@ -29,7 +29,7 @@ jobs:
           sudo apt-get install -y --no-install-recommends libglib2.0-0
 
       - name: Set up uv & Python 3.11
-        uses: astral-sh/setup-uv@v6
+        uses: astral-sh/setup-uv@v7
         with:
           enable-cache: true
           python-version: "3.11"
@@ -71,7 +71,7 @@ jobs:
     timeout-minutes: 25
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
 
       - name: Install GStreamer, TurboJPEG & font system dependencies
         run: |
@@ -86,7 +86,23 @@ jobs:
             gstreamer1.0-libav \
             libturbojpeg0-dev \
             fonts-dejavu-core \
-            ffmpeg
+            ffmpeg \
+            curl
+
+      - name: Ensure libturbojpeg >= 3.0 for turbojpeg-sys
+        run: |
+          if ! pkg-config --atleast-version=3.0 libturbojpeg; then
+            LJT_URL="https://github.com/libjpeg-turbo/libjpeg-turbo/releases/download/3.1.3/libjpeg-turbo-official_3.1.3_amd64.deb"
+            LJT_SHA256="b641a6958d13ec5fdd1d0c7edd68264aaafd61e33dc4999fa8f0cdd50cc927d0"
+            curl -sSfL "$LJT_URL" -o /tmp/libjpeg-turbo.deb
+            echo "${LJT_SHA256}  /tmp/libjpeg-turbo.deb" | sha256sum -c -
+            sudo dpkg -i /tmp/libjpeg-turbo.deb
+            rm -f /tmp/libjpeg-turbo.deb
+            echo "/opt/libjpeg-turbo/lib64" | sudo tee /etc/ld.so.conf.d/libjpeg-turbo.conf >/dev/null
+            sudo ldconfig
+            echo "PKG_CONFIG_PATH=/opt/libjpeg-turbo/lib64/pkgconfig:${PKG_CONFIG_PATH:-}" >> "$GITHUB_ENV"
+          fi
+          pkg-config --modversion libturbojpeg
 
       - name: Set up Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -140,10 +156,10 @@ jobs:
         working-directory: web_dashboard/frontend
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
 
       - name: Set up Node.js 22
-        uses: actions/setup-node@v6
+        uses: actions/setup-node@v7
         with:
           node-version: "22"
           cache: npm
@@ -164,10 +180,10 @@ jobs:
     timeout-minutes: 10
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
 
       - name: Set up uv
-        uses: astral-sh/setup-uv@v6
+        uses: astral-sh/setup-uv@v7
         with:
           python-version: "3.11"
 
@@ -185,8 +201,12 @@ jobs:
 
       - name: Verify systemd unit file
         run: |
+          test -x launch_dashboard.sh
           if command -v systemd-analyze >/dev/null 2>&1; then
-            systemd-analyze verify ./aavin-vision.service
+            tmp_unit="$(mktemp --suffix=.service /tmp/aavin-vision-ci.XXXXXX)"
+            trap 'rm -f "$tmp_unit"' EXIT
+            sed "s|/home/aavin/Projects/Aavin-RFDETR|${GITHUB_WORKSPACE:-$PWD}|g" ./aavin-vision.service > "$tmp_unit"
+            systemd-analyze verify "$tmp_unit"
           else
             echo "systemd-analyze not installed on runner; skipping unit verify"
           fi
