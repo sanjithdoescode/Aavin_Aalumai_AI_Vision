@@ -237,7 +237,7 @@ impl JpegStreamHub {
 }
 
 struct PendingFrame {
-    frame: BgrImage,
+    frame: Arc<BgrImage>,
     captured_at: Instant,
 }
 
@@ -339,10 +339,13 @@ impl MjpegEncoder {
         Arc::clone(&self.hub)
     }
 
-    pub fn submit(&self, frame: BgrImage, captured_at: Instant) {
+    pub fn submit(&self, frame: impl Into<Arc<BgrImage>>, captured_at: Instant) {
         let (lock, cv) = &*self.mailbox;
         let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
-        g.pending = Some(PendingFrame { frame, captured_at });
+        g.pending = Some(PendingFrame {
+            frame: frame.into(),
+            captured_at,
+        });
         cv.notify_one();
     }
 
@@ -356,7 +359,7 @@ impl MjpegEncoder {
         if !self.hub.should_encode(force_snapshot) {
             return false;
         }
-        self.submit(frame.clone(), captured_at);
+        self.submit(Arc::new(frame.clone()), captured_at);
         true
     }
 

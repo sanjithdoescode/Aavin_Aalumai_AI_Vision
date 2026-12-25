@@ -1417,8 +1417,10 @@ fn run_pipeline_loop(
             )
         };
 
-        // Keep best clean snapshot for active unlogged ROI tracks
+        // Keep best clean snapshot for active unlogged ROI tracks without cloning on every
+        // consecutive frame; lazily share one Arc<BgrImage> across tracks that improve this frame.
         if let Some(ref frame) = host_bgr_opt {
+            let mut shared_clean_frame: Option<Arc<BgrImage>> = None;
             for (ci, c) in crates.iter().enumerate() {
                 if !c.in_roi || c.is_logged {
                     continue;
@@ -1426,12 +1428,19 @@ fn run_pipeline_loop(
                 if let Some(tr) = reg.tracks.get_mut(&c.track_id)
                     && !tr.is_logged
                 {
-                    let is_act = i64::from(Some(ci) == active_idx);
                     let dist = (c.center.0 - gate_x).hypot(c.center.1 - gate_y);
-                    let score = (is_act, c.verified_packets, c.raw_optical_packets, c.frames_in_roi, -dist);
+                    let score = roi_snapshot_score(
+                        Some(ci) == active_idx,
+                        c.verified_packets,
+                        c.raw_optical_packets,
+                        !c.is_scanning || c.in_center_gate,
+                        dist,
+                    );
                     if score > tr.best_snapshot_score {
                         tr.best_snapshot_score = score;
-                        tr.best_snapshot_frame = Some(Arc::new(frame.clone()));
+                        let arc = shared_clean_frame
+                            .get_or_insert_with(|| Arc::new(frame.clone()));
+                        tr.best_snapshot_frame = Some(Arc::clone(arc));
                     }
                 }
             }
@@ -1467,7 +1476,7 @@ fn run_pipeline_loop(
         let dt_track_ms = t_track.elapsed().as_secs_f64() * 1000.0;
 
         // Render HUD & submit to turbojpeg encoder ONLY when active MJPEG subscribers exist
-        let mut annotated_for_trigger: Option<BgrImage> = None;
+        let mut annotated_for_trigger: Option<Arc<BgrImage>> = None;
         if let Some(mut bgr) = host_bgr_opt
             && (need_stream || has_crate)
         {
@@ -1477,27 +1486,34 @@ fn run_pipeline_loop(
                     .iter()
                     .enumerate()
                     .map(|(ci, c)| {
-                        let ev = evaluate_crate_fields(
-                            &c.variant_counts,
-                            if c.dominant_id.is_empty() {
-                                None
+                        let is_active = Some(ci) == active_idx;
+                        let (dominant_name, verified_packets, crate_verdict, color_bgr) =
+                            if is_active {
+                                (dom_name.clone(), verif_pkts, verdict.clone(), banner_bgr)
                             } else {
-                                Some(&c.dominant_id)
-                            },
-                            c.verified_packets,
-                            c.expected_packets,
-                            c.is_compensated,
-                            &c.regulation_note,
-                            c.is_scanning,
-                        );
+                                let ev = evaluate_crate_fields(
+                                    &c.variant_counts,
+                                    if c.dominant_id.is_empty() {
+                                        None
+                                    } else {
+                                        Some(&c.dominant_id)
+                                    },
+                                    c.verified_packets,
+                                    c.expected_packets,
+                                    c.is_compensated,
+                                    &c.regulation_note,
+                                    c.is_scanning,
+                                );
+                                (ev.dominant_name, ev.verified_packets, ev.verdict, ev.color_bgr)
+                            };
                         CrateOverlayItem {
                             bbox: c.bbox,
-                            is_active: Some(ci) == active_idx,
+                            is_active,
                             is_passed_locked: c.is_passed_locked,
                             track_id: (c.track_id > 0).then_some(c.track_id as u64),
-                            dominant_name: ev.dominant_name,
-                            verified_packets: ev.verified_packets,
-                            verdict: ev.verdict,
+                            dominant_name,
+                            verified_packets,
+                            verdict: crate_verdict,
                             gate_status: if c.is_passed_locked {
                                 "PASSED LOCKED".to_string()
                             } else if c.in_roi {
@@ -1505,7 +1521,7 @@ fn run_pipeline_loop(
                             } else {
                                 "QUEUE [STANDBY]".to_string()
                             },
-                            color_bgr: ev.color_bgr,
+                            color_bgr,
                             packets: c
                                 .packets
                                 .iter()
@@ -1537,12 +1553,13 @@ fn run_pipeline_loop(
                     },
                 );
                 dt_ov = Some(t_ov.elapsed().as_secs_f64() * 1000.0);
+                let shared = Arc::new(bgr);
                 if has_crate {
-                    annotated_for_trigger = Some(bgr.clone());
+                    annotated_for_trigger = Some(Arc::clone(&shared));
                 }
-                encoder.submit(bgr, captured_at);
+                encoder.submit(shared, captured_at);
             } else if has_crate {
-                annotated_for_trigger = Some(bgr);
+                annotated_for_trigger = Some(Arc::new(bgr));
             }
         }
 
@@ -1638,6 +1655,32 @@ fn run_pipeline_loop(
     encoder.stop();
 }
 
+/// Score tuple for retaining the cleanest ROI snapshot without cloning on every consecutive frame.
+///
+/// Replaces monotonic `frames_in_roi` with a binary stability flag (`!is_scanning || in_center_gate`)
+/// and quantizes gate distance into 48 px buckets so small jitter does not trigger repeated 2.76 MB copies.
+#[inline]
+fn roi_snapshot_score(
+    is_active: bool,
+    verified_packets: i64,
+    raw_optical_packets: i64,
+    is_stable_or_center: bool,
+    dist_to_gate_px: f64,
+) -> (i64, i64, i64, i64, f64) {
+    let dist_bucket = if dist_to_gate_px.is_finite() {
+        -((dist_to_gate_px.max(0.0) / 48.0).floor())
+    } else {
+        -1e9
+    };
+    (
+        i64::from(is_active),
+        verified_packets,
+        raw_optical_packets,
+        i64::from(is_stable_or_center),
+        dist_bucket,
+    )
+}
+
 fn select_active_crate_idx(
     crates: &[SegmentedCrate],
     axis: &str,
@@ -1672,4 +1715,37 @@ fn select_active_crate_idx(
             ra.0.cmp(&rb.0).then_with(|| ra.1.total_cmp(&rb.1))
         })
         .map(|(i, _)| i)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::roi_snapshot_score;
+
+    #[test]
+    fn roi_snapshot_score_does_not_churn_on_consecutive_frames() {
+        // Consecutive ROI frames with minor position jitter (< 48px bucket) and unchanged counts
+        // must produce identical scores so VisionPipeline does not clone 2.76 MB every frame.
+        let s1 = roi_snapshot_score(true, 24, 24, true, 62.0);
+        let s2 = roi_snapshot_score(true, 24, 24, true, 54.0);
+        let s3 = roi_snapshot_score(true, 24, 24, true, 49.0);
+        assert_eq!(s1, s2);
+        assert_eq!(s2, s3);
+
+        // Meaningful improvements must strictly increase the score:
+        // 1. Moving into a closer 48px distance bucket
+        let closer = roi_snapshot_score(true, 24, 24, true, 30.0);
+        assert!(closer > s1);
+        // 2. Transitioning from scanning to stable / center gate
+        let scanning = roi_snapshot_score(true, 24, 24, false, 30.0);
+        assert!(closer > scanning);
+        // 3. Higher raw optical packet count
+        let more_raw = roi_snapshot_score(true, 24, 25, false, 120.0);
+        assert!(more_raw > closer);
+        // 4. Higher verified packet count
+        let more_verified = roi_snapshot_score(true, 25, 24, false, 120.0);
+        assert!(more_verified > more_raw);
+        // 5. Becoming active crate
+        let inactive = roi_snapshot_score(false, 25, 25, true, 0.0);
+        assert!(s1 > inactive);
+    }
 }

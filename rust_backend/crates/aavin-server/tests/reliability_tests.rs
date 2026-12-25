@@ -377,7 +377,7 @@ async fn h2_h3_h4_reset_atomicity_manual_dedup_and_reconnect_stale_guard() {
     // H4: Stale frame must be rejected on manual trigger
     {
         let mut rt = state.runtime.lock().unwrap();
-        rt.annotated_frame = Some(BgrImage::new(320, 180, 96));
+        rt.annotated_frame = Some(std::sync::Arc::new(BgrImage::new(320, 180, 96)));
         rt.current_frame.has_crate = true;
         rt.current_frame.is_stalled = true;
         rt.current_frame.pipeline_status = "STALE".to_string();

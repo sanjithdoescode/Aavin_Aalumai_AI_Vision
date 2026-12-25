@@ -12,7 +12,7 @@ use crossbeam_channel::{Sender, bounded};
 use fast_image_resize::{PixelType, Resizer, images::{Image as FirImage, ImageRef as FirImageRef}};
 
 pub enum SnapshotPayload {
-    RawBgr(BgrImage),
+    RawBgr(Arc<BgrImage>),
     Precompressed {
         snap_jpeg: Vec<u8>,
         thumb_jpeg: Vec<u8>,
@@ -253,9 +253,9 @@ impl AsyncSnapshotWriter {
         &self,
         snap_path: PathBuf,
         thumb_path: PathBuf,
-        frame: BgrImage,
+        frame: impl Into<Arc<BgrImage>>,
     ) -> anyhow::Result<()> {
-        self.write_payload(snap_path, thumb_path, SnapshotPayload::RawBgr(frame))
+        self.write_payload(snap_path, thumb_path, SnapshotPayload::RawBgr(frame.into()))
     }
 
     /// Publish pre-compressed full and thumbnail JPEG buffers atomically without re-encoding.

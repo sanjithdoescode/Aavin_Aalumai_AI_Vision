@@ -28,3 +28,7 @@ tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time"] }
 [[bench]]
 name = "jpeg_fanout_bench"
 harness = false
+
+[[bench]]
+name = "hud_overlay_bench"
+harness = false

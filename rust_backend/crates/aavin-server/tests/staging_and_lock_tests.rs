@@ -228,7 +228,7 @@ async fn bench_flush_auto_log_exits_50_crates_concurrent_load() {
             {
                 let mut rt = st_trig.runtime.lock().unwrap();
                 rt.source_logging_eligible = true;
-                rt.annotated_frame = Some(trig_frame.clone());
+                rt.annotated_frame = Some(Arc::new(trig_frame.clone()));
                 rt.active_track_id = Some(tid);
                 rt.active_track_logged = false;
                 rt.captured_at = Some(Instant::now());
@@ -653,7 +653,7 @@ fn narrow_admission_lock_and_reset_shift_waits_for_staging_empty() {
     {
         let mut rt = state.runtime.lock().unwrap();
         rt.source_logging_eligible = true;
-        rt.annotated_frame = Some(BgrImage::new(320, 180, 96));
+        rt.annotated_frame = Some(Arc::new(BgrImage::new(320, 180, 96)));
         rt.active_track_id = Some(999);
         rt.captured_at = Some(Instant::now());
         rt.current_frame.has_crate = true;
