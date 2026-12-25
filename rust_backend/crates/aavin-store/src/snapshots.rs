@@ -550,6 +550,26 @@ mod tests {
         assert_eq!(idx.by_time.first().unwrap().0, t2);
     }
 
+    fn jpg_total_bytes(dir: &Path) -> u64 {
+        fs::read_dir(dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.path().extension().and_then(|s| s.to_str()) == Some("jpg"))
+            .filter_map(|e| e.metadata().ok().map(|m| m.len()))
+            .sum()
+    }
+
+    fn wait_until(timeout: Duration, mut cond: impl FnMut() -> bool) -> bool {
+        let deadline = Instant::now() + timeout;
+        while Instant::now() < deadline {
+            if cond() {
+                return true;
+            }
+            thread::sleep(Duration::from_millis(15));
+        }
+        cond()
+    }
+
     #[test]
     fn periodic_reconciliation_prunes_externally_added_and_aged_files() {
         let dir = test_dir("reconcile");
@@ -560,38 +580,35 @@ mod tests {
             &dir,
             Duration::from_secs(60),
             max_bytes,
-            Duration::from_millis(50),
+            Duration::from_millis(150),
         );
 
-        // Externally drop 6 files of 5 KiB each (30 KiB > 20 KiB cap) without going through writer.
+        // Stage 6 files of 5 KiB each (30 KiB > 20 KiB cap) outside the `.jpg` filter,
+        // then rename them together so a periodic tick cannot prune half the batch early.
         let base_time = SystemTime::now() - Duration::from_secs(30);
         for i in 0..6u64 {
-            let p = dir.join(format!("external_{i:02}.jpg"));
-            fs::write(&p, vec![0x77u8; 5 * 1024]).expect("write external file");
-            let f = fs::OpenOptions::new().write(true).open(&p).expect("open");
+            let tmp = dir.join(format!("external_{i:02}.tmp"));
+            fs::write(&tmp, vec![0x77u8; 5 * 1024]).expect("write external file");
+            let f = fs::OpenOptions::new().write(true).open(&tmp).expect("open");
             f.set_modified(base_time + Duration::from_secs(i))
                 .expect("set mtime");
         }
-
-        let deadline = Instant::now() + Duration::from_secs(3);
-        let mut converged = false;
-        while Instant::now() < deadline {
-            let total: u64 = fs::read_dir(&dir)
-                .unwrap()
-                .flatten()
-                .filter(|e| e.path().extension().and_then(|s| s.to_str()) == Some("jpg"))
-                .filter_map(|e| e.metadata().ok().map(|m| m.len()))
-                .sum();
-            if total <= target_85 {
-                converged = true;
-                break;
-            }
-            thread::sleep(Duration::from_millis(20));
+        for i in 0..6u64 {
+            fs::rename(
+                dir.join(format!("external_{i:02}.tmp")),
+                dir.join(format!("external_{i:02}.jpg")),
+            )
+            .expect("publish external jpg");
         }
+
+        let converged = wait_until(Duration::from_secs(10), || {
+            jpg_total_bytes(&dir) <= target_85
+        });
 
         assert!(
             converged,
-            "periodic reconciliation did not prune externally added files down to <= 85% cap"
+            "periodic reconciliation did not prune externally added files down to <= 85% cap (remaining={}B)",
+            jpg_total_bytes(&dir)
         );
         assert!(!dir.join("external_00.jpg").exists());
         assert!(dir.join("external_05.jpg").exists());
@@ -621,6 +638,27 @@ mod tests {
                 Duration::from_secs(300),
             );
         });
+
+        // Wait until the pruner has finished its initial startup scan and entered the event loop.
+        tx.send(PruneEvent {
+            files: [
+                WrittenFile {
+                    path: dir.join("warmup_snap.tmp"),
+                    mtime: SystemTime::now(),
+                    size: 0,
+                },
+                WrittenFile {
+                    path: dir.join("warmup_thumb.tmp"),
+                    mtime: SystemTime::now(),
+                    size: 0,
+                },
+            ],
+        })
+        .unwrap();
+        assert!(
+            wait_until(Duration::from_secs(10), || !dirty.load(Ordering::Acquire)),
+            "pruner did not complete startup warmup"
+        );
 
         // Write external files exceeding 10 KiB cap, then send a single notification while dirty=true.
         let base_time = SystemTime::now() - Duration::from_secs(60);
@@ -653,21 +691,9 @@ mod tests {
         .unwrap();
 
         let target_85 = ((10 * 1024) as f64 * PRUNE_TARGET_RATIO) as u64;
-        let deadline = Instant::now() + Duration::from_secs(3);
-        let mut reconciled = false;
-        while Instant::now() < deadline {
-            let total: u64 = fs::read_dir(&dir)
-                .unwrap()
-                .flatten()
-                .filter(|e| e.path().extension().and_then(|s| s.to_str()) == Some("jpg"))
-                .filter_map(|e| e.metadata().ok().map(|m| m.len()))
-                .sum();
-            if total <= target_85 && !dirty.load(Ordering::Acquire) {
-                reconciled = true;
-                break;
-            }
-            thread::sleep(Duration::from_millis(15));
-        }
+        let reconciled = wait_until(Duration::from_secs(10), || {
+            jpg_total_bytes(&dir) <= target_85 && !dirty.load(Ordering::Acquire)
+        });
 
         shutdown.store(true, Ordering::Release);
         drop(tx);
@@ -675,7 +701,9 @@ mod tests {
 
         assert!(
             reconciled,
-            "dirty flag did not trigger reconciliation and pruning"
+            "dirty flag did not trigger reconciliation and pruning (remaining={}B, dirty={})",
+            jpg_total_bytes(&dir),
+            dirty.load(Ordering::Acquire)
         );
         let _ = fs::remove_dir_all(&dir);
     }
