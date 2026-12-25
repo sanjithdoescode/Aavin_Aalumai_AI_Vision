@@ -1396,12 +1396,21 @@ impl InferenceEngine {
         Ok(())
     }
 
-    /// Consume the working-resolution BGR image already generated on GPU (and
+    /// Copy the working-resolution BGR image already generated on GPU (and
     /// optionally already transferred into reusable pinned host memory) during
-    /// the immediately preceding `predict_nv12_device` call.
-    pub fn take_nv12_work_bgr(&mut self, dst_w: usize, dst_h: usize) -> Result<Option<BgrImage>> {
+    /// the immediately preceding `predict_nv12_device` call into `dst`, reusing
+    /// `dst`'s existing heap allocation when its capacity is sufficient.
+    ///
+    /// Returns `Ok(true)` if a matching working BGR image was copied into `dst`,
+    /// or `Ok(false)` if none was available (or dimensions did not match).
+    pub fn take_nv12_work_bgr_into(
+        &mut self,
+        dst_w: usize,
+        dst_h: usize,
+        dst: &mut Vec<u8>,
+    ) -> Result<bool> {
         let Some(state) = self.readback.work_bgr.take() else {
-            return Ok(None);
+            return Ok(false);
         };
         let (w, h) = match state {
             WorkBgrState::OnDevice { width, height }
@@ -1412,7 +1421,7 @@ impl InferenceEngine {
             if matches!(state, WorkBgrState::PendingHostPinned { .. }) {
                 self.synchronize_stream()?;
             }
-            return Ok(None);
+            return Ok(false);
         }
         let needed = w
             .checked_mul(h)
@@ -1429,11 +1438,8 @@ impl InferenceEngine {
                     host_bgr.len() >= needed,
                     "pinned work BGR buffer smaller than expected"
                 );
-                Ok(Some(BgrImage {
-                    width: w,
-                    height: h,
-                    data: host_bgr.as_slice()?[..needed].to_vec(),
-                }))
+                copy_into_bgr_buf(&host_bgr.as_slice()?[..needed], dst);
+                Ok(true)
             }
             WorkBgrState::PendingHostPinned { .. } => {
                 self.synchronize_stream()?;
@@ -1445,11 +1451,8 @@ impl InferenceEngine {
                     host_bgr.len() >= needed,
                     "pinned work BGR buffer smaller than expected"
                 );
-                Ok(Some(BgrImage {
-                    width: w,
-                    height: h,
-                    data: host_bgr.as_slice()?[..needed].to_vec(),
-                }))
+                copy_into_bgr_buf(&host_bgr.as_slice()?[..needed], dst);
+                Ok(true)
             }
             WorkBgrState::OnDevice { .. } => {
                 let out_ptr = {
@@ -1475,12 +1478,25 @@ impl InferenceEngine {
                 }
                 self.synchronize_stream()?;
                 let host_bgr = self.host_bgr_out.as_ref().unwrap();
-                Ok(Some(BgrImage {
-                    width: w,
-                    height: h,
-                    data: host_bgr.as_slice()?[..needed].to_vec(),
-                }))
+                copy_into_bgr_buf(&host_bgr.as_slice()?[..needed], dst);
+                Ok(true)
             }
+        }
+    }
+
+    /// Consume the working-resolution BGR image already generated on GPU (and
+    /// optionally already transferred into reusable pinned host memory) during
+    /// the immediately preceding `predict_nv12_device` call.
+    pub fn take_nv12_work_bgr(&mut self, dst_w: usize, dst_h: usize) -> Result<Option<BgrImage>> {
+        let mut data = Vec::new();
+        if self.take_nv12_work_bgr_into(dst_w, dst_h, &mut data)? {
+            Ok(Some(BgrImage {
+                width: dst_w,
+                height: dst_h,
+                data,
+            }))
+        } else {
+            Ok(None)
         }
     }
 
@@ -1617,7 +1633,7 @@ impl InferenceEngine {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub fn extract_nv12_bgr_crop(
+    pub fn extract_nv12_bgr_crop_into(
         &mut self,
         y_ptr: u64,
         y_stride: i32,
@@ -1632,7 +1648,8 @@ impl InferenceEngine {
         dst_w: usize,
         dst_h: usize,
         color: Nv12ColorSpec,
-    ) -> Result<BgrImage> {
+        dst: &mut Vec<u8>,
+    ) -> Result<()> {
         self.finish_nv12_frame()?;
         self.readback.work_bgr = None;
         anyhow::ensure!(crop_w > 0 && crop_h > 0, "invalid NV12 BGR crop dimensions");
@@ -1676,10 +1693,36 @@ impl InferenceEngine {
             true,
         )?;
         let host_bgr = self.host_bgr_out.as_ref().unwrap();
+        copy_into_bgr_buf(&host_bgr.as_slice()?[..needed], dst);
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn extract_nv12_bgr_crop(
+        &mut self,
+        y_ptr: u64,
+        y_stride: i32,
+        uv_ptr: u64,
+        uv_stride: i32,
+        src_w: i32,
+        src_h: i32,
+        crop_x1: i32,
+        crop_y1: i32,
+        crop_w: i32,
+        crop_h: i32,
+        dst_w: usize,
+        dst_h: usize,
+        color: Nv12ColorSpec,
+    ) -> Result<BgrImage> {
+        let mut data = Vec::new();
+        self.extract_nv12_bgr_crop_into(
+            y_ptr, y_stride, uv_ptr, uv_stride, src_w, src_h, crop_x1, crop_y1, crop_w, crop_h,
+            dst_w, dst_h, color, &mut data,
+        )?;
         Ok(BgrImage {
             width: dst_w,
             height: dst_h,
-            data: host_bgr.as_slice()?[..needed].to_vec(),
+            data,
         })
     }
 
@@ -1702,9 +1745,53 @@ impl InferenceEngine {
     }
 }
 
+#[inline]
+fn copy_into_bgr_buf(src: &[u8], dst: &mut Vec<u8>) {
+    dst.clear();
+    dst.extend_from_slice(src);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn copy_into_bgr_buf_reuses_pointer_and_capacity_across_frames() {
+        const FRAME_BYTES: usize = 1280 * 720 * 3;
+        let frame_a = vec![0x2Au8; FRAME_BYTES];
+        let frame_b = vec![0x7Fu8; FRAME_BYTES];
+        let mut dst = Vec::with_capacity(FRAME_BYTES);
+        let initial_ptr = dst.as_ptr();
+        let initial_cap = dst.capacity();
+
+        copy_into_bgr_buf(&frame_a, &mut dst);
+        assert_eq!(dst.len(), FRAME_BYTES);
+        assert_eq!(dst.as_ptr(), initial_ptr, "must reuse allocation on first copy");
+        assert_eq!(dst.capacity(), initial_cap);
+        assert_eq!(dst[0], 0x2A);
+        assert_eq!(dst[FRAME_BYTES - 1], 0x2A);
+
+        copy_into_bgr_buf(&frame_b, &mut dst);
+        assert_eq!(dst.len(), FRAME_BYTES);
+        assert_eq!(dst.as_ptr(), initial_ptr, "must reuse allocation on subsequent frames");
+        assert_eq!(dst.capacity(), initial_cap);
+        assert_eq!(dst[0], 0x7F);
+        assert_eq!(dst[FRAME_BYTES - 1], 0x7F);
+
+        // Smaller resolution reuses existing capacity without reallocating.
+        let small = vec![0x11u8; 640 * 360 * 3];
+        copy_into_bgr_buf(&small, &mut dst);
+        assert_eq!(dst.len(), small.len());
+        assert_eq!(dst.as_ptr(), initial_ptr);
+        assert_eq!(dst[0], 0x11);
+
+        // Larger resolution grows cleanly to fit.
+        let large = vec![0x99u8; FRAME_BYTES + 1024];
+        copy_into_bgr_buf(&large, &mut dst);
+        assert_eq!(dst.len(), large.len());
+        assert!(dst.capacity() >= large.len());
+        assert_eq!(dst[large.len() - 1], 0x99);
+    }
 
     #[test]
     fn nv12_readback_tracker_sync_counts_with_viewer_skip_and_batched_pass2() {

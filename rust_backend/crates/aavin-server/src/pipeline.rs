@@ -328,7 +328,7 @@ pub fn flush_exits_with_shutdown_policy(
     let mut frozen_queue: Vec<FrozenExit> = reg
         .collect_exited_crates(img_w, img_h, belt_direction, 6)
         .into_iter()
-        .map(|ex| state.freeze_exit(shift_epoch, session_id, ex, fallback_frame))
+        .map(|ex| state.freeze_exit(shift_epoch, session_id, ex, fallback_frame, None))
         .collect();
     flush_frozen_queue(state, reg, &mut frozen_queue)
 }
@@ -693,6 +693,8 @@ fn run_pipeline_loop(
     let mut tracker_epoch = state.shift_epoch.load(Ordering::Acquire);
     let mut tracker_unlock_epoch = state.unlock_tolerance_epoch.load(Ordering::Acquire);
     let mut frozen_pending: Vec<FrozenExit> = Vec::new();
+    let mut bgr_pool = BgrBufferPool::new(BGR_BUFFER_POOL_CAP);
+    let mut last_stream_frame: Option<Arc<BgrImage>> = None;
     loop {
         state.pipeline_quiesce_checkpoint();
         // Handle pending control commands promptly
@@ -763,7 +765,7 @@ fn run_pipeline_loop(
                             state.timings.reset();
                             reg.reset();
                             motion = ConveyorMotionDetector::new(1.2, 10);
-                            {
+                            let prev_annotated = {
                                 let mut rt = state.runtime.lock().unwrap_or_else(|e| e.into_inner());
                                 rt.source_session_id = rt.source_session_id.saturating_add(1);
                                 source_session_id = rt.source_session_id;
@@ -787,7 +789,13 @@ fn run_pipeline_loop(
                                 rt.current_frame.has_crate = false;
                                 rt.current_frame.active_track_id = None;
                                 rt.current_frame.active_is_logged = false;
-                                rt.annotated_frame = None;
+                                rt.annotated_frame.take()
+                            };
+                            if let Some(prev) = last_stream_frame.take() {
+                                bgr_pool.recycle_arc(prev);
+                            }
+                            if let Some(prev) = prev_annotated {
+                                bgr_pool.recycle_arc(prev);
                             }
                             state.add_alert(format!("Switched camera source: {new_label}"), "info", None);
                             let _ = reply.send(Ok(format!("Switched to {new_label}")));
@@ -913,43 +921,56 @@ fn run_pipeline_loop(
                 last_cap_at = None;
                 last_inf_at = None;
             }
-            let mut rt = state.runtime.lock().unwrap_or_else(|e| e.into_inner());
-            rt.current_frame.pipeline_status = if stalled && matches!(pipe_status.as_str(), "LIVE" | "REPLAY") {
-                "STALE".to_string()
-            } else {
-                pipe_status.clone()
-            };
-            rt.current_frame.decode_mode = cur_decode_mode;
-            rt.current_frame.is_stalled = stalled;
-            rt.current_frame.frame_age_ms = py_round(last_ok_frame.elapsed().as_secs_f64() * 1000.0, 1);
-            rt.rtsp_reconnect_count = rtsp_rec;
-            if stalled || pipe_status == "STANDBY" {
-                rt.annotated_frame = None;
-                rt.active_track_id = None;
-                rt.active_track_logged = false;
-                let st = &mut rt.current_frame;
-                st.has_crate = false;
-                st.inspection_ready = false;
-                st.crates_in_view = 0;
-                st.raw_optical_packets = 0;
-                st.temporal_smoothed_packets = 0;
-                st.verified_packets = 0;
-                st.total_packets = 0;
-                st.total_liters = 0.0;
-                st.total_value_rs = 0.0;
-                st.breakdown.clear();
-                st.active_is_passed_locked = false;
-                st.active_track_id = None;
-                st.active_is_logged = false;
-                st.capture_fps = 0.0;
-                st.inference_fps = 0.0;
-                st.fps = 0.0;
-                st.verdict = if stalled {
-                    "CAMERA FEED PAUSED".to_string()
+            let prev_annotated = {
+                let mut rt = state.runtime.lock().unwrap_or_else(|e| e.into_inner());
+                rt.current_frame.pipeline_status = if stalled && matches!(pipe_status.as_str(), "LIVE" | "REPLAY") {
+                    "STALE".to_string()
                 } else {
-                    "CAMERA STANDBY".to_string()
+                    pipe_status.clone()
                 };
-                st.verdict_level = "warn".to_string();
+                rt.current_frame.decode_mode = cur_decode_mode;
+                rt.current_frame.is_stalled = stalled;
+                rt.current_frame.frame_age_ms = py_round(last_ok_frame.elapsed().as_secs_f64() * 1000.0, 1);
+                rt.rtsp_reconnect_count = rtsp_rec;
+                if stalled || pipe_status == "STANDBY" {
+                    let prev = rt.annotated_frame.take();
+                    rt.active_track_id = None;
+                    rt.active_track_logged = false;
+                    let st = &mut rt.current_frame;
+                    st.has_crate = false;
+                    st.inspection_ready = false;
+                    st.crates_in_view = 0;
+                    st.raw_optical_packets = 0;
+                    st.temporal_smoothed_packets = 0;
+                    st.verified_packets = 0;
+                    st.total_packets = 0;
+                    st.total_liters = 0.0;
+                    st.total_value_rs = 0.0;
+                    st.breakdown.clear();
+                    st.active_is_passed_locked = false;
+                    st.active_track_id = None;
+                    st.active_is_logged = false;
+                    st.capture_fps = 0.0;
+                    st.inference_fps = 0.0;
+                    st.fps = 0.0;
+                    st.verdict = if stalled {
+                        "CAMERA FEED PAUSED".to_string()
+                    } else {
+                        "CAMERA STANDBY".to_string()
+                    };
+                    st.verdict_level = "warn".to_string();
+                    prev
+                } else {
+                    None
+                }
+            };
+            if stalled || pipe_status == "STANDBY" {
+                if let Some(prev) = last_stream_frame.take() {
+                    bgr_pool.recycle_arc(prev);
+                }
+                if let Some(prev) = prev_annotated {
+                    bgr_pool.recycle_arc(prev);
+                }
             }
             continue;
         };
@@ -979,14 +1000,14 @@ fn run_pipeline_loop(
         last_ok_frame = now;
 
         if loop_reset || was_stalled {
-            if matches!(active, ActiveSource::File { .. }) {
+            let prev_annotated = if matches!(active, ActiveSource::File { .. }) {
                 reg.reset();
                 let mut rt = state.runtime.lock().unwrap_or_else(|e| e.into_inner());
                 rt.source_session_id = rt.source_session_id.saturating_add(1);
                 source_session_id = rt.source_session_id;
                 rt.active_track_id = None;
                 rt.active_track_logged = false;
-                rt.annotated_frame = None;
+                rt.annotated_frame.take()
             } else {
                 reg.on_camera_reconnect_or_stall(
                     last_work_w,
@@ -996,7 +1017,13 @@ fn run_pipeline_loop(
                 let mut rt = state.runtime.lock().unwrap_or_else(|e| e.into_inner());
                 rt.active_track_id = None;
                 rt.active_track_logged = false;
-                rt.annotated_frame = None;
+                rt.annotated_frame.take()
+            };
+            if let Some(prev) = last_stream_frame.take() {
+                bgr_pool.recycle_arc(prev);
+            }
+            if let Some(prev) = prev_annotated {
+                bgr_pool.recycle_arc(prev);
             }
             motion = ConveyorMotionDetector::new(1.2, 10);
             cap_fps_ema = 0.0;
@@ -1145,9 +1172,18 @@ fn run_pipeline_loop(
                             }
                             // Packet-only clusters also need divider evidence, even without a viewer.
                             if valid && (need_stream || !dets.is_empty()) {
-                                let bgr_res = match eng.take_nv12_work_bgr(mww, mwh) {
-                                    Ok(Some(bgr)) => Ok(bgr),
-                                    Ok(None) => eng.extract_nv12_bgr_crop(
+                                if let Some(prev) = last_stream_frame.take() {
+                                    bgr_pool.recycle_arc(prev);
+                                }
+                                let needed = mww.saturating_mul(mwh).saturating_mul(3);
+                                let mut buf = bgr_pool.checkout(needed);
+                                let bgr_res = match eng.take_nv12_work_bgr_into(mww, mwh, &mut buf) {
+                                    Ok(true) => Ok(BgrImage {
+                                        width: mww,
+                                        height: mwh,
+                                        data: buf,
+                                    }),
+                                    Ok(false) => match eng.extract_nv12_bgr_crop_into(
                                         mapped.y_ptr,
                                         mapped.y_stride,
                                         mapped.uv_ptr,
@@ -1161,8 +1197,22 @@ fn run_pipeline_loop(
                                         mww,
                                         mwh,
                                         color,
-                                    ),
-                                    Err(e) => Err(e),
+                                        &mut buf,
+                                    ) {
+                                        Ok(()) => Ok(BgrImage {
+                                            width: mww,
+                                            height: mwh,
+                                            data: buf,
+                                        }),
+                                        Err(e) => {
+                                            bgr_pool.recycle_vec(buf);
+                                            Err(e)
+                                        }
+                                    },
+                                    Err(e) => {
+                                        bgr_pool.recycle_vec(buf);
+                                        Err(e)
+                                    }
                                 };
                                 match bgr_res {
                                     Ok(bgr) => host_bgr_opt = Some(bgr),
@@ -1240,6 +1290,12 @@ fn run_pipeline_loop(
         };
 
         if !valid {
+            if let Some(unused) = host_bgr_opt.take() {
+                bgr_pool.recycle_image(unused);
+            }
+            if let Some(prev) = last_stream_frame.take() {
+                bgr_pool.recycle_arc(prev);
+            }
             let decision = infer_recovery.on_failure();
             if infer_recovery.consecutive_failures() == 5 {
                 reg.on_camera_reconnect_or_stall(
@@ -1255,7 +1311,7 @@ fn run_pipeline_loop(
                 );
             }
             // A failed inference is not an observation of an empty conveyor.
-            {
+            let prev_annotated = {
                 let mut rt = state.runtime.lock().unwrap_or_else(|e| e.into_inner());
                 rt.capture_errors += 1;
                 rt.current_frame.pipeline_status = "ERROR".into();
@@ -1265,7 +1321,10 @@ fn run_pipeline_loop(
                 rt.current_frame.verdict = "INFERENCE ERROR".into();
                 rt.current_frame.verdict_level = "defect".into();
                 rt.active_track_id = None;
-                rt.annotated_frame = None;
+                rt.annotated_frame.take()
+            };
+            if let Some(prev) = prev_annotated {
+                bgr_pool.recycle_arc(prev);
             }
             if decision.should_reinit && !state.cfg.no_infer {
                 engine = None;
@@ -1417,34 +1476,25 @@ fn run_pipeline_loop(
             )
         };
 
-        // Keep best clean snapshot for active unlogged ROI tracks without cloning on every
-        // consecutive frame; lazily share one Arc<BgrImage> across tracks that improve this frame.
-        if let Some(ref frame) = host_bgr_opt {
-            let mut shared_clean_frame: Option<Arc<BgrImage>> = None;
-            for (ci, c) in crates.iter().enumerate() {
-                if !c.in_roi || c.is_logged {
-                    continue;
-                }
-                if let Some(tr) = reg.tracks.get_mut(&c.track_id)
-                    && !tr.is_logged
-                {
-                    let dist = (c.center.0 - gate_x).hypot(c.center.1 - gate_y);
-                    let score = roi_snapshot_score(
-                        Some(ci) == active_idx,
-                        c.verified_packets,
-                        c.raw_optical_packets,
-                        !c.is_scanning || c.in_center_gate,
-                        dist,
-                    );
-                    if score > tr.best_snapshot_score {
-                        tr.best_snapshot_score = score;
-                        let arc = shared_clean_frame
-                            .get_or_insert_with(|| Arc::new(frame.clone()));
-                        tr.best_snapshot_frame = Some(Arc::clone(arc));
-                    }
-                }
-            }
-        }
+        // In headless mode (!need_stream), hud.draw never mutates the frame, so wrap it once
+        // in an Arc<BgrImage> and share via Arc::clone across ROI snapshots, fallback exits,
+        // and annotated_for_trigger without cloning 2.76 MB. In streaming mode, lazily clone a
+        // clean copy before hud.draw mutates bgr.
+        let mut shared_clean_frame: Option<Arc<BgrImage>> = if !need_stream {
+            host_bgr_opt.take().map(Arc::new)
+        } else {
+            None
+        };
+        update_roi_snapshots(
+            &crates,
+            active_idx,
+            gate_x,
+            gate_y,
+            &mut reg,
+            host_bgr_opt.as_ref(),
+            &mut shared_clean_frame,
+            &mut bgr_pool,
+        );
 
         // Never advance the tracker or reset it while an accepted exit is
         // still only in memory. A full journal degrades readiness immediately.
@@ -1454,7 +1504,19 @@ fn run_pipeline_loop(
             let new_exits = reg.collect_exited_crates(work_w, work_h, belt_dir, 6);
             for ex in new_exits {
                 if !frozen_pending.iter().any(|f| f.exit.track_id == ex.track_id && f.session_id == source_session_id) {
-                    frozen_pending.push(state.freeze_exit(frame_shift_epoch, source_session_id, ex, host_bgr_opt.as_ref()));
+                    if ex.snapshot_frame.is_none()
+                        && shared_clean_frame.is_none()
+                        && let Some(ref frame) = host_bgr_opt
+                    {
+                        shared_clean_frame = Some(Arc::new(frame.clone()));
+                    }
+                    frozen_pending.push(state.freeze_exit(
+                        frame_shift_epoch,
+                        source_session_id,
+                        ex,
+                        host_bgr_opt.as_ref(),
+                        shared_clean_frame.as_ref(),
+                    ));
                 }
             }
             while let Err(e) = flush_frozen_queue(&state, &mut reg, &mut frozen_pending) {
@@ -1477,10 +1539,8 @@ fn run_pipeline_loop(
 
         // Render HUD & submit to turbojpeg encoder ONLY when active MJPEG subscribers exist
         let mut annotated_for_trigger: Option<Arc<BgrImage>> = None;
-        if let Some(mut bgr) = host_bgr_opt
-            && (need_stream || has_crate)
-        {
-            if need_stream {
+        if need_stream {
+            if let Some(mut bgr) = host_bgr_opt.take() {
                 let t_ov = Instant::now();
                 let overlay_crates: Vec<CrateOverlayItem> = crates
                     .iter()
@@ -1557,10 +1617,23 @@ fn run_pipeline_loop(
                 if has_crate {
                     annotated_for_trigger = Some(Arc::clone(&shared));
                 }
-                encoder.submit(shared, captured_at);
-            } else if has_crate {
-                annotated_for_trigger = Some(Arc::new(bgr));
+                encoder.submit(Arc::clone(&shared), captured_at);
+                if let Some(prev) = last_stream_frame.replace(shared) {
+                    bgr_pool.recycle_arc(prev);
+                }
             }
+        } else if let Some(shared) = shared_clean_frame.take() {
+            if has_crate {
+                annotated_for_trigger = Some(shared);
+            } else {
+                bgr_pool.recycle_arc(shared);
+            }
+        }
+        if let Some(unused) = host_bgr_opt.take() {
+            bgr_pool.recycle_image(unused);
+        }
+        if let Some(unused_shared) = shared_clean_frame.take() {
+            bgr_pool.recycle_arc(unused_shared);
         }
 
         let dt_total_ms = t_frame_start.elapsed().as_secs_f64() * 1000.0;
@@ -1586,9 +1659,13 @@ fn run_pipeline_loop(
         let active_tid = active_idx.map(|ai| crates[ai].track_id);
         let active_logged_in_reg = active_idx.is_some_and(|ai| crates[ai].is_logged);
 
-        {
+        let prev_annotated = {
             let mut rt = state.runtime.lock().unwrap_or_else(|e| e.into_inner());
             if frame_shift_epoch != state.shift_epoch.load(Ordering::Acquire) {
+                drop(rt);
+                if let Some(unused) = annotated_for_trigger {
+                    bgr_pool.recycle_arc(unused);
+                }
                 continue;
             }
             rt.source_state = "ready".to_string();
@@ -1604,7 +1681,7 @@ fn run_pipeline_loop(
             rt.rtsp_reconnect_count = rtsp_rec;
             rt.active_track_id = active_tid;
             rt.active_track_logged = active_logged;
-            rt.annotated_frame = annotated_for_trigger;
+            let prev = std::mem::replace(&mut rt.annotated_frame, annotated_for_trigger);
             let st = &mut rt.current_frame;
             st.has_crate = has_crate;
             st.logging_eligible = logging_allowed;
@@ -1646,6 +1723,10 @@ fn run_pipeline_loop(
             st.pipeline_status = pipe_status.clone();
             st.decode_mode = cur_decode_mode;
             st.active_is_passed_locked = active_locked;
+            prev
+        };
+        if let Some(prev) = prev_annotated {
+            bgr_pool.recycle_arc(prev);
         }
 
         frame_counter += 1;
@@ -1653,6 +1734,116 @@ fn run_pipeline_loop(
 
     active.stop();
     encoder.stop();
+}
+
+/// Maximum number of working BGR frame buffers retained on the vision loop thread.
+const BGR_BUFFER_POOL_CAP: usize = 4;
+
+/// Bounded single-thread recycle pool for working BGR frame buffers (`1280x720x3` = 2.76 MB).
+///
+/// Reuses `Vec<u8>` heap allocations across steady-state frames without ever blocking if
+/// downstream consumers (JPEG encoder, ROI track snapshots, manual trigger) still hold an `Arc`.
+struct BgrBufferPool {
+    buffers: Vec<Vec<u8>>,
+    cap: usize,
+}
+
+impl BgrBufferPool {
+    fn new(cap: usize) -> Self {
+        Self {
+            buffers: Vec::with_capacity(cap),
+            cap,
+        }
+    }
+
+    fn checkout(&mut self, needed_bytes: usize) -> Vec<u8> {
+        if let Some(mut buf) = self.buffers.pop() {
+            buf.clear();
+            if buf.capacity() < needed_bytes {
+                buf.reserve_exact(needed_bytes);
+            } else if needed_bytes > 0 && buf.capacity() > needed_bytes.saturating_mul(2) {
+                buf.shrink_to(needed_bytes);
+            }
+            buf
+        } else {
+            Vec::with_capacity(needed_bytes)
+        }
+    }
+
+    fn recycle_vec(&mut self, mut buf: Vec<u8>) {
+        if self.buffers.len() < self.cap && buf.capacity() > 0 {
+            buf.clear();
+            self.buffers.push(buf);
+        }
+    }
+
+    fn recycle_image(&mut self, img: BgrImage) {
+        self.recycle_vec(img.data);
+    }
+
+    fn recycle_arc(&mut self, arc: Arc<BgrImage>) {
+        if let Ok(img) = Arc::try_unwrap(arc) {
+            self.recycle_image(img);
+        }
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.buffers.len()
+    }
+}
+
+/// Update `best_snapshot_frame` for active unlogged ROI tracks.
+///
+/// When `shared_clean_frame` is already populated (headless mode), reuses it via `Arc::clone`
+/// with zero frame cloning. Otherwise (streaming mode), lazily clones `host_bgr_opt` once per
+/// frame only when at least one unlogged ROI track improves its snapshot score.
+#[allow(clippy::too_many_arguments)]
+fn update_roi_snapshots(
+    crates: &[SegmentedCrate],
+    active_idx: Option<usize>,
+    gate_x: f64,
+    gate_y: f64,
+    reg: &mut CrateAccuracyRegulator,
+    host_bgr_opt: Option<&BgrImage>,
+    shared_clean_frame: &mut Option<Arc<BgrImage>>,
+    bgr_pool: &mut BgrBufferPool,
+) {
+    if shared_clean_frame.is_none() && host_bgr_opt.is_none() {
+        return;
+    }
+    for (ci, c) in crates.iter().enumerate() {
+        if !c.in_roi || c.is_logged {
+            continue;
+        }
+        if let Some(tr) = reg.tracks.get_mut(&c.track_id)
+            && !tr.is_logged
+        {
+            let dist = (c.center.0 - gate_x).hypot(c.center.1 - gate_y);
+            let score = roi_snapshot_score(
+                Some(ci) == active_idx,
+                c.verified_packets,
+                c.raw_optical_packets,
+                !c.is_scanning || c.in_center_gate,
+                dist,
+            );
+            if score > tr.best_snapshot_score {
+                tr.best_snapshot_score = score;
+                let arc = if let Some(ref existing) = *shared_clean_frame {
+                    Arc::clone(existing)
+                } else if let Some(frame) = host_bgr_opt {
+                    let created = Arc::new(frame.clone());
+                    *shared_clean_frame = Some(Arc::clone(&created));
+                    created
+                } else {
+                    continue;
+                };
+                if let Some(prev) = tr.best_snapshot_frame.replace(arc) {
+                    bgr_pool.recycle_arc(prev);
+                }
+            }
+        }
+    }
 }
 
 /// Score tuple for retaining the cleanest ROI snapshot without cloning on every consecutive frame.
@@ -1719,7 +1910,261 @@ fn select_active_crate_idx(
 
 #[cfg(test)]
 mod tests {
-    use super::roi_snapshot_score;
+    use super::{
+        BGR_BUFFER_POOL_CAP, BgrBufferPool, roi_snapshot_score, step_tracking_for_frame_with_axis,
+        update_roi_snapshots,
+    };
+    use crate::config::ServerConfig;
+    use crate::state::AppState;
+    use aavin_core::BgrImage;
+    use aavin_track::{ConveyorMotionDetector, CrateAccuracyRegulator, Detections, ExitRecord};
+    use aavin_video::JpegStreamHub;
+    use crossbeam_channel::bounded;
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+
+    #[test]
+    fn bgr_buffer_pool_reuses_pointer_and_capacity_and_respects_cap() {
+        const FRAME_BYTES: usize = 1280 * 720 * 3;
+        let mut pool = BgrBufferPool::new(BGR_BUFFER_POOL_CAP);
+
+        let mut buf = pool.checkout(FRAME_BYTES);
+        let ptr = buf.as_ptr();
+        let cap = buf.capacity();
+        assert!(cap >= FRAME_BYTES);
+        buf.resize(FRAME_BYTES, 0x5A);
+
+        // Recycling via Arc::try_unwrap when strong count == 1 returns the exact allocation.
+        let arc = Arc::new(BgrImage {
+            width: 1280,
+            height: 720,
+            data: buf,
+        });
+        pool.recycle_arc(arc);
+        assert_eq!(pool.len(), 1);
+
+        let reused = pool.checkout(FRAME_BYTES);
+        assert_eq!(reused.as_ptr(), ptr, "steady-state checkout must reuse pooled buffer");
+        assert_eq!(reused.capacity(), cap);
+        assert!(reused.is_empty(), "checked-out buffer must be cleared");
+        pool.recycle_vec(reused);
+
+        // When strong count > 1 (held by slow encoder or track snapshot), recycle_arc must not block
+        // and checkout must allocate a fresh buffer.
+        let held = Arc::new(BgrImage {
+            width: 1280,
+            height: 720,
+            data: pool.checkout(FRAME_BYTES),
+        });
+        let held_clone = Arc::clone(&held);
+        pool.recycle_arc(held);
+        assert_eq!(pool.len(), 0, "shared Arc must not be reclaimed while still referenced");
+
+        let fresh = pool.checkout(FRAME_BYTES);
+        assert_ne!(fresh.as_ptr(), ptr, "must allocate fresh buffer when pool is empty");
+        assert!(fresh.capacity() >= FRAME_BYTES);
+        pool.recycle_vec(fresh);
+        drop(held_clone);
+
+        // Pool cap enforcement: recycling more than cap buffers retains at most cap.
+        for _ in 0..(BGR_BUFFER_POOL_CAP + 3) {
+            pool.recycle_vec(Vec::with_capacity(FRAME_BYTES));
+        }
+        assert_eq!(pool.len(), BGR_BUFFER_POOL_CAP);
+    }
+
+    #[test]
+    fn bgr_buffer_pool_resizes_on_resolution_change() {
+        let mut pool = BgrBufferPool::new(BGR_BUFFER_POOL_CAP);
+
+        // Grow from 640x360 to 1280x720
+        let small = Vec::with_capacity(640 * 360 * 3);
+        pool.recycle_vec(small);
+        let grown = pool.checkout(1280 * 720 * 3);
+        assert!(grown.capacity() >= 1280 * 720 * 3);
+        pool.recycle_vec(grown);
+
+        // Shrink significantly from 1280x720 to 320x180
+        let shrunk = pool.checkout(320 * 180 * 3);
+        assert!(shrunk.capacity() >= 320 * 180 * 3);
+        assert!(
+            shrunk.capacity() <= (320 * 180 * 3) * 2,
+            "oversized buffer must shrink after large resolution drop"
+        );
+    }
+
+    #[test]
+    fn headless_mode_shares_single_arc_across_roi_snapshot_exit_and_trigger() {
+        let tmp = std::env::temp_dir().join(format!(
+            "aavin_headless_arc_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let cfg = ServerConfig::for_test(tmp.clone(), tmp.clone());
+        let hub = Arc::new(JpegStreamHub::new());
+        let (tx, _rx) = bounded(8);
+        let state = AppState::init(cfg, hub, tx).expect("AppState::init");
+
+        let mut reg = CrateAccuracyRegulator::default();
+        let mut motion = ConveyorMotionDetector::new(1.2, 10);
+        let dets = Detections {
+            boxes: vec![[500.0, 200.0, 780.0, 520.0]],
+            scores: vec![0.95],
+            classes: vec![1], // crate
+        };
+        let (tracked, active_idx, _axis, gate_x, gate_y) = step_tracking_for_frame_with_axis(
+            &dets,
+            1280,
+            720,
+            None,
+            None,
+            &mut reg,
+            &mut motion,
+            "horizontal",
+            0.20,
+            true,
+            1.0 / 25.0,
+        );
+        assert_eq!(tracked.len(), 1);
+        let tid = tracked[0].track_id;
+
+        let mut pool = BgrBufferPool::new(BGR_BUFFER_POOL_CAP);
+        let mut buf = pool.checkout(1280 * 720 * 3);
+        buf.resize(1280 * 720 * 3, 42);
+        let raw_ptr = buf.as_ptr();
+        let bgr = BgrImage {
+            width: 1280,
+            height: 720,
+            data: buf,
+        };
+
+        // Headless (!need_stream): wrap once in Arc<BgrImage>
+        let mut shared_clean = Some(Arc::new(bgr));
+        let expected_arc_ptr = Arc::as_ptr(shared_clean.as_ref().unwrap());
+
+        update_roi_snapshots(
+            &tracked,
+            active_idx,
+            gate_x,
+            gate_y,
+            &mut reg,
+            None,
+            &mut shared_clean,
+            &mut pool,
+        );
+
+        let tr_snap = reg
+            .tracks
+            .get(&tid)
+            .and_then(|t| t.best_snapshot_frame.as_ref())
+            .expect("ROI track must capture snapshot");
+        assert_eq!(
+            Arc::as_ptr(tr_snap),
+            expected_arc_ptr,
+            "headless ROI snapshot must share the exact same Arc<BgrImage> without cloning"
+        );
+        assert_eq!(tr_snap.data.as_ptr(), raw_ptr);
+
+        // Fallback exit with snapshot_frame == None must also reuse the same Arc
+        let ex = ExitRecord {
+            track_id: tid,
+            center: [640.0, 360.0],
+            crate_height: 320.0,
+            frames_in_roi: 10,
+            dominant_id: "green".to_string(),
+            raw_optical_packets: 24,
+            temporal_smoothed_packets: 24,
+            verified_packets: 24,
+            expected_packets: 24,
+            is_compensated: false,
+            compensation_type: "DIRECT".to_string(),
+            regulation_note: "OK".to_string(),
+            regulation_confidence: 1.0,
+            variant_counts: BTreeMap::new(),
+            snapshot_frame: None,
+        };
+        let frozen = state.freeze_exit(1, 1, ex, None, shared_clean.as_ref());
+        let exit_snap = frozen
+            .fallback_frame
+            .as_ref()
+            .expect("fallback exit must receive shared Arc");
+        assert_eq!(
+            Arc::as_ptr(exit_snap),
+            expected_arc_ptr,
+            "freeze_exit fallback must share the same Arc<BgrImage> without cloning"
+        );
+
+        // Moving shared_clean into annotated_for_trigger keeps the same Arc
+        let annotated_for_trigger = shared_clean.take().unwrap();
+        assert_eq!(Arc::as_ptr(&annotated_for_trigger), expected_arc_ptr);
+        assert_eq!(Arc::strong_count(&annotated_for_trigger), 3);
+
+        // Once all consumers drop their refs, recycling the final Arc returns the original buffer
+        drop(frozen);
+        reg.tracks.get_mut(&tid).unwrap().best_snapshot_frame = None;
+        pool.recycle_arc(annotated_for_trigger);
+        assert_eq!(pool.len(), 1);
+        let reclaimed = pool.checkout(1280 * 720 * 3);
+        assert_eq!(reclaimed.as_ptr(), raw_ptr);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn streaming_mode_clones_clean_roi_snapshot_isolated_from_hud_mutation() {
+        let mut reg = CrateAccuracyRegulator::default();
+        let mut motion = ConveyorMotionDetector::new(1.2, 10);
+        let dets = Detections {
+            boxes: vec![[500.0, 200.0, 780.0, 520.0]],
+            scores: vec![0.95],
+            classes: vec![1],
+        };
+        let (tracked, active_idx, _axis, gate_x, gate_y) = step_tracking_for_frame_with_axis(
+            &dets,
+            1280,
+            720,
+            None,
+            None,
+            &mut reg,
+            &mut motion,
+            "horizontal",
+            0.20,
+            true,
+            1.0 / 25.0,
+        );
+        let tid = tracked[0].track_id;
+
+        let mut pool = BgrBufferPool::new(BGR_BUFFER_POOL_CAP);
+        let mut bgr = BgrImage::new(64, 64, 10);
+        let mut shared_clean: Option<Arc<BgrImage>> = None;
+
+        update_roi_snapshots(
+            &tracked,
+            active_idx,
+            gate_x,
+            gate_y,
+            &mut reg,
+            Some(&bgr),
+            &mut shared_clean,
+            &mut pool,
+        );
+
+        // Simulate HUD mutation on bgr after snapshot capture
+        bgr.data.fill(250);
+        let tr_snap = reg
+            .tracks
+            .get(&tid)
+            .and_then(|t| t.best_snapshot_frame.as_ref())
+            .expect("streaming ROI track must capture clean snapshot");
+        assert_eq!(
+            tr_snap.data[0], 10,
+            "streaming ROI snapshot must remain clean and unaffected by HUD mutation"
+        );
+    }
 
     #[test]
     fn roi_snapshot_score_does_not_churn_on_consecutive_frames() {
