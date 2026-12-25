@@ -1,6 +1,6 @@
 # Core Python dependencies for web_dashboard, scripts, and CI verification.
 # Note: GPU deployments install CUDA PyTorch + onnxruntime-gpu + rfdetr via install_dependencies.sh.
-flask>=3.0.0
+flask>=3.1.3
 flask-compress>=1.14
 gunicorn>=21.0.0
 numpy>=1.24.0,<2.0.0
