@@ -64,3 +64,49 @@ fn m5_invalid_cached_ptx_recovers_via_atomic_recompile_and_reuses_valid_cache() 
     let _k3 = CudaKernels::load_or_compile(&ctx, Some(&cache_dir)).unwrap();
     let _ = std::fs::remove_dir_all(&cache_dir);
 }
+
+#[test]
+fn nv12_readbacks_use_reusable_pinned_buffers_instead_of_pageable_dma() {
+    let engine_src = include_str!("../src/engine.rs");
+
+    // Extract the body of a method from engine.rs up to the next `pub fn` or `#[cfg(test)]`.
+    let extract_fn = |sig: &str| -> &str {
+        let start = engine_src
+            .find(sig)
+            .unwrap_or_else(|| panic!("missing function signature: {sig}"));
+        let rest = &engine_src[start + sig.len()..];
+        let end = rest
+            .find("\n    pub fn ")
+            .or_else(|| rest.find("\n    #[allow(clippy::too_many_arguments)]\n    pub fn "))
+            .or_else(|| rest.find("\n#[cfg(test)]"))
+            .unwrap_or(rest.len());
+        &rest[..end]
+    };
+
+    for sig in [
+        "pub fn take_nv12_work_bgr(",
+        "pub fn extract_nv12_bgr_crop(",
+        "pub fn extract_nv12_motion_gray_160x120(",
+    ] {
+        let body = extract_fn(sig);
+        assert!(
+            !body.contains("vec![0u8;"),
+            "{sig} must not allocate per-call zeroed pageable Vec<u8> buffers for DMA"
+        );
+        assert!(
+            !body.contains("memcpy_dtoh_async(&mut host")
+                && !body.contains("memcpy_dtoh_async(&mut gray"),
+            "{sig} must not issue memcpy_dtoh_async into pageable Vec<u8>"
+        );
+    }
+
+    let upload_body = extract_fn("fn upload_bgr_staged(");
+    assert!(
+        upload_body.contains("host_bgr_upload") && upload_body.contains("memcpy_htod_async"),
+        "upload_bgr_staged must stage HostBgr uploads through reusable pinned memory"
+    );
+    assert!(
+        !upload_body.contains("memcpy_htod(&frame.data"),
+        "upload_bgr_staged must not copy directly from pageable frame.data"
+    );
+}

@@ -19,6 +19,100 @@ pub const MODEL_IN_H: usize = 544;
 pub const NUM_QUERIES: usize = 300;
 pub const NUM_CLASSES_TOTAL: usize = 8; // 7 foreground + 1 background slot
 pub const NUM_FG_CLASSES: usize = 7;
+pub const MOTION_GRAY_W: usize = 160;
+pub const MOTION_GRAY_H: usize = 120;
+pub const MOTION_GRAY_LEN: usize = MOTION_GRAY_W * MOTION_GRAY_H;
+
+/// Controls which host readbacks are piggybacked onto `predict_nv12_device`'s
+/// Pass-1 `BoundIo::run` synchronization barrier on the single CUDA stream.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Nv12ReadbackOptions {
+    /// Enqueue `nv12_to_gray_area_u8` and its async DtoH transfer into the
+    /// reusable 19.2 KB pinned `host_gray_160` buffer before Pass-1 syncs.
+    pub readback_motion_gray: bool,
+    /// Enqueue the working-resolution BGR async DtoH transfer into the reusable
+    /// pinned `host_bgr_out` buffer before Pass-1 syncs (directly from the
+    /// Pass-1 `dev_bgr_out` buffer on oversized frames, or via
+    /// `nv12_to_bgr_resize_u8` on non-oversized frames).
+    pub readback_work_bgr: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WorkBgrState {
+    /// `dev_bgr_out` holds `(width, height)` BGR on GPU; no host DtoH queued yet.
+    OnDevice { width: usize, height: usize },
+    /// Async DtoH into `host_bgr_out` has been enqueued on `self.stream`, awaiting sync.
+    PendingHostPinned { width: usize, height: usize },
+    /// `host_bgr_out` holds synchronized `(width, height)` BGR bytes ready for CPU read.
+    OnHostPinned { width: usize, height: usize },
+}
+
+/// Pure state machine tracking NV12 readback lifecycle and stream sync accounting.
+#[derive(Debug, Default)]
+struct Nv12ReadbackTracker {
+    work_bgr: Option<WorkBgrState>,
+    motion_gray_ready: bool,
+    stream_sync_count: u64,
+}
+
+impl Nv12ReadbackTracker {
+    fn on_stream_synchronized(&mut self, ok: bool) {
+        self.stream_sync_count = self.stream_sync_count.saturating_add(1);
+        if let Some(WorkBgrState::PendingHostPinned { width, height }) = self.work_bgr {
+            self.work_bgr = if ok {
+                Some(WorkBgrState::OnHostPinned { width, height })
+            } else {
+                None
+            };
+        }
+    }
+
+    fn has_pending_transfer(&self) -> bool {
+        matches!(self.work_bgr, Some(WorkBgrState::PendingHostPinned { .. }))
+    }
+
+    fn clear_all(&mut self) {
+        self.work_bgr = None;
+        self.motion_gray_ready = false;
+    }
+}
+
+fn alloc_pinned_u8(ctx: &Arc<CudaContext>, len: usize) -> Result<PinnedHostSlice<u8>> {
+    // CPU reads grayscale and BGR pixels directly after synchronization, so use
+    // cacheable pinned host memory (flags = 0), matching BoundIo::host_output.
+    unsafe {
+        let mut host = ctx.alloc_pinned_with_flags::<u8>(len, 0)?;
+        host.as_mut_ptr()?.write_bytes(0, len);
+        Ok(host)
+    }
+}
+
+/// Helper that runs `enqueue`, guarantees `sync` is called on error (or always
+/// if `always_sync` is true) so in-flight GPU work on the single stream is
+/// drained before NVDEC surfaces or pinned staging buffers are released.
+fn run_with_stream_drain<C, T, EFn, SFn>(
+    ctx: &mut C,
+    enqueue: EFn,
+    mut sync: SFn,
+    always_sync: bool,
+) -> Result<T>
+where
+    EFn: FnOnce(&mut C) -> Result<T>,
+    SFn: FnMut(&mut C) -> Result<()>,
+{
+    match enqueue(ctx) {
+        Ok(val) => {
+            if always_sync {
+                sync(ctx)?;
+            }
+            Ok(val)
+        }
+        Err(err) => {
+            let _ = sync(ctx);
+            Err(err)
+        }
+    }
+}
 
 static ORT_ENV: OnceLock<Environment> = OnceLock::new();
 
@@ -343,8 +437,8 @@ impl BoundIo {
 }
 
 pub struct InferenceEngine {
-    // Drop bindings before their sessions and keep the borrowed ORT
-    // compute stream alive until all device resources are released.
+    // Drop bindings and pinned/device buffers before their sessions and keep
+    // the borrowed ORT compute stream alive until all device resources are released.
     pass1_io: BoundIo,
     pass2_io_b2: Option<BoundIo>,
     pass1_session: Session,
@@ -353,9 +447,12 @@ pub struct InferenceEngine {
     pub provider: ActiveProvider,
     run_opts: RunOptions,
     dev_bgr_stage: Option<CudaSlice<u8>>,
+    host_bgr_upload: Option<PinnedHostSlice<u8>>,
     dev_bgr_out: Option<CudaSlice<u8>>,
-    last_nv12_work_bgr: Option<(usize, usize)>,
+    host_bgr_out: Option<PinnedHostSlice<u8>>,
     dev_gray_160: CudaSlice<u8>,
+    host_gray_160: PinnedHostSlice<u8>,
+    readback: Nv12ReadbackTracker,
     pub stream: Arc<CudaStream>,
     pub ctx: Arc<CudaContext>,
 }
@@ -444,7 +541,8 @@ impl InferenceEngine {
         run_opts
             .disable_device_sync()
             .map_err(|e| anyhow::anyhow!("{e}"))?;
-        let dev_gray_160 = stream.alloc_zeros::<u8>(160 * 120)?;
+        let dev_gray_160 = stream.alloc_zeros::<u8>(MOTION_GRAY_LEN)?;
+        let host_gray_160 = alloc_pinned_u8(&ctx, MOTION_GRAY_LEN)?;
 
         Ok(Self {
             ctx,
@@ -457,14 +555,43 @@ impl InferenceEngine {
             pass2_io_b2,
             run_opts,
             dev_bgr_stage: None,
+            host_bgr_upload: None,
             dev_bgr_out: None,
-            last_nv12_work_bgr: None,
+            host_bgr_out: None,
             dev_gray_160,
+            host_gray_160,
+            readback: Nv12ReadbackTracker::default(),
         })
     }
 
     pub fn has_batched_tta(&self) -> bool {
         self.pass2_session.is_some() && self.pass2_io_b2.is_some()
+    }
+
+    /// Cumulative number of `stream.synchronize()` calls issued by this engine.
+    pub fn stream_sync_count(&self) -> u64 {
+        self.readback.stream_sync_count
+    }
+
+    /// Reset the cumulative `stream.synchronize()` counter (useful for per-clip benchmarks).
+    pub fn reset_stream_sync_count(&mut self) {
+        self.readback.stream_sync_count = 0;
+    }
+
+    fn synchronize_stream(&mut self) -> Result<()> {
+        let res = self.stream.synchronize();
+        self.readback.on_stream_synchronized(res.is_ok());
+        res.map_err(Into::into)
+    }
+
+    /// Drain `self.stream` if any piggybacked async NV12 readback is still in flight.
+    /// Must be called before releasing `MappedCudaNv12` if an enqueued readback was
+    /// not consumed by `take_nv12_work_bgr` or a subsequent Pass-2 sync.
+    pub fn finish_nv12_frame(&mut self) -> Result<()> {
+        if self.readback.has_pending_transfer() {
+            self.synchronize_stream()?;
+        }
+        Ok(())
     }
 
     fn ensure_dev_bgr_out(&mut self, needed: usize) -> Result<u64> {
@@ -480,12 +607,45 @@ impl InferenceEngine {
         Ok(ptr)
     }
 
+    fn ensure_host_bgr_out(&mut self, needed: usize) -> Result<()> {
+        let realloc = self
+            .host_bgr_out
+            .as_ref()
+            .map(|b| b.len() < needed)
+            .unwrap_or(true);
+        if realloc {
+            self.host_bgr_out = Some(alloc_pinned_u8(&self.ctx, needed)?);
+        }
+        Ok(())
+    }
+
+    fn ensure_host_bgr_upload(&mut self, needed: usize) -> Result<()> {
+        let realloc = self
+            .host_bgr_upload
+            .as_ref()
+            .map(|b| b.len() < needed)
+            .unwrap_or(true);
+        if realloc {
+            self.host_bgr_upload = Some(alloc_pinned_u8(&self.ctx, needed)?);
+        }
+        Ok(())
+    }
+
     fn upload_bgr_staged(&mut self, frame: &BgrImage) -> Result<u64> {
-        self.last_nv12_work_bgr = None;
+        self.finish_nv12_frame()?;
+        self.readback.clear_all();
         let needed = frame.data.len();
-        anyhow::ensure!(frame.width > 0 && frame.height > 0 && needed <= i32::MAX as usize
-            && frame.width.checked_mul(frame.height).and_then(|v| v.checked_mul(3)) == Some(needed),
-            "invalid packed BGR dimensions");
+        anyhow::ensure!(
+            frame.width > 0
+                && frame.height > 0
+                && needed <= i32::MAX as usize
+                && frame
+                    .width
+                    .checked_mul(frame.height)
+                    .and_then(|v| v.checked_mul(3))
+                    == Some(needed),
+            "invalid packed BGR dimensions"
+        );
         let realloc = self
             .dev_bgr_stage
             .as_ref()
@@ -494,10 +654,17 @@ impl InferenceEngine {
         if realloc {
             self.dev_bgr_stage = Some(self.stream.alloc_zeros::<u8>(needed)?);
         }
-        let buf = self.dev_bgr_stage.as_mut().unwrap();
-        let slice = &mut buf.slice_mut(0..needed);
-        self.stream.memcpy_htod(&frame.data, slice)?;
-        let (ptr, _guard) = buf.device_ptr(&self.stream);
+        self.ensure_host_bgr_upload(needed)?;
+        let staged = self.host_bgr_upload.as_mut().unwrap();
+        staged.as_mut_slice()?[..needed].copy_from_slice(&frame.data);
+        let (ptr, _guard) = self.dev_bgr_stage.as_ref().unwrap().device_ptr(&self.stream);
+        unsafe {
+            cudarc::driver::result::memcpy_htod_async(
+                ptr,
+                &staged.as_slice()?[..needed],
+                self.stream.cu_stream(),
+            )?;
+        }
         Ok(ptr)
     }
 
@@ -510,13 +677,25 @@ impl InferenceEngine {
     }
 
     fn run_pass1_bound(&mut self) -> Result<()> {
-        self.pass1_io.run(&mut self.pass1_session, &self.run_opts, &self.stream)
+        let res = self
+            .pass1_io
+            .run(&mut self.pass1_session, &self.run_opts, &self.stream);
+        self.readback.on_stream_synchronized(res.is_ok());
+        res
     }
 
     fn run_pass2_b2_bound(&mut self) -> Result<()> {
-        let session = self.pass2_session.as_mut().context("batched pass2 session not loaded")?;
-        self.pass2_io_b2.as_mut().context("batched pass2 io not loaded")?
-            .run(session, &self.run_opts, &self.stream)
+        let session = self
+            .pass2_session
+            .as_mut()
+            .context("batched pass2 session not loaded")?;
+        let res = self
+            .pass2_io_b2
+            .as_mut()
+            .context("batched pass2 io not loaded")?
+            .run(session, &self.run_opts, &self.stream);
+        self.readback.on_stream_synchronized(res.is_ok());
+        res
     }
 
     fn launch_bgr_crop_kernel(
@@ -667,7 +846,7 @@ impl InferenceEngine {
     ) -> Result<Detections> {
         let src_ptr = self.upload_bgr_staged(frame)?;
         let out_ptr = self.pass1_io.input_ptr;
-        self.launch_bgr_crop_kernel(
+        if let Err(err) = self.launch_bgr_crop_kernel(
             src_ptr,
             out_ptr,
             frame.width as i32,
@@ -678,7 +857,10 @@ impl InferenceEngine {
             crop_h,
             0,
             true,
-        )?;
+        ) {
+            let _ = self.synchronize_stream();
+            return Err(err);
+        }
         self.run_pass1_bound()?;
         self.decode_pass1_crop(conf_thresh)
     }
@@ -695,7 +877,7 @@ impl InferenceEngine {
     ) -> Result<Detections> {
         let src_ptr = self.upload_bgr_staged(frame)?;
         let out_ptr = self.pass1_io.input_ptr;
-        self.launch_bgr_crop_kernel(
+        if let Err(err) = self.launch_bgr_crop_kernel(
             src_ptr,
             out_ptr,
             frame.width as i32,
@@ -706,7 +888,10 @@ impl InferenceEngine {
             crop_h,
             2,
             true,
-        )?;
+        ) {
+            let _ = self.synchronize_stream();
+            return Err(err);
+        }
         self.run_pass1_bound()?;
         self.decode_pass1_crop(conf_thresh)
     }
@@ -725,7 +910,7 @@ impl InferenceEngine {
         let src_ptr = self.upload_bgr_staged(frame)?;
         if self.has_batched_tta() {
             let out_ptr = self.pass2_io_b2.as_ref().unwrap().input_ptr;
-            self.launch_bgr_crop_kernel(
+            if let Err(err) = self.launch_bgr_crop_kernel(
                 src_ptr,
                 out_ptr,
                 frame.width as i32,
@@ -736,13 +921,16 @@ impl InferenceEngine {
                 crop_h,
                 1,
                 true,
-            )?;
+            ) {
+                let _ = self.synchronize_stream();
+                return Err(err);
+            }
             self.run_pass2_b2_bound()?;
             return self.decode_pass2_b2_pair(conf_thresh);
         }
 
         let out_ptr = self.pass1_io.input_ptr;
-        self.launch_bgr_crop_kernel(
+        if let Err(err) = self.launch_bgr_crop_kernel(
             src_ptr,
             out_ptr,
             frame.width as i32,
@@ -753,7 +941,10 @@ impl InferenceEngine {
             crop_h,
             0,
             true,
-        )?;
+        ) {
+            let _ = self.synchronize_stream();
+            return Err(err);
+        }
         self.run_pass1_bound()?;
         let orig = self.decode_pass1_crop(conf_thresh)?;
 
@@ -779,7 +970,7 @@ impl InferenceEngine {
         let query_thresh = conf_thresh.min(crate_thresh);
         let src_ptr = self.upload_bgr_staged(frame)?;
         let out_ptr = self.pass1_io.input_ptr;
-        self.launch_bgr_crop_kernel(
+        if let Err(err) = self.launch_bgr_crop_kernel(
             src_ptr,
             out_ptr,
             frame.width as i32,
@@ -790,7 +981,10 @@ impl InferenceEngine {
             frame.height as i32,
             0,
             false,
-        )?;
+        ) {
+            let _ = self.synchronize_stream();
+            return Err(err);
+        }
         self.run_pass1_bound()?;
         let raw = try_decode_raw_slice(
             self.pass1_io.dets_host.as_slice()?,
@@ -800,6 +994,92 @@ impl InferenceEngine {
             query_thresh,
         )?;
         Ok(postprocess_with_thresholds(raw, frame.width, frame.height, conf_thresh))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn launch_nv12_to_bgr_u8(
+        &self,
+        y_ptr: u64,
+        y_stride: i32,
+        uv_ptr: u64,
+        uv_stride: i32,
+        out_ptr: u64,
+        src_w: i32,
+        src_h: i32,
+        crop_x1: i32,
+        crop_y1: i32,
+        crop_w: i32,
+        crop_h: i32,
+        dst_w: usize,
+        dst_h: usize,
+        color: Nv12ColorSpec,
+    ) -> Result<()> {
+        let func = if crop_w > dst_w as i32 && crop_h > dst_h as i32 {
+            &self.kernels.nv12_area_crop_to_bgr_u8
+        } else {
+            &self.kernels.nv12_to_bgr_resize_u8
+        };
+        let cfg = Self::launch_cfg_2d(dst_w, dst_h);
+        unsafe {
+            self.stream
+                .launch_builder(func)
+                .arg(&y_ptr)
+                .arg(&y_stride)
+                .arg(&uv_ptr)
+                .arg(&uv_stride)
+                .arg(&out_ptr)
+                .arg(&src_w)
+                .arg(&src_h)
+                .arg(&crop_x1)
+                .arg(&crop_y1)
+                .arg(&crop_w)
+                .arg(&crop_h)
+                .arg(&(dst_w as i32))
+                .arg(&(dst_h as i32))
+                .arg(&(if color.full_range { 1i32 } else { 0i32 }))
+                .arg(&(if color.bt709 { 1i32 } else { 0i32 }))
+                .launch(cfg)?;
+        }
+        Ok(())
+    }
+
+    fn enqueue_nv12_motion_gray_pinned(
+        &mut self,
+        y_ptr: u64,
+        y_stride: i32,
+        src_w: i32,
+        src_h: i32,
+        full_range: bool,
+    ) -> Result<()> {
+        let roi_x0 = (src_w as f64 * 0.2) as i32;
+        let roi_y0 = (src_h as f64 * 0.2) as i32;
+        let roi_w = ((src_w as f64 * 0.8) as i32 - roi_x0).max(1);
+        let roi_h = ((src_h as f64 * 0.8) as i32 - roi_y0).max(1);
+        let (out_ptr, _guard) = self.dev_gray_160.device_ptr(&self.stream);
+        let cfg = Self::launch_cfg_2d(MOTION_GRAY_W, MOTION_GRAY_H);
+        unsafe {
+            self.stream
+                .launch_builder(&self.kernels.nv12_to_gray_area_u8)
+                .arg(&y_ptr)
+                .arg(&y_stride)
+                .arg(&out_ptr)
+                .arg(&src_w)
+                .arg(&src_h)
+                .arg(&roi_x0)
+                .arg(&roi_y0)
+                .arg(&roi_w)
+                .arg(&roi_h)
+                .arg(&(MOTION_GRAY_W as i32))
+                .arg(&(MOTION_GRAY_H as i32))
+                .arg(&(if full_range { 1i32 } else { 0i32 }))
+                .launch(cfg)?;
+            cudarc::driver::result::memcpy_dtoh_async(
+                &mut self.host_gray_160.as_mut_slice()?[..MOTION_GRAY_LEN],
+                out_ptr,
+                self.stream.cu_stream(),
+            )?;
+        }
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -815,73 +1095,157 @@ impl InferenceEngine {
         out_h: usize,
         color: Nv12ColorSpec,
         conf_thresh: f32,
+        readback: Nv12ReadbackOptions,
     ) -> Result<Detections> {
-        self.last_nv12_work_bgr = None;
-        anyhow::ensure!(src_w >= 2 && src_h >= 2 && out_w >= 2 && out_h >= 2, "invalid NV12 frame dimensions");
+        self.finish_nv12_frame()?;
+        self.readback.clear_all();
+        anyhow::ensure!(
+            src_w >= 2 && src_h >= 2 && out_w >= 2 && out_h >= 2,
+            "invalid NV12 frame dimensions"
+        );
         let crate_thresh = conf_thresh.min((conf_thresh * 0.72).max(0.28));
         let query_thresh = conf_thresh.min(crate_thresh);
         let out_ptr = self.pass1_io.input_ptr;
 
-        if src_w > out_w as i32 && src_h > out_h as i32 {
-            // Downscale oversized NV12 frames (e.g. 5MP -> 1280x720) with INTER_AREA into
-            // reusable GPU working memory before bilinear 544x544 Pass-1 inference.
-            let needed = out_w.checked_mul(out_h).and_then(|n| n.checked_mul(3))
-                .filter(|&n| n > 0 && n <= i32::MAX as usize).context("invalid work BGR dimensions")?;
-            let work_bgr_ptr = self.ensure_dev_bgr_out(needed)?;
-            let cfg_work = Self::launch_cfg_2d(out_w, out_h);
-            unsafe {
-                self.stream
-                    .launch_builder(&self.kernels.nv12_area_crop_to_bgr_u8)
-                    .arg(&y_ptr)
-                    .arg(&y_stride)
-                    .arg(&uv_ptr)
-                    .arg(&uv_stride)
-                    .arg(&work_bgr_ptr)
-                    .arg(&src_w)
-                    .arg(&src_h)
-                    .arg(&0i32)
-                    .arg(&0i32)
-                    .arg(&src_w)
-                    .arg(&src_h)
-                    .arg(&(out_w as i32))
-                    .arg(&(out_h as i32))
-                    .arg(&(if color.full_range { 1i32 } else { 0i32 }))
-                    .arg(&(if color.bt709 { 1i32 } else { 0i32 }))
-                    .launch(cfg_work)?;
-            }
-            self.launch_bgr_crop_kernel(
-                work_bgr_ptr,
-                out_ptr,
-                out_w as i32,
-                out_h as i32,
-                0,
-                0,
-                out_w as i32,
-                out_h as i32,
-                0,
-                false,
-            )?;
-            self.run_pass1_bound()?;
-            self.last_nv12_work_bgr = Some((out_w, out_h));
-        } else {
-            self.launch_nv12_crop_kernel(
-                y_ptr,
-                y_stride,
-                uv_ptr,
-                uv_stride,
-                out_ptr,
-                src_w,
-                src_h,
-                0,
-                0,
-                src_w,
-                src_h,
-                color,
-                0,
-                false,
-            )?;
-            self.run_pass1_bound()?;
+        let work_state = run_with_stream_drain(
+            self,
+            |eng| {
+                let mut work_state = None;
+                if src_w > out_w as i32 && src_h > out_h as i32 {
+                    // Downscale oversized NV12 frames (e.g. 5MP -> 1280x720) with INTER_AREA into
+                    // reusable GPU working memory before bilinear 544x544 Pass-1 inference.
+                    let needed = out_w
+                        .checked_mul(out_h)
+                        .and_then(|n| n.checked_mul(3))
+                        .filter(|&n| n > 0 && n <= i32::MAX as usize)
+                        .context("invalid work BGR dimensions")?;
+                    let work_bgr_ptr = eng.ensure_dev_bgr_out(needed)?;
+                    eng.launch_nv12_to_bgr_u8(
+                        y_ptr,
+                        y_stride,
+                        uv_ptr,
+                        uv_stride,
+                        work_bgr_ptr,
+                        src_w,
+                        src_h,
+                        0,
+                        0,
+                        src_w,
+                        src_h,
+                        out_w,
+                        out_h,
+                        color,
+                    )?;
+                    eng.launch_bgr_crop_kernel(
+                        work_bgr_ptr,
+                        out_ptr,
+                        out_w as i32,
+                        out_h as i32,
+                        0,
+                        0,
+                        out_w as i32,
+                        out_h as i32,
+                        0,
+                        false,
+                    )?;
+                    if readback.readback_work_bgr {
+                        eng.ensure_host_bgr_out(needed)?;
+                        let host_bgr = eng.host_bgr_out.as_mut().unwrap();
+                        unsafe {
+                            cudarc::driver::result::memcpy_dtoh_async(
+                                &mut host_bgr.as_mut_slice()?[..needed],
+                                work_bgr_ptr,
+                                eng.stream.cu_stream(),
+                            )?;
+                        }
+                        work_state = Some(WorkBgrState::PendingHostPinned {
+                            width: out_w,
+                            height: out_h,
+                        });
+                    } else {
+                        work_state = Some(WorkBgrState::OnDevice {
+                            width: out_w,
+                            height: out_h,
+                        });
+                    }
+                } else {
+                    eng.launch_nv12_crop_kernel(
+                        y_ptr,
+                        y_stride,
+                        uv_ptr,
+                        uv_stride,
+                        out_ptr,
+                        src_w,
+                        src_h,
+                        0,
+                        0,
+                        src_w,
+                        src_h,
+                        color,
+                        0,
+                        false,
+                    )?;
+                    if readback.readback_work_bgr {
+                        let needed = out_w
+                            .checked_mul(out_h)
+                            .and_then(|n| n.checked_mul(3))
+                            .filter(|&n| n > 0 && n <= i32::MAX as usize)
+                            .context("invalid work BGR dimensions")?;
+                        let work_bgr_ptr = eng.ensure_dev_bgr_out(needed)?;
+                        eng.launch_nv12_to_bgr_u8(
+                            y_ptr,
+                            y_stride,
+                            uv_ptr,
+                            uv_stride,
+                            work_bgr_ptr,
+                            src_w,
+                            src_h,
+                            0,
+                            0,
+                            src_w,
+                            src_h,
+                            out_w,
+                            out_h,
+                            color,
+                        )?;
+                        eng.ensure_host_bgr_out(needed)?;
+                        let host_bgr = eng.host_bgr_out.as_mut().unwrap();
+                        unsafe {
+                            cudarc::driver::result::memcpy_dtoh_async(
+                                &mut host_bgr.as_mut_slice()?[..needed],
+                                work_bgr_ptr,
+                                eng.stream.cu_stream(),
+                            )?;
+                        }
+                        work_state = Some(WorkBgrState::PendingHostPinned {
+                            width: out_w,
+                            height: out_h,
+                        });
+                    }
+                }
+
+                if readback.readback_motion_gray {
+                    eng.enqueue_nv12_motion_gray_pinned(
+                        y_ptr,
+                        y_stride,
+                        src_w,
+                        src_h,
+                        color.full_range,
+                    )?;
+                }
+                Ok(work_state)
+            },
+            |eng| eng.synchronize_stream(),
+            false,
+        )?;
+
+        self.readback.work_bgr = work_state;
+        // BoundIo::run always synchronizes self.stream on both success and error.
+        if let Err(err) = self.run_pass1_bound() {
+            self.readback.clear_all();
+            return Err(err);
         }
+        self.readback.motion_gray_ready = readback.readback_motion_gray;
 
         let raw = try_decode_raw_slice(
             self.pass1_io.dets_host.as_slice()?,
@@ -893,30 +1257,199 @@ impl InferenceEngine {
         Ok(postprocess_with_thresholds(raw, out_w, out_h, conf_thresh))
     }
 
-    /// Consume the working-resolution BGR image already generated on GPU during the immediately
-    /// preceding `predict_nv12_device` call, avoiding a redundant NV12->BGR kernel launch.
+    /// Consume the 160x120 motion grayscale frame already transferred into the
+    /// reusable pinned `host_gray_160` buffer during `predict_nv12_device` with
+    /// zero additional CUDA synchronizations.
+    pub fn take_nv12_motion_gray_160x120(&mut self) -> Result<Option<Vec<u8>>> {
+        if !self.readback.motion_gray_ready {
+            return Ok(None);
+        }
+        self.readback.motion_gray_ready = false;
+        Ok(Some(
+            self.host_gray_160.as_slice()?[..MOTION_GRAY_LEN].to_vec(),
+        ))
+    }
+
+    /// Enqueue an asynchronous working-resolution BGR readback into the reusable
+    /// pinned `host_bgr_out` buffer without synchronizing `self.stream`.
+    ///
+    /// Used when `need_stream` is false and Pass-1 produces detections: enqueueing
+    /// before Pass-2 lets Pass-2's `BoundIo::run` barrier satisfy the readback
+    /// with zero extra syncs; if Pass-2 does not run, `take_nv12_work_bgr` syncs once.
+    #[allow(clippy::too_many_arguments)]
+    pub fn enqueue_nv12_work_bgr_readback(
+        &mut self,
+        y_ptr: u64,
+        y_stride: i32,
+        uv_ptr: u64,
+        uv_stride: i32,
+        src_w: i32,
+        src_h: i32,
+        dst_w: usize,
+        dst_h: usize,
+        color: Nv12ColorSpec,
+    ) -> Result<()> {
+        match self.readback.work_bgr {
+            Some(WorkBgrState::OnHostPinned { width, height })
+            | Some(WorkBgrState::PendingHostPinned { width, height })
+                if (width, height) == (dst_w, dst_h) =>
+            {
+                return Ok(());
+            }
+            Some(WorkBgrState::PendingHostPinned { .. }) => {
+                self.synchronize_stream()?;
+                self.readback.work_bgr = None;
+            }
+            _ => {}
+        }
+
+        let needed = dst_w
+            .checked_mul(dst_h)
+            .and_then(|n| n.checked_mul(3))
+            .filter(|&n| n > 0 && n <= i32::MAX as usize)
+            .context("invalid work BGR dimensions")?;
+
+        let enqueue_res = (|| -> Result<()> {
+            let out_ptr = match self.readback.work_bgr {
+                Some(WorkBgrState::OnDevice { width, height })
+                    if (width, height) == (dst_w, dst_h) =>
+                {
+                    let buf = self.dev_bgr_out.as_ref().context("missing work BGR buffer")?;
+                    anyhow::ensure!(buf.len() >= needed, "work BGR buffer smaller than expected");
+                    let (ptr, _guard) = buf.device_ptr(&self.stream);
+                    ptr
+                }
+                _ => {
+                    let ptr = self.ensure_dev_bgr_out(needed)?;
+                    self.launch_nv12_to_bgr_u8(
+                        y_ptr,
+                        y_stride,
+                        uv_ptr,
+                        uv_stride,
+                        ptr,
+                        src_w,
+                        src_h,
+                        0,
+                        0,
+                        src_w,
+                        src_h,
+                        dst_w,
+                        dst_h,
+                        color,
+                    )?;
+                    ptr
+                }
+            };
+            self.ensure_host_bgr_out(needed)?;
+            let host_bgr = self.host_bgr_out.as_mut().unwrap();
+            unsafe {
+                cudarc::driver::result::memcpy_dtoh_async(
+                    &mut host_bgr.as_mut_slice()?[..needed],
+                    out_ptr,
+                    self.stream.cu_stream(),
+                )?;
+            }
+            Ok(())
+        })();
+
+        if let Err(err) = enqueue_res {
+            let _ = self.synchronize_stream();
+            self.readback.work_bgr = None;
+            return Err(err);
+        }
+        self.readback.work_bgr = Some(WorkBgrState::PendingHostPinned {
+            width: dst_w,
+            height: dst_h,
+        });
+        Ok(())
+    }
+
+    /// Consume the working-resolution BGR image already generated on GPU (and
+    /// optionally already transferred into reusable pinned host memory) during
+    /// the immediately preceding `predict_nv12_device` call.
     pub fn take_nv12_work_bgr(&mut self, dst_w: usize, dst_h: usize) -> Result<Option<BgrImage>> {
-        let Some((w, h)) = self.last_nv12_work_bgr.take() else {
+        let Some(state) = self.readback.work_bgr.take() else {
             return Ok(None);
         };
+        let (w, h) = match state {
+            WorkBgrState::OnDevice { width, height }
+            | WorkBgrState::PendingHostPinned { width, height }
+            | WorkBgrState::OnHostPinned { width, height } => (width, height),
+        };
         if (w, h) != (dst_w, dst_h) {
+            if matches!(state, WorkBgrState::PendingHostPinned { .. }) {
+                self.synchronize_stream()?;
+            }
             return Ok(None);
         }
-        let needed = w.checked_mul(h).and_then(|n| n.checked_mul(3))
+        let needed = w
+            .checked_mul(h)
+            .and_then(|n| n.checked_mul(3))
             .context("invalid work BGR dimensions")?;
-        let buf = self.dev_bgr_out.as_ref().context("missing work BGR buffer")?;
-        anyhow::ensure!(buf.len() >= needed, "work BGR buffer smaller than expected");
-        let (out_ptr, _guard) = buf.device_ptr(&self.stream);
-        let mut host = vec![0u8; needed];
-        unsafe {
-            cudarc::driver::result::memcpy_dtoh_async(&mut host, out_ptr, self.stream.cu_stream())?;
+
+        match state {
+            WorkBgrState::OnHostPinned { .. } => {
+                let host_bgr = self
+                    .host_bgr_out
+                    .as_ref()
+                    .context("missing pinned work BGR buffer")?;
+                anyhow::ensure!(
+                    host_bgr.len() >= needed,
+                    "pinned work BGR buffer smaller than expected"
+                );
+                Ok(Some(BgrImage {
+                    width: w,
+                    height: h,
+                    data: host_bgr.as_slice()?[..needed].to_vec(),
+                }))
+            }
+            WorkBgrState::PendingHostPinned { .. } => {
+                self.synchronize_stream()?;
+                let host_bgr = self
+                    .host_bgr_out
+                    .as_ref()
+                    .context("missing pinned work BGR buffer")?;
+                anyhow::ensure!(
+                    host_bgr.len() >= needed,
+                    "pinned work BGR buffer smaller than expected"
+                );
+                Ok(Some(BgrImage {
+                    width: w,
+                    height: h,
+                    data: host_bgr.as_slice()?[..needed].to_vec(),
+                }))
+            }
+            WorkBgrState::OnDevice { .. } => {
+                let out_ptr = {
+                    let buf = self.dev_bgr_out.as_ref().context("missing work BGR buffer")?;
+                    anyhow::ensure!(buf.len() >= needed, "work BGR buffer smaller than expected");
+                    let (ptr, _guard) = buf.device_ptr(&self.stream);
+                    ptr
+                };
+                self.ensure_host_bgr_out(needed)?;
+                let copy_res = {
+                    let host_bgr = self.host_bgr_out.as_mut().unwrap();
+                    unsafe {
+                        cudarc::driver::result::memcpy_dtoh_async(
+                            &mut host_bgr.as_mut_slice()?[..needed],
+                            out_ptr,
+                            self.stream.cu_stream(),
+                        )
+                    }
+                };
+                if let Err(err) = copy_res {
+                    let _ = self.synchronize_stream();
+                    return Err(err.into());
+                }
+                self.synchronize_stream()?;
+                let host_bgr = self.host_bgr_out.as_ref().unwrap();
+                Ok(Some(BgrImage {
+                    width: w,
+                    height: h,
+                    data: host_bgr.as_slice()?[..needed].to_vec(),
+                }))
+            }
         }
-        self.stream.synchronize()?;
-        Ok(Some(BgrImage {
-            width: w,
-            height: h,
-            data: host,
-        }))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -936,7 +1469,7 @@ impl InferenceEngine {
         conf_thresh: f32,
     ) -> Result<Detections> {
         let out_ptr = self.pass1_io.input_ptr;
-        self.launch_nv12_crop_kernel(
+        if let Err(err) = self.launch_nv12_crop_kernel(
             y_ptr,
             y_stride,
             uv_ptr,
@@ -951,7 +1484,10 @@ impl InferenceEngine {
             color,
             0,
             true,
-        )?;
+        ) {
+            let _ = self.synchronize_stream();
+            return Err(err);
+        }
         self.run_pass1_bound()?;
         self.decode_pass1_crop(conf_thresh)
     }
@@ -974,7 +1510,7 @@ impl InferenceEngine {
         conf_thresh: f32,
     ) -> Result<Detections> {
         let out_ptr = self.pass1_io.input_ptr;
-        self.launch_nv12_crop_kernel(
+        if let Err(err) = self.launch_nv12_crop_kernel(
             y_ptr,
             y_stride,
             uv_ptr,
@@ -989,7 +1525,10 @@ impl InferenceEngine {
             color,
             2,
             true,
-        )?;
+        ) {
+            let _ = self.synchronize_stream();
+            return Err(err);
+        }
         self.run_pass1_bound()?;
         self.decode_pass1_crop(conf_thresh)
     }
@@ -1012,7 +1551,7 @@ impl InferenceEngine {
     ) -> Result<(Detections, Detections)> {
         if self.has_batched_tta() {
             let out_ptr = self.pass2_io_b2.as_ref().unwrap().input_ptr;
-            self.launch_nv12_crop_kernel(
+            if let Err(err) = self.launch_nv12_crop_kernel(
                 y_ptr,
                 y_stride,
                 uv_ptr,
@@ -1027,7 +1566,10 @@ impl InferenceEngine {
                 color,
                 1,
                 true,
-            )?;
+            ) {
+                let _ = self.synchronize_stream();
+                return Err(err);
+            }
             self.run_pass2_b2_bound()?;
             return self.decode_pass2_b2_pair(conf_thresh);
         }
@@ -1059,46 +1601,53 @@ impl InferenceEngine {
         dst_h: usize,
         color: Nv12ColorSpec,
     ) -> Result<BgrImage> {
-        self.last_nv12_work_bgr = None;
+        self.finish_nv12_frame()?;
+        self.readback.work_bgr = None;
         anyhow::ensure!(crop_w > 0 && crop_h > 0, "invalid NV12 BGR crop dimensions");
-        let needed = dst_w.checked_mul(dst_h).and_then(|n| n.checked_mul(3))
-            .filter(|&n| n > 0 && n <= i32::MAX as usize).context("invalid BGR output dimensions")?;
-        let out_ptr = self.ensure_dev_bgr_out(needed)?;
-        let func = if crop_w > dst_w as i32 && crop_h > dst_h as i32 {
-            &self.kernels.nv12_area_crop_to_bgr_u8
-        } else {
-            &self.kernels.nv12_to_bgr_resize_u8
-        };
-        let cfg = Self::launch_cfg_2d(dst_w, dst_h);
-        unsafe {
-            self.stream
-                .launch_builder(func)
-                .arg(&y_ptr)
-                .arg(&y_stride)
-                .arg(&uv_ptr)
-                .arg(&uv_stride)
-                .arg(&out_ptr)
-                .arg(&src_w)
-                .arg(&src_h)
-                .arg(&crop_x1)
-                .arg(&crop_y1)
-                .arg(&crop_w)
-                .arg(&crop_h)
-                .arg(&(dst_w as i32))
-                .arg(&(dst_h as i32))
-                .arg(&(if color.full_range { 1i32 } else { 0i32 }))
-                .arg(&(if color.bt709 { 1i32 } else { 0i32 }))
-                .launch(cfg)?;
-        }
-        let mut host = vec![0u8; needed];
-        unsafe {
-            cudarc::driver::result::memcpy_dtoh_async(&mut host, out_ptr, self.stream.cu_stream())?;
-        }
-        self.stream.synchronize()?;
+        let needed = dst_w
+            .checked_mul(dst_h)
+            .and_then(|n| n.checked_mul(3))
+            .filter(|&n| n > 0 && n <= i32::MAX as usize)
+            .context("invalid BGR output dimensions")?;
+        run_with_stream_drain(
+            self,
+            |eng| {
+                let out_ptr = eng.ensure_dev_bgr_out(needed)?;
+                eng.launch_nv12_to_bgr_u8(
+                    y_ptr,
+                    y_stride,
+                    uv_ptr,
+                    uv_stride,
+                    out_ptr,
+                    src_w,
+                    src_h,
+                    crop_x1,
+                    crop_y1,
+                    crop_w,
+                    crop_h,
+                    dst_w,
+                    dst_h,
+                    color,
+                )?;
+                eng.ensure_host_bgr_out(needed)?;
+                let host_bgr = eng.host_bgr_out.as_mut().unwrap();
+                unsafe {
+                    cudarc::driver::result::memcpy_dtoh_async(
+                        &mut host_bgr.as_mut_slice()?[..needed],
+                        out_ptr,
+                        eng.stream.cu_stream(),
+                    )?;
+                }
+                Ok(())
+            },
+            |eng| eng.synchronize_stream(),
+            true,
+        )?;
+        let host_bgr = self.host_bgr_out.as_ref().unwrap();
         Ok(BgrImage {
             width: dst_w,
             height: dst_h,
-            data: host,
+            data: host_bgr.as_slice()?[..needed].to_vec(),
         })
     }
 
@@ -1110,34 +1659,129 @@ impl InferenceEngine {
         src_h: i32,
         full_range: bool,
     ) -> Result<Vec<u8>> {
-        let roi_x0 = (src_w as f64 * 0.2) as i32;
-        let roi_y0 = (src_h as f64 * 0.2) as i32;
-        let roi_w = ((src_w as f64 * 0.8) as i32 - roi_x0).max(1);
-        let roi_h = ((src_h as f64 * 0.8) as i32 - roi_y0).max(1);
-        let (out_ptr, _guard) = self.dev_gray_160.device_ptr(&self.stream);
-        let cfg = Self::launch_cfg_2d(160, 120);
-        unsafe {
-            self.stream
-                .launch_builder(&self.kernels.nv12_to_gray_area_u8)
-                .arg(&y_ptr)
-                .arg(&y_stride)
-                .arg(&out_ptr)
-                .arg(&src_w)
-                .arg(&src_h)
-                .arg(&roi_x0)
-                .arg(&roi_y0)
-                .arg(&roi_w)
-                .arg(&roi_h)
-                .arg(&160i32)
-                .arg(&120i32)
-                .arg(&(if full_range { 1i32 } else { 0i32 }))
-                .launch(cfg)?;
-        }
-        let mut gray = vec![0u8; 160 * 120];
-        unsafe {
-            cudarc::driver::result::memcpy_dtoh_async(&mut gray, out_ptr, self.stream.cu_stream())?;
-        }
-        self.stream.synchronize()?;
-        Ok(gray)
+        self.readback.motion_gray_ready = false;
+        run_with_stream_drain(
+            self,
+            |eng| eng.enqueue_nv12_motion_gray_pinned(y_ptr, y_stride, src_w, src_h, full_range),
+            |eng| eng.synchronize_stream(),
+            true,
+        )?;
+        Ok(self.host_gray_160.as_slice()?[..MOTION_GRAY_LEN].to_vec())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nv12_readback_tracker_sync_counts_with_viewer_skip_and_batched_pass2() {
+        // Scenario 1: Active MJPEG viewer (need_stream = true), Pass-2 skipped -> 1 sync
+        let mut tracker = Nv12ReadbackTracker::default();
+        tracker.clear_all();
+        tracker.work_bgr = Some(WorkBgrState::PendingHostPinned {
+            width: 1280,
+            height: 720,
+        });
+        tracker.on_stream_synchronized(true); // Pass-1 BoundIo::run
+        tracker.motion_gray_ready = true;
+        assert_eq!(tracker.stream_sync_count, 1);
+        assert_eq!(
+            tracker.work_bgr,
+            Some(WorkBgrState::OnHostPinned {
+                width: 1280,
+                height: 720,
+            })
+        );
+        assert!(!tracker.has_pending_transfer());
+
+        // Scenario 2: Active MJPEG viewer (need_stream = true), batched Pass-2 runs -> 2 syncs
+        tracker.on_stream_synchronized(true); // Pass-2 BoundIo::run
+        assert_eq!(tracker.stream_sync_count, 2);
+        assert!(!tracker.has_pending_transfer());
+    }
+
+    #[test]
+    fn nv12_readback_tracker_headless_empty_and_detection_piggyback() {
+        // Headless empty frame: Pass-1 + motion gray only -> 1 sync, BGR stays OnDevice
+        let mut tracker = Nv12ReadbackTracker {
+            work_bgr: Some(WorkBgrState::OnDevice {
+                width: 1280,
+                height: 720,
+            }),
+            ..Default::default()
+        };
+        tracker.on_stream_synchronized(true); // Pass-1
+        tracker.motion_gray_ready = true;
+        assert_eq!(tracker.stream_sync_count, 1);
+        assert_eq!(
+            tracker.work_bgr,
+            Some(WorkBgrState::OnDevice {
+                width: 1280,
+                height: 720,
+            })
+        );
+        assert!(!tracker.has_pending_transfer());
+
+        // Headless with detections + batched Pass-2: enqueue BGR before Pass-2 -> 2 syncs total
+        tracker.work_bgr = Some(WorkBgrState::PendingHostPinned {
+            width: 1280,
+            height: 720,
+        });
+        assert!(tracker.has_pending_transfer());
+        tracker.on_stream_synchronized(true); // Pass-2 BoundIo::run completes BGR too
+        assert_eq!(tracker.stream_sync_count, 2);
+        assert_eq!(
+            tracker.work_bgr,
+            Some(WorkBgrState::OnHostPinned {
+                width: 1280,
+                height: 720,
+            })
+        );
+        assert!(!tracker.has_pending_transfer());
+    }
+
+    #[test]
+    fn nv12_readback_tracker_clears_pending_on_sync_error() {
+        let mut tracker = Nv12ReadbackTracker {
+            work_bgr: Some(WorkBgrState::PendingHostPinned {
+                width: 1280,
+                height: 720,
+            }),
+            ..Default::default()
+        };
+        tracker.on_stream_synchronized(false);
+        assert_eq!(tracker.stream_sync_count, 1);
+        assert_eq!(tracker.work_bgr, None);
+        assert!(!tracker.has_pending_transfer());
+    }
+
+    #[test]
+    fn run_with_stream_drain_always_syncs_on_error_before_releasing_surface() {
+        let mut synced = 0usize;
+        let res: Result<()> = run_with_stream_drain(
+            &mut synced,
+            |_s| Err(anyhow::anyhow!("simulated kernel launch failure")),
+            |s| {
+                *s += 1;
+                Ok(())
+            },
+            false,
+        );
+        assert!(res.is_err());
+        assert_eq!(synced, 1, "stream must drain on error before returning");
+
+        let mut synced_ok = 0usize;
+        let ok_res = run_with_stream_drain(
+            &mut synced_ok,
+            |_s| Ok(42usize),
+            |s| {
+                *s += 1;
+                Ok(())
+            },
+            true,
+        );
+        assert_eq!(ok_res.unwrap(), 42);
+        assert_eq!(synced_ok, 1, "always_sync must sync exactly once on success");
     }
 }
