@@ -1,0 +1,21 @@
+title = "Aavin-RFDETR Gitleaks Configuration"
+
+[extend]
+useDefault = true
+
+[allowlist]
+description = "Allowlist generated frontend bundles, test RTSP dummy strings, and template placeholders"
+paths = [
+  '''^web_dashboard/frontend/dist/''',
+  '''^docs/cctv_network_spec/spec\.html$''',
+]
+regexes = [
+  '''aavin_inert_rtsp_marker''',
+  '''aavin_env_inert_marker''',
+  '''rtsp://(testuser|envuser):[^@]+@127\.0\.0\.1''',
+  '''rtsp://user:hiddenpass@127\.0\.0\.1''',
+  '''rtsp://admin:(supersecret99|envsecret88|TopSecret42)@''',
+  '''rtsp://admin:password@192\.168\.1\.100''',
+  '''rtsp://user:change-me@192\.168\.1\.2''',
+  '''rtsp://aavin_ingest:PASSWORD@''',
+]

@@ -1,0 +1,31 @@
+name: GPU & Hardware Tests (Self-Hosted)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  gpu-rust-tests:
+    name: CUDA, NVDEC & 5MP Soak Tests
+    runs-on: [self-hosted, linux, gpu]
+    timeout-minutes: 30
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+
+      - name: Run CUDA kernel parity & PTX recovery tests
+        run: |
+          cargo test --manifest-path rust_backend/Cargo.toml --locked -p aavin-infer --test kernel_parity
+          cargo test --manifest-path rust_backend/Cargo.toml --locked -p aavin-infer --test audit_remediation \
+            m5_invalid_cached_ptx_recovers_via_atomic_recompile_and_reuses_valid_cache
+
+      - name: Run NVDEC & RTSP hardware video tests
+        run: |
+          cargo test --manifest-path rust_backend/Cargo.toml --locked -p aavin-video --test video_tests \
+            diagnostics_masking_parsing_and_ring_bound
+          cargo test --manifest-path rust_backend/Cargo.toml --locked -p aavin-video --test video_tests \
+            rtsp_reconnect_and_watchdog_stress
+          cargo test --manifest-path rust_backend/Cargo.toml --locked -p aavin-video --test video_tests \
+            video_file_5mp_nvdec_multi_loop_soak

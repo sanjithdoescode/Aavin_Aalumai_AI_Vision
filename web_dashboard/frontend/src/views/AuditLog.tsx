@@ -227,24 +227,24 @@ export function AuditLog({ crates, unavailable, loaded }: { crates: CrateRecord[
   }, [selectedShift]);
 
   const activeMonth: MonthFolderNode | undefined = useMemo(
-    () => hierarchy?.months.find((m) => m.id === monthId),
+    () => hierarchy?.months?.find((m) => m.id === monthId),
     [hierarchy, monthId],
   );
   const activeWeek: WeekFolderNode | undefined = useMemo(
-    () => activeMonth?.weeks.find((w) => w.id === weekId),
+    () => activeMonth?.weeks?.find((w) => w.id === weekId),
     [activeMonth, weekId],
   );
   const activeDay: DayFolderNode | undefined = useMemo(
-    () => activeWeek?.days.find((d) => d.id === dayId),
+    () => activeWeek?.days?.find((d) => d.id === dayId),
     [activeWeek, dayId],
   );
 
   const activeShiftNode: ShiftFolderNode | undefined = useMemo(() => {
-    if (!selectedShift || !hierarchy) return undefined;
+    if (!selectedShift || !hierarchy?.months) return undefined;
     const m = hierarchy.months.find((item) => item.id === selectedShift.month);
-    const w = m?.weeks.find((item) => item.id === selectedShift.week);
-    const d = w?.days.find((item) => item.id === selectedShift.day);
-    return d?.shifts.find((item) => item.id === selectedShift.shift);
+    const w = m?.weeks?.find((item) => item.id === selectedShift.week);
+    const d = w?.days?.find((item) => item.id === selectedShift.day);
+    return d?.shifts?.find((item) => item.id === selectedShift.shift);
   }, [hierarchy, selectedShift]);
 
   const displayedCrates = selectedShift && folderCrates !== null ? folderCrates : crates;

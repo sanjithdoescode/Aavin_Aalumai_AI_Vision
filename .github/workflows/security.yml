@@ -1,0 +1,143 @@
+name: Security & Dependency Scanning
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  schedule:
+    - cron: "0 4 * * 1"
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  rust-audit:
+    name: Rust Dependency Audit (cargo-audit)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+
+      - name: Set up Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install cargo-audit
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-audit
+
+      - name: Audit Cargo.lock against RustSec
+        run: cargo audit --file rust_backend/Cargo.lock
+
+  python-audit:
+    name: Python Dependency Audit (pip-audit)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v6
+        with:
+          python-version: "3.11"
+
+      - name: Audit Python requirements
+        # CVE-2026-137940 (Pillow ImageMath INT32_MIN / -1) has no upstream fix yet and ImageMath is unused.
+        run: |
+          uvx pip-audit \
+            -r requirements.txt \
+            -r requirements-dev.txt \
+            -r Aavin_Vision_Portable/requirements.txt \
+            -r aavin_deployment_package/requirements.txt \
+            --ignore-vuln CVE-2026-137940
+
+  npm-audit:
+    name: Frontend Dependency Audit (npm audit)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v6
+        with:
+          node-version: "22"
+
+      - name: Audit web_dashboard/frontend dependencies
+        run: npm --prefix web_dashboard/frontend audit --audit-level=high
+
+      - name: Audit aavin_launch_video dependencies
+        run: npm --prefix aavin_launch_video audit --audit-level=high
+
+  python-sast:
+    name: Python SAST (Bandit)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v6
+        with:
+          python-version: "3.11"
+
+      - name: Run Bandit (fail on high severity)
+        run: |
+          uvx bandit -r web_dashboard scripts Aavin_Vision_Portable aavin_deployment_package -lll
+
+  secret-scan:
+    name: Secret Scan (Gitleaks)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+
+      - name: Install gitleaks
+        uses: taiki-e/install-action@v2
+        with:
+          tool: gitleaks
+
+      - name: Scan working tree for hardcoded secrets
+        run: |
+          gitleaks dir --verbose --redact --config .gitleaks.toml .
+
+      - name: Scan PR commit diff for leaked secrets
+        if: github.event_name == 'pull_request'
+        run: |
+          gitleaks git --verbose --redact --config .gitleaks.toml \
+            --log-opts="${{ github.event.pull_request.base.sha }}..${{ github.event.pull_request.head.sha }}"
+
+  security-gate:
+    name: Security Required Gate
+    runs-on: ubuntu-latest
+    needs: [rust-audit, python-audit, npm-audit, python-sast, secret-scan]
+    if: always()
+    steps:
+      - name: Verify all security jobs succeeded
+        run: |
+          echo "rust-audit=${{ needs.rust-audit.result }}"
+          echo "python-audit=${{ needs.python-audit.result }}"
+          echo "npm-audit=${{ needs.npm-audit.result }}"
+          echo "python-sast=${{ needs.python-sast.result }}"
+          echo "secret-scan=${{ needs.secret-scan.result }}"
+          if [[ "${{ needs.rust-audit.result }}" != "success" ]] || \
+             [[ "${{ needs.python-audit.result }}" != "success" ]] || \
+             [[ "${{ needs.npm-audit.result }}" != "success" ]] || \
+             [[ "${{ needs.python-sast.result }}" != "success" ]] || \
+             [[ "${{ needs.secret-scan.result }}" != "success" ]]; then
+            echo "One or more security checks failed."
+            exit 1
+          fi

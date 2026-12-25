@@ -1,0 +1,232 @@
+name: CI
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  python:
+    name: Python Lint & Tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+
+      - name: Install system runtime libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libglib2.0-0
+
+      - name: Set up uv & Python 3.11
+        uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
+          python-version: "3.11"
+
+      - name: Install Python test dependencies (CPU)
+        run: |
+          uv venv .venv_ci --python 3.11
+          uv pip install --python .venv_ci/bin/python \
+            --index https://download.pytorch.org/whl/cpu \
+            --index-strategy unsafe-best-match \
+            torch torchvision
+          uv pip install --python .venv_ci/bin/python -r requirements-dev.txt
+
+      - name: Ruff syntax & undefined-name check
+        run: |
+          .venv_ci/bin/ruff check --select E9,F63,F7,F82 \
+            web_dashboard/*.py \
+            tests/*.py \
+            scripts/*.py \
+            Aavin_Vision_Portable/ \
+            aavin_deployment_package/
+
+      - name: Bytecode compile check
+        run: |
+          .venv_ci/bin/python -m compileall -q \
+            web_dashboard \
+            scripts \
+            tests \
+            Aavin_Vision_Portable \
+            aavin_deployment_package
+
+      - name: Run pytest suite
+        run: |
+          .venv_ci/bin/python -m pytest -v tests/
+
+  rust:
+    name: Rust Clippy, Build & Tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+
+      - name: Install GStreamer, TurboJPEG & font system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config \
+            libgstreamer1.0-dev \
+            libgstreamer-plugins-base1.0-dev \
+            gstreamer1.0-plugins-base \
+            gstreamer1.0-plugins-good \
+            gstreamer1.0-plugins-bad \
+            gstreamer1.0-libav \
+            libturbojpeg0-dev \
+            fonts-dejavu-core \
+            ffmpeg
+
+      - name: Set up Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Cache Rust build & cargo registry
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust_backend
+
+      - name: Prepare synthetic video fixture for replay integration test
+        run: |
+          if [ ! -f web_dashboard/uploads/conveyor_inspection_demo.mp4 ]; then
+            mkdir -p web_dashboard/uploads
+            ffmpeg -loglevel error -f lavfi -i testsrc=duration=2:size=320x180:rate=15 \
+              -pix_fmt yuv420p -y web_dashboard/uploads/conveyor_inspection_demo.mp4
+          fi
+
+      - name: Run cargo clippy
+        run: |
+          cargo clippy --manifest-path rust_backend/Cargo.toml --workspace --all-targets --locked
+
+      - name: Run Rust CPU/software workspace tests
+        run: |
+          cargo test --manifest-path rust_backend/Cargo.toml --locked \
+            -p aavin-core \
+            -p aavin-track \
+            -p aavin-store \
+            -p aavin-server \
+            --all-targets
+          cargo test --manifest-path rust_backend/Cargo.toml --locked -p aavin-infer --lib
+          cargo test --manifest-path rust_backend/Cargo.toml --locked -p aavin-infer --test audit_remediation -- \
+            --skip m5_invalid_cached_ptx_recovers_via_atomic_recompile_and_reuses_valid_cache
+          cargo test --manifest-path rust_backend/Cargo.toml --locked -p aavin-video --lib
+          cargo test --manifest-path rust_backend/Cargo.toml --locked -p aavin-video --test video_tests -- \
+            --skip diagnostics_masking_parsing_and_ring_bound \
+            --skip rtsp_reconnect_and_watchdog_stress \
+            --skip video_file_5mp_nvdec_multi_loop_soak
+
+      - name: Build release aavin-server binary
+        run: |
+          cargo build --manifest-path rust_backend/Cargo.toml --release --bin aavin-server --locked
+
+  frontend:
+    name: Frontend Typecheck, Build & Tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: web_dashboard/frontend
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v6
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: web_dashboard/frontend/package-lock.json
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: TypeScript check & Vite production build
+        run: npm run build
+
+      - name: Run Vitest suite (including bundle checks)
+        run: npm test
+
+  ops-and-config:
+    name: Shell, Systemd & Config Validation
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v6
+        with:
+          python-version: "3.11"
+
+      - name: Validate shell script syntax & shellcheck errors
+        run: |
+          shopt -s nullglob
+          scripts=(*.sh scripts/*.sh Aavin_Vision_Portable/*.sh)
+          for f in "${scripts[@]}"; do
+            bash -n "$f"
+          done
+          if ! command -v shellcheck >/dev/null 2>&1; then
+            sudo apt-get update && sudo apt-get install -y --no-install-recommends shellcheck
+          fi
+          shellcheck -S error "${scripts[@]}"
+
+      - name: Verify systemd unit file
+        run: |
+          if command -v systemd-analyze >/dev/null 2>&1; then
+            systemd-analyze verify ./aavin-vision.service
+          else
+            echo "systemd-analyze not installed on runner; skipping unit verify"
+          fi
+
+      - name: Validate JSON and YAML metadata/fixtures
+        run: |
+          python3 -c '
+          import glob, json, pathlib
+          for p in sorted(glob.glob("rust_backend/fixtures/*.json") + [
+              "AAVIN_TRAINED_MODEL_CORE/metadata/model_metadata.json",
+              "web_dashboard/frontend/package.json",
+              "web_dashboard/frontend/tsconfig.json",
+              "web_dashboard/frontend/components.json",
+          ]):
+              json.loads(pathlib.Path(p).read_text(encoding="utf-8"))
+              print(f"Valid JSON: {p}")
+          '
+          uvx --with pyyaml python -c '
+          import pathlib, yaml
+          data = yaml.safe_load(pathlib.Path("AAVIN_TRAINED_MODEL_CORE/metadata/class_labels.yaml").read_text(encoding="utf-8"))
+          assert data, "Empty class_labels.yaml"
+          print("Valid YAML: AAVIN_TRAINED_MODEL_CORE/metadata/class_labels.yaml")
+          '
+
+  ci-gate:
+    name: CI Required Gate
+    runs-on: ubuntu-latest
+    needs: [python, rust, frontend, ops-and-config]
+    if: always()
+    steps:
+      - name: Verify all CI jobs succeeded
+        run: |
+          echo "python=${{ needs.python.result }}"
+          echo "rust=${{ needs.rust.result }}"
+          echo "frontend=${{ needs.frontend.result }}"
+          echo "ops-and-config=${{ needs.ops-and-config.result }}"
+          if [[ "${{ needs.python.result }}" != "success" ]] || \
+             [[ "${{ needs.rust.result }}" != "success" ]] || \
+             [[ "${{ needs.frontend.result }}" != "success" ]] || \
+             [[ "${{ needs.ops-and-config.result }}" != "success" ]]; then
+            echo "One or more CI jobs failed."
+            exit 1
+          fi
