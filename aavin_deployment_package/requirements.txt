@@ -2,5 +2,5 @@
 # No PyTorch or CUDA required!
 onnxruntime>=1.16.0
 opencv-python>=4.8.0
-numpy>=1.24.0
+numpy>=2.5.5
 pillow>=9.5.0
