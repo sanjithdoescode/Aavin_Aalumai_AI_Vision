@@ -5,7 +5,7 @@ use std::time::Instant;
 
 use aavin_core::{BgrImage, evaluate_crate_fields};
 use aavin_infer::{
-    EngineConfig, InferenceEngine, MotionAxis, Nv12ColorSpec, RefineOptions,
+    EngineConfig, InferenceEngine, MotionAxis, Nv12ColorSpec, Nv12ReadbackOptions, RefineOptions,
     refine_small_crates_bgr, refine_small_crates_nv12,
 };
 use aavin_track::{
@@ -483,8 +483,31 @@ fn run_nvdec_5mp_bench(engine: &mut InferenceEngine, root: &Path, clip: &ClipOra
             let mapped = MappedCudaNv12::map(&sample, &info, color)?;
             let (y_p, ys, uv_p, uvs) = (mapped.y_ptr, mapped.y_stride, mapped.uv_ptr, mapped.uv_stride);
             let (w, h) = (mapped.width, mapped.height);
-            let p1 = engine.predict_nv12_device(y_p, ys, uv_p, uvs, w, h, 1280, 720, color, 0.40)?;
+            let p1 = engine.predict_nv12_device(
+                y_p,
+                ys,
+                uv_p,
+                uvs,
+                w,
+                h,
+                1280,
+                720,
+                color,
+                0.40,
+                Nv12ReadbackOptions {
+                    readback_motion_gray: true,
+                    readback_work_bgr: false,
+                },
+            )?;
             let dt_p1 = t0.elapsed().as_secs_f64() * 1000.0;
+            let gray_160 = engine
+                .take_nv12_motion_gray_160x120()?
+                .context("missing piggybacked NV12 motion gray")?;
+            if !p1.is_empty() {
+                engine.enqueue_nv12_work_bgr_readback(
+                    y_p, ys, uv_p, uvs, w, h, 1280, 720, color,
+                )?;
+            }
 
             let (locked, hints) = reg.get_locked_and_dom_hints();
             let t1 = Instant::now();
@@ -509,14 +532,18 @@ fn run_nvdec_5mp_bench(engine: &mut InferenceEngine, root: &Path, clip: &ClipOra
                 },
             )?;
             let dt_p2 = t1.elapsed().as_secs_f64() * 1000.0;
-            let gray_160 = engine.extract_nv12_motion_gray_160x120(y_p, ys, w, h, color.full_range)?;
 
-            let bgr = if p2.is_empty() { None } else {
+            let bgr = if p2.is_empty() {
+                None
+            } else {
                 match engine.take_nv12_work_bgr(1280, 720)? {
                     Some(img) => Some(img),
-                    None => Some(engine.extract_nv12_bgr_crop(y_p, ys, uv_p, uvs, w, h, 0, 0, w, h, 1280, 720, color)?),
+                    None => Some(engine.extract_nv12_bgr_crop(
+                        y_p, ys, uv_p, uvs, w, h, 0, 0, w, h, 1280, 720, color,
+                    )?),
                 }
             };
+            engine.finish_nv12_frame()?;
             (p1, p2, gray_160, bgr, dt_p1, dt_p2, did_crop)
         };
 

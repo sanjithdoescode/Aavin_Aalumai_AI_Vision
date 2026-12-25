@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use aavin_core::{BgrImage, evaluate_crate_fields, py_round};
 use aavin_infer::{
-    EngineConfig, InferenceEngine, MotionAxis, Nv12ColorSpec, RefineOptions,
+    EngineConfig, InferenceEngine, MotionAxis, Nv12ColorSpec, Nv12ReadbackOptions, RefineOptions,
     refine_small_crates_bgr, refine_small_crates_nv12,
 };
 use aavin_track::{
@@ -1054,10 +1054,52 @@ fn run_pipeline_loop(
                                 mwh,
                                 color,
                                 conf_thresh,
+                                Nv12ReadbackOptions {
+                                    readback_motion_gray: true,
+                                    readback_work_bgr: need_stream,
+                                },
                             ) {
                                 Ok(p1) => {
                                     valid = true;
                                     dt_p1 = t_p1.elapsed().as_secs_f64() * 1000.0;
+                                    match eng.take_nv12_motion_gray_160x120() {
+                                        Ok(Some(g)) => gray_160_opt = Some(g),
+                                        Ok(None) => {
+                                            record_gst_diagnostic(
+                                                "NV12 motion extraction missing after Pass-1",
+                                            );
+                                            valid = false;
+                                        }
+                                        Err(e) => {
+                                            record_gst_diagnostic(format!(
+                                                "NV12 motion extraction failed: {e:#}"
+                                            ));
+                                            valid = false;
+                                        }
+                                    }
+                                    // When streaming is inactive but Pass-1 found detections,
+                                    // enqueue the working BGR DtoH before Pass-2 so batched
+                                    // Pass-2 shares a single synchronization barrier.
+                                    if valid
+                                        && !need_stream
+                                        && !p1.is_empty()
+                                        && let Err(e) = eng.enqueue_nv12_work_bgr_readback(
+                                            mapped.y_ptr,
+                                            mapped.y_stride,
+                                            mapped.uv_ptr,
+                                            mapped.uv_stride,
+                                            mapped.width,
+                                            mapped.height,
+                                            mww,
+                                            mwh,
+                                            color,
+                                        )
+                                    {
+                                        record_gst_diagnostic(format!(
+                                            "NV12 BGR enqueue failed: {e:#}"
+                                        ));
+                                        valid = false;
+                                    }
                                     let (locked, hints) = reg.get_locked_and_dom_hints();
                                     let t_p2 = Instant::now();
                                     match refine_small_crates_nv12(
@@ -1101,21 +1143,8 @@ fn run_pipeline_loop(
                                     record_gst_diagnostic(format!("Pass-1 NV12 error: {e:#}"));
                                 }
                             }
-                            match eng.extract_nv12_motion_gray_160x120(
-                                mapped.y_ptr,
-                                mapped.y_stride,
-                                mapped.width,
-                                mapped.height,
-                                color.full_range,
-                            ) {
-                                Ok(g) => gray_160_opt = Some(g),
-                                Err(e) => {
-                                    record_gst_diagnostic(format!("NV12 motion extraction failed: {e:#}"));
-                                    valid = false;
-                                }
-                            }
                             // Packet-only clusters also need divider evidence, even without a viewer.
-                            if need_stream || !dets.is_empty() {
+                            if valid && (need_stream || !dets.is_empty()) {
                                 let bgr_res = match eng.take_nv12_work_bgr(mww, mwh) {
                                     Ok(Some(bgr)) => Ok(bgr),
                                     Ok(None) => eng.extract_nv12_bgr_crop(
@@ -1142,6 +1171,10 @@ fn run_pipeline_loop(
                                         valid &= dets.is_empty();
                                     }
                                 }
+                            }
+                            if let Err(e) = eng.finish_nv12_frame() {
+                                record_gst_diagnostic(format!("NV12 stream drain failed: {e:#}"));
+                                valid = false;
                             }
                             (mww, mwh)
                         }
