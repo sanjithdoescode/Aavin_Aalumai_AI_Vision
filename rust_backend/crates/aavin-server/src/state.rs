@@ -1563,7 +1563,7 @@ impl AppState {
     }
 
     pub fn build_stats_payload(&self) -> ProductionStats {
-        let gpu = self.gpu.sample(false);
+        let gpu = self.gpu.cached_sample();
         let subs = self.jpeg_hub.subscriber_count();
         let enc_fps = self.jpeg_hub.encode_fps();
         let allow_replay = self.effective_allow_replay_persistence();
@@ -1665,122 +1665,146 @@ impl AppState {
     }
 
     pub fn build_health_payload(&self) -> (bool, serde_json::Value) {
-        let gpu = self.gpu.sample(false);
+        self.build_health_payload_with_quarantine(|| {
+            serde_json::to_value(self.outbox.list_quarantined().unwrap_or_default())
+                .unwrap_or_else(|_| serde_json::json!([]))
+        })
+    }
+
+    fn build_health_payload_with_quarantine<F>(&self, list_quarantined: F) -> (bool, serde_json::Value)
+    where
+        F: FnOnce() -> serde_json::Value,
+    {
+        let gpu = self.gpu.cached_sample();
         let subs = self.jpeg_hub.subscriber_count();
         let enc_fps = py_round(self.jpeg_hub.encode_fps(), 1);
         let (p50_ms, p95_ms) = self.timings.inference_p50_p95();
         let stages = self.timings.snapshot();
-        let rt = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
-        let pipeline_status = rt.current_frame.pipeline_status.clone();
-        let pipeline_started = self.pipeline_started.load(Ordering::Acquire);
-        let pipeline_exited = self.pipeline_exited.load(Ordering::Acquire);
-        let shutting_down = self.shutting_down.load(Ordering::Acquire);
-        let infer_ok = self.cfg.no_infer
-            || matches!(
-                rt.inference_provider.as_str(),
-                "TensorRtFp16" | "Cuda"
-            );
-        let outbox_depth = self.outbox.depth();
-        let staging_depth = self.staging_depth();
-        let total_pending = outbox_depth.saturating_add(staging_depth);
-        let quarantined_cnt = self.outbox.quarantined_count();
-        let unresolved_cnt = self.outbox.unresolved_count();
-        let persistence_ok = rt.consecutive_db_failures < 3
-            && !self.journal_blocked.load(Ordering::Acquire)
-            && !self.worker_failed.load(Ordering::Acquire)
-            && quarantined_cnt == 0
-            && unresolved_cnt == 0;
-        let status_ok = (matches!(pipeline_status.as_str(), "LIVE" | "SIM" | "REPLAY") && rt.source_frame_id.is_some())
-            || (self.cfg.no_infer && !pipeline_started && pipeline_status == "starting");
-        let age_ms = rt.captured_at.map_or(rt.current_frame.frame_age_ms, |t| t.elapsed().as_secs_f64() * 1e3);
-        let frame_fresh = !rt.current_frame.is_stalled
-            && (!matches!(pipeline_status.as_str(), "LIVE" | "SIM" | "REPLAY")
-                || age_ms <= 5000.0);
-        let healthy = !shutting_down
-            && !pipeline_exited
-            && infer_ok
-            && persistence_ok
-            && status_ok
-            && frame_fresh;
         let pipe_err = self
             .pipeline_error
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone();
-        let mut payload = serde_json::json!({
-            "status": if healthy { "ok" } else { "degraded" },
-            "ready": healthy,
-            "live": !shutting_down && !pipeline_exited,
-            "pipeline_status": pipeline_status,
-            "decode_mode": rt.current_frame.decode_mode,
-            "capture_fps": rt.current_frame.capture_fps,
-            "source_fps": if pipeline_status == "STANDBY" { 0.0 } else { rt.current_frame.capture_fps },
-            "processed_fps": rt.current_frame.inference_fps,
-            "skipped_live_frames": rt.skipped_live_frames,
-            "source_frame_id": rt.source_frame_id,
-            "inference_provider": rt.inference_provider,
-            "inference_ready": infer_ok && !self.cfg.no_infer,
-            "persistence_ok": persistence_ok,
-            "consecutive_db_failures": rt.consecutive_db_failures,
-            "last_persist_error": rt.last_persist_error,
-            "pipeline_error": pipe_err,
-            "gpu_pipeline": rt.gpu_pipeline,
-            "stage_timings_ms": stages,
-            "capture_errors": rt.capture_errors,
-            "audit_errors": rt.audit_errors,
-            "inference_fps": rt.current_frame.inference_fps,
-            "inference_p50_ms": p50_ms,
-            "inference_p95_ms": p95_ms,
-            "encode_fps": enc_fps,
-            "stream_fps": if subs > 0 { enc_fps } else { 0.0 },
-            "frame_age_ms": py_round(age_ms, 1),
-            "rtsp_reconnect_count": rt.rtsp_reconnect_count,
-            "snapshot_queue_depth": self.snapshot_writer.queue_depth(),
-            "db_write_ms": self.db.last_write_ms(),
-            "strict_counting": rt.strict_counting,
-            "error_correction_enabled": rt.error_correction_enabled,
-            "roi_margin": rt.roi_margin,
-            "gpu_vram_mb": gpu.used_mb,
-            "gpu_total_mb": gpu.total_mb,
-            "gpu_name": gpu.name,
-            "model_mode": rt.model_mode,
-            "subscribers": subs,
-            "source_kind": match rt.camera_index.as_str() {
-                "cctv" => "cctv",
-                "-1" => "sim",
-                s if s.starts_with("file:") => "video",
-                s if s.starts_with("rtsp://") => "cctv",
-                _ => "camera",
-            },
-            "active_source": rt.active_source_label,
-            "app_version": APP_VERSION,
-        });
-        payload["pending_inspections"] = total_pending.into();
-        payload["staging_queue_depth"] = staging_depth.into();
-        payload["staging_capacity"] = STAGING_CAPACITY.into();
-        payload["staging_backpressure_events"] = self.staging_backpressure_events().into();
-        payload["staging_retries"] = self.staging_retries().into();
-        payload["journal_capacity"] = OUTBOX_CAPACITY.into();
-        payload["journal_warning"] = (total_pending >= OUTBOX_WARN_THRESHOLD).into();
-        payload["journal_paused"] = (total_pending >= OUTBOX_CAPACITY || self.journal_blocked.load(Ordering::Acquire)).into();
-        payload["journal_blocked"] = self.journal_blocked.load(Ordering::Acquire).into();
-        payload["quarantined_outbox_count"] = quarantined_cnt.into();
+        let pipeline_started = self.pipeline_started.load(Ordering::Acquire);
+        let pipeline_exited = self.pipeline_exited.load(Ordering::Acquire);
+        let shutting_down = self.shutting_down.load(Ordering::Acquire);
+        let journal_blocked = self.journal_blocked.load(Ordering::Acquire);
+        let worker_failed = self.worker_failed.load(Ordering::Acquire);
+        let settings_revision = self.settings_revision.load(Ordering::Acquire);
+        let outbox_depth = self.outbox.depth();
+        let staging_depth = self.staging_depth();
+        let total_pending = outbox_depth.saturating_add(staging_depth);
+        let quarantined_cnt = self.outbox.quarantined_count();
+        let unresolved_cnt = self.outbox.unresolved_count();
+        let allow_replay = self.effective_allow_replay_persistence();
+
+        let (healthy, mut payload) = {
+            let rt = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
+            let pipeline_status = rt.current_frame.pipeline_status.clone();
+            let infer_ok = self.cfg.no_infer
+                || matches!(
+                    rt.inference_provider.as_str(),
+                    "TensorRtFp16" | "Cuda"
+                );
+            let persistence_ok = rt.consecutive_db_failures < 3
+                && !journal_blocked
+                && !worker_failed
+                && quarantined_cnt == 0
+                && unresolved_cnt == 0;
+            let status_ok = (matches!(pipeline_status.as_str(), "LIVE" | "SIM" | "REPLAY")
+                && rt.source_frame_id.is_some())
+                || (self.cfg.no_infer && !pipeline_started && pipeline_status == "starting");
+            let age_ms = rt.captured_at.map_or(rt.current_frame.frame_age_ms, |t| {
+                t.elapsed().as_secs_f64() * 1e3
+            });
+            let frame_fresh = !rt.current_frame.is_stalled
+                && (!matches!(pipeline_status.as_str(), "LIVE" | "SIM" | "REPLAY")
+                    || age_ms <= 5000.0);
+            let healthy = !shutting_down
+                && !pipeline_exited
+                && infer_ok
+                && persistence_ok
+                && status_ok
+                && frame_fresh;
+            let mut payload = serde_json::json!({
+                "status": if healthy { "ok" } else { "degraded" },
+                "ready": healthy,
+                "live": !shutting_down && !pipeline_exited,
+                "pipeline_status": pipeline_status,
+                "decode_mode": rt.current_frame.decode_mode,
+                "capture_fps": rt.current_frame.capture_fps,
+                "source_fps": if pipeline_status == "STANDBY" { 0.0 } else { rt.current_frame.capture_fps },
+                "processed_fps": rt.current_frame.inference_fps,
+                "skipped_live_frames": rt.skipped_live_frames,
+                "source_frame_id": rt.source_frame_id,
+                "inference_provider": rt.inference_provider,
+                "inference_ready": infer_ok && !self.cfg.no_infer,
+                "persistence_ok": persistence_ok,
+                "consecutive_db_failures": rt.consecutive_db_failures,
+                "last_persist_error": rt.last_persist_error,
+                "pipeline_error": pipe_err,
+                "gpu_pipeline": rt.gpu_pipeline,
+                "stage_timings_ms": stages,
+                "capture_errors": rt.capture_errors,
+                "audit_errors": rt.audit_errors,
+                "inference_fps": rt.current_frame.inference_fps,
+                "inference_p50_ms": p50_ms,
+                "inference_p95_ms": p95_ms,
+                "encode_fps": enc_fps,
+                "stream_fps": if subs > 0 { enc_fps } else { 0.0 },
+                "frame_age_ms": py_round(age_ms, 1),
+                "rtsp_reconnect_count": rt.rtsp_reconnect_count,
+                "snapshot_queue_depth": self.snapshot_writer.queue_depth(),
+                "db_write_ms": self.db.last_write_ms(),
+                "strict_counting": rt.strict_counting,
+                "error_correction_enabled": rt.error_correction_enabled,
+                "roi_margin": rt.roi_margin,
+                "gpu_vram_mb": gpu.used_mb,
+                "gpu_total_mb": gpu.total_mb,
+                "gpu_name": gpu.name,
+                "model_mode": rt.model_mode,
+                "subscribers": subs,
+                "source_kind": match rt.camera_index.as_str() {
+                    "cctv" => "cctv",
+                    "-1" => "sim",
+                    s if s.starts_with("file:") => "video",
+                    s if s.starts_with("rtsp://") => "cctv",
+                    _ => "camera",
+                },
+                "active_source": rt.active_source_label,
+                "app_version": APP_VERSION,
+            });
+            payload["pending_inspections"] = total_pending.into();
+            payload["staging_queue_depth"] = staging_depth.into();
+            payload["staging_capacity"] = STAGING_CAPACITY.into();
+            payload["staging_backpressure_events"] = self.staging_backpressure_events().into();
+            payload["staging_retries"] = self.staging_retries().into();
+            payload["journal_capacity"] = OUTBOX_CAPACITY.into();
+            payload["journal_warning"] = (total_pending >= OUTBOX_WARN_THRESHOLD).into();
+            payload["journal_paused"] = (total_pending >= OUTBOX_CAPACITY || journal_blocked).into();
+            payload["journal_blocked"] = journal_blocked.into();
+            payload["quarantined_outbox_count"] = quarantined_cnt.into();
+            payload["unresolved_exits"] = unresolved_cnt.into();
+            payload["settings_revision"] = settings_revision.into();
+            payload["source_generation"] = rt.source_generation.into();
+            payload["source_state"] = rt.source_state.clone().into();
+            payload["counting_active"] =
+                (healthy && matches!(pipeline_status.as_str(), "LIVE" | "SIM" | "REPLAY")).into();
+            payload["snapshot_failures"] = self.snapshot_writer.failure_count().into();
+            payload["logging_eligible"] = (rt.source_logging_eligible || allow_replay).into();
+            payload["effective_error_correction"] =
+                (rt.error_correction_enabled && !rt.strict_counting).into();
+            payload["conveyor_axis"] = self.cfg.conveyor_axis.clone().into();
+            payload["belt_direction"] = self.cfg.belt_direction.clone().into();
+            (healthy, payload)
+        };
+
+        // Release `self.runtime` before any synchronous SQLite outbox query.
         payload["corrupt_pending"] = if quarantined_cnt > 0 {
-            serde_json::to_value(self.outbox.list_quarantined().unwrap_or_default())
-                .unwrap_or_else(|_| serde_json::json!([]))
+            list_quarantined()
         } else {
             serde_json::json!([])
         };
-        payload["unresolved_exits"] = unresolved_cnt.into();
-        payload["settings_revision"] = self.settings_revision.load(Ordering::Acquire).into();
-        payload["source_generation"] = rt.source_generation.into();
-        payload["source_state"] = rt.source_state.clone().into();
-        payload["counting_active"] = (healthy && matches!(pipeline_status.as_str(), "LIVE" | "SIM" | "REPLAY")).into();
-        payload["snapshot_failures"] = self.snapshot_writer.failure_count().into();
-        payload["logging_eligible"] = (rt.source_logging_eligible || self.effective_allow_replay_persistence()).into();
-        payload["effective_error_correction"] = (rt.error_correction_enabled && !rt.strict_counting).into();
-        payload["conveyor_axis"] = self.cfg.conveyor_axis.clone().into();
-        payload["belt_direction"] = self.cfg.belt_direction.clone().into();
         (healthy, payload)
     }
 
@@ -1806,6 +1830,48 @@ impl AppState {
             db_last_write_ms: Some(self.db.last_write_ms()),
         }
     }
+}
+
+/// Spawn a background task that refreshes cached NVML GPU telemetry on `spawn_blocking`
+/// every `period` and exits promptly when `state.shutdown_tx` signals shutdown.
+pub fn spawn_gpu_poller(state: Arc<AppState>, period: Duration) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut shutdown_rx = state.shutdown_tx.subscribe();
+        if *shutdown_rx.borrow() {
+            return;
+        }
+        let start = tokio::time::Instant::now() + period;
+        let mut interval = tokio::time::interval_at(start, period);
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            tokio::select! {
+                biased;
+                changed = shutdown_rx.changed() => {
+                    if changed.is_err() || *shutdown_rx.borrow() {
+                        break;
+                    }
+                }
+                _ = interval.tick() => {
+                    if *shutdown_rx.borrow() {
+                        break;
+                    }
+                    let poll_state = state.clone();
+                    let mut blocking = tokio::task::spawn_blocking(move || {
+                        poll_state.gpu.refresh();
+                    });
+                    tokio::select! {
+                        biased;
+                        changed = shutdown_rx.changed() => {
+                            if changed.is_err() || *shutdown_rx.borrow() {
+                                break;
+                            }
+                        }
+                        _ = &mut blocking => {}
+                    }
+                }
+            }
+        }
+    })
 }
 
 impl Drop for AppState {
@@ -1943,6 +2009,57 @@ mod tests {
         let second = state.reconcile_shift_logs_if_needed_with(|| Ok(1)).unwrap();
         assert_eq!(second, 1);
         assert!(!state.is_csv_reconcile_needed());
+
+        drop(state);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn build_health_payload_releases_runtime_lock_before_outbox_query() {
+        let (state, dir) = test_state("health_lock_release");
+
+        // Insert a corrupt pending row and pop once so it moves into quarantine (quarantined_cnt > 0).
+        {
+            let conn = rusqlite::Connection::open(dir.join("pending_inspections.db")).unwrap();
+            conn.execute(
+                "INSERT INTO pending(id, crate_id, shift_id, observed, record, width, height, bgr)
+                 VALUES (1, 'CR-LOCK-TEST', 1, ?, '{bad-json', 0, 0, NULL)",
+                [chrono::Local::now().to_rfc3339()],
+            )
+            .unwrap();
+        }
+        let _ = state.outbox.next_valid_or_quarantine().unwrap();
+        assert_eq!(state.outbox.quarantined_count(), 1);
+
+        let entered = Arc::new(Barrier::new(2));
+        let release = Arc::new(Barrier::new(2));
+        let state_bg = state.clone();
+        let e_bg = entered.clone();
+        let r_bg = release.clone();
+        let handle = std::thread::spawn(move || {
+            state_bg.build_health_payload_with_quarantine(|| {
+                e_bg.wait();
+                r_bg.wait();
+                serde_json::to_value(state_bg.outbox.list_quarantined().unwrap_or_default())
+                    .unwrap_or_else(|_| serde_json::json!([]))
+            })
+        });
+
+        // Wait until `build_health_payload` has reached the outbox query callback.
+        entered.wait();
+        assert!(
+            state.runtime.try_lock().is_ok(),
+            "self.runtime must be released before outbox.list_quarantined() runs"
+        );
+        release.wait();
+
+        let (healthy, payload) = handle.join().unwrap();
+        assert!(!healthy);
+        assert_eq!(payload["quarantined_outbox_count"], 1);
+        assert_eq!(
+            payload["corrupt_pending"].as_array().map(|a| a.len()),
+            Some(1)
+        );
 
         drop(state);
         let _ = std::fs::remove_dir_all(&dir);

@@ -203,7 +203,14 @@ async fn auth_logout() -> Response {
     resp
 }
 
-fn safe_join(root: &Path, raw_rel: &str) -> Option<PathBuf> {
+async fn is_file_async(path: &Path) -> bool {
+    tokio::fs::metadata(path)
+        .await
+        .map(|m| m.is_file())
+        .unwrap_or(false)
+}
+
+async fn safe_join(root: &Path, raw_rel: &str) -> Option<PathBuf> {
     if raw_rel.is_empty() || raw_rel.contains('\0') {
         return None;
     }
@@ -214,9 +221,9 @@ fn safe_join(root: &Path, raw_rel: &str) -> Option<PathBuf> {
     {
         return None;
     }
-    let root_canon = std::fs::canonicalize(root).ok()?;
-    let target = std::fs::canonicalize(root_canon.join(rel)).ok()?;
-    if !target.starts_with(&root_canon) || !target.is_file() {
+    let root_canon = tokio::fs::canonicalize(root).await.ok()?;
+    let target = tokio::fs::canonicalize(root_canon.join(rel)).await.ok()?;
+    if !target.starts_with(&root_canon) || !is_file_async(&target).await {
         return None;
     }
     Some(target)
@@ -239,7 +246,7 @@ async fn serve_file_with_cache(path: PathBuf, cache_control: &'static str) -> Re
 
 async fn serve_index(State(state): State<Arc<AppState>>) -> Response {
     let p = state.cfg.frontend_dist.join("index.html");
-    if p.is_file() {
+    if is_file_async(&p).await {
         serve_file_with_cache(p, "no-cache").await
     } else {
         (StatusCode::NOT_FOUND, "frontend dist index.html not found").into_response()
@@ -248,7 +255,7 @@ async fn serve_index(State(state): State<Arc<AppState>>) -> Response {
 
 async fn serve_monitor(State(state): State<Arc<AppState>>) -> Response {
     let p = state.cfg.frontend_dist.join("monitor.html");
-    if p.is_file() {
+    if is_file_async(&p).await {
         serve_file_with_cache(p, "no-cache").await
     } else {
         (StatusCode::NOT_FOUND, "frontend dist monitor.html not found").into_response()
@@ -260,7 +267,7 @@ async fn serve_asset(
     AxumPath(filename): AxumPath<String>,
 ) -> Response {
     let assets_dir = state.cfg.frontend_dist.join("assets");
-    match safe_join(&assets_dir, &filename) {
+    match safe_join(&assets_dir, &filename).await {
         Some(p) => serve_file_with_cache(p, "public, max-age=31536000, immutable").await,
         None => StatusCode::NOT_FOUND.into_response(),
     }
@@ -273,7 +280,7 @@ async fn serve_snapshot(
     if filename.contains('/') || filename.contains('\\') {
         return StatusCode::NOT_FOUND.into_response();
     }
-    match safe_join(&state.cfg.snapshot_dir, &filename) {
+    match safe_join(&state.cfg.snapshot_dir, &filename).await {
         Some(p) => serve_file_with_cache(p, "public, max-age=86400").await,
         None => StatusCode::NOT_FOUND.into_response(),
     }
@@ -290,7 +297,7 @@ async fn spa_fallback(State(state): State<Arc<AppState>>, uri: Uri) -> Response 
         return StatusCode::NOT_FOUND.into_response();
     }
     if !rel.is_empty()
-        && let Some(p) = safe_join(&state.cfg.frontend_dist, rel)
+        && let Some(p) = safe_join(&state.cfg.frontend_dist, rel).await
     {
         let cache = if p.extension().and_then(|e| e.to_str()) == Some("html") {
             "no-cache"
@@ -300,7 +307,7 @@ async fn spa_fallback(State(state): State<Arc<AppState>>, uri: Uri) -> Response 
         return serve_file_with_cache(p, cache).await;
     }
     let idx = state.cfg.frontend_dist.join("index.html");
-    if idx.is_file() {
+    if is_file_async(&idx).await {
         serve_file_with_cache(idx, "no-cache").await
     } else {
         StatusCode::NOT_FOUND.into_response()
@@ -427,7 +434,11 @@ async fn livez(State(state): State<Arc<AppState>>) -> Response {
 }
 
 async fn healthz(State(state): State<Arc<AppState>>) -> Response {
-    let (healthy, payload) = state.build_health_payload();
+    let Ok((healthy, payload)) =
+        tokio::task::spawn_blocking(move || state.build_health_payload()).await
+    else {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    };
     let code = if healthy {
         StatusCode::OK
     } else {
@@ -594,6 +605,13 @@ fn sanitize_upload_filename(raw: &str) -> String {
         .to_string()
 }
 
+async fn free_disk_bytes_async(dir: PathBuf) -> Option<u64> {
+    tokio::task::spawn_blocking(move || free_disk_bytes(&dir))
+        .await
+        .ok()
+        .flatten()
+}
+
 fn upload_dir_bytes_excluding(dir: &Path, target: &Path) -> u64 {
     let Ok(rd) = std::fs::read_dir(dir) else {
         return 0;
@@ -618,11 +636,36 @@ fn upload_dir_bytes_excluding(dir: &Path, target: &Path) -> u64 {
     sum
 }
 
-// Clean up a cancelled multipart stream as well as ordinary I/O failures.
-struct PartialUpload(PathBuf);
+async fn upload_dir_bytes_excluding_async(dir: PathBuf, target: PathBuf) -> u64 {
+    tokio::task::spawn_blocking(move || upload_dir_bytes_excluding(&dir, &target))
+        .await
+        .unwrap_or(0)
+}
+
+// Clean up a cancelled multipart stream off Tokio worker threads.
+struct PartialUpload(Option<PathBuf>);
+
+impl PartialUpload {
+    fn new(path: PathBuf) -> Self {
+        Self(Some(path))
+    }
+
+    fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
+
 impl Drop for PartialUpload {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
+        if let Some(path) = self.0.take() {
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                handle.spawn_blocking(move || {
+                    let _ = std::fs::remove_file(path);
+                });
+            } else {
+                let _ = std::fs::remove_file(path);
+            }
+        }
     }
 }
 
@@ -682,7 +725,7 @@ async fn upload_video(
                 .into_response();
         }
 
-        if let Some(free) = free_disk_bytes(&state.cfg.upload_dir)
+        if let Some(free) = free_disk_bytes_async(state.cfg.upload_dir.clone()).await
             && free <= state.cfg.min_free_disk_bytes
         {
             return (
@@ -696,7 +739,8 @@ async fn upload_video(
         }
 
         let target = state.cfg.upload_dir.join(&clean);
-        let base_dir_used = upload_dir_bytes_excluding(&state.cfg.upload_dir, &target);
+        let base_dir_used =
+            upload_dir_bytes_excluding_async(state.cfg.upload_dir.clone(), target.clone()).await;
         if base_dir_used >= state.cfg.max_upload_dir_bytes {
             return (
                 StatusCode::INSUFFICIENT_STORAGE,
@@ -724,8 +768,10 @@ async fn upload_video(
             }
         };
 
-        let _partial = PartialUpload(tmp.clone());
-        let available = free_disk_bytes(&state.cfg.upload_dir).unwrap_or(0)
+        let mut partial = PartialUpload::new(tmp.clone());
+        let available = free_disk_bytes_async(state.cfg.upload_dir.clone())
+            .await
+            .unwrap_or(0)
             .saturating_sub(state.cfg.min_free_disk_bytes);
         let mut total = 0usize;
         loop {
@@ -734,6 +780,7 @@ async fn upload_video(
                     total += chunk.len();
                     if total > MAX_UPLOAD_BYTES {
                         let _ = tokio::fs::remove_file(&tmp).await;
+                        partial.disarm();
                         return (
                             StatusCode::PAYLOAD_TOO_LARGE,
                             axum::Json(serde_json::json!({
@@ -745,6 +792,7 @@ async fn upload_video(
                     }
                     if total as u64 > available || base_dir_used.saturating_add(total as u64) > state.cfg.max_upload_dir_bytes {
                         let _ = tokio::fs::remove_file(&tmp).await;
+                        partial.disarm();
                         return (
                             StatusCode::INSUFFICIENT_STORAGE,
                             axum::Json(serde_json::json!({
@@ -756,6 +804,7 @@ async fn upload_video(
                     }
                     if let Err(e) = file.write_all(&chunk).await {
                         let _ = tokio::fs::remove_file(&tmp).await;
+                        partial.disarm();
                         return (
                             StatusCode::INTERNAL_SERVER_ERROR,
                             axum::Json(serde_json::json!({ "success": false, "message": format!("write failed: {e}") })),
@@ -766,6 +815,7 @@ async fn upload_video(
                 Ok(None) => break,
                 Err(e) => {
                     let _ = tokio::fs::remove_file(&tmp).await;
+                    partial.disarm();
                     return (
                         StatusCode::BAD_REQUEST,
                         axum::Json(serde_json::json!({ "success": false, "message": format!("upload stream error: {e}") })),
@@ -774,11 +824,12 @@ async fn upload_video(
                 }
             }
         }
-        if let Some(free_after) = free_disk_bytes(&state.cfg.upload_dir)
+        if let Some(free_after) = free_disk_bytes_async(state.cfg.upload_dir.clone()).await
             && free_after < state.cfg.min_free_disk_bytes
         {
             drop(file);
             let _ = tokio::fs::remove_file(&tmp).await;
+            partial.disarm();
             return (
                 StatusCode::INSUFFICIENT_STORAGE,
                 axum::Json(serde_json::json!({
@@ -790,6 +841,7 @@ async fn upload_video(
         }
         if let Err(e) = file.flush().await {
             let _ = tokio::fs::remove_file(&tmp).await;
+            partial.disarm();
             return (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 axum::Json(serde_json::json!({ "success": false, "message": format!("flush failed: {e}") })),
@@ -800,12 +852,14 @@ async fn upload_video(
 
         if let Err(e) = tokio::fs::rename(&tmp, &target).await {
             let _ = tokio::fs::remove_file(&tmp).await;
+            partial.disarm();
             return (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 axum::Json(serde_json::json!({ "success": false, "message": format!("rename failed: {e}") })),
             )
                 .into_response();
         }
+        partial.disarm();
         saved_name = Some(clean);
         break;
     }
@@ -1133,8 +1187,15 @@ async fn list_quarantined_outbox(
     if let Err(resp) = require_operator_auth(&state, &headers) {
         return resp;
     }
-    let q = state.outbox.list_quarantined().unwrap_or_default();
-    let u = state.outbox.list_unresolved_exits().unwrap_or_default();
+    let Ok((q, u)) = tokio::task::spawn_blocking(move || {
+        let q = state.outbox.list_quarantined().unwrap_or_default();
+        let u = state.outbox.list_unresolved_exits().unwrap_or_default();
+        (q, u)
+    })
+    .await
+    else {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    };
     axum::Json(serde_json::json!({
         "quarantined": q,
         "unresolved_exits": u,
@@ -1160,16 +1221,26 @@ async fn resolve_quarantined_outbox(
     }
     let action = body.action.trim().to_ascii_lowercase();
     if action == "replay" {
-        let Some(ref record_json) = body.record_json else {
+        let Some(record_json) = body.0.record_json else {
             return (
                 StatusCode::BAD_REQUEST,
                 axum::Json(serde_json::json!({"success": false, "message": "record_json required"})),
             )
                 .into_response();
         };
-        return match state.outbox.replay_quarantined(&crate_id, record_json) {
-            Ok(()) => {
+        let Ok((crate_id, res)) = tokio::task::spawn_blocking(move || {
+            let res = state.outbox.replay_quarantined(&crate_id, &record_json);
+            if res.is_ok() {
                 state.wake_persistence_worker();
+            }
+            (crate_id, res)
+        })
+        .await
+        else {
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        };
+        return match res {
+            Ok(()) => {
                 axum::Json(serde_json::json!({"success": true, "action": "replayed", "crate_id": crate_id})).into_response()
             }
             Err(e) => (
@@ -1181,19 +1252,28 @@ async fn resolve_quarantined_outbox(
     }
     if action == "acknowledge_unresolved" {
         let note = body
+            .0
             .note
-            .as_deref()
-            .unwrap_or("operator acknowledged unresolved quarantine");
-        return match state
-            .outbox
-            .acknowledge_unresolved_quarantined(&crate_id, note)
-        {
-            Ok(()) => {
+            .unwrap_or_else(|| "operator acknowledged unresolved quarantine".to_string());
+        let Ok((crate_id, res)) = tokio::task::spawn_blocking(move || {
+            let res = state
+                .outbox
+                .acknowledge_unresolved_quarantined(&crate_id, &note);
+            if res.is_ok() {
                 state.add_alert(
                     format!("Operator acknowledged unresolved outbox entry {crate_id}: {note}"),
                     "warn",
                     Some(&crate_id),
                 );
+            }
+            (crate_id, res)
+        })
+        .await
+        else {
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        };
+        return match res {
+            Ok(()) => {
                 axum::Json(serde_json::json!({"success": true, "action": "acknowledged_unresolved", "crate_id": crate_id})).into_response()
             }
             Err(e) => (
@@ -1265,9 +1345,17 @@ async fn logs_export(
     State(state): State<Arc<AppState>>,
     Query(q): Query<LogFolderQuery>,
 ) -> Response {
-    let Some(csv_path) =
-        resolve_shift_csv_path(&state.cfg.logs_dir, &q.month, &q.week, &q.day, &q.shift)
-    else {
+    let logs_dir = state.cfg.logs_dir.clone();
+    let month = q.month.clone();
+    let week = q.week.clone();
+    let day = q.day.clone();
+    let shift = q.shift.clone();
+    let Some(csv_path) = tokio::task::spawn_blocking(move || {
+        resolve_shift_csv_path(&logs_dir, &month, &week, &day, &shift)
+    })
+    .await
+    .ok()
+    .flatten() else {
         return (
             StatusCode::NOT_FOUND,
             "No audit logs available for this shift folder.",
