@@ -3,6 +3,16 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { describe, it, expect } from 'vitest';
 
+const INITIAL_JS_BUDGET_BYTES = 400_000;
+
+function extractInitialJsRefs(html) {
+  return [
+    ...html.matchAll(
+      /<(?:script[^>]+type="module"[^>]+src|link[^>]+rel="modulepreload"[^>]+href)="(\/assets\/[^"]+\.js)"/g,
+    ),
+  ].map((m) => m[1]);
+}
+
 describe('production dist bundle checks', () => {
   const distDir = path.resolve(import.meta.dirname, '../../dist');
 
@@ -30,5 +40,35 @@ describe('production dist bundle checks', () => {
     const motionFeaturesChunk = assets.find((f) => /^motion-features-.*\.js$/.test(f));
     expect(motionFeaturesChunk).toBeDefined();
     expect(indexHtml).not.toContain(motionFeaturesChunk);
+  });
+
+  it('keeps initial JS in dist/index.html within the 400 KB budget and excludes deferred UI and motion runtimes', () => {
+    const indexHtmlPath = path.join(distDir, 'index.html');
+    expect(fs.existsSync(indexHtmlPath)).toBe(true);
+    const indexHtml = fs.readFileSync(indexHtmlPath, 'utf8');
+
+    const jsRefs = extractInitialJsRefs(indexHtml);
+    expect(jsRefs.length).toBeGreaterThan(0);
+
+    let totalBytes = 0;
+    for (const ref of jsRefs) {
+      const filePath = path.join(distDir, ref.slice(1));
+      const stat = fs.statSync(filePath);
+      totalBytes += stat.size;
+
+      const chunkContent = fs.readFileSync(filePath, 'utf8');
+      // Exclude sonner
+      expect(chunkContent).not.toMatch(/data-sonner-toaster|sonner-loading-wrapper/);
+      // Exclude figma-squircle
+      expect(chunkContent).not.toMatch(/cornerSmoothing|getSvgPath/);
+      // Exclude @radix-ui/react-dropdown-menu
+      expect(chunkContent).not.toMatch(/DropdownMenuContent|radix-dropdown-menu/);
+      // Exclude @radix-ui/react-alert-dialog
+      expect(chunkContent).not.toMatch(/AlertDialogContent|radix-alert-dialog/);
+      // Exclude motion/react runtime
+      expect(chunkContent).not.toMatch(/framer-motion|LazyMotion|AnimatePresence|whileTap|layoutDependency|useMotionValue/);
+    }
+
+    expect(totalBytes).toBeLessThanOrEqual(INITIAL_JS_BUDGET_BYTES);
   });
 });

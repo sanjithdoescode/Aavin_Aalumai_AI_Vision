@@ -2,21 +2,17 @@
 // beui.dev/components/motion/button/base
 
 import {
-  AnimatePresence,
-  type HTMLMotionProps,
-  m,
-  useReducedMotion,
-} from "motion/react";
-import {
   forwardRef,
+  type ComponentPropsWithoutRef,
+  type CSSProperties,
   type MouseEvent,
   type PointerEvent,
   type ReactNode,
   useCallback,
+  useEffect,
   useRef,
   useState,
 } from "react";
-import { EASE_OUT, SPRING_PRESS } from "@/lib/ease";
 import { useSound } from "@/lib/sound";
 import { pressSound } from "@/lib/sounds/press";
 import { cn } from "@/lib/utils";
@@ -25,7 +21,7 @@ export type ButtonVariant = "primary" | "secondary" | "ghost" | "outline";
 export type ButtonSize = "sm" | "md" | "lg" | "icon";
 
 export interface ButtonProps extends Omit<
-  HTMLMotionProps<"button">,
+  ComponentPropsWithoutRef<"button">,
   "children"
 > {
   /** Visual style: filled, card, ghost or outline. Default: "primary" */
@@ -42,7 +38,7 @@ export interface ButtonProps extends Omit<
 }
 
 export interface ButtonLinkProps extends Omit<
-  HTMLMotionProps<"a">,
+  ComponentPropsWithoutRef<"a">,
   "children"
 > {
   /** Visual style: filled, card, ghost or outline. Default: "primary" */
@@ -71,6 +67,16 @@ const SIZE_CLASS: Record<ButtonSize, string> = {
   icon: "h-8 w-8 rounded-full",
 };
 
+const PRESS_CLASS =
+  "transition-[color,background-color,border-color,transform] duration-150 ease-[cubic-bezier(0.16,1,0.3,1)] active:scale-[var(--btn-press-scale,0.97)] motion-reduce:transition-none motion-reduce:active:scale-100";
+
+function prefersReducedMotion(): boolean {
+  if (typeof window === "undefined" || typeof window.matchMedia !== "function") {
+    return false;
+  }
+  return window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+}
+
 export const Button = forwardRef<HTMLButtonElement, ButtonProps>(
   function Button(
     {
@@ -80,17 +86,28 @@ export const Button = forwardRef<HTMLButtonElement, ButtonProps>(
       ripple = false,
       sound = false,
       className,
+      style,
       children,
       onPointerDown,
       onClick,
+      type = "button",
       ...rest
     },
     ref,
   ) {
-    const reduce = useReducedMotion();
     const [ripples, setRipples] = useState<Ripple[]>([]);
     const nextId = useRef(0);
+    const timersRef = useRef<number[]>([]);
     const play = useSound(pressSound, { enabled: sound });
+
+    useEffect(() => {
+      return () => {
+        for (const timer of timersRef.current) {
+          window.clearTimeout(timer);
+        }
+        timersRef.current = [];
+      };
+    }, []);
 
     const handleClick = useCallback(
       (event: MouseEvent<HTMLButtonElement>) => {
@@ -104,9 +121,9 @@ export const Button = forwardRef<HTMLButtonElement, ButtonProps>(
     const handlePointerDown = useCallback(
       (event: PointerEvent<HTMLButtonElement>) => {
         play();
-        if (ripple && !reduce) {
+        if (ripple && !prefersReducedMotion()) {
           const rect = event.currentTarget.getBoundingClientRect();
-          const size = Math.max(rect.width, rect.height) * 2;
+          const rippleSize = Math.max(rect.width, rect.height) * 2;
           const id = nextId.current++;
           setRipples((prev) => [
             ...prev,
@@ -114,28 +131,36 @@ export const Button = forwardRef<HTMLButtonElement, ButtonProps>(
               id,
               x: event.clientX - rect.left,
               y: event.clientY - rect.top,
-              size,
+              size: rippleSize,
             },
           ]);
+          const timer = window.setTimeout(() => {
+            setRipples((prev) => prev.filter((item) => item.id !== id));
+          }, 800);
+          timersRef.current.push(timer);
         }
         onPointerDown?.(event);
       },
-      [ripple, reduce, onPointerDown, play],
+      [ripple, onPointerDown, play],
     );
+
+    const mergedStyle: CSSProperties =
+      pressScale !== 0.97
+        ? ({ ...style, "--btn-press-scale": String(pressScale) } as CSSProperties)
+        : (style ?? {});
 
     return (
       // Hover changes colour only: a hover scale blurs the label, and buttons
       // are hovered far too often for movement to earn its place.
-      <m.button
+      <button
         ref={ref}
-        type="button"
-        whileTap={reduce ? undefined : { scale: pressScale }}
-        transition={SPRING_PRESS}
+        type={type}
         onPointerDown={handlePointerDown}
         onClick={handleClick}
+        style={mergedStyle}
         className={cn(
           "inline-flex items-center justify-center font-medium select-none",
-          "transition-colors",
+          PRESS_CLASS,
           "disabled:pointer-events-none disabled:opacity-50",
           ripple && "relative overflow-hidden",
           VARIANT_CLASS[variant],
@@ -144,35 +169,26 @@ export const Button = forwardRef<HTMLButtonElement, ButtonProps>(
         )}
         {...rest}
       >
-        {ripple && !reduce ? (
+        {ripple && ripples.length > 0 ? (
           <span className="pointer-events-none absolute inset-0 overflow-hidden rounded-[inherit]">
-            <AnimatePresence>
-              {ripples.map((r) => (
-                <m.span
-                  key={r.id}
-                  className="absolute rounded-full bg-current"
-                  style={{
-                    left: r.x,
-                    top: r.y,
-                    width: r.size,
-                    height: r.size,
-                    x: "-50%",
-                    y: "-50%",
-                  }}
-                  initial={{ scale: 0.05, opacity: 0.3 }}
-                  animate={{ scale: 1, opacity: 0 }}
-                  exit={{ opacity: 0 }}
-                  transition={{ duration: 0.8, ease: EASE_OUT }}
-                  onAnimationComplete={() =>
-                    setRipples((prev) => prev.filter((x) => x.id !== r.id))
-                  }
-                />
-              ))}
-            </AnimatePresence>
+            {ripples.map((r) => (
+              <span
+                key={r.id}
+                className="absolute rounded-full bg-current opacity-0 motion-reduce:hidden"
+                style={{
+                  left: r.x,
+                  top: r.y,
+                  width: r.size,
+                  height: r.size,
+                  transform: "translate(-50%, -50%) scale(1)",
+                  animation: "ping 800ms cubic-bezier(0.16, 1, 0.3, 1) forwards",
+                }}
+              />
+            ))}
           </span>
         ) : null}
         {children}
-      </m.button>
+      </button>
     );
   },
 );
@@ -184,21 +200,24 @@ export const ButtonLink = forwardRef<HTMLAnchorElement, ButtonLinkProps>(
       size = "md",
       pressScale = 0.97,
       className,
+      style,
       children,
       ...rest
     },
     ref,
   ) {
-    const reduce = useReducedMotion();
+    const mergedStyle: CSSProperties =
+      pressScale !== 0.97
+        ? ({ ...style, "--btn-press-scale": String(pressScale) } as CSSProperties)
+        : (style ?? {});
 
     return (
-      <m.a
+      <a
         ref={ref}
-        whileTap={reduce ? undefined : { scale: pressScale }}
-        transition={SPRING_PRESS}
+        style={mergedStyle}
         className={cn(
           "inline-flex items-center justify-center font-medium select-none",
-          "transition-colors",
+          PRESS_CLASS,
           VARIANT_CLASS[variant],
           SIZE_CLASS[size],
           className,
@@ -206,7 +225,7 @@ export const ButtonLink = forwardRef<HTMLAnchorElement, ButtonLinkProps>(
         {...rest}
       >
         {children}
-      </m.a>
+      </a>
     );
   },
 );

@@ -1,6 +1,5 @@
-import { memo, useRef, useState } from 'react';
+import { lazy, memo, Suspense, useCallback, useEffect, useRef, useState } from 'react';
 import { AlertOctagon, AlertTriangle, Camera, CameraOff, CheckCircle2, Eye, Lock, PlayCircle, RotateCcw, ScanLine, Sparkles } from 'lucide-react';
-import { DashboardConfirmDialog } from '@/components/block/dashboard-shell';
 import { Button } from '@/components/motion/button/base';
 import { AnimatedCounter } from '@/components/ui/animated-counter';
 import { useCameraFeed } from '../hooks/useCameraFeed';
@@ -307,6 +306,19 @@ const LiveVerdictPanel = memo(function LiveVerdictPanel({
   );
 });
 
+const LazyDashboardConfirmDialog = lazy(() =>
+  import('@/components/block/dashboard-confirm-dialog').then((mod) => ({
+    default: mod.DashboardConfirmDialog,
+  })),
+);
+
+function DialogReadySignal({ onReady }: { onReady: () => void }) {
+  useEffect(() => {
+    onReady();
+  }, [onReady]);
+  return null;
+}
+
 const ShiftResetControls = memo(function ShiftResetControls({
   statsStore,
   onResetShift,
@@ -317,7 +329,22 @@ const ShiftResetControls = memo(function ShiftResetControls({
   const hasStats = useStatsSelector(statsStore, selectHasStats);
   const [resetting, setResetting] = useState(false);
   const [confirmReset, setConfirmReset] = useState(false);
+  const [dialogMounted, setDialogMounted] = useState(false);
+  const [dialogLoading, setDialogLoading] = useState(false);
   const resetButton = useRef<HTMLButtonElement>(null);
+
+  const handleDialogReady = useCallback(() => {
+    setDialogLoading(false);
+  }, []);
+
+  function openConfirmReset() {
+    if (resetting || !hasStats || confirmReset || dialogLoading) return;
+    if (!dialogMounted) {
+      setDialogMounted(true);
+      setDialogLoading(true);
+    }
+    setConfirmReset(true);
+  }
 
   async function resetShift() {
     setResetting(true);
@@ -328,24 +355,36 @@ const ShiftResetControls = memo(function ShiftResetControls({
   return (
     <>
       <div className="flex flex-wrap items-center justify-end gap-3">
-        <Button ref={resetButton} variant="secondary" size="md" onClick={() => setConfirmReset(true)} disabled={resetting || !hasStats}>
+        <Button
+          ref={resetButton}
+          variant="secondary"
+          size="md"
+          onClick={openConfirmReset}
+          disabled={resetting || !hasStats || dialogLoading}
+          aria-busy={dialogLoading || undefined}
+        >
           <RotateCcw aria-hidden="true" className="size-4" />{resetting ? 'Resetting…' : 'Reset shift counters'}
         </Button>
       </div>
-      <DashboardConfirmDialog
-        open={confirmReset}
-        onOpenChange={setConfirmReset}
-        onCloseAutoFocus={(event) => {
-          event.preventDefault();
-          if (resetButton.current?.disabled) document.getElementById('dashboard-content')?.focus();
-          else resetButton.current?.focus();
-        }}
-        tone="danger"
-        title="Reset shift counters?"
-        description="This starts a new shift and clears the current production counters. Export the current shift audit first if you need a copy."
-        confirmLabel="Reset shift"
-        onConfirm={resetShift}
-      />
+      {dialogMounted && (
+        <Suspense fallback={null}>
+          <LazyDashboardConfirmDialog
+            open={confirmReset}
+            onOpenChange={setConfirmReset}
+            onCloseAutoFocus={(event) => {
+              event.preventDefault();
+              if (resetButton.current?.disabled) document.getElementById('dashboard-content')?.focus();
+              else resetButton.current?.focus();
+            }}
+            tone="danger"
+            title="Reset shift counters?"
+            description="This starts a new shift and clears the current production counters. Export the current shift audit first if you need a copy."
+            confirmLabel="Reset shift"
+            onConfirm={resetShift}
+          />
+          <DialogReadySignal onReady={handleDialogReady} />
+        </Suspense>
+      )}
     </>
   );
 });

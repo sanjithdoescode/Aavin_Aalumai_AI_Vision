@@ -19,6 +19,7 @@ import {
   type ToasterProps,
 } from "sonner";
 import { Button } from "@/components/motion/button/base";
+import { MotionProvider } from "@/components/motion/motion-provider";
 import { cn } from "@/lib/utils";
 
 export type ToastType =
@@ -433,19 +434,21 @@ export function Toaster({
 
   // portaled so a z-index or transform on an ancestor can't trap or clip the stack
   return createPortal(
-    <Sonner
-      position={position}
-      gap={gap}
-      {...props}
-      toastOptions={{
-        unstyled: true,
-        ...toastOptions,
-        classNames: {
-          ...toastOptions?.classNames,
-          toast: cn("group/toast w-full", toastOptions?.classNames?.toast),
-        },
-      }}
-    />,
+    <MotionProvider>
+      <Sonner
+        position={position}
+        gap={gap}
+        {...props}
+        toastOptions={{
+          unstyled: true,
+          ...toastOptions,
+          classNames: {
+            ...toastOptions?.classNames,
+            toast: cn("group/toast w-full", toastOptions?.classNames?.toast),
+          },
+        }}
+      />
+    </MotionProvider>,
     document.body,
   );
 }

@@ -9,7 +9,7 @@ import {
   DropdownMenuRadioItem,
   DropdownMenuTrigger,
 } from '@/components/motion/dropdown-menu';
-import { toast } from '@/components/ui/toast';
+import { toast } from '@/lib/toast';
 import { selectSettingsSlice, useStatsSelector, type StatsStore } from '../hooks/useSSE';
 import { getJson, postForm, type MutationResult } from '../lib/api';
 import type { CameraOption, DiagnosticsData, ProductionStats } from '../types';
