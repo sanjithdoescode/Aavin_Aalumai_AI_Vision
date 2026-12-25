@@ -245,7 +245,7 @@ async fn full_react_api_contract_sse_mjpeg_and_unix_socket() {
     let mut sse_rx = state.sse_tx.subscribe();
     {
         let mut rt = state.runtime.lock().unwrap();
-        rt.annotated_frame = Some(BgrImage::new(320, 180, 96));
+        rt.annotated_frame = Some(std::sync::Arc::new(BgrImage::new(320, 180, 96)));
         rt.current_frame.has_crate = true;
         rt.active_track_id = Some(1);
         rt.current_frame.inspection_ready = true;

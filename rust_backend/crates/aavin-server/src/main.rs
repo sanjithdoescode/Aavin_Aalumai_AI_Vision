@@ -2,7 +2,9 @@ use aavin_server::routes::LoginPeer;
 use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 use std::time::Duration;
 
-use aavin_server::{AppState, PipelineCmd, ServerConfig, SseEvent, VisionPipeline, build_router};
+use aavin_server::{
+    AppState, PipelineCmd, ServerConfig, SseEvent, VisionPipeline, build_router, spawn_gpu_poller,
+};
 use aavin_video::MjpegEncoder;
 use anyhow::{Context, Result};
 use crossbeam_channel::bounded;
@@ -55,6 +57,9 @@ async fn main() -> Result<()> {
         .name("InspectionWriter".into())
         .spawn(move || worker_state.run_persistence_worker())?;
 
+    // 5-second background NVML GPU telemetry poller (stops on shutdown_tx)
+    let gpu_poller_task = spawn_gpu_poller(state.clone(), Duration::from_secs(5));
+
     // 4 Hz SSE telemetry tick publisher
     let tick_state = state.clone();
     let tick_task = tokio::spawn(async move {
@@ -104,6 +109,7 @@ async fn main() -> Result<()> {
 
     tick_task.abort();
     state.request_shutdown();
+    let _ = tokio::time::timeout(Duration::from_millis(500), gpu_poller_task).await;
     let shutdown_state = state.clone();
     let join_res = tokio::time::timeout(
         Duration::from_secs(3),

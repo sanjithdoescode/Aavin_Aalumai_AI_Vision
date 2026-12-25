@@ -23,7 +23,7 @@ aavin-video = { path = "crates/aavin-video" }
 ab_glyph = "0.2"
 anyhow = "1"
 axum = { version = "0.8", features = ["multipart"] }
-base64 = "0.22"
+base64 = "0.23"
 bytes = "1"
 chrono = { version = "0.4", features = ["serde"] }
 crossbeam-channel = "0.5"
@@ -36,14 +36,14 @@ gstreamer-app = "0.25"
 gstreamer-video = "0.25"
 hdrhistogram = "7"
 image = { version = "0.25", default-features = false }
-imageproc = { version = "0.25", default-features = false }
+imageproc = { version = "0.27", default-features = false }
 libc = "0.2"
 libloading = "0.9"
 mime_guess = "2"
 nalgebra = "0.33"
-nvml-wrapper = "0.11"
+nvml-wrapper = "0.13"
 ort = { version = "2.0.0-rc.15", default-features = false, features = ["std", "ndarray", "load-dynamic", "api-24", "cuda", "tensorrt"] }
-rusqlite = { version = "0.32", features = ["bundled"] }
+rusqlite = { version = "0.44", features = ["bundled", "fallible_uint"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"

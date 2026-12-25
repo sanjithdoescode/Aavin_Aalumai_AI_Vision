@@ -1,12 +1,15 @@
+use std::collections::{HashMap, VecDeque};
 use std::fs;
+use std::sync::Mutex;
 
 use aavin_core::{BgrImage, VARIANTS, variant_by_class};
-use ab_glyph::{Font, FontVec, PxScale, ScaleFont, point};
+use ab_glyph::{Font, FontVec, GlyphId, PxScale, ScaleFont, point};
 use image::{ImageBuffer, Rgb};
 use imageproc::drawing::{draw_filled_rect_mut, draw_hollow_rect_mut, draw_line_segment_mut};
 use imageproc::rect::Rect;
 
 pub const DEFAULT_HUD_HEIGHT: usize = 56;
+pub const MAX_GLYPH_CACHE_ENTRIES: usize = 2048;
 const DEJAVU_BOLD_PATH: &str = "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf";
 const DEJAVU_REGULAR_PATH: &str = "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf";
 
@@ -48,6 +51,105 @@ pub struct HudOverlayInput<'a> {
     pub is_stalled: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct GlyphCacheKey {
+    bold: bool,
+    px_size_tenths: u16,
+    glyph_id: GlyphId,
+}
+
+#[derive(Debug, Clone)]
+struct CachedGlyph {
+    min_x: i32,
+    min_y: i32,
+    width: u32,
+    height: u32,
+    /// Row-major `u8` alpha coverage mask (`0..=255`), length = `width * height`.
+    coverage: Vec<u8>,
+}
+
+struct GlyphCache {
+    max_entries: usize,
+    entries: HashMap<GlyphCacheKey, CachedGlyph>,
+    order: VecDeque<GlyphCacheKey>,
+    rasterizations: u64,
+}
+
+impl GlyphCache {
+    fn new(max_entries: usize) -> Self {
+        let cap = max_entries.max(1);
+        Self {
+            max_entries: cap,
+            entries: HashMap::with_capacity(cap.min(512)),
+            order: VecDeque::with_capacity(cap.min(512)),
+            rasterizations: 0,
+        }
+    }
+
+    fn get_or_rasterize(
+        &mut self,
+        font: &FontVec,
+        key: GlyphCacheKey,
+        scale: PxScale,
+    ) -> &CachedGlyph {
+        if !self.entries.contains_key(&key) {
+            self.rasterizations += 1;
+            let glyph = key
+                .glyph_id
+                .with_scale_and_position(scale, point(0.0, 0.0));
+            let cached = if let Some(outlined) = font.outline_glyph(glyph) {
+                let bounds = outlined.px_bounds();
+                let width = bounds.width().ceil().max(0.0) as u32;
+                let height = bounds.height().ceil().max(0.0) as u32;
+                if width == 0 || height == 0 {
+                    CachedGlyph {
+                        min_x: 0,
+                        min_y: 0,
+                        width: 0,
+                        height: 0,
+                        coverage: Vec::new(),
+                    }
+                } else {
+                    let mut coverage = vec![0u8; (width * height) as usize];
+                    outlined.draw(|gx, gy, cov| {
+                        if cov > 0.01 && gx < width && gy < height {
+                            coverage[(gy * width + gx) as usize] =
+                                (cov.clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+                        }
+                    });
+                    CachedGlyph {
+                        min_x: bounds.min.x as i32,
+                        min_y: bounds.min.y as i32,
+                        width,
+                        height,
+                        coverage,
+                    }
+                }
+            } else {
+                CachedGlyph {
+                    min_x: 0,
+                    min_y: 0,
+                    width: 0,
+                    height: 0,
+                    coverage: Vec::new(),
+                }
+            };
+            while self.entries.len() >= self.max_entries {
+                if let Some(evicted) = self.order.pop_front() {
+                    self.entries.remove(&evicted);
+                } else {
+                    break;
+                }
+            }
+            self.order.push_back(key);
+            self.entries.insert(key, cached);
+        }
+        self.entries
+            .get(&key)
+            .expect("glyph was just inserted or already present")
+    }
+}
+
 /// Zero-copy BGR24 HUD renderer backed by `imageproc` + `ab_glyph`.
 ///
 /// NOTE: Wraps `BgrImage::data` in-place as `ImageBuffer<Rgb<u8>, &mut [u8]>` so
@@ -56,6 +158,25 @@ pub struct HudOverlayInput<'a> {
 pub struct HudRenderer {
     font_bold: Option<FontVec>,
     font_regular: Option<FontVec>,
+    glyph_cache: Mutex<GlyphCache>,
+}
+
+#[inline]
+fn quantize_px_size_tenths(px_size: f32) -> u16 {
+    let clamped = if px_size.is_finite() {
+        px_size.clamp(1.0, 512.0)
+    } else {
+        12.0
+    };
+    (clamped * 10.0).round() as u16
+}
+
+#[inline]
+fn blend_channel_u8(fg: u8, bg: u8, alpha: u8) -> u8 {
+    let a = u16::from(alpha);
+    let inv = 255u16 - a;
+    let v = u16::from(fg) * a + u16::from(bg) * inv + 128;
+    ((v + (v >> 8)) >> 8) as u8
 }
 
 #[inline]
@@ -76,16 +197,27 @@ impl Default for HudRenderer {
 
 impl HudRenderer {
     pub fn new() -> Self {
+        Self::with_cache_capacity(MAX_GLYPH_CACHE_ENTRIES)
+    }
+
+    pub fn with_cache_capacity(max_entries: usize) -> Self {
         let font_bold = load_font(DEJAVU_BOLD_PATH);
         let font_regular = load_font(DEJAVU_REGULAR_PATH);
         Self {
             font_bold,
             font_regular,
+            glyph_cache: Mutex::new(GlyphCache::new(max_entries)),
         }
     }
 
     pub fn has_fonts(&self) -> bool {
         self.font_bold.is_some() || self.font_regular.is_some()
+    }
+
+    /// Returns `(cached_entry_count, total_outline_rasterizations)`.
+    pub fn glyph_cache_stats(&self) -> (usize, u64) {
+        let g = self.glyph_cache.lock().unwrap_or_else(|e| e.into_inner());
+        (g.entries.len(), g.rasterizations)
     }
 
     #[inline]
@@ -106,6 +238,8 @@ impl HudRenderer {
         let hud_h = input.hud_height.min(h);
         let wi = w as i32;
         let hi = h as i32;
+
+        let mut cache = self.glyph_cache.lock().unwrap_or_else(|e| e.into_inner());
 
         // 1. Axis-aware Conveyor Inspection Gate & ROI zone guide
         {
@@ -135,7 +269,8 @@ impl HudRenderer {
         }
         if input.axis == "horizontal" {
             let rx1 = ((w as f64) * 0.16) as i32;
-            self.draw_text(
+            self.draw_text_with_cache(
+                &mut cache,
                 frame,
                 false,
                 11.5,
@@ -146,7 +281,8 @@ impl HudRenderer {
             );
         } else {
             let gy = input.gate_y.clamp(hud_h as f32 + 12.0, h.saturating_sub(1) as f32) as i32;
-            self.draw_text(
+            self.draw_text_with_cache(
+                &mut cache,
                 frame,
                 false,
                 10.5,
@@ -207,7 +343,16 @@ impl HudRenderer {
                         color,
                     );
                 }
-                self.draw_text(frame, false, 13.0, bx1 + 4, lbl_y, &label, [255, 255, 255]);
+                self.draw_text_with_cache(
+                    &mut cache,
+                    frame,
+                    false,
+                    13.0,
+                    bx1 + 4,
+                    lbl_y,
+                    &label,
+                    [255, 255, 255],
+                );
 
                 for p in &c.packets {
                     let px1 = p.bbox[0] as i32;
@@ -231,7 +376,8 @@ impl HudRenderer {
                             p_col,
                         );
                     }
-                    self.draw_text(
+                    self.draw_text_with_cache(
+                        &mut cache,
                         frame,
                         false,
                         10.8,
@@ -264,7 +410,16 @@ impl HudRenderer {
                         q_bg,
                     );
                 }
-                self.draw_text(frame, false, 12.0, bx1 + 3, lbl_y, &q_lbl, q_fg);
+                self.draw_text_with_cache(
+                    &mut cache,
+                    frame,
+                    false,
+                    12.0,
+                    bx1 + 3,
+                    lbl_y,
+                    &q_lbl,
+                    q_fg,
+                );
 
                 let mut img = make_bgr_canvas(frame);
                 for p in &c.packets {
@@ -302,7 +457,16 @@ impl HudRenderer {
         }
 
         let title = format!("AAVIN VISION: {}", input.verdict);
-        self.draw_text(frame, true, 16.5, 12, 24, &title, [255, 255, 255]);
+        self.draw_text_with_cache(
+            &mut cache,
+            frame,
+            true,
+            16.5,
+            12,
+            24,
+            &title,
+            [255, 255, 255],
+        );
 
         let crate_count_str = if input.crates.len() > 1 {
             format!(" | Total Crates in View: {}", input.crates.len())
@@ -317,10 +481,28 @@ impl HudRenderer {
             input.latency_ms,
             crate_count_str
         );
-        self.draw_text(frame, false, 12.0, 12, 46, &breakdown, [226, 232, 240]);
+        self.draw_text_with_cache(
+            &mut cache,
+            frame,
+            false,
+            12.0,
+            12,
+            46,
+            &breakdown,
+            [226, 232, 240],
+        );
 
         let belt_lbl = format!("BELT: {}", input.conveyor_state);
-        self.draw_text(frame, true, 13.5, wi - 172, 32, &belt_lbl, [255, 255, 255]);
+        self.draw_text_with_cache(
+            &mut cache,
+            frame,
+            true,
+            13.5,
+            wi - 172,
+            32,
+            &belt_lbl,
+            [255, 255, 255],
+        );
 
         // 4. Stalled feed banner
         if input.is_stalled {
@@ -345,7 +527,8 @@ impl HudRenderer {
                     2,
                 );
             }
-            self.draw_text(
+            self.draw_text_with_cache(
+                &mut cache,
                 frame,
                 true,
                 18.5,
@@ -354,7 +537,8 @@ impl HudRenderer {
                 "VIDEO ENDED / FEED PAUSED",
                 [255, 255, 255],
             );
-            self.draw_text(
+            self.draw_text_with_cache(
+                &mut cache,
                 frame,
                 false,
                 12.5,
@@ -386,8 +570,9 @@ impl HudRenderer {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn draw_text(
+    fn draw_text_with_cache(
         &self,
+        cache: &mut GlyphCache,
         frame: &mut BgrImage,
         bold: bool,
         px_size: f32,
@@ -399,41 +584,59 @@ impl HudRenderer {
         let Some(font) = self.pick_font(bold) else {
             return;
         };
-        let scale = PxScale::from(px_size);
+        let px_size_tenths = quantize_px_size_tenths(px_size);
+        let scale = PxScale::from(f32::from(px_size_tenths) / 10.0);
         let scaled = font.as_scaled(scale);
         let mut caret_x = x as f32;
         let mut prev = None;
         let w = frame.width as i32;
         let h = frame.height as i32;
+        let frame_w = frame.width;
 
         for ch in text.chars() {
             let gid = font.glyph_id(ch);
             if let Some(p) = prev {
                 caret_x += scaled.kern(p, gid);
             }
-            let glyph = gid.with_scale_and_position(scale, point(caret_x, baseline_y as f32));
-            if let Some(outlined) = font.outline_glyph(glyph) {
-                let bounds = outlined.px_bounds();
-                outlined.draw(|gx, gy, cov| {
-                    if cov <= 0.01 {
-                        return;
+            let key = GlyphCacheKey {
+                bold,
+                px_size_tenths,
+                glyph_id: gid,
+            };
+            let cached = cache.get_or_rasterize(font, key, scale);
+            if cached.width > 0 && cached.height > 0 {
+                let origin_x = caret_x.round() as i32 + cached.min_x;
+                let origin_y = baseline_y + cached.min_y;
+                let x_start = (-origin_x).max(0) as u32;
+                let y_start = (-origin_y).max(0) as u32;
+                let x_end = (w - origin_x).clamp(0, cached.width as i32) as u32;
+                let y_end = (h - origin_y).clamp(0, cached.height as i32) as u32;
+                let gw = cached.width as usize;
+
+                for gy in y_start..y_end {
+                    let py = (origin_y + gy as i32) as usize;
+                    let row_cov_off = gy as usize * gw;
+                    let row_dst_off = py * frame_w;
+                    for gx in x_start..x_end {
+                        let alpha = cached.coverage[row_cov_off + gx as usize];
+                        if alpha == 0 {
+                            continue;
+                        }
+                        let px = (origin_x + gx as i32) as usize;
+                        let idx = (row_dst_off + px) * 3;
+                        if alpha == 255 {
+                            frame.data[idx] = color_bgr[0];
+                            frame.data[idx + 1] = color_bgr[1];
+                            frame.data[idx + 2] = color_bgr[2];
+                        } else {
+                            frame.data[idx] = blend_channel_u8(color_bgr[0], frame.data[idx], alpha);
+                            frame.data[idx + 1] =
+                                blend_channel_u8(color_bgr[1], frame.data[idx + 1], alpha);
+                            frame.data[idx + 2] =
+                                blend_channel_u8(color_bgr[2], frame.data[idx + 2], alpha);
+                        }
                     }
-                    let px = bounds.min.x as i32 + gx as i32;
-                    let py = bounds.min.y as i32 + gy as i32;
-                    if px >= 0 && px < w && py >= 0 && py < h {
-                        let a = cov.clamp(0.0, 1.0);
-                        let inv = 1.0 - a;
-                        let idx = (py as usize * frame.width + px as usize) * 3;
-                        frame.data[idx] =
-                            (color_bgr[0] as f32 * a + frame.data[idx] as f32 * inv).round() as u8;
-                        frame.data[idx + 1] =
-                            (color_bgr[1] as f32 * a + frame.data[idx + 1] as f32 * inv).round()
-                                as u8;
-                        frame.data[idx + 2] =
-                            (color_bgr[2] as f32 * a + frame.data[idx + 2] as f32 * inv).round()
-                                as u8;
-                    }
-                });
+                }
             }
             caret_x += scaled.h_advance(gid);
             prev = Some(gid);
@@ -446,16 +649,29 @@ fn make_bgr_canvas(frame: &mut BgrImage) -> ImageBuffer<Rgb<u8>, &mut [u8]> {
         .expect("BgrImage buffer length matches width * height * 3")
 }
 
+fn build_banner_lut(channel: u8, alpha_q: u32, inv_q: u32) -> [u8; 256] {
+    let mut lut = [0u8; 256];
+    let base = u32::from(channel) * alpha_q + 128;
+    for (v, slot) in lut.iter_mut().enumerate() {
+        *slot = ((base + (v as u32) * inv_q) >> 8) as u8;
+    }
+    lut
+}
+
 fn blend_top_banner(frame: &mut BgrImage, hud_h: usize, color_bgr: [u8; 3], alpha: f32) {
-    let inv = 1.0 - alpha;
-    let cb = color_bgr[0] as f32 * alpha;
-    let cg = color_bgr[1] as f32 * alpha;
-    let cr = color_bgr[2] as f32 * alpha;
     let end = hud_h.min(frame.height) * frame.width * 3;
-    for px in frame.data[..end].chunks_exact_mut(3) {
-        px[0] = (cb + px[0] as f32 * inv).round().clamp(0.0, 255.0) as u8;
-        px[1] = (cg + px[1] as f32 * inv).round().clamp(0.0, 255.0) as u8;
-        px[2] = (cr + px[2] as f32 * inv).round().clamp(0.0, 255.0) as u8;
+    if end == 0 {
+        return;
+    }
+    let alpha_q = (alpha.clamp(0.0, 1.0) * 256.0).round() as u32;
+    let inv_q = 256 - alpha_q;
+    let lut_b = build_banner_lut(color_bgr[0], alpha_q, inv_q);
+    let lut_g = build_banner_lut(color_bgr[1], alpha_q, inv_q);
+    let lut_r = build_banner_lut(color_bgr[2], alpha_q, inv_q);
+    for px in frame.data[..end].as_chunks_mut::<3>().0 {
+        px[0] = lut_b[px[0] as usize];
+        px[1] = lut_g[px[1] as usize];
+        px[2] = lut_r[px[2] as usize];
     }
 }
 
@@ -533,4 +749,169 @@ fn draw_corner_brackets(
     // Bottom-right
     fill_rect_clamped(img, x2 - blen, y2 - h, x2 + h, y2 - h + thickness, color_bgr);
     fill_rect_clamped(img, x2 - h, y2 - blen, x2 - h + thickness, y2 + h, color_bgr);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn blend_top_banner_matches_f32_within_one_unit() {
+        for &alpha in &[0.0f32, 0.5, 0.92, 1.0] {
+            let inv = 1.0 - alpha;
+            for c in 0u8..=255 {
+                let mut frame = BgrImage {
+                    width: 256,
+                    height: 1,
+                    data: Vec::with_capacity(256 * 3),
+                };
+                for v in 0u8..=255 {
+                    frame.data.extend_from_slice(&[v, v.wrapping_add(37), 255 - v]);
+                }
+                let orig = frame.data.clone();
+                let color = [c, c.wrapping_mul(3), 255 - c];
+                blend_top_banner(&mut frame, 1, color, alpha);
+
+                for (px_orig, px_out) in orig
+                    .as_chunks::<3>()
+                    .0
+                    .iter()
+                    .zip(frame.data.as_chunks::<3>().0.iter())
+                {
+                    for ch in 0..3 {
+                        let expected = (color[ch] as f32 * alpha + px_orig[ch] as f32 * inv)
+                            .round()
+                            .clamp(0.0, 255.0) as i32;
+                        let actual = i32::from(px_out[ch]);
+                        assert!(
+                            (actual - expected).abs() <= 1,
+                            "alpha={alpha} ch={ch} color={} bg={} expected={expected} actual={actual}",
+                            color[ch],
+                            px_orig[ch]
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn blend_channel_u8_matches_f32_within_one_unit() {
+        for alpha in (0u8..=255).step_by(3) {
+            let a = f32::from(alpha) / 255.0;
+            let inv = 1.0 - a;
+            for fg in (0u8..=255).step_by(5) {
+                for bg in (0u8..=255).step_by(5) {
+                    let expected = (f32::from(fg) * a + f32::from(bg) * inv).round() as i32;
+                    let actual = i32::from(blend_channel_u8(fg, bg, alpha));
+                    assert!(
+                        (actual - expected).abs() <= 1,
+                        "fg={fg} bg={bg} alpha={alpha} expected={expected} actual={actual}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn hud_renderer_caches_ascii_glyphs_with_zero_re_rasterizations() {
+        let hud = HudRenderer::new();
+        if !hud.has_fonts() {
+            return;
+        }
+        let packets: Vec<PacketOverlayItem> = (0..24)
+            .map(|i| {
+                let col = (i % 6) as f32;
+                let row = (i / 6) as f32;
+                PacketOverlayItem {
+                    bbox: [
+                        340.0 + col * 60.0,
+                        200.0 + row * 80.0,
+                        395.0 + col * 60.0,
+                        270.0 + row * 80.0,
+                    ],
+                    score: 0.91 + (i % 5) as f32 * 0.01,
+                    class_id: i % 8,
+                }
+            })
+            .collect();
+        let crates = vec![
+            CrateOverlayItem {
+                bbox: [320, 180, 720, 560],
+                is_active: true,
+                is_passed_locked: false,
+                track_id: Some(7),
+                dominant_name: "Aavin Gold 500ml".to_string(),
+                verified_packets: 24,
+                verdict: "PASSED (12.0L / 24 Pkts)".to_string(),
+                gate_status: "IN ROI".to_string(),
+                color_bgr: [16, 180, 20],
+                packets,
+            },
+            CrateOverlayItem {
+                bbox: [820, 200, 1140, 520],
+                is_active: false,
+                is_passed_locked: true,
+                track_id: Some(6),
+                dominant_name: "Aavin Delite 500ml".to_string(),
+                verified_packets: 24,
+                verdict: "PASSED".to_string(),
+                gate_status: "PASSED LOCKED".to_string(),
+                color_bgr: [16, 180, 20],
+                packets: vec![],
+            },
+        ];
+        let input = HudOverlayInput {
+            axis: "horizontal",
+            gate_x: 640.0,
+            gate_y: 360.0,
+            hud_height: DEFAULT_HUD_HEIGHT,
+            crates: &crates,
+            verdict: "PASSED (12.0L / 24 Pkts)",
+            verified_packets: 24,
+            verified_liters: 12.0,
+            verified_value: 672.0,
+            latency_ms: 10.6,
+            banner_color_bgr: [16, 180, 20],
+            conveyor_state: "MOVING",
+            is_stalled: true,
+        };
+
+        let mut warmup = BgrImage::new(1280, 720, 40);
+        hud.draw(&mut warmup, &input);
+        let (entries_after_warmup, rasters_after_warmup) = hud.glyph_cache_stats();
+        assert!(entries_after_warmup > 0);
+        assert_eq!(entries_after_warmup as u64, rasters_after_warmup);
+
+        for _ in 0..5 {
+            let mut frame = BgrImage::new(1280, 720, 40);
+            hud.draw(&mut frame, &input);
+            assert_eq!(frame.data, warmup.data, "cached HUD output must be deterministic");
+        }
+        let (entries_after_repeat, rasters_after_repeat) = hud.glyph_cache_stats();
+        assert_eq!(
+            rasters_after_repeat, rasters_after_warmup,
+            "repeated ASCII HUD draws must perform zero outline_glyph calls after warmup"
+        );
+        assert_eq!(entries_after_repeat, entries_after_warmup);
+    }
+
+    #[test]
+    fn hud_renderer_glyph_cache_stays_bounded() {
+        let hud = HudRenderer::with_cache_capacity(32);
+        if !hud.has_fonts() {
+            return;
+        }
+        let mut frame = BgrImage::new(320, 120, 0);
+        let mut cache = hud.glyph_cache.lock().unwrap();
+        let text = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789!@#$%^&*()";
+        hud.draw_text_with_cache(&mut cache, &mut frame, false, 12.0, 4, 30, text, [255, 255, 255]);
+        hud.draw_text_with_cache(&mut cache, &mut frame, true, 16.5, 4, 60, text, [255, 255, 255]);
+        assert!(
+            cache.entries.len() <= 32,
+            "glyph cache exceeded configured bound: {}",
+            cache.entries.len()
+        );
+        assert!(cache.rasterizations > 32);
+    }
 }
