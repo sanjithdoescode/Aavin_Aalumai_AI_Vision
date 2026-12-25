@@ -436,6 +436,32 @@ impl BoundIo {
     }
 }
 
+fn init_cuda_runtime(
+    device_id: usize,
+    trt_cache_dir: &Path,
+) -> Result<(Arc<CudaContext>, Arc<CudaStream>, CudaKernels)> {
+    let cache_dir = trt_cache_dir.to_path_buf();
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || -> Result<_> {
+        let ctx = CudaContext::new(device_id).context("CudaContext::new failed")?;
+        let stream = ctx.new_stream().context("ctx.new_stream failed")?;
+        let kernels = CudaKernels::load_or_compile(&ctx, Some(&cache_dir))?;
+        Ok((ctx, stream, kernels))
+    }));
+    match res {
+        Ok(inner) => inner,
+        Err(payload) => {
+            let msg = if let Some(s) = payload.downcast_ref::<&str>() {
+                (*s).to_string()
+            } else if let Some(s) = payload.downcast_ref::<String>() {
+                s.clone()
+            } else {
+                "CUDA dynamic library loader panicked".to_string()
+            };
+            bail!("CUDA/NVRTC initialization unavailable: {msg}");
+        }
+    }
+}
+
 pub struct InferenceEngine {
     // Drop bindings and pinned/device buffers before their sessions and keep
     // the borrowed ORT compute stream alive until all device resources are released.
@@ -460,10 +486,16 @@ pub struct InferenceEngine {
 impl InferenceEngine {
     pub fn new(cfg: &EngineConfig) -> Result<Self> {
         let _ = CUDA_KERNEL_SRC;
-        let ctx = CudaContext::new(cfg.device_id as usize).context("CudaContext::new failed")?;
-        let stream = ctx.new_stream().context("ctx.new_stream failed")?;
-        let kernels = CudaKernels::load_or_compile(&ctx, Some(&cfg.trt_cache_dir))?;
+        // Validate ORT and model paths before loading CUDA/NVRTC so missing runtime files fail fast cleanly.
         let env = init_ort_env(&cfg.ort_lib_path)?;
+        anyhow::ensure!(
+            cfg.onnx_path.exists(),
+            "Missing ONNX model at {}",
+            cfg.onnx_path.display()
+        );
+        // `cudarc` panics inside dynamic library loading when libcuda/libnvrtc are absent;
+        // convert loader panics into Err so VisionPipeline degrades /healthz cleanly instead of crashing.
+        let (ctx, stream, kernels) = init_cuda_runtime(cfg.device_id as usize, &cfg.trt_cache_dir)?;
 
         let (pass1_session, provider) = create_trt_session(
             env,
@@ -1783,5 +1815,23 @@ mod tests {
         );
         assert_eq!(ok_res.unwrap(), 42);
         assert_eq!(synced_ok, 1, "always_sync must sync exactly once on success");
+    }
+
+    #[test]
+    fn inference_engine_init_fails_gracefully_without_panicking() {
+        let tmp = std::env::temp_dir().join(format!("aavin_infer_missing_{}", std::process::id()));
+        let cfg = EngineConfig {
+            ort_lib_path: tmp.join("missing_libonnxruntime.so"),
+            onnx_path: tmp.join("missing_model.onnx"),
+            trt_cache_dir: tmp.join("trt_cache"),
+            dyn_pass2_onnx: None,
+            dyn_pass2_cache_dir: None,
+            device_id: 0,
+        };
+        let err = InferenceEngine::new(&cfg).err().expect("missing ORT must return Err, not Ok or panic");
+        assert!(
+            err.to_string().contains("Missing libonnxruntime"),
+            "unexpected error: {err}"
+        );
     }
 }

@@ -23,15 +23,34 @@ updates:
     schedule:
       interval: weekly
     open-pull-requests-limit: 5
+    ignore:
+      - dependency-name: numpy
+        versions: [">= 2.0.0"]
+      - dependency-name: opencv-python
+        versions: [">= 5.0.0"]
+      - dependency-name: opencv-python-headless
+        versions: [">= 5.0.0"]
+      - dependency-name: scipy
+        versions: [">= 1.18.0"]
 
   - package-ecosystem: pip
     directory: /Aavin_Vision_Portable
     schedule:
       interval: weekly
     open-pull-requests-limit: 5
+    ignore:
+      - dependency-name: numpy
+        versions: [">= 2.0.0"]
+      - dependency-name: opencv-python
+        versions: [">= 5.0.0"]
 
   - package-ecosystem: pip
     directory: /aavin_deployment_package
     schedule:
       interval: weekly
     open-pull-requests-limit: 5
+    ignore:
+      - dependency-name: numpy
+        versions: [">= 2.0.0"]
+      - dependency-name: opencv-python
+        versions: [">= 5.0.0"]

@@ -181,6 +181,12 @@ afterEach(() => {
 
 describe('React Profiler 4 Hz benchmark', () => {
   it('measures commits on /, /quality, and /monitor during 20 idle 4 Hz ticks', async () => {
+    // Preload lazy route/overlay modules so async import resolution cannot land inside the 20-tick window on slow CI runners.
+    await Promise.all([
+      import('../views/QualityControl'),
+      import('@/components/motion/notification-stack'),
+    ]);
+
     const results: Record<string, { commits: number; totalActualDurationMs: number }> = {};
 
     for (const route of ['/', '/quality', '/monitor'] as const) {
@@ -210,7 +216,7 @@ describe('React Profiler 4 Hz benchmark', () => {
 
       // Wait for lazy views and initial hydration
       await act(async () => {
-        await new Promise((r) => setTimeout(r, 50));
+        await new Promise((r) => setTimeout(r, 150));
       });
 
       const es = MockEventSource.instances[0];
