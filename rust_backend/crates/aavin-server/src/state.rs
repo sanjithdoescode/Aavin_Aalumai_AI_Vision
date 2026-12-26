@@ -10,8 +10,8 @@ use aavin_core::{
 };
 use aavin_store::{
     AsyncSnapshotWriter, DataDirLock, InspectionOutbox, OUTBOX_CAPACITY, OUTBOX_WARN_THRESHOLD,
-    OutboxFrame, PendingOutboxEntry, ProductionDB, SnapshotEncoder, append_crate_to_shift_log,
-    classify_shift_now, reconcile_db_to_shift_logs,
+    OutboxFrame, PendingOutboxEntry, ProductionDB, SnapshotBatchItem, SnapshotEncoder,
+    SnapshotPayload, append_crate_to_shift_log, classify_shift_now, reconcile_db_to_shift_logs,
 };
 use aavin_video::{JpegStreamHub, check_gstreamer_capabilities, get_gst_diagnostics, mask_rtsp_url};
 use anyhow::Result;
@@ -65,6 +65,8 @@ pub const RECENT_ALERTS_CAP: usize = 40;
 /// staged in the last few milliseconds. Graceful shutdown (`SIGINT`/`SIGTERM`) drains the
 /// entire staging channel into `pending_inspections.db` before exiting.
 pub const STAGING_CAPACITY: usize = 32;
+/// Bounded micro-batch size drained per iteration by `InspectionWriter`.
+pub const PERSISTENCE_DRAIN_BATCH_SIZE: usize = 16;
 
 #[derive(Debug, Clone)]
 pub enum SseEvent {
@@ -201,7 +203,7 @@ pub struct AppState {
     staging_backpressure_events: AtomicU64,
     staging_retries: AtomicU64,
     staging_flush_lock: Mutex<()>,
-    staging_retry: Mutex<Option<PendingOutboxEntry>>,
+    staging_retry: Mutex<VecDeque<PendingOutboxEntry>>,
     pub journal_blocked: AtomicBool,
     journal_warn_sent: AtomicBool,
     worker_failed: AtomicBool,
@@ -357,7 +359,7 @@ impl AppState {
             staging_backpressure_events: AtomicU64::new(0),
             staging_retries: AtomicU64::new(0),
             staging_flush_lock: Mutex::new(()),
-            staging_retry: Mutex::new(None),
+            staging_retry: Mutex::new(VecDeque::new()),
             journal_blocked: AtomicBool::new(false),
             journal_warn_sent: AtomicBool::new(false),
             worker_failed: AtomicBool::new(false),
@@ -1201,23 +1203,6 @@ impl AppState {
         Ok(())
     }
 
-    fn write_evidence_entry(&self, id: &str, frame: Option<OutboxFrame>) -> Result<()> {
-        match frame {
-            None => Ok(()),
-            Some(OutboxFrame::RawBgr(img)) => self.write_evidence(id, Some(Arc::new(img))),
-            Some(OutboxFrame::CompressedJpeg {
-                snap_jpeg,
-                thumb_jpeg,
-                ..
-            }) => self.snapshot_writer.write_precompressed(
-                self.cfg.snapshot_dir.join(format!("crate_{id}.jpg")),
-                self.cfg.snapshot_dir.join(format!("thumb_{id}.jpg")),
-                snap_jpeg,
-                thumb_jpeg,
-            ),
-        }
-    }
-
     /// Compress staged frames off the vision thread and flush all queued in-memory
     /// staged exits into `InspectionOutbox` (`pending_inspections.db`).
     pub fn flush_staging_to_outbox(&self) -> Result<usize> {
@@ -1255,47 +1240,93 @@ impl AppState {
         })
     }
 
+    fn prepend_staging_retry(&self, entries: Vec<PendingOutboxEntry>) {
+        if entries.is_empty() {
+            return;
+        }
+        let mut retry = self
+            .staging_retry
+            .lock()
+            .unwrap_or_else(|l| l.into_inner());
+        for entry in entries.into_iter().rev() {
+            retry.push_front(entry);
+        }
+    }
+
     fn flush_staging_to_outbox_with_encoder(
         &self,
+        encoder: &mut Option<SnapshotEncoder>,
+    ) -> Result<usize> {
+        self.flush_staged_batch_starting_with(None, encoder)
+    }
+
+    fn flush_staged_batch_starting_with(
+        &self,
+        first_staged: Option<StagedExit>,
         encoder: &mut Option<SnapshotEncoder>,
     ) -> Result<usize> {
         let _flush_guard = self
             .staging_flush_lock
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        let mut flushed = 0usize;
 
-        // First retry any previously popped item whose outbox push failed (never drop it).
-        if let Some(retry_entry) = self
-            .staging_retry
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take()
-        {
-            if let Err(e) = self.outbox.push_entry(&retry_entry) {
-                *self.staging_retry.lock().unwrap_or_else(|l| l.into_inner()) = Some(retry_entry);
-                self.journal_blocked.store(true, Ordering::Release);
-                self.staging_retries.fetch_add(1, Ordering::Relaxed);
-                return Err(e);
+        let mut batch: Vec<PendingOutboxEntry> = {
+            let mut retry = self
+                .staging_retry
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            retry.drain(..).collect()
+        };
+
+        if let Some(staged) = first_staged {
+            match Self::compress_staged_exit(staged, encoder) {
+                Ok(entry) => batch.push(entry),
+                Err(e) => {
+                    self.prepend_staging_retry(batch);
+                    return Err(e);
+                }
             }
-            self.staging_pending.fetch_sub(1, Ordering::AcqRel);
-            flushed += 1;
-            self.on_outbox_push_success();
         }
 
         while let Ok(staged) = self.staging_rx.try_recv() {
-            let entry = Self::compress_staged_exit(staged, encoder)?;
-            if let Err(e) = self.outbox.push_entry(&entry) {
-                *self.staging_retry.lock().unwrap_or_else(|l| l.into_inner()) = Some(entry);
+            match Self::compress_staged_exit(staged, encoder) {
+                Ok(entry) => batch.push(entry),
+                Err(e) => {
+                    self.prepend_staging_retry(batch);
+                    return Err(e);
+                }
+            }
+        }
+
+        if batch.is_empty() {
+            return Ok(0);
+        }
+
+        let available = OUTBOX_CAPACITY.saturating_sub(self.outbox.depth());
+        if available == 0 {
+            self.prepend_staging_retry(batch);
+            self.journal_blocked.store(true, Ordering::Release);
+            self.staging_retries.fetch_add(1, Ordering::Relaxed);
+            anyhow::bail!("inspection journal full");
+        }
+        if batch.len() > available {
+            let overflow = batch.split_off(available);
+            self.prepend_staging_retry(overflow);
+        }
+
+        match self.outbox.push_entries_batch(&batch) {
+            Ok(pushed) => {
+                self.staging_pending.fetch_sub(pushed, Ordering::AcqRel);
+                self.on_outbox_push_success();
+                Ok(pushed)
+            }
+            Err(e) => {
+                self.prepend_staging_retry(batch);
                 self.journal_blocked.store(true, Ordering::Release);
                 self.staging_retries.fetch_add(1, Ordering::Relaxed);
-                return Err(e);
+                Err(e)
             }
-            self.staging_pending.fetch_sub(1, Ordering::AcqRel);
-            flushed += 1;
-            self.on_outbox_push_success();
         }
-        Ok(flushed)
     }
 
     fn on_outbox_push_success(&self) {
@@ -1319,46 +1350,154 @@ impl AppState {
     }
 
     fn has_staging_retry(&self) -> bool {
-        self.staging_retry
+        !self
+            .staging_retry
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .is_some()
+            .is_empty()
+    }
+
+    fn update_journal_flags_after_ack(&self) {
+        let depth = self.outbox.depth();
+        if depth < OUTBOX_WARN_THRESHOLD {
+            self.journal_warn_sent.store(false, Ordering::Release);
+        }
+        if depth < OUTBOX_CAPACITY && self.staging_tx.len() < STAGING_CAPACITY {
+            self.journal_blocked.store(false, Ordering::Release);
+        }
     }
 
     pub fn drain_one(&self) -> Result<bool> {
-        if self.staging_depth() > 0 {
-            self.flush_staging_to_outbox()?;
+        self.drain_batch(1).map(|n| n > 0)
+    }
+
+    pub fn drain_batch(&self, max_batch: usize) -> Result<usize> {
+        self.drain_batch_with_encoder(max_batch, None)
+    }
+
+    fn drain_batch_with_encoder(
+        &self,
+        max_batch: usize,
+        encoder: Option<&mut Option<SnapshotEncoder>>,
+    ) -> Result<usize> {
+        if max_batch == 0 {
+            return Ok(0);
         }
-        let should_reconcile = {
+        if self.staging_depth() > 0 {
+            if let Some(enc) = encoder {
+                self.flush_staging_to_outbox_with_encoder(enc)?;
+            } else {
+                self.flush_staging_to_outbox()?;
+            }
+        }
+
+        let (committed_count, should_reconcile, batch_err) = {
             let _persist = self.persist_lock.lock().unwrap_or_else(|e| e.into_inner());
-            let Some(item) = self.outbox.next_valid_entry_or_quarantine()? else {
-                return Ok(false);
-            };
-            let id = item.record.crate_id.clone();
-            let mut csv_ok = false;
-            // A crash may leave a committed row whose journal acknowledgement was lost.
-            if self.db.get_crates_by_ids(std::slice::from_ref(&id))?.is_empty() {
-                let shift = self.runtime.lock().unwrap_or_else(|e| e.into_inner()).shift_id;
-                anyhow::ensure!(shift == item.shift_id, "pending inspection belongs to a different shift");
-                self.write_evidence_entry(&id, item.frame)?;
-                let (_, appended) = self.commit_record(item.record, item.observed, None)?;
-                csv_ok = appended;
+            let items = self.outbox.next_valid_entries_or_quarantine(max_batch)?;
+            if items.is_empty() {
+                return Ok(0);
             }
-            self.outbox.acknowledge(&id)?;
-            if self.outbox.depth() < OUTBOX_WARN_THRESHOLD {
-                self.journal_warn_sent.store(false, Ordering::Release);
+
+            let all_ids: Vec<String> = items
+                .iter()
+                .map(|item| item.record.crate_id.clone())
+                .collect();
+            let existing = self.db.get_crates_by_ids(&all_ids)?;
+            let current_shift = self.runtime.lock().unwrap_or_else(|e| e.into_inner()).shift_id;
+
+            let mut to_process: Vec<PendingOutboxEntry> = Vec::with_capacity(items.len());
+            let mut snapshot_items: Vec<SnapshotBatchItem> = Vec::new();
+            let mut shift_err: Option<anyhow::Error> = None;
+
+            for mut item in items {
+                let already_in_db = existing.contains_key(&item.record.crate_id);
+                if !already_in_db && current_shift != item.shift_id {
+                    shift_err = Some(anyhow::anyhow!(
+                        "pending inspection belongs to a different shift"
+                    ));
+                    break;
+                }
+                if !already_in_db
+                    && let Some(frame) = item.frame.take()
+                {
+                    let payload = match frame {
+                        OutboxFrame::RawBgr(img) => SnapshotPayload::RawBgr(Arc::new(img)),
+                        OutboxFrame::CompressedJpeg {
+                            snap_jpeg,
+                            thumb_jpeg,
+                            ..
+                        } => SnapshotPayload::Precompressed {
+                            snap_jpeg,
+                            thumb_jpeg,
+                        },
+                    };
+                    let id = &item.record.crate_id;
+                    snapshot_items.push(SnapshotBatchItem {
+                        snap_path: self.cfg.snapshot_dir.join(format!("crate_{id}.jpg")),
+                        thumb_path: self.cfg.snapshot_dir.join(format!("thumb_{id}.jpg")),
+                        payload,
+                    });
+                }
+                to_process.push(item);
             }
-            if self.outbox.depth() < OUTBOX_CAPACITY && self.staging_tx.len() < STAGING_CAPACITY {
-                self.journal_blocked.store(false, Ordering::Release);
+
+            // Write all batch snapshots with one directory sync BEFORE any ProductionDB commit.
+            if !snapshot_items.is_empty()
+                && let Err(snap_err) = self.snapshot_writer.write_batch(snapshot_items)
+            {
+                let already_committed: Vec<String> = to_process
+                    .iter()
+                    .filter(|item| existing.contains_key(&item.record.crate_id))
+                    .map(|item| item.record.crate_id.clone())
+                    .collect();
+                if !already_committed.is_empty() {
+                    let _ = self.outbox.acknowledge_batch(&already_committed);
+                    self.update_journal_flags_after_ack();
+                }
+                return Err(snap_err);
             }
-            csv_ok
+
+            let mut committed_ids: Vec<String> = Vec::with_capacity(to_process.len());
+            let mut any_csv_ok = false;
+            let mut first_err: Option<anyhow::Error> = None;
+
+            for item in to_process {
+                let id = item.record.crate_id.clone();
+                if existing.contains_key(&id) {
+                    // A crash may leave a committed row whose journal acknowledgement was lost.
+                    committed_ids.push(id);
+                    continue;
+                }
+                match self.commit_record(item.record, item.observed, None) {
+                    Ok((_, appended)) => {
+                        any_csv_ok |= appended;
+                        committed_ids.push(id);
+                    }
+                    Err(e) => {
+                        first_err = Some(e);
+                        break;
+                    }
+                }
+            }
+
+            if !committed_ids.is_empty() {
+                self.outbox.acknowledge_batch(&committed_ids)?;
+                self.update_journal_flags_after_ack();
+            }
+
+            (committed_ids.len(), any_csv_ok, first_err.or(shift_err))
         };
+
         if should_reconcile
             && let Err(e) = self.reconcile_shift_logs_if_needed()
         {
             eprintln!("[Shift CSV Reconcile Note]: {e}");
         }
-        Ok(true)
+
+        if let Some(e) = batch_err {
+            return Err(e);
+        }
+        Ok(committed_count)
     }
 
     pub fn run_persistence_worker(&self) {
@@ -1377,7 +1516,8 @@ impl AppState {
             }
 
             if self.outbox.depth() > 0 {
-                match self.drain_one() {
+                match self.drain_batch_with_encoder(PERSISTENCE_DRAIN_BATCH_SIZE, Some(&mut encoder))
+                {
                     Ok(_) => {
                         self.worker_failed.store(false, Ordering::Release);
                         backoff_ms = 50;
@@ -1391,7 +1531,7 @@ impl AppState {
                         select! {
                             recv(self.staging_rx) -> msg => {
                                 if let Ok(staged) = msg {
-                                    let _ = self.flush_one_staged_exit(staged, &mut encoder);
+                                    let _ = self.flush_staged_batch_starting_with(Some(staged), &mut encoder);
                                 }
                             }
                             recv(self.worker_wake_rx) -> _ => {}
@@ -1413,7 +1553,7 @@ impl AppState {
                 select! {
                     recv(self.staging_rx) -> msg => {
                         if let Ok(staged) = msg
-                            && let Err(e) = self.flush_one_staged_exit(staged, &mut encoder)
+                            && let Err(e) = self.flush_staged_batch_starting_with(Some(staged), &mut encoder)
                         {
                             self.worker_failed.store(true, Ordering::Release);
                             eprintln!("Staging flush to outbox failed: {e:#}");
@@ -1427,27 +1567,6 @@ impl AppState {
         if let Err(e) = self.flush_staging_to_outbox_with_encoder(&mut encoder) {
             eprintln!("[InspectionWriter Shutdown Flush Warning]: {e:#}");
         }
-    }
-
-    fn flush_one_staged_exit(
-        &self,
-        staged: StagedExit,
-        encoder: &mut Option<SnapshotEncoder>,
-    ) -> Result<()> {
-        let _flush_guard = self
-            .staging_flush_lock
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let entry = Self::compress_staged_exit(staged, encoder)?;
-        if let Err(e) = self.outbox.push_entry(&entry) {
-            *self.staging_retry.lock().unwrap_or_else(|l| l.into_inner()) = Some(entry);
-            self.journal_blocked.store(true, Ordering::Release);
-            self.staging_retries.fetch_add(1, Ordering::Relaxed);
-            return Err(e);
-        }
-        self.staging_pending.fetch_sub(1, Ordering::AcqRel);
-        self.on_outbox_push_success();
-        Ok(())
     }
 
     fn commit_record(

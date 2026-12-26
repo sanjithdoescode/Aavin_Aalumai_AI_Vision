@@ -711,3 +711,234 @@ fn narrow_admission_lock_and_reset_shift_waits_for_staging_empty() {
     drop(state);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn drain_batch_partial_failure_acknowledges_committed_and_retries_remaining_without_duplicates() {
+    let dir = temp_data_dir("partial_batch_fail");
+    let mut cfg = ServerConfig::for_test(dir.clone(), real_frontend_dist());
+    cfg.initial_camera_source = "cctv".to_string();
+    let mut enc = MjpegEncoder::start(DEFAULT_JPEG_QUALITY);
+    let hub = enc.hub();
+    let (tx, _rx) = bounded::<PipelineCmd>(16);
+    let state = AppState::init(cfg.clone(), hub.clone(), tx).unwrap();
+    let shift_id = state.runtime.lock().unwrap().shift_id;
+
+    let mut snap_enc = aavin_store::SnapshotEncoder::new().unwrap();
+    let frame = BgrImage::new(160, 90, 96);
+    let (snap_jpeg, thumb_jpeg) = snap_enc.encode(&frame).unwrap();
+
+    let entries: Vec<aavin_store::PendingOutboxEntry> = (1..=4)
+        .map(|i| aavin_store::PendingOutboxEntry {
+            shift_id,
+            observed: chrono::Local::now(),
+            record: sample_record(&format!("CR-PARTIAL-{i:04}")),
+            frame: Some(aavin_store::OutboxFrame::CompressedJpeg {
+                width: frame.width,
+                height: frame.height,
+                snap_jpeg: snap_jpeg.clone(),
+                thumb_jpeg: thumb_jpeg.clone(),
+            }),
+        })
+        .collect();
+    assert_eq!(state.outbox.push_entries_batch(&entries).unwrap(), 4);
+    assert_eq!(state.outbox.depth(), 4);
+
+    // Inject a mid-batch SQLite failure on the 3rd crate inside ProductionDB.
+    {
+        let conn = rusqlite::Connection::open(&cfg.db_path).unwrap();
+        conn.execute_batch(
+            "CREATE TRIGGER trg_inject_mid_batch_fail
+             BEFORE INSERT ON crates
+             WHEN NEW.crate_id = 'CR-PARTIAL-0003'
+             BEGIN
+                 SELECT RAISE(ABORT, 'injected mid-batch failure');
+             END;",
+        )
+        .unwrap();
+    }
+
+    let err = state.drain_batch(16);
+    assert!(err.is_err(), "mid-batch DB failure must return Err");
+
+    // Items 1 & 2 must be committed and acknowledged; items 3 & 4 must remain in outbox for retry.
+    assert_eq!(state.db.count_all_crates().unwrap(), 2);
+    assert_eq!(state.outbox.depth(), 2);
+    assert_eq!(
+        state.snapshot_writer.dir_sync_count(),
+        1,
+        "4-item batch must execute only 1 directory sync_all"
+    );
+    let committed = state
+        .db
+        .get_crates_by_ids(&[
+            "CR-PARTIAL-0001".to_string(),
+            "CR-PARTIAL-0002".to_string(),
+            "CR-PARTIAL-0003".to_string(),
+            "CR-PARTIAL-0004".to_string(),
+        ])
+        .unwrap();
+    assert!(committed.contains_key("CR-PARTIAL-0001"));
+    assert!(committed.contains_key("CR-PARTIAL-0002"));
+    assert!(!committed.contains_key("CR-PARTIAL-0003"));
+    assert!(!committed.contains_key("CR-PARTIAL-0004"));
+
+    // Remove injected failure and retry: remaining 2 items drain cleanly with zero duplicates.
+    {
+        let conn = rusqlite::Connection::open(&cfg.db_path).unwrap();
+        conn.execute_batch("DROP TRIGGER trg_inject_mid_batch_fail;")
+            .unwrap();
+    }
+    let retried = state.drain_batch(16).unwrap();
+    assert_eq!(retried, 2);
+    assert_eq!(state.outbox.depth(), 0);
+    assert_eq!(state.db.count_all_crates().unwrap(), 4);
+    assert_eq!(state.runtime.lock().unwrap().total_crates, 4);
+    for i in 1..=4 {
+        assert!(
+            cfg.snapshot_dir
+                .join(format!("crate_CR-PARTIAL-{i:04}.jpg"))
+                .is_file()
+        );
+        assert!(
+            cfg.snapshot_dir
+                .join(format!("thumb_CR-PARTIAL-{i:04}.jpg"))
+                .is_file()
+        );
+    }
+
+    hub.close();
+    enc.stop();
+    drop(state);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn burst_128_crate_exits_drains_batched_without_journal_pause() {
+    // Phase A: Live 128-crate conveyor burst through staging -> outbox -> snapshots -> ProductionDB
+    let dir_live = temp_data_dir("burst128_live");
+    let mut cfg_live = ServerConfig::for_test(dir_live.clone(), real_frontend_dist());
+    cfg_live.initial_camera_source = "cctv".to_string();
+    let mut enc = MjpegEncoder::start(DEFAULT_JPEG_QUALITY);
+    let hub = enc.hub();
+    let (tx, _rx) = bounded::<PipelineCmd>(128);
+    let state = AppState::init(cfg_live.clone(), hub.clone(), tx).unwrap();
+
+    let ws = Arc::clone(&state);
+    let worker = std::thread::Builder::new()
+        .name("InspectionWriterBurst128".into())
+        .spawn(move || ws.run_persistence_worker())
+        .unwrap();
+
+    let frame = BgrImage::new(320, 180, 77);
+    let mut reg = CrateAccuracyRegulator::new(12, 0.25, 3);
+    let mut motion = ConveyorMotionDetector::new(1.2, 10);
+    let epoch = state.shift_epoch.load(Ordering::Acquire);
+
+    let mut journal_paused_hits = 0usize;
+    let t_live = Instant::now();
+    for i in 0..128usize {
+        reg.reset();
+        drive_one_exit(&mut reg, &mut motion, &frame);
+        flush_auto_log_exits(&state, &mut reg, Some(&frame), 1280, 720, epoch, 1000 + i as u64)
+            .unwrap();
+        if state.build_stats_payload().journal_paused {
+            journal_paused_hits += 1;
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while Instant::now() < deadline
+        && (state.staging_depth() > 0
+            || state.outbox.depth() > 0
+            || state.db.count_all_crates().unwrap() < 128)
+    {
+        if state.build_stats_payload().journal_paused {
+            journal_paused_hits += 1;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let live_ms = t_live.elapsed().as_secs_f64() * 1000.0;
+
+    state.request_shutdown();
+    worker.join().unwrap();
+
+    assert_eq!(state.db.count_all_crates().unwrap(), 128);
+    assert_eq!(state.outbox.depth(), 0);
+    assert_eq!(
+        journal_paused_hits, 0,
+        "128-crate burst must not trigger journal_paused"
+    );
+    assert_eq!(
+        state.staging_backpressure_events(),
+        0,
+        "128-crate burst must not trigger staging backpressure"
+    );
+    let live_dir_syncs = state.snapshot_writer.dir_sync_count();
+    drop(state);
+    let _ = std::fs::remove_dir_all(&dir_live);
+
+    // Phase B: Pure 128-entry outbox burst drain proving batched 16-item draining (8 dir syncs vs 128)
+    let dir_outbox = temp_data_dir("burst128_outbox");
+    let mut cfg_outbox = ServerConfig::for_test(dir_outbox.clone(), real_frontend_dist());
+    cfg_outbox.initial_camera_source = "cctv".to_string();
+    let (tx2, _rx2) = bounded::<PipelineCmd>(16);
+    let state2 = AppState::init(cfg_outbox.clone(), hub.clone(), tx2).unwrap();
+    let shift_id = state2.runtime.lock().unwrap().shift_id;
+
+    let mut snap_enc = aavin_store::SnapshotEncoder::new().unwrap();
+    let (snap_jpeg, thumb_jpeg) = snap_enc.encode(&frame).unwrap();
+    let all_128: Vec<aavin_store::PendingOutboxEntry> = (0..128)
+        .map(|i| aavin_store::PendingOutboxEntry {
+            shift_id,
+            observed: chrono::Local::now(),
+            record: sample_record(&format!("CR-BURST-{i:04}")),
+            frame: Some(aavin_store::OutboxFrame::CompressedJpeg {
+                width: frame.width,
+                height: frame.height,
+                snap_jpeg: snap_jpeg.clone(),
+                thumb_jpeg: thumb_jpeg.clone(),
+            }),
+        })
+        .collect();
+    let t_push = Instant::now();
+    for chunk in all_128.chunks(16) {
+        state2.outbox.push_entries_batch(chunk).unwrap();
+    }
+    let push_ms = t_push.elapsed().as_secs_f64() * 1000.0;
+    assert_eq!(state2.outbox.depth(), 128);
+
+    let t_drain = Instant::now();
+    let ws2 = Arc::clone(&state2);
+    let worker2 = std::thread::Builder::new()
+        .name("InspectionWriterBurst128Outbox".into())
+        .spawn(move || ws2.run_persistence_worker())
+        .unwrap();
+
+    let deadline2 = Instant::now() + Duration::from_secs(15);
+    while Instant::now() < deadline2
+        && (state2.outbox.depth() > 0 || state2.db.count_all_crates().unwrap() < 128)
+    {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let drain_ms = t_drain.elapsed().as_secs_f64() * 1000.0;
+
+    state2.request_shutdown();
+    worker2.join().unwrap();
+
+    let outbox_dir_syncs = state2.snapshot_writer.dir_sync_count();
+    assert_eq!(state2.db.count_all_crates().unwrap(), 128);
+    assert_eq!(state2.outbox.depth(), 0);
+    assert_eq!(
+        outbox_dir_syncs, 8,
+        "128 outbox entries drained in batches of 16 must execute exactly 8 directory sync_all calls, got {outbox_dir_syncs}"
+    );
+    println!(
+        "BENCH 128-crate burst: live_total={live_ms:.1}ms (dir_syncs={live_dir_syncs}, journal_paused=0) | outbox_push_8x16={push_ms:.1}ms | outbox_drain_128={drain_ms:.1}ms (dir_syncs={outbox_dir_syncs})"
+    );
+
+    hub.close();
+    enc.stop();
+    drop(state2);
+    let _ = std::fs::remove_dir_all(&dir_outbox);
+}

@@ -75,6 +75,8 @@ pub struct UnresolvedExitRecord {
     pub resolved_at: Option<String>,
 }
 
+type FrameColumns<'a> = (usize, usize, Option<&'a [u8]>, Option<&'a [u8]>, Option<&'a [u8]>);
+
 pub struct InspectionOutbox {
     conn: Mutex<Connection>,
     depth: AtomicUsize,
@@ -134,7 +136,11 @@ impl InspectionOutbox {
                 reason TEXT NOT NULL,
                 created_at TEXT NOT NULL,
                 resolved_at TEXT
-             );",
+             );
+             CREATE INDEX IF NOT EXISTS idx_quarantined_pending_unresolved
+                ON quarantined_pending(id) WHERE resolved_at IS NULL;
+             CREATE INDEX IF NOT EXISTS idx_unresolved_exits_unresolved
+                ON unresolved_exits(id) WHERE resolved_at IS NULL;",
         )?;
         // Idempotent schema migration for pre-existing databases created before compact JPEG outbox rows.
         Self::ensure_column(&conn, "pending", "snap_jpeg", "BLOB")?;
@@ -173,60 +179,16 @@ impl InspectionOutbox {
         self.unresolved_count.load(Ordering::Acquire)
     }
 
-    fn sync_counts_locked(&self, conn: &Connection) -> Result<(usize, usize, usize)> {
-        let n: usize = conn.query_row("SELECT count(*) FROM pending", [], |r| r.get(0))?;
-        let q: usize = conn.query_row(
-            "SELECT count(*) FROM quarantined_pending WHERE resolved_at IS NULL",
-            [],
-            |r| r.get(0),
-        )?;
-        let u: usize = conn.query_row(
-            "SELECT count(*) FROM unresolved_exits WHERE resolved_at IS NULL",
-            [],
-            |r| r.get(0),
-        )?;
-        self.depth.store(n, Ordering::Release);
-        self.quarantined_count.store(q, Ordering::Release);
-        self.unresolved_count.store(u, Ordering::Release);
-        Ok((n, q, u))
+    fn saturating_sub_locked(counter: &AtomicUsize, delta: usize) {
+        let cur = counter.load(Ordering::Acquire);
+        counter.store(cur.saturating_sub(delta), Ordering::Release);
     }
 
-    pub fn push(&self, item: &PendingInspection) -> Result<()> {
-        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-        let (n, _, _) = self.sync_counts_locked(&conn)?;
-        // Limit disk exposure during an extended outage. The producer must
-        // stop advancing at capacity, never evict a previously accepted exit.
-        ensure!(n < OUTBOX_CAPACITY, "inspection journal full");
-        let (w, h, bytes) = item.frame.as_ref().map_or((0, 0, None), |frame| {
-            (frame.width, frame.height, Some(frame.data.as_slice()))
-        });
-        conn.execute(
-            "INSERT INTO pending(crate_id, shift_id, observed, record, width, height, bgr, snap_jpeg, thumb_jpeg)
-             VALUES (?, ?, ?, ?, ?, ?, ?, NULL, NULL)",
-            params![
-                item.record.crate_id,
-                item.shift_id,
-                item.observed.to_rfc3339(),
-                serde_json::to_string(&item.record)?,
-                w,
-                h,
-                bytes
-            ],
-        )?;
-        let _ = self.sync_counts_locked(&conn)?;
-        Ok(())
-    }
-
-    /// Persist a pending inspection entry, storing compact TurboJPEG payloads in `snap_jpeg`/`thumb_jpeg`
-    /// when `OutboxFrame::CompressedJpeg` is supplied (avoiding 2.76 MB raw BGR BLOBs in SQLite).
-    pub fn push_entry(&self, item: &PendingOutboxEntry) -> Result<()> {
-        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-        let (n, _, _) = self.sync_counts_locked(&conn)?;
-        ensure!(n < OUTBOX_CAPACITY, "inspection journal full");
-        let (w, h, bgr, snap_jpeg, thumb_jpeg) = match item.frame.as_ref() {
-            None => (0, 0, None::<&[u8]>, None::<&[u8]>, None::<&[u8]>),
-            Some(OutboxFrame::RawBgr(frame)) => {
-                (frame.width, frame.height, Some(frame.data.as_slice()), None, None)
+    fn extract_frame_columns(frame: Option<&OutboxFrame>) -> FrameColumns<'_> {
+        match frame {
+            None => (0, 0, None, None, None),
+            Some(OutboxFrame::RawBgr(img)) => {
+                (img.width, img.height, Some(img.data.as_slice()), None, None)
             }
             Some(OutboxFrame::CompressedJpeg {
                 width,
@@ -240,8 +202,43 @@ impl InspectionOutbox {
                 Some(snap_jpeg.as_slice()),
                 Some(thumb_jpeg.as_slice()),
             ),
-        };
-        conn.execute(
+        }
+    }
+
+    pub fn push(&self, item: &PendingInspection) -> Result<()> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let n = self.depth.load(Ordering::Acquire);
+        // Limit disk exposure during an extended outage. The producer must
+        // stop advancing at capacity, never evict a previously accepted exit.
+        ensure!(n < OUTBOX_CAPACITY, "inspection journal full");
+        let (w, h, bytes) = item.frame.as_ref().map_or((0, 0, None), |frame| {
+            (frame.width, frame.height, Some(frame.data.as_slice()))
+        });
+        let inserted = conn.execute(
+            "INSERT INTO pending(crate_id, shift_id, observed, record, width, height, bgr, snap_jpeg, thumb_jpeg)
+             VALUES (?, ?, ?, ?, ?, ?, ?, NULL, NULL)",
+            params![
+                item.record.crate_id,
+                item.shift_id,
+                item.observed.to_rfc3339(),
+                serde_json::to_string(&item.record)?,
+                w,
+                h,
+                bytes
+            ],
+        )?;
+        self.depth.fetch_add(inserted, Ordering::AcqRel);
+        Ok(())
+    }
+
+    /// Persist a pending inspection entry, storing compact TurboJPEG payloads in `snap_jpeg`/`thumb_jpeg`
+    /// when `OutboxFrame::CompressedJpeg` is supplied (avoiding 2.76 MB raw BGR BLOBs in SQLite).
+    pub fn push_entry(&self, item: &PendingOutboxEntry) -> Result<()> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let n = self.depth.load(Ordering::Acquire);
+        ensure!(n < OUTBOX_CAPACITY, "inspection journal full");
+        let (w, h, bgr, snap_jpeg, thumb_jpeg) = Self::extract_frame_columns(item.frame.as_ref());
+        let inserted = conn.execute(
             "INSERT INTO pending(crate_id, shift_id, observed, record, width, height, bgr, snap_jpeg, thumb_jpeg)
              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
             params![
@@ -256,8 +253,48 @@ impl InspectionOutbox {
                 thumb_jpeg
             ],
         )?;
-        let _ = self.sync_counts_locked(&conn)?;
+        self.depth.fetch_add(inserted, Ordering::AcqRel);
         Ok(())
+    }
+
+    /// Persist a batch of pending inspection entries inside a single SQLite transaction,
+    /// enforcing `OUTBOX_CAPACITY` (128) and updating `depth` in O(1) after commit.
+    pub fn push_entries_batch(&self, items: &[PendingOutboxEntry]) -> Result<usize> {
+        if items.is_empty() {
+            return Ok(0);
+        }
+        let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let n = self.depth.load(Ordering::Acquire);
+        ensure!(
+            n.saturating_add(items.len()) <= OUTBOX_CAPACITY,
+            "inspection journal full"
+        );
+        let tx = conn.transaction()?;
+        let mut inserted = 0usize;
+        {
+            let mut stmt = tx.prepare(
+                "INSERT INTO pending(crate_id, shift_id, observed, record, width, height, bgr, snap_jpeg, thumb_jpeg)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            )?;
+            for item in items {
+                let (w, h, bgr, snap_jpeg, thumb_jpeg) =
+                    Self::extract_frame_columns(item.frame.as_ref());
+                inserted += stmt.execute(params![
+                    item.record.crate_id,
+                    item.shift_id,
+                    item.observed.to_rfc3339(),
+                    serde_json::to_string(&item.record)?,
+                    w,
+                    h,
+                    bgr,
+                    snap_jpeg,
+                    thumb_jpeg
+                ])?;
+            }
+        }
+        tx.commit()?;
+        self.depth.fetch_add(inserted, Ordering::AcqRel);
+        Ok(inserted)
     }
 
     fn decode_pending_entry_row(row: &rusqlite::Row<'_>) -> Result<PendingOutboxEntry> {
@@ -362,7 +399,19 @@ impl InspectionOutbox {
     /// Fetch the head pending entry (preserving compact JPEG or legacy raw BGR payloads),
     /// atomically quarantining malformed/corrupt rows without deleting data.
     pub fn next_valid_entry_or_quarantine(&self) -> Result<Option<PendingOutboxEntry>> {
-        type NextPendingRow = (
+        Ok(self.next_valid_entries_or_quarantine(1)?.into_iter().next())
+    }
+
+    /// Fetch up to `limit` valid pending entries in FIFO order, atomically quarantining
+    /// any malformed/corrupt rows encountered along the way inside a single SQLite transaction.
+    pub fn next_valid_entries_or_quarantine(
+        &self,
+        limit: usize,
+    ) -> Result<Vec<PendingOutboxEntry>> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        type MalformedPendingRow = (
             i64,
             String,
             i64,
@@ -373,81 +422,117 @@ impl InspectionOutbox {
             Option<Vec<u8>>,
             Option<Vec<u8>>,
             Option<Vec<u8>>,
-            Result<PendingOutboxEntry>,
+            String,
         );
         let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-        loop {
-            let candidate: Option<NextPendingRow> = {
-                let mut stmt = conn.prepare("SELECT * FROM pending ORDER BY id LIMIT 1")?;
-                let mut rows = stmt.query([])?;
-                if let Some(row) = rows.next()? {
-                    let row_id: i64 = row.get("id")?;
-                    let crate_id: String = row.get("crate_id")?;
-                    let shift_id: i64 = row.get("shift_id")?;
-                    let observed: String = row.get("observed")?;
-                    let raw_record: String = row.get("record")?;
-                    let width: i64 = row.get("width")?;
-                    let height: i64 = row.get("height")?;
-                    let bgr: Option<Vec<u8>> = row.get("bgr")?;
-                    let snap_jpeg: Option<Vec<u8>> = row.get("snap_jpeg")?;
-                    let thumb_jpeg: Option<Vec<u8>> = row.get("thumb_jpeg")?;
-                    let decoded = Self::decode_pending_entry_row(row);
-                    Some((
-                        row_id, crate_id, shift_id, observed, raw_record, width, height, bgr,
-                        snap_jpeg, thumb_jpeg, decoded,
-                    ))
+        let mut valid = Vec::with_capacity(limit);
+        let mut to_quarantine: Vec<MalformedPendingRow> = Vec::new();
+        let mut last_id: Option<i64> = None;
+
+        while valid.len() < limit {
+            let remaining = (limit - valid.len()) as i64;
+            let mut fetched = 0usize;
+            {
+                let mut stmt = if last_id.is_some() {
+                    conn.prepare("SELECT * FROM pending WHERE id > ?1 ORDER BY id ASC LIMIT ?2")?
                 } else {
-                    None
-                }
-            };
-
-            let Some((
-                row_id,
-                crate_id,
-                shift_id,
-                observed,
-                raw_record,
-                width,
-                height,
-                bgr,
-                snap_jpeg,
-                thumb_jpeg,
-                decoded,
-            )) = candidate
-            else {
-                return Ok(None);
-            };
-
-            match decoded {
-                Ok(valid) => return Ok(Some(valid)),
-                Err(reason) => {
-                    let tx = conn.transaction()?;
-                    tx.execute(
-                        "INSERT INTO quarantined_pending
-                         (crate_id, shift_id, observed, raw_record, width, height, bgr, snap_jpeg, thumb_jpeg, reason, quarantined_at)
-                         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                        params![
-                            crate_id,
-                            shift_id,
-                            observed,
-                            raw_record,
-                            width,
-                            height,
-                            bgr,
-                            snap_jpeg,
-                            thumb_jpeg,
-                            reason.to_string(),
-                            Local::now().to_rfc3339(),
-                        ],
-                    )?;
-                    let deleted = tx.execute("DELETE FROM pending WHERE id = ?", params![row_id])?;
-                    tx.commit()?;
-                    if deleted == 1 {
-                        let _ = self.sync_counts_locked(&conn)?;
+                    conn.prepare("SELECT * FROM pending ORDER BY id ASC LIMIT ?1")?
+                };
+                let mut rows = if let Some(prev_id) = last_id {
+                    stmt.query(params![prev_id, remaining])?
+                } else {
+                    stmt.query(params![remaining])?
+                };
+                while let Some(row) = rows.next()? {
+                    fetched += 1;
+                    let row_id: i64 = row.get("id")?;
+                    last_id = Some(row_id);
+                    match Self::decode_pending_entry_row(row) {
+                        Ok(entry) => valid.push(entry),
+                        Err(reason) => {
+                            let crate_id: String = row.get("crate_id")?;
+                            let shift_id: i64 = row.get("shift_id")?;
+                            let observed: String = row.get("observed")?;
+                            let raw_record: String = row.get("record")?;
+                            let width: i64 = row.get("width")?;
+                            let height: i64 = row.get("height")?;
+                            let bgr: Option<Vec<u8>> = row.get("bgr")?;
+                            let snap_jpeg: Option<Vec<u8>> = row.get("snap_jpeg")?;
+                            let thumb_jpeg: Option<Vec<u8>> = row.get("thumb_jpeg")?;
+                            to_quarantine.push((
+                                row_id,
+                                crate_id,
+                                shift_id,
+                                observed,
+                                raw_record,
+                                width,
+                                height,
+                                bgr,
+                                snap_jpeg,
+                                thumb_jpeg,
+                                reason.to_string(),
+                            ));
+                        }
                     }
                 }
             }
+            if fetched == 0 {
+                break;
+            }
         }
+
+        if !to_quarantine.is_empty() {
+            let tx = conn.transaction()?;
+            let mut inserted = 0usize;
+            let mut deleted = 0usize;
+            {
+                let mut ins = tx.prepare(
+                    "INSERT INTO quarantined_pending
+                     (crate_id, shift_id, observed, raw_record, width, height, bgr, snap_jpeg, thumb_jpeg, reason, quarantined_at)
+                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                )?;
+                let mut del = tx.prepare("DELETE FROM pending WHERE id = ?")?;
+                let now_str = Local::now().to_rfc3339();
+                for (
+                    row_id,
+                    crate_id,
+                    shift_id,
+                    observed,
+                    raw_record,
+                    width,
+                    height,
+                    bgr,
+                    snap_jpeg,
+                    thumb_jpeg,
+                    reason,
+                ) in to_quarantine
+                {
+                    inserted += ins.execute(params![
+                        crate_id,
+                        shift_id,
+                        observed,
+                        raw_record,
+                        width,
+                        height,
+                        bgr,
+                        snap_jpeg,
+                        thumb_jpeg,
+                        reason,
+                        now_str,
+                    ])?;
+                    deleted += del.execute(params![row_id])?;
+                }
+            }
+            tx.commit()?;
+            if deleted > 0 {
+                Self::saturating_sub_locked(&self.depth, deleted);
+            }
+            if inserted > 0 {
+                self.quarantined_count.fetch_add(inserted, Ordering::AcqRel);
+            }
+        }
+
+        Ok(valid)
     }
 
     pub fn list_quarantined(&self) -> Result<Vec<QuarantinedInspection>> {
@@ -497,7 +582,7 @@ impl InspectionOutbox {
             "repaired record crate_id must match quarantined identifier"
         );
         let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-        let (n, _, _) = self.sync_counts_locked(&conn)?;
+        let n = self.depth.load(Ordering::Acquire);
         ensure!(n < OUTBOX_CAPACITY, "inspection journal full");
         type QuarantinedMediaRow = (
             i64,
@@ -527,7 +612,7 @@ impl InspectionOutbox {
             },
         )?;
         let tx = conn.transaction()?;
-        tx.execute(
+        let inserted = tx.execute(
             "INSERT INTO pending(crate_id, shift_id, observed, record, width, height, bgr, snap_jpeg, thumb_jpeg)
              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
             params![
@@ -542,12 +627,15 @@ impl InspectionOutbox {
                 row.7,
             ],
         )?;
-        tx.execute(
+        let updated = tx.execute(
             "UPDATE quarantined_pending SET resolved_at = ?, resolution = 'replayed' WHERE id = ?",
             params![Local::now().to_rfc3339(), row.0],
         )?;
         tx.commit()?;
-        let _ = self.sync_counts_locked(&conn)?;
+        self.depth.fetch_add(inserted, Ordering::AcqRel);
+        if updated > 0 {
+            Self::saturating_sub_locked(&self.quarantined_count, updated);
+        }
         Ok(())
     }
 
@@ -562,7 +650,7 @@ impl InspectionOutbox {
             params![Local::now().to_rfc3339(), note, crate_id],
         )?;
         ensure!(updated == 1, "missing quarantined inspection {crate_id}");
-        let _ = self.sync_counts_locked(&conn)?;
+        Self::saturating_sub_locked(&self.quarantined_count, 1);
         Ok(())
     }
 
@@ -575,7 +663,7 @@ impl InspectionOutbox {
         reason: &str,
     ) -> Result<()> {
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-        conn.execute(
+        let inserted = conn.execute(
             "INSERT INTO unresolved_exits (crate_id, shift_id, observed, record, reason, created_at)
              VALUES (?, ?, ?, ?, ?, ?)",
             params![
@@ -587,7 +675,7 @@ impl InspectionOutbox {
                 Local::now().to_rfc3339(),
             ],
         )?;
-        let _ = self.sync_counts_locked(&conn)?;
+        self.unresolved_count.fetch_add(inserted, Ordering::AcqRel);
         Ok(())
     }
 
@@ -621,7 +709,388 @@ impl InspectionOutbox {
             conn.execute("DELETE FROM pending WHERE crate_id = ?", [id])? == 1,
             "missing pending inspection"
         );
-        let _ = self.sync_counts_locked(&conn)?;
+        Self::saturating_sub_locked(&self.depth, 1);
         Ok(())
+    }
+
+    /// Acknowledge a batch of committed crate IDs in a single SQLite transaction,
+    /// updating `depth` in O(1) after commit.
+    pub fn acknowledge_batch<S: AsRef<str>>(&self, ids: &[S]) -> Result<usize> {
+        if ids.is_empty() {
+            return Ok(0);
+        }
+        let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let tx = conn.transaction()?;
+        let mut deleted = 0usize;
+        {
+            let mut stmt = tx.prepare("DELETE FROM pending WHERE crate_id = ?")?;
+            for id in ids {
+                let n = stmt.execute([id.as_ref()])?;
+                ensure!(n == 1, "missing pending inspection {}", id.as_ref());
+                deleted += n;
+            }
+        }
+        tx.commit()?;
+        Self::saturating_sub_locked(&self.depth, deleted);
+        Ok(deleted)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+    use std::ffi::CStr;
+    use std::os::raw::{c_char, c_int, c_uint, c_void};
+    use std::path::PathBuf;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn test_dir(tag: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "aavin_outbox_unit_{tag}_{}_{nanos}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create test dir");
+        dir
+    }
+
+    fn sample_record(id: &str) -> CrateRecord {
+        CrateRecord {
+            crate_id: id.to_string(),
+            timestamp: "10:00:00".to_string(),
+            dominant_name: "Aavin Delite 500ml".to_string(),
+            dominant_id: "blue_500".to_string(),
+            raw_optical_packets: 24,
+            verified_packets: 24,
+            total_packets: 24,
+            is_compensated: false,
+            overlap_note: String::new(),
+            expected_packets: 24,
+            total_liters: 12.0,
+            total_value_rs: 528.0,
+            verdict: "PASSED (12.0L / 24 Pkts)".to_string(),
+            verdict_level: "pass".to_string(),
+            breakdown: BTreeMap::from([("blue_500".to_string(), 24)]),
+            snapshot_url: format!("/snapshots/crate_{id}.jpg"),
+            thumbnail_url: format!("/snapshots/thumb_{id}.jpg"),
+            db_row_id: None,
+            id_ambiguous: None,
+        }
+    }
+
+    fn sample_entry(id: &str) -> PendingOutboxEntry {
+        PendingOutboxEntry {
+            shift_id: 1,
+            observed: Local::now(),
+            record: sample_record(id),
+            frame: Some(OutboxFrame::CompressedJpeg {
+                width: 160,
+                height: 90,
+                snap_jpeg: vec![0xFF, 0xD8, 0xFF, 0xD9],
+                thumb_jpeg: vec![0xFF, 0xD8, 0xFF, 0xD9],
+            }),
+        }
+    }
+
+    unsafe extern "C" fn sql_trace_cb(
+        _mask: c_uint,
+        ctx: *mut c_void,
+        _p: *mut c_void,
+        x: *mut c_void,
+    ) -> c_int {
+        if !ctx.is_null() && !x.is_null() {
+            let log = unsafe { &mut *(ctx as *mut Vec<String>) };
+            let sql = unsafe { CStr::from_ptr(x as *const c_char) }
+                .to_string_lossy()
+                .into_owned();
+            log.push(sql);
+        }
+        0
+    }
+
+    fn with_sql_trace<T>(outbox: &InspectionOutbox, f: impl FnOnce() -> T) -> (T, Vec<String>) {
+        let mut traced = Box::new(Vec::<String>::new());
+        let ptr = (&mut *traced) as *mut Vec<String> as *mut c_void;
+        {
+            let conn = outbox.conn.lock().unwrap();
+            unsafe {
+                rusqlite::ffi::sqlite3_trace_v2(
+                    conn.handle(),
+                    rusqlite::ffi::SQLITE_TRACE_STMT as c_uint,
+                    Some(sql_trace_cb),
+                    ptr,
+                );
+            }
+        }
+        let result = f();
+        {
+            let conn = outbox.conn.lock().unwrap();
+            unsafe {
+                rusqlite::ffi::sqlite3_trace_v2(conn.handle(), 0, None, std::ptr::null_mut());
+            }
+        }
+        (result, *traced)
+    }
+
+    #[test]
+    fn incremental_counters_run_zero_count_scans_and_stay_exact() {
+        let dir = test_dir("zero_scans");
+        let outbox = InspectionOutbox::open(&dir).unwrap();
+        assert_eq!(outbox.depth(), 0);
+        assert_eq!(outbox.quarantined_count(), 0);
+        assert_eq!(outbox.unresolved_count(), 0);
+
+        // Single push_entry + acknowledge: zero SELECT count(*)
+        let (_, push_sqls) = with_sql_trace(&outbox, || {
+            outbox.push_entry(&sample_entry("CR-UNIT-0001")).unwrap();
+        });
+        assert!(
+            push_sqls
+                .iter()
+                .all(|s| !s.to_ascii_lowercase().contains("count(*)")),
+            "push_entry must not run count(*) scans, saw: {push_sqls:?}"
+        );
+        assert_eq!(outbox.depth(), 1);
+
+        let (_, ack_sqls) = with_sql_trace(&outbox, || {
+            outbox.acknowledge("CR-UNIT-0001").unwrap();
+        });
+        assert!(
+            ack_sqls
+                .iter()
+                .all(|s| !s.to_ascii_lowercase().contains("count(*)")),
+            "acknowledge must not run count(*) scans, saw: {ack_sqls:?}"
+        );
+        assert_eq!(outbox.depth(), 0);
+
+        // Batch push of 16 entries: 1 transaction, zero count(*)
+        let batch: Vec<PendingOutboxEntry> = (0..16)
+            .map(|i| sample_entry(&format!("CR-BATCH-{i:04}")))
+            .collect();
+        let (pushed, batch_push_sqls) = with_sql_trace(&outbox, || {
+            outbox.push_entries_batch(&batch).unwrap()
+        });
+        assert_eq!(pushed, 16);
+        assert_eq!(outbox.depth(), 16);
+        assert!(
+            batch_push_sqls
+                .iter()
+                .all(|s| !s.to_ascii_lowercase().contains("count(*)")),
+            "push_entries_batch must not run count(*) scans, saw: {batch_push_sqls:?}"
+        );
+        assert_eq!(
+            batch_push_sqls
+                .iter()
+                .filter(|s| s.eq_ignore_ascii_case("COMMIT"))
+                .count(),
+            1,
+            "push_entries_batch must execute in a single transaction"
+        );
+
+        // Fetch batch of 16 and acknowledge_batch: 1 transaction, zero count(*)
+        let (fetched, fetch_sqls) = with_sql_trace(&outbox, || {
+            outbox.next_valid_entries_or_quarantine(16).unwrap()
+        });
+        assert_eq!(fetched.len(), 16);
+        assert!(
+            fetch_sqls
+                .iter()
+                .all(|s| !s.to_ascii_lowercase().contains("count(*)")),
+            "next_valid_entries_or_quarantine must not run count(*) scans"
+        );
+
+        let ids: Vec<String> = fetched.iter().map(|e| e.record.crate_id.clone()).collect();
+        let (acked, batch_ack_sqls) = with_sql_trace(&outbox, || {
+            outbox.acknowledge_batch(&ids).unwrap()
+        });
+        assert_eq!(acked, 16);
+        assert_eq!(outbox.depth(), 0);
+        assert!(
+            batch_ack_sqls
+                .iter()
+                .all(|s| !s.to_ascii_lowercase().contains("count(*)")),
+            "acknowledge_batch must not run count(*) scans, saw: {batch_ack_sqls:?}"
+        );
+        assert_eq!(
+            batch_ack_sqls
+                .iter()
+                .filter(|s| s.eq_ignore_ascii_case("COMMIT"))
+                .count(),
+            1,
+            "acknowledge_batch must execute in a single transaction"
+        );
+
+        // Unresolved exit + quarantine + replay + acknowledge_unresolved_quarantined
+        let (_, misc_sqls) = with_sql_trace(&outbox, || {
+            outbox
+                .record_unresolved_exit(
+                    "CR-UNRES-0001",
+                    1,
+                    Local::now(),
+                    &sample_record("CR-UNRES-0001"),
+                    "shutdown",
+                )
+                .unwrap();
+        });
+        assert!(misc_sqls
+            .iter()
+            .all(|s| !s.to_ascii_lowercase().contains("count(*)")));
+        assert_eq!(outbox.unresolved_count(), 1);
+
+        // Inject 2 malformed rows interleaved with 2 valid rows and verify batch quarantine.
+        {
+            let conn = outbox.conn.lock().unwrap();
+            let now = Local::now().to_rfc3339();
+            conn.execute(
+                "INSERT INTO pending(id, crate_id, shift_id, observed, record, width, height, bgr)
+                 VALUES (1, 'CR-BAD-01', 1, ?, '{bad1', 0, 0, NULL)",
+                [&now],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO pending(id, crate_id, shift_id, observed, record, width, height, bgr)
+                 VALUES (2, 'CR-GOOD-01', 1, ?, ?, 0, 0, NULL)",
+                params![&now, serde_json::to_string(&sample_record("CR-GOOD-01")).unwrap()],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO pending(id, crate_id, shift_id, observed, record, width, height, bgr)
+                 VALUES (3, 'CR-BAD-02', 1, ?, '{bad2', 0, 0, NULL)",
+                [&now],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO pending(id, crate_id, shift_id, observed, record, width, height, bgr)
+                 VALUES (4, 'CR-GOOD-02', 1, ?, ?, 0, 0, NULL)",
+                params![&now, serde_json::to_string(&sample_record("CR-GOOD-02")).unwrap()],
+            )
+            .unwrap();
+        }
+        // Reopen so depth reflects direct SQL injection
+        drop(outbox);
+        let reopened = InspectionOutbox::open(&dir).unwrap();
+        assert_eq!(reopened.depth(), 4);
+        assert_eq!(reopened.quarantined_count(), 0);
+        assert_eq!(reopened.unresolved_count(), 1);
+
+        let (valid, q_sqls) = with_sql_trace(&reopened, || {
+            reopened.next_valid_entries_or_quarantine(2).unwrap()
+        });
+        assert!(q_sqls
+            .iter()
+            .all(|s| !s.to_ascii_lowercase().contains("count(*)")));
+        assert_eq!(valid.len(), 2);
+        assert_eq!(valid[0].record.crate_id, "CR-GOOD-01");
+        assert_eq!(valid[1].record.crate_id, "CR-GOOD-02");
+        assert_eq!(reopened.depth(), 2);
+        assert_eq!(reopened.quarantined_count(), 2);
+
+        // Replay CR-BAD-01 and resolve CR-BAD-02
+        let repaired = serde_json::to_string(&sample_record("CR-BAD-01")).unwrap();
+        let (_, replay_sqls) = with_sql_trace(&reopened, || {
+            reopened.replay_quarantined("CR-BAD-01", &repaired).unwrap();
+            reopened
+                .acknowledge_unresolved_quarantined("CR-BAD-02", "operator reviewed")
+                .unwrap();
+        });
+        assert!(replay_sqls
+            .iter()
+            .all(|s| !s.to_ascii_lowercase().contains("count(*)")));
+        assert_eq!(reopened.depth(), 3);
+        assert_eq!(reopened.quarantined_count(), 0);
+
+        // Verify counts match a fresh open from disk
+        drop(reopened);
+        let check = InspectionOutbox::open(&dir).unwrap();
+        assert_eq!(check.depth(), 3);
+        assert_eq!(check.quarantined_count(), 0);
+        assert_eq!(check.unresolved_count(), 1);
+
+        drop(check);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn partial_indexes_used_by_unresolved_queries() {
+        let dir = test_dir("partial_idx");
+        let outbox = InspectionOutbox::open(&dir).unwrap();
+        let conn = outbox.conn.lock().unwrap();
+
+        let explain = |sql: &str| -> String {
+            let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+            let details: Vec<String> = stmt
+                .query_map([], |r| r.get::<_, String>(3))
+                .unwrap()
+                .map(Result::unwrap)
+                .collect();
+            details.join(" | ")
+        };
+
+        let q_count_plan =
+            explain("SELECT count(*) FROM quarantined_pending WHERE resolved_at IS NULL");
+        assert!(
+            q_count_plan.contains("idx_quarantined_pending_unresolved"),
+            "expected partial index on quarantined_pending count, got: {q_count_plan}"
+        );
+
+        let q_list_plan = explain(
+            "SELECT id, crate_id FROM quarantined_pending WHERE resolved_at IS NULL ORDER BY id ASC",
+        );
+        assert!(
+            q_list_plan.contains("idx_quarantined_pending_unresolved"),
+            "expected partial index on quarantined_pending list, got: {q_list_plan}"
+        );
+
+        let u_count_plan =
+            explain("SELECT count(*) FROM unresolved_exits WHERE resolved_at IS NULL");
+        assert!(
+            u_count_plan.contains("idx_unresolved_exits_unresolved"),
+            "expected partial index on unresolved_exits count, got: {u_count_plan}"
+        );
+
+        let u_list_plan = explain(
+            "SELECT id, crate_id FROM unresolved_exits WHERE resolved_at IS NULL ORDER BY id ASC",
+        );
+        assert!(
+            u_list_plan.contains("idx_unresolved_exits_unresolved"),
+            "expected partial index on unresolved_exits list, got: {u_list_plan}"
+        );
+
+        drop(conn);
+        drop(outbox);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn push_entries_batch_enforces_outbox_capacity() {
+        let dir = test_dir("batch_cap");
+        let outbox = InspectionOutbox::open(&dir).unwrap();
+        let batch_120: Vec<PendingOutboxEntry> = (0..120)
+            .map(|i| sample_entry(&format!("CR-CAP-{i:04}")))
+            .collect();
+        assert_eq!(outbox.push_entries_batch(&batch_120).unwrap(), 120);
+        assert_eq!(outbox.depth(), 120);
+
+        // 9 more would exceed OUTBOX_CAPACITY (128) -> atomic reject, depth unchanged
+        let overflow: Vec<PendingOutboxEntry> = (120..129)
+            .map(|i| sample_entry(&format!("CR-CAP-{i:04}")))
+            .collect();
+        assert!(outbox.push_entries_batch(&overflow).is_err());
+        assert_eq!(outbox.depth(), 120);
+
+        // Exactly 8 more fits cleanly
+        let exact: Vec<PendingOutboxEntry> = (120..128)
+            .map(|i| sample_entry(&format!("CR-CAP-{i:04}")))
+            .collect();
+        assert_eq!(outbox.push_entries_batch(&exact).unwrap(), 8);
+        assert_eq!(outbox.depth(), OUTBOX_CAPACITY);
+
+        drop(outbox);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
