@@ -914,6 +914,7 @@ impl AppState {
         session: u64,
         mut ex: aavin_track::ExitRecord,
         fallback: Option<&BgrImage>,
+        fallback_shared: Option<&Arc<BgrImage>>,
     ) -> FrozenExit {
         let now_dt = Local::now();
         let shift_id = self.runtime.lock().unwrap_or_else(|e| e.into_inner()).shift_id;
@@ -922,6 +923,7 @@ impl AppState {
         let fallback_frame = ex
             .snapshot_frame
             .take()
+            .or_else(|| fallback_shared.map(Arc::clone))
             .or_else(|| fallback.cloned().map(Arc::new));
         FrozenExit {
             crate_id,
@@ -1038,7 +1040,7 @@ impl AppState {
         ex: aavin_track::ExitRecord,
         fallback: Option<&BgrImage>,
     ) -> Result<AdmissionOutcome> {
-        let frozen = self.freeze_exit(epoch, session, ex, fallback);
+        let frozen = self.freeze_exit(epoch, session, ex, fallback, None);
         self.stage_frozen_exit(&frozen)
     }
 
