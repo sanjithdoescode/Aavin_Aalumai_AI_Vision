@@ -3,8 +3,6 @@
 from __future__ import annotations
 
 import importlib.util
-import io
-import json
 import os
 from pathlib import Path
 import subprocess
@@ -88,10 +86,17 @@ class TestRTSPCredentialMaskingAndStdinWorker(unittest.TestCase):
                     pass
 
             class _FakeProc:
-                def __init__(self, cmd, **kwargs):
-                    captured_cmds.append([str(a) for a in cmd])
-                    captured_envs.append(kwargs.get("env"))
-                    self.stdin = _FakePipe(captured_stdin)
+                def __init__(
+                    self,
+                    cmd,
+                    cmds_out=captured_cmds,
+                    envs_out=captured_envs,
+                    stdin_out=captured_stdin,
+                    **kwargs,
+                ):
+                    cmds_out.append([str(a) for a in cmd])
+                    envs_out.append(kwargs.get("env"))
+                    self.stdin = _FakePipe(stdin_out)
                     self.stdout = _FakePipe()
                     self.stderr = _FakePipe()
 
@@ -127,8 +132,8 @@ class TestRTSPCredentialMaskingAndStdinWorker(unittest.TestCase):
                 mod.check_gstreamer_capabilities = lambda *a, **kw: {"nvh265dec": True}
             reader._has_nvdec = lambda: True
 
-            def _fake_popen(cmd, **kwargs):
-                reader.running = False
+            def _fake_popen(cmd, target_reader=reader, **kwargs):
+                target_reader.running = False
                 return _FakeProc(cmd, **kwargs)
 
             with mock.patch.dict(

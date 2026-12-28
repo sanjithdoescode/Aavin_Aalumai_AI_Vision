@@ -1,9 +1,6 @@
-import os
 from datetime import datetime
 from pathlib import Path
 import sys
-
-import pytest
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "web_dashboard"))

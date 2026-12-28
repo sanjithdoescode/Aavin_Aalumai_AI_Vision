@@ -50,7 +50,6 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from functools import wraps
 import glob
-import gzip
 import hashlib
 import hmac
 import io
@@ -4418,13 +4417,28 @@ class VideoCameraStream:
                 r_boxes, r_scores, r_classes = eng.predict_bgr(infer_img, crop_conf)
                 raw_b, raw_s, raw_c = r_boxes, r_scores, r_classes
 
-            def _map_and_filter(rb_arr: np.ndarray, rs_arr: np.ndarray, rc_arr: np.ndarray) -> List[Tuple[np.ndarray, float, int]]:
+            def _map_and_filter(
+                rb_arr: np.ndarray,
+                rs_arr: np.ndarray,
+                rc_arr: np.ndarray,
+                src_cw: int = src_cw,
+                src_ch: int = src_ch,
+                sx1: int = sx1,
+                sy1: int = sy1,
+                scale_x: float = scale_x,
+                scale_y: float = scale_y,
+                bx1: int = bx1,
+                bx2: int = bx2,
+                by1: int = by1,
+                by2: int = by2,
+                cb: list[int] | list[float] | tuple[int, ...] = cb,
+            ) -> List[Tuple[np.ndarray, float, int]]:
                 mapped_out: List[Tuple[np.ndarray, float, int]] = []
                 map_sx = (src_cw / float(in_w)) / scale_x
                 map_sy = (src_ch / float(in_h)) / scale_y
                 off_x = sx1 / scale_x
                 off_y = sy1 / scale_y
-                for rb, rs, rc in zip(rb_arr, rs_arr, rc_arr):
+                for rb, rs, rc in zip(rb_arr, rs_arr, rc_arr, strict=True):
                     rc_int = int(rc)
                     if rc_int not in VARIANTS or VARIANTS[rc_int].get("is_crate", False):
                         continue
@@ -4841,7 +4855,7 @@ class VideoCameraStream:
         if raw_crates:
             # Assign each packet to the closest enclosing explicit crate box (never duplicate-assign across crates)
             crate_rects = []
-            for c_box, c_score, c_cid in raw_crates:
+            for c_box, _c_score, _c_cid in raw_crates:
                 cx1, cy1_raw, cx2, cy2 = [int(v) for v in c_box]
                 cy1_disp = max(hud_height + 2, cy1_raw)
                 cw = max(1, cx2 - cx1)
@@ -5201,7 +5215,7 @@ class VideoCameraStream:
                     cv2.rectangle(cv_frame, (bx1, lbl_y - lh - 4), (bx1 + lw + 6, lbl_y + 4), q_bg, -1)
                     cv2.putText(cv_frame, q_lbl, (bx1 + 3, lbl_y), cv2.FONT_HERSHEY_SIMPLEX, 0.40, q_fg, 1, cv2.LINE_AA)
 
-                    for p_box, p_score, p_cid in c["packets"]:
+                    for p_box, _p_score, _p_cid in c["packets"]:
                         px1, py1, px2, py2 = [int(v) for v in p_box]
                         cv2.rectangle(cv_frame, (px1, py1), (px2, py2), (100, 116, 139), 1)
 
@@ -5807,9 +5821,9 @@ def generate_frames():
         while camera_stream.is_running and not _SHUTDOWN_EVENT.is_set():
             with camera_stream.frame_cond:
                 camera_stream.frame_cond.wait_for(
-                    lambda: _SHUTDOWN_EVENT.is_set()
+                    lambda expected_seq=last_seq: _SHUTDOWN_EVENT.is_set()
                     or not camera_stream.is_running
-                    or (camera_stream.current_mjpeg_part is not None and camera_stream.current_jpeg_seq != last_seq),
+                    or (camera_stream.current_mjpeg_part is not None and camera_stream.current_jpeg_seq != expected_seq),
                     timeout=1.0,
                 )
                 if _SHUTDOWN_EVENT.is_set() or not camera_stream.is_running:

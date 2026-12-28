@@ -343,10 +343,9 @@ class ProductionDB:
             cids = sorted({str(r["crate_id"]) for r in rows if r["crate_id"]})
             for idx in range(0, len(cids), 400):
                 chunk = cids[idx : idx + 400]
-                placeholders = ",".join("?" for _ in chunk)
                 dups = conn.execute(
-                    f"SELECT crate_id FROM crates WHERE crate_id IN ({placeholders}) GROUP BY crate_id HAVING COUNT(*) > 1",
-                    chunk,
+                    "SELECT crate_id FROM crates WHERE crate_id IN (SELECT value FROM json_each(?)) GROUP BY crate_id HAVING COUNT(*) > 1",
+                    (json.dumps(chunk),),
                 ).fetchall()
                 dup_ids.update(str(d["crate_id"]) for d in dups)
             out = []
@@ -482,10 +481,9 @@ class ProductionDB:
         with self._lock, closing(self._connect()) as conn:
             for idx in range(0, len(unique_ids), 400):
                 chunk = unique_ids[idx : idx + 400]
-                placeholders = ",".join("?" for _ in chunk)
                 rows = conn.execute(
-                    f"SELECT * FROM crates WHERE crate_id IN ({placeholders}) ORDER BY id ASC",
-                    chunk,
+                    "SELECT * FROM crates WHERE crate_id IN (SELECT value FROM json_each(?)) ORDER BY id ASC",
+                    (json.dumps(chunk),),
                 ).fetchall()
                 for r in rows:
                     rec = {

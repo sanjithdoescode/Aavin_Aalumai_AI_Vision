@@ -23,18 +23,24 @@ def test_perf03_python_db_closes_connections_deterministically_with_gc_disabled(
     outbox = InspectionOutbox(outbox_path)
     db.set_setting("confidence_threshold", "0.42")
 
-    # Warm up once before measuring baseline FDs
+    # Warm up once before measuring baseline FDs and flush prior test garbage before disabling GC.
     assert db.get_setting("confidence_threshold") == "0.42"
+    assert db.get_crates_by_ids_grouped(["CR-MISSING"]) == {}
     assert outbox.list_quarantined_summary(limit=5) == []
 
+    gc.collect()
     was_enabled = gc.isenabled()
     gc.disable()
     try:
+        for _ in range(25):
+            assert db.get_setting("confidence_threshold") == "0.42"
         base_fds = _open_fd_count()
 
-        # 1. 1,000 sequential setting reads must leave FD count flat
+        # 1. 1,000 sequential setting & grouped-crate reads must leave FD count flat
         for _ in range(1000):
             assert db.get_setting("confidence_threshold") == "0.42"
+        for _ in range(100):
+            assert db.get_crates_by_ids_grouped(["CR-A", "CR-B"]) == {}
         after_reads_fds = _open_fd_count()
         assert after_reads_fds <= base_fds + 1, (
             f"SQLite read loop leaked FDs with GC disabled: base={base_fds}, after={after_reads_fds}"

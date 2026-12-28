@@ -679,7 +679,7 @@ async fn get_cameras(State(state): State<Arc<AppState>>) -> Response {
         rt.camera_index.clone()
     };
     let upload_dir = state.cfg.upload_dir.clone();
-    let cameras = tokio::task::spawn_blocking(move || {
+    let cameras_res = tokio::task::spawn_blocking(move || {
         let rtsp_url = default_cctv_rtsp();
         let is_cctv_live = check_cctv_online(&rtsp_url, Duration::from_millis(300));
         let lower = active_cam.to_ascii_lowercase();
@@ -784,9 +784,17 @@ async fn get_cameras(State(state): State<Arc<AppState>>) -> Response {
         }
         list
     })
-    .await
-    .expect("cameras task");
-    axum::Json(cameras).into_response()
+    .await;
+    match cameras_res {
+        Ok(cameras) => axum::Json(cameras).into_response(),
+        Err(_) => no_store_json(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            serde_json::json!({
+                "success": false,
+                "error": "Camera enumeration failed.",
+            }),
+        ),
+    }
 }
 
 fn sanitize_upload_filename(raw: &str) -> String {
@@ -1787,7 +1795,7 @@ async fn resolve_quarantined_outbox(
 }
 
 async fn logs_hierarchy(State(state): State<Arc<AppState>>) -> Response {
-    let tree = tokio::task::spawn_blocking(move || {
+    match tokio::task::spawn_blocking(move || {
         let reconcile_err = state.reconcile_shift_logs_if_needed().err().map(|e| e.to_string());
         let mut tree = build_logs_hierarchy(&state.cfg.logs_dir, Local::now().naive_local());
         if let Some(err) = reconcile_err {
@@ -1804,8 +1812,16 @@ async fn logs_hierarchy(State(state): State<Arc<AppState>>) -> Response {
         tree
     })
     .await
-    .expect("logs hierarchy task");
-    axum::Json(tree).into_response()
+    {
+        Ok(tree) => axum::Json(tree).into_response(),
+        Err(_) => no_store_json(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            serde_json::json!({
+                "success": false,
+                "error": "Failed to load shift log hierarchy.",
+            }),
+        ),
+    }
 }
 
 #[derive(Deserialize)]
@@ -1828,11 +1844,22 @@ async fn logs_records(
     let limit = q.limit.unwrap_or(500).clamp(1, 2000);
     let logs_dir = state.cfg.logs_dir.clone();
     let db = state.db.clone();
-    let res = tokio::task::spawn_blocking(move || {
+    let res = match tokio::task::spawn_blocking(move || {
         read_shift_folder_records(&logs_dir, &q.month, &q.week, &q.day, &q.shift, Some(&db), limit)
     })
     .await
-    .expect("logs records task");
+    {
+        Ok(res) => res,
+        Err(_) => {
+            return no_store_json(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                serde_json::json!({
+                    "success": false,
+                    "error": "Failed to read shift log records.",
+                }),
+            );
+        }
+    };
 
     match res {
         Some(rows) => axum::Json(rows).into_response(),

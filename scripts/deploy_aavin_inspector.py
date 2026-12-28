@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import argparse
 from pathlib import Path
-import sys
 from typing import Any
 
 from PIL import Image
@@ -93,7 +92,7 @@ class PacketInspector:
 
         # Annotate image
         annotated_image = pil_img.copy()
-        labels = [f"{name} {conf:.2f}" for name, conf in zip(detections.data["class_name"], detections.confidence)]
+        labels = [f"{name} {conf:.2f}" for name, conf in zip(detections.data["class_name"], detections.confidence, strict=True)]
         annotated_image = self.box_annotator.annotate(annotated_image, detections=detections)
         annotated_image = self.label_annotator.annotate(annotated_image, detections=detections, labels=labels)
 

@@ -128,7 +128,6 @@ def test_bug25_unknown_axis_outside_center_bands_never_latches_prematurely():
 
 def _seed_rust_style_compressed_outbox_row(db_path, crate_id, shift_id, snap_bytes, thumb_bytes, record_json):
     import sqlite3
-    from contextlib import closing
     from datetime import datetime
 
     with sqlite3.connect(db_path) as conn:
@@ -143,7 +142,7 @@ def _seed_rust_style_compressed_outbox_row(db_path, crate_id, shift_id, snap_byt
 
 def test_bug05_cross_backend_roundtrip_and_missing_binary_fail_closed(tmp_path, monkeypatch):
     import json
-    import sqlite3
+    import os
     import subprocess
     import cv2
     import numpy as np
@@ -154,7 +153,7 @@ def test_bug05_cross_backend_roundtrip_and_missing_binary_fail_closed(tmp_path, 
     dash_app.snapshot_writer.stop()
 
     # 1. Missing Rust binary under BACKEND=rust must fail closed (never auto-select Python)
-    env = dict(os.environ) if "os" in globals() else dict(__import__("os").environ)
+    env = dict(os.environ)
     env["BACKEND"] = "rust"
     env["AAVIN_RUST_BIN"] = str(tmp_path / "missing_aavin_server")
     env["AAVIN_DATA_DIR"] = str(tmp_path / "launch_data")

@@ -272,10 +272,10 @@ def test_c4_failed_hydration_never_writes_into_closed_shift(monkeypatch, tmp_pat
         "get_or_init_booth",
     ):
         with monkeypatch.context() as m:
-            def boom(*_args, **_kwargs):
-                raise sqlite3.OperationalError(f"injected failure in {method}")
+            def boom(*_args, failure_method=method, **_kwargs):
+                raise sqlite3.OperationalError(f"injected failure in {failure_method}")
             m.setattr(db_inst, method, boom)
-            with pytest.raises(Exception):
+            with pytest.raises(sqlite3.OperationalError):
                 app.ProductionState()
 
     # Closed shift 1 must reject direct DB shift-total update & persist_inspection
@@ -731,7 +731,6 @@ def test_l1_python_legacy_duplicate_ids_disambiguated_and_flagged(tmp_path):
 
 
 def test_h6_cutover_backup_blocks_active_commit_race_and_rollback_preserves_newer(tmp_path):
-    import sqlite3
     import subprocess
     from db import InspectionOutbox, ProductionDB
 
@@ -1052,7 +1051,6 @@ def test_h7_portable_segmentation_exclusive_packet_ownership():
 
 
 def test_m8_portable_auth_loopback_and_legacy_rtsp_no_cli_creds(tmp_path):
-    import ast
     import importlib.util
     import subprocess
     import sys
@@ -1132,10 +1130,17 @@ assert rst.status_code == 200
                 pass
 
         class _FakeProc:
-            def __init__(self, cmd, **kwargs):
-                captured_cmds.append([str(a) for a in cmd])
-                captured_envs.append(kwargs.get("env"))
-                self.stdin = _FakePipe(captured_stdin)
+            def __init__(
+                self,
+                cmd,
+                cmds_out=captured_cmds,
+                envs_out=captured_envs,
+                stdin_out=captured_stdin,
+                **kwargs,
+            ):
+                cmds_out.append([str(a) for a in cmd])
+                envs_out.append(kwargs.get("env"))
+                self.stdin = _FakePipe(stdin_out)
                 self.stdout = _FakePipe()
                 self.stderr = _FakePipe()
                 self._polled = False
@@ -1179,8 +1184,8 @@ assert rst.status_code == 200
         orig_env_val = os.environ.get("AAVIN_CCTV_RTSP")
         os.environ["AAVIN_CCTV_RTSP"] = "rtsp://admin:envsecret88@192.168.1.2:554/live/ch0"
 
-        def _fake_popen(cmd, **kwargs):
-            reader.running = False
+        def _fake_popen(cmd, target_reader=reader, **kwargs):
+            target_reader.running = False
             return _FakeProc(cmd, **kwargs)
 
         mod.subprocess.Popen = _fake_popen

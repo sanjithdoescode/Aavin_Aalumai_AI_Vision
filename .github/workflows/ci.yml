@@ -45,7 +45,7 @@ jobs:
 
       - name: Ruff syntax & undefined-name check
         run: |
-          .venv_ci/bin/ruff check --select E9,F63,F7,F82 \
+          .venv_ci/bin/ruff check --select E9,F63,F7,F82,B023 \
             web_dashboard/*.py \
             tests/*.py \
             scripts/*.py \
