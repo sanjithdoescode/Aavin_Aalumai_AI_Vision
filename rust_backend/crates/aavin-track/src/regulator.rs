@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
 use std::time::Instant;
 
-use aavin_core::{BgrImage, expected_crate_pkts, resolve_crate_capacity};
+use aavin_core::{BgrImage, PACKET_VARIANT_IDS, expected_crate_pkts, resolve_crate_capacity};
 
 use crate::hungarian::linear_sum_assignment;
 use crate::kalman::KalmanBoxTracker;
@@ -45,6 +45,560 @@ pub struct LockedResult {
     pub regulation_note: String,
     pub regulation_confidence: f64,
     pub variant_counts: BTreeMap<String, i64>,
+}
+
+impl LockedResult {
+    #[inline]
+    fn matches_consensus(&self, c: &ConsensusResult) -> bool {
+        self.dominant_id == c.dominant_id
+            && self.raw_optical_packets == c.raw_optical_packets
+            && self.temporal_smoothed_packets == c.temporal_smoothed_packets
+            && self.verified_packets == c.verified_packets
+            && self.expected_packets == c.expected_packets
+            && self.is_compensated == c.is_compensated
+            && self.compensation_type == c.compensation_type
+            && self.regulation_note == c.regulation_note
+            && self.regulation_confidence.to_bits() == c.regulation_confidence.to_bits()
+            && self.variant_counts == c.variant_counts
+    }
+}
+
+const KNOWN_VARIANT_COUNT: usize = PACKET_VARIANT_IDS.len();
+const BLUE_200_IDX: usize = 1;
+/// Lexicographical iteration order of `PACKET_VARIANT_IDS` to preserve `BTreeMap` sum order:
+/// "blue_200" (1), "blue_500" (0), "gold_500" (4), "red_1000" (2), "red_500" (3).
+const KNOWN_VARIANT_LEX_ORDER: [usize; KNOWN_VARIANT_COUNT] = [1, 0, 4, 2, 3];
+const ROI_RING_CAPACITY: usize = 300;
+const FLOAT_RESYNC_INTERVAL: u32 = 64;
+
+#[inline]
+fn known_variant_idx(name: &str) -> Option<usize> {
+    match name {
+        "blue_500" => Some(0),
+        "blue_200" => Some(1),
+        "red_1000" => Some(2),
+        "red_500" => Some(3),
+        "gold_500" => Some(4),
+        _ => None,
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MotionAxis {
+    Auto,
+    Horizontal,
+    Vertical,
+}
+
+impl MotionAxis {
+    #[inline]
+    fn from_str(s: &str) -> Self {
+        match s {
+            "horizontal" => Self::Horizontal,
+            "vertical" => Self::Vertical,
+            _ => Self::Auto,
+        }
+    }
+
+    #[inline]
+    fn is_in_core(self, obs: &RoiObservation) -> bool {
+        match self {
+            Self::Horizontal => obs.cx_norm >= 0.22 && obs.cx_norm <= 0.78,
+            Self::Vertical => obs.cy_norm >= 0.22 && obs.cy_norm <= 0.78,
+            Self::Auto => false,
+        }
+    }
+}
+
+type ObsSyncSig = (i64, u64, u64, u64);
+
+#[inline]
+fn obs_sync_sig(obs: &RoiObservation) -> ObsSyncSig {
+    (
+        obs.raw_count,
+        obs.conf_sum.to_bits(),
+        obs.cx_norm.to_bits(),
+        obs.cy_norm.to_bits(),
+    )
+}
+
+#[derive(Debug, Clone, Copy)]
+struct BestObsEntry {
+    count: i64,
+    conf_sum: f64,
+    seq: u64,
+}
+
+impl BestObsEntry {
+    #[inline]
+    fn is_better_or_equal(&self, other: &Self) -> bool {
+        match self.count.cmp(&other.count) {
+            std::cmp::Ordering::Greater => true,
+            std::cmp::Ordering::Less => false,
+            std::cmp::Ordering::Equal => match self.conf_sum.total_cmp(&other.conf_sum) {
+                std::cmp::Ordering::Greater => true,
+                std::cmp::Ordering::Less => false,
+                std::cmp::Ordering::Equal => self.seq >= other.seq,
+            },
+        }
+    }
+}
+
+#[inline]
+fn update_best_obs(slot: &mut Option<BestObsEntry>, cand: BestObsEntry) {
+    if slot.is_none_or(|cur| cand.is_better_or_equal(&cur)) {
+        *slot = Some(cand);
+    }
+}
+
+#[inline]
+fn intern_extra_variant(extra_variants: &mut Vec<String>, name: &str) -> usize {
+    if let Some(pos) = extra_variants.iter().position(|s| s == name) {
+        pos
+    } else {
+        let pos = extra_variants.len();
+        extra_variants.push(name.to_string());
+        pos
+    }
+}
+
+#[inline]
+fn find_extra_variant(extra_variants: &[String], name: &str) -> Option<usize> {
+    extra_variants.iter().position(|s| s == name)
+}
+
+#[derive(Debug, Clone, Default)]
+struct CountBucket {
+    freq: usize,
+    conf_sum: f64,
+    weighted_sums: [f64; KNOWN_VARIANT_COUNT],
+    weighted_present: [u32; KNOWN_VARIANT_COUNT],
+    /// Non-standard variant weighted sums: (extra_idx, present_count, weighted_sum)
+    extra_weighted: Vec<(usize, u32, f64)>,
+    b200_strong_frames: usize,
+    best_obs_by_variant: [Option<BestObsEntry>; KNOWN_VARIANT_COUNT],
+    best_obs_zero: Option<BestObsEntry>,
+    /// Non-standard variant best_obs: (extra_idx, BestObsEntry)
+    extra_best_obs: Vec<(usize, BestObsEntry)>,
+}
+
+impl CountBucket {
+    fn update_best_entries(
+        &mut self,
+        obs: &RoiObservation,
+        seq: u64,
+        extra_variants: &mut Vec<String>,
+    ) {
+        let mut known_counts = [0i64; KNOWN_VARIANT_COUNT];
+        for (k, &cnt) in &obs.variant_counts {
+            if let Some(idx) = known_variant_idx(k) {
+                known_counts[idx] = cnt;
+            } else {
+                let extra_idx = intern_extra_variant(extra_variants, k);
+                let cand = BestObsEntry {
+                    count: cnt,
+                    conf_sum: obs.conf_sum,
+                    seq,
+                };
+                if let Some((_, existing)) =
+                    self.extra_best_obs.iter_mut().find(|(i, _)| *i == extra_idx)
+                {
+                    if cand.is_better_or_equal(existing) {
+                        *existing = cand;
+                    }
+                } else {
+                    self.extra_best_obs.push((extra_idx, cand));
+                }
+            }
+        }
+        for (idx, &cnt) in known_counts.iter().enumerate() {
+            update_best_obs(
+                &mut self.best_obs_by_variant[idx],
+                BestObsEntry {
+                    count: cnt,
+                    conf_sum: obs.conf_sum,
+                    seq,
+                },
+            );
+        }
+        update_best_obs(
+            &mut self.best_obs_zero,
+            BestObsEntry {
+                count: 0,
+                conf_sum: obs.conf_sum,
+                seq,
+            },
+        );
+    }
+
+    fn best_obs_for(&self, dom_id: &str, extra_variants: &[String]) -> Option<BestObsEntry> {
+        if let Some(idx) = known_variant_idx(dom_id) {
+            self.best_obs_by_variant[idx]
+        } else if let Some(extra_idx) = find_extra_variant(extra_variants, dom_id) {
+            let extra_entry = self
+                .extra_best_obs
+                .iter()
+                .find(|(i, _)| *i == extra_idx)
+                .map(|(_, e)| *e);
+            match (extra_entry, self.best_obs_zero) {
+                (Some(e), Some(z)) => {
+                    if e.is_better_or_equal(&z) {
+                        Some(e)
+                    } else {
+                        Some(z)
+                    }
+                }
+                (Some(e), None) => Some(e),
+                (None, z) => z,
+            }
+        } else {
+            self.best_obs_zero
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+struct BucketTable {
+    buckets: BTreeMap<i64, CountBucket>,
+    total_obs: usize,
+}
+
+impl BucketTable {
+    fn clear(&mut self) {
+        self.buckets.clear();
+        self.total_obs = 0;
+    }
+
+    fn add_observation(
+        &mut self,
+        obs: &RoiObservation,
+        seq: u64,
+        extra_variants: &mut Vec<String>,
+    ) {
+        self.total_obs += 1;
+        let bucket = self.buckets.entry(obs.raw_count).or_default();
+        bucket.freq += 1;
+        bucket.conf_sum += obs.conf_sum;
+        for (k, &w) in &obs.variant_counts_weighted {
+            if let Some(idx) = known_variant_idx(k) {
+                bucket.weighted_sums[idx] += w;
+                bucket.weighted_present[idx] += 1;
+            } else {
+                let extra_idx = intern_extra_variant(extra_variants, k);
+                if let Some((_, present, sum)) = bucket
+                    .extra_weighted
+                    .iter_mut()
+                    .find(|(i, _, _)| *i == extra_idx)
+                {
+                    *present += 1;
+                    *sum += w;
+                } else {
+                    bucket.extra_weighted.push((extra_idx, 1, w));
+                }
+            }
+        }
+        if obs.variant_counts.get("blue_200").copied().unwrap_or(0) >= 3 {
+            bucket.b200_strong_frames += 1;
+        }
+        bucket.update_best_entries(obs, seq, extra_variants);
+    }
+
+    /// Evict an observation from its bucket. Returns `true` if the bucket still has
+    /// remaining entries and its `best_obs` cache needs recomputation.
+    fn evict_observation(
+        &mut self,
+        obs: &RoiObservation,
+        evicted_seq: u64,
+        extra_variants: &[String],
+    ) -> bool {
+        self.total_obs = self.total_obs.saturating_sub(1);
+        let Some(bucket) = self.buckets.get_mut(&obs.raw_count) else {
+            return false;
+        };
+        if bucket.freq <= 1 {
+            self.buckets.remove(&obs.raw_count);
+            return false;
+        }
+        bucket.freq -= 1;
+        bucket.conf_sum -= obs.conf_sum;
+        for (k, &w) in &obs.variant_counts_weighted {
+            if let Some(idx) = known_variant_idx(k) {
+                bucket.weighted_present[idx] = bucket.weighted_present[idx].saturating_sub(1);
+                if bucket.weighted_present[idx] == 0 {
+                    bucket.weighted_sums[idx] = 0.0;
+                } else {
+                    bucket.weighted_sums[idx] -= w;
+                }
+            } else if let Some(extra_idx) = find_extra_variant(extra_variants, k)
+                && let Some(pos) = bucket
+                    .extra_weighted
+                    .iter()
+                    .position(|(i, _, _)| *i == extra_idx)
+            {
+                let entry = &mut bucket.extra_weighted[pos];
+                entry.1 = entry.1.saturating_sub(1);
+                if entry.1 == 0 {
+                    bucket.extra_weighted.swap_remove(pos);
+                } else {
+                    entry.2 -= w;
+                }
+            }
+        }
+        if obs.variant_counts.get("blue_200").copied().unwrap_or(0) >= 3 {
+            bucket.b200_strong_frames = bucket.b200_strong_frames.saturating_sub(1);
+        }
+
+        bucket
+            .best_obs_by_variant
+            .iter()
+            .any(|slot| slot.is_some_and(|e| e.seq == evicted_seq))
+            || bucket
+                .best_obs_zero
+                .is_some_and(|e| e.seq == evicted_seq)
+            || bucket
+                .extra_best_obs
+                .iter()
+                .any(|(_, e)| e.seq == evicted_seq)
+    }
+
+    fn recompute_bucket_best_obs(
+        &mut self,
+        raw_count: i64,
+        obs_deque: &VecDeque<RoiObservation>,
+        base_seq: u64,
+        filter_axis: Option<MotionAxis>,
+        extra_variants: &mut Vec<String>,
+    ) {
+        let Some(bucket) = self.buckets.get_mut(&raw_count) else {
+            return;
+        };
+        bucket.best_obs_by_variant = [None; KNOWN_VARIANT_COUNT];
+        bucket.best_obs_zero = None;
+        bucket.extra_best_obs.clear();
+        for (i, obs) in obs_deque.iter().enumerate() {
+            if obs.raw_count != raw_count {
+                continue;
+            }
+            if let Some(axis) = filter_axis
+                && !axis.is_in_core(obs)
+            {
+                continue;
+            }
+            bucket.update_best_entries(obs, base_seq + i as u64, extra_variants);
+        }
+    }
+
+    fn zero_float_sums(&mut self) {
+        for bucket in self.buckets.values_mut() {
+            bucket.conf_sum = 0.0;
+            bucket.weighted_sums = [0.0; KNOWN_VARIANT_COUNT];
+            for (_, _, sum) in &mut bucket.extra_weighted {
+                *sum = 0.0;
+            }
+        }
+    }
+
+    fn add_float_sums(&mut self, obs: &RoiObservation, extra_variants: &[String]) {
+        let Some(bucket) = self.buckets.get_mut(&obs.raw_count) else {
+            return;
+        };
+        bucket.conf_sum += obs.conf_sum;
+        for (k, &w) in &obs.variant_counts_weighted {
+            if let Some(idx) = known_variant_idx(k) {
+                bucket.weighted_sums[idx] += w;
+            } else if let Some(extra_idx) = find_extra_variant(extra_variants, k)
+                && let Some((_, _, sum)) = bucket
+                    .extra_weighted
+                    .iter_mut()
+                    .find(|(i, _, _)| *i == extra_idx)
+            {
+                *sum += w;
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct RoiConsensusAccumulator {
+    all: BucketTable,
+    core: BucketTable,
+    extra_variants: Vec<String>,
+    next_seq: u64,
+    evictions_since_resync: u32,
+    synced_axis: MotionAxis,
+    synced_len: usize,
+    synced_front_sig: Option<ObsSyncSig>,
+    synced_back_sig: Option<ObsSyncSig>,
+}
+
+impl RoiConsensusAccumulator {
+    fn new() -> Self {
+        Self {
+            all: BucketTable::default(),
+            core: BucketTable::default(),
+            extra_variants: Vec::new(),
+            next_seq: 0,
+            evictions_since_resync: 0,
+            synced_axis: MotionAxis::Auto,
+            synced_len: 0,
+            synced_front_sig: None,
+            synced_back_sig: None,
+        }
+    }
+
+    fn clear(&mut self, axis: MotionAxis) {
+        self.all.clear();
+        self.core.clear();
+        self.extra_variants.clear();
+        self.next_seq = 0;
+        self.evictions_since_resync = 0;
+        self.synced_axis = axis;
+        self.synced_len = 0;
+        self.synced_front_sig = None;
+        self.synced_back_sig = None;
+    }
+
+    #[inline]
+    fn is_synced(&self, obs: &VecDeque<RoiObservation>, axis: MotionAxis) -> bool {
+        self.synced_axis == axis
+            && self.synced_len == obs.len()
+            && self.synced_front_sig == obs.front().map(obs_sync_sig)
+            && self.synced_back_sig == obs.back().map(obs_sync_sig)
+    }
+
+    fn update_sync_meta(&mut self, obs: &VecDeque<RoiObservation>, axis: MotionAxis) {
+        self.synced_axis = axis;
+        self.synced_len = obs.len();
+        self.synced_front_sig = obs.front().map(obs_sync_sig);
+        self.synced_back_sig = obs.back().map(obs_sync_sig);
+    }
+
+    fn from_observations(obs_deque: &VecDeque<RoiObservation>, axis: MotionAxis) -> Self {
+        let mut acc = Self::new();
+        for (i, obs) in obs_deque.iter().enumerate() {
+            let seq = i as u64;
+            acc.all.add_observation(obs, seq, &mut acc.extra_variants);
+            if axis != MotionAxis::Auto && axis.is_in_core(obs) {
+                acc.core.add_observation(obs, seq, &mut acc.extra_variants);
+            }
+        }
+        acc.next_seq = obs_deque.len() as u64;
+        acc.update_sync_meta(obs_deque, axis);
+        acc
+    }
+
+    fn push_observation(
+        &mut self,
+        obs_deque: &mut VecDeque<RoiObservation>,
+        new_obs: RoiObservation,
+        axis: MotionAxis,
+    ) {
+        if !self.is_synced(obs_deque, axis) {
+            *self = Self::from_observations(obs_deque, axis);
+        }
+
+        if obs_deque.len() >= ROI_RING_CAPACITY
+            && let Some(evicted) = obs_deque.pop_front()
+        {
+            let evicted_seq = self.next_seq.saturating_sub(ROI_RING_CAPACITY as u64);
+            let base_seq = evicted_seq + 1;
+            if self
+                .all
+                .evict_observation(&evicted, evicted_seq, &self.extra_variants)
+            {
+                self.all.recompute_bucket_best_obs(
+                    evicted.raw_count,
+                    obs_deque,
+                    base_seq,
+                    None,
+                    &mut self.extra_variants,
+                );
+            }
+            if axis != MotionAxis::Auto
+                && axis.is_in_core(&evicted)
+                && self
+                    .core
+                    .evict_observation(&evicted, evicted_seq, &self.extra_variants)
+            {
+                self.core.recompute_bucket_best_obs(
+                    evicted.raw_count,
+                    obs_deque,
+                    base_seq,
+                    Some(axis),
+                    &mut self.extra_variants,
+                );
+            }
+            self.evictions_since_resync += 1;
+        }
+
+        let seq = self.next_seq;
+        self.next_seq += 1;
+        self.all
+            .add_observation(&new_obs, seq, &mut self.extra_variants);
+        if axis != MotionAxis::Auto && axis.is_in_core(&new_obs) {
+            self.core
+                .add_observation(&new_obs, seq, &mut self.extra_variants);
+        }
+        obs_deque.push_back(new_obs);
+
+        if self.evictions_since_resync >= FLOAT_RESYNC_INTERVAL {
+            self.resync_float_sums(obs_deque, axis);
+        }
+
+        self.update_sync_meta(obs_deque, axis);
+    }
+
+    fn resync_float_sums(&mut self, obs_deque: &VecDeque<RoiObservation>, axis: MotionAxis) {
+        self.evictions_since_resync = 0;
+        self.all.zero_float_sums();
+        if axis != MotionAxis::Auto {
+            self.core.zero_float_sums();
+        }
+        for obs in obs_deque {
+            self.all.add_float_sums(obs, &self.extra_variants);
+            if axis != MotionAxis::Auto && axis.is_in_core(obs) {
+                self.core.add_float_sums(obs, &self.extra_variants);
+            }
+        }
+    }
+}
+
+fn median_from_upper_buckets(
+    buckets: &BTreeMap<i64, CountBucket>,
+    min_val: f64,
+    total_count: usize,
+) -> f64 {
+    if total_count == 0 {
+        return 0.0;
+    }
+    let target_hi = total_count / 2;
+    let target_lo = if total_count % 2 == 1 {
+        target_hi
+    } else {
+        target_hi - 1
+    };
+    let mut cum = 0usize;
+    let mut val_lo = 0.0f64;
+    let mut got_lo = false;
+    for (&cnt, b) in buckets {
+        if (cnt as f64) < min_val {
+            continue;
+        }
+        cum += b.freq;
+        if !got_lo && cum > target_lo {
+            val_lo = cnt as f64;
+            got_lo = true;
+        }
+        if cum > target_hi {
+            let val_hi = cnt as f64;
+            return if total_count % 2 == 1 {
+                val_hi
+            } else {
+                0.5 * (val_lo + val_hi)
+            };
+        }
+    }
+    val_lo
 }
 
 #[derive(Debug, Clone)]
@@ -101,6 +655,7 @@ pub struct CrateTrackRecord {
     pub locked_result: Option<LockedResult>,
     pub best_snapshot_frame: Option<Arc<BgrImage>>,
     pub best_snapshot_score: (i64, i64, i64, i64, f64),
+    consensus_acc: RoiConsensusAccumulator,
 }
 
 impl CrateTrackRecord {
@@ -114,7 +669,7 @@ impl CrateTrackRecord {
             raw_history: VecDeque::with_capacity(15),
             variant_history: VecDeque::with_capacity(15),
             roi_history: VecDeque::with_capacity(300),
-            roi_variant_history: VecDeque::with_capacity(300),
+            roi_variant_history: VecDeque::new(),
             roi_observations: VecDeque::with_capacity(300),
             entry_center: Some(center),
             frames_seen: 1,
@@ -139,6 +694,7 @@ impl CrateTrackRecord {
             locked_result: None,
             best_snapshot_frame: None,
             best_snapshot_score: (-1, -1, -1, -1, -1e9),
+            consensus_acc: RoiConsensusAccumulator::new(),
         }
     }
 }
@@ -339,16 +895,44 @@ impl CrateAccuracyRegulator {
                 && lr.dominant_id != "empty_crate"
             {
                 hints.insert((cx, cy), lr.dominant_id.clone());
-            } else if !tr.roi_variant_history.is_empty() {
-                let mut agg: BTreeMap<String, f64> = BTreeMap::new();
-                let start = tr.roi_variant_history.len().saturating_sub(5);
-                for vh in tr.roi_variant_history.iter().skip(start) {
-                    for (k, &v) in vh {
-                        *agg.entry(k.clone()).or_insert(0.0) += v;
+            } else if !tr.roi_observations.is_empty() {
+                let mut agg_known = [0.0f64; KNOWN_VARIANT_COUNT];
+                let mut present_known = [false; KNOWN_VARIANT_COUNT];
+                let mut agg_extra: BTreeMap<&str, f64> = BTreeMap::new();
+                let start = tr.roi_observations.len().saturating_sub(5);
+                for obs in tr.roi_observations.iter().skip(start) {
+                    for (k, &v) in &obs.variant_counts_weighted {
+                        if let Some(idx) = known_variant_idx(k) {
+                            agg_known[idx] += v;
+                            present_known[idx] = true;
+                        } else {
+                            *agg_extra.entry(k.as_str()).or_insert(0.0) += v;
+                        }
                     }
                 }
-                if let Some((best, _)) = agg.into_iter().max_by(|a, b| a.1.total_cmp(&b.1)) {
-                    hints.insert((cx, cy), best);
+                let mut best: Option<(&str, f64)> = None;
+                for &idx in &KNOWN_VARIANT_LEX_ORDER {
+                    if present_known[idx] {
+                        let name = PACKET_VARIANT_IDS[idx];
+                        let val = agg_known[idx];
+                        let replace = best.is_none_or(|(bn, bv)| {
+                            val.total_cmp(&bv).then_with(|| name.cmp(bn)).is_gt()
+                        });
+                        if replace {
+                            best = Some((name, val));
+                        }
+                    }
+                }
+                for (name, val) in agg_extra {
+                    let replace = best.is_none_or(|(bn, bv)| {
+                        val.total_cmp(&bv).then_with(|| name.cmp(bn)).is_gt()
+                    });
+                    if replace {
+                        best = Some((name, val));
+                    }
+                }
+                if let Some((best_name, _)) = best {
+                    hints.insert((cx, cy), best_name.to_string());
                 }
             }
         }
@@ -390,62 +974,93 @@ impl CrateAccuracyRegulator {
             };
         }
 
-        let all_obs: Vec<&RoiObservation> = track.roi_observations.iter().collect();
-        let core_obs: Vec<&RoiObservation> = match self.motion_axis.as_str() {
-            "horizontal" => all_obs
-                .iter()
-                .copied()
-                .filter(|o| o.cx_norm >= 0.22 && o.cx_norm <= 0.78)
-                .collect(),
-            "vertical" => all_obs
-                .iter()
-                .copied()
-                .filter(|o| o.cy_norm >= 0.22 && o.cy_norm <= 0.78)
-                .collect(),
-            _ => all_obs.clone(),
+        let axis = MotionAxis::from_str(&self.motion_axis);
+        if track.consensus_acc.is_synced(&track.roi_observations, axis) {
+            Self::evaluate_consensus_from_acc(
+                &track.consensus_acc,
+                &track.roi_observations,
+                track.raw_optical_packets,
+                axis,
+                fallback_dom_id,
+                error_correction,
+            )
+        } else {
+            let temp_acc = RoiConsensusAccumulator::from_observations(&track.roi_observations, axis);
+            Self::evaluate_consensus_from_acc(
+                &temp_acc,
+                &track.roi_observations,
+                track.raw_optical_packets,
+                axis,
+                fallback_dom_id,
+                error_correction,
+            )
+        }
+    }
+
+    fn evaluate_consensus_from_acc(
+        acc: &RoiConsensusAccumulator,
+        roi_observations: &VecDeque<RoiObservation>,
+        track_raw_optical_packets: i64,
+        axis: MotionAxis,
+        fallback_dom_id: &str,
+        error_correction: bool,
+    ) -> ConsensusResult {
+        let target_table = if axis != MotionAxis::Auto && acc.core.total_obs >= 4 {
+            &acc.core
+        } else {
+            &acc.all
         };
 
-        let target_obs = if core_obs.len() >= 4 { &core_obs } else { &all_obs };
-        let n_obs = target_obs.len();
+        let n_obs = target_table.total_obs;
         let min_sustain = if n_obs >= 5 { 3 } else if n_obs >= 2 { 2 } else { 1 };
 
-        let raw_counts: Vec<i64> = target_obs.iter().map(|o| o.raw_count).collect();
-        let max_raw = raw_counts.iter().copied().max().unwrap_or(0);
-        let min_raw = raw_counts.iter().copied().min().unwrap_or(0);
-        let clean_obs: Vec<&RoiObservation> = if max_raw >= 16 {
-            let mut upper: Vec<f64> = raw_counts
+        let min_raw = target_table.buckets.keys().next().copied().unwrap_or(0);
+        let max_raw = target_table.buckets.keys().next_back().copied().unwrap_or(0);
+
+        let clean_min_threshold: Option<f64> = if max_raw >= 16 {
+            let upper_cut = max_raw as f64 * 0.65;
+            let upper_len: usize = target_table
+                .buckets
                 .iter()
-                .copied()
-                .filter(|&c| c as f64 >= max_raw as f64 * 0.65)
-                .map(|c| c as f64)
-                .collect();
-            if upper.len() >= min_sustain {
-                let upper_med = median_f64(&mut upper);
-                if (min_raw as f64) < 0.55 * upper_med {
-                    let filtered: Vec<&RoiObservation> = target_obs
-                        .iter()
-                        .copied()
-                        .filter(|o| (o.raw_count as f64) >= 0.55 * upper_med)
-                        .collect();
-                    if !filtered.is_empty() { filtered } else { target_obs.clone() }
+                .filter(|&(&c, _)| (c as f64) >= upper_cut)
+                .map(|(_, b)| b.freq)
+                .sum();
+            if upper_len >= min_sustain {
+                let upper_med =
+                    median_from_upper_buckets(&target_table.buckets, upper_cut, upper_len);
+                let low_cut = 0.55 * upper_med;
+                if (min_raw as f64) < low_cut
+                    && target_table
+                        .buckets
+                        .keys()
+                        .any(|&c| (c as f64) >= low_cut)
+                {
+                    Some(low_cut)
                 } else {
-                    target_obs.clone()
+                    None
                 }
             } else {
-                target_obs.clone()
+                None
             }
         } else {
-            target_obs.clone()
+            None
         };
 
-        let mut hist_counts: BTreeMap<i64, usize> = BTreeMap::new();
-        let mut conf_by_count: BTreeMap<i64, f64> = BTreeMap::new();
-        for o in &clean_obs {
-            *hist_counts.entry(o.raw_count).or_insert(0) += 1;
-            *conf_by_count.entry(o.raw_count).or_insert(0.0) += o.conf_sum;
-        }
+        let is_clean_bucket = |cnt: i64| -> bool {
+            clean_min_threshold.is_none_or(|cut| (cnt as f64) >= cut)
+        };
 
-        let n_clean = clean_obs.len();
+        let n_clean: usize = if clean_min_threshold.is_none() {
+            n_obs
+        } else {
+            target_table
+                .buckets
+                .iter()
+                .filter(|&(&c, _)| is_clean_bucket(c))
+                .map(|(_, b)| b.freq)
+                .sum()
+        };
+
         let sustain_req = if n_clean >= 5 {
             3usize.max((0.12 * n_clean as f64).round_ties_even() as usize)
         } else if n_clean >= 2 {
@@ -454,58 +1069,136 @@ impl CrateAccuracyRegulator {
             1
         };
 
-        let mode_pkts = hist_counts
+        let mode_pkts = target_table
+            .buckets
             .iter()
-            .max_by(|&(&c1, &f1), &(&c2, &f2)| {
-                f1.cmp(&f2)
-                    .then_with(|| {
-                        conf_by_count
-                            .get(&c1)
-                            .copied()
-                            .unwrap_or(0.0)
-                            .total_cmp(&conf_by_count.get(&c2).copied().unwrap_or(0.0))
-                    })
+            .filter(|&(&c, _)| is_clean_bucket(c))
+            .max_by(|&(&c1, b1), &(&c2, b2)| {
+                b1.freq
+                    .cmp(&b2.freq)
+                    .then_with(|| b1.conf_sum.total_cmp(&b2.conf_sum))
                     .then_with(|| c1.cmp(&c2))
             })
             .map(|(&c, _)| c)
             .unwrap_or(0);
 
-        let mut stabilized_pkts = hist_counts
+        let mut stabilized_pkts = target_table
+            .buckets
             .iter()
-            .filter(|(_, freq)| **freq >= sustain_req)
+            .filter(|&(&c, b)| is_clean_bucket(c) && b.freq >= sustain_req)
             .map(|(&cnt, _)| cnt)
             .max()
             .unwrap_or(mode_pkts);
 
-        let aggregate_variants = |pkts: i64| -> BTreeMap<String, f64> {
-            let matching: Vec<&RoiObservation> = clean_obs
-                .iter()
-                .copied()
-                .filter(|o| o.raw_count == pkts)
-                .collect();
-            let pool = if matching.is_empty() { &clean_obs } else { &matching };
-            let mut combined = BTreeMap::new();
-            for o in pool {
-                for (k, &v) in &o.variant_counts_weighted {
-                    *combined.entry(k.clone()).or_insert(0.0) += v;
-                }
-            }
-            combined
-        };
-
-        let mut combined_variants = aggregate_variants(stabilized_pkts);
         let fallback_clean = if fallback_dom_id != "none" {
             fallback_dom_id
         } else {
             "blue_500"
         };
-        let mut weighted_dom = combined_variants
-            .iter()
-            .max_by(|a, b| a.1.total_cmp(b.1))
-            .map(|(k, _)| k.clone())
-            .unwrap_or_else(|| fallback_clean.to_string());
 
-        let expected_cap = expected_crate_pkts(&weighted_dom);
+        // Summarize weighted variants for a given packet count without allocating or cloning Strings.
+        let summarize_variants = |pkts: i64| -> (&str, f64, f64) {
+            if is_clean_bucket(pkts)
+                && let Some(bucket) = target_table.buckets.get(&pkts)
+            {
+                let mut best: Option<(&str, f64)> = None;
+                let mut total_weight = 0.0f64;
+                for &idx in &KNOWN_VARIANT_LEX_ORDER {
+                    if bucket.weighted_present[idx] > 0 {
+                        let name = PACKET_VARIANT_IDS[idx];
+                        let w = bucket.weighted_sums[idx];
+                        total_weight += w;
+                        if best.is_none_or(|(bn, bw)| {
+                            w.total_cmp(&bw).then_with(|| name.cmp(bn)).is_gt()
+                        }) {
+                            best = Some((name, w));
+                        }
+                    }
+                }
+                if !bucket.extra_weighted.is_empty() {
+                    for &(extra_idx, present, w) in &bucket.extra_weighted {
+                        if present > 0 {
+                            let name = acc.extra_variants[extra_idx].as_str();
+                            total_weight += w;
+                            if best.is_none_or(|(bn, bw)| {
+                                w.total_cmp(&bw).then_with(|| name.cmp(bn)).is_gt()
+                            }) {
+                                best = Some((name, w));
+                            }
+                        }
+                    }
+                }
+                let b200_weight = if bucket.weighted_present[BLUE_200_IDX] > 0 {
+                    bucket.weighted_sums[BLUE_200_IDX]
+                } else {
+                    0.0
+                };
+                let dom = best.map(|(n, _)| n).unwrap_or(fallback_clean);
+                return (dom, total_weight, b200_weight);
+            }
+
+            // Fallback: aggregate across all clean buckets.
+            let mut known_sums = [0.0f64; KNOWN_VARIANT_COUNT];
+            let mut known_present = [false; KNOWN_VARIANT_COUNT];
+            let mut extra_sums: Vec<(usize, f64)> = Vec::new();
+            for (&c, b) in &target_table.buckets {
+                if !is_clean_bucket(c) {
+                    continue;
+                }
+                for i in 0..KNOWN_VARIANT_COUNT {
+                    if b.weighted_present[i] > 0 {
+                        known_sums[i] += b.weighted_sums[i];
+                        known_present[i] = true;
+                    }
+                }
+                for &(extra_idx, present, w) in &b.extra_weighted {
+                    if present > 0 {
+                        if let Some((_, sum)) =
+                            extra_sums.iter_mut().find(|(i, _)| *i == extra_idx)
+                        {
+                            *sum += w;
+                        } else {
+                            extra_sums.push((extra_idx, w));
+                        }
+                    }
+                }
+            }
+            let mut best: Option<(&str, f64)> = None;
+            let mut total_weight = 0.0f64;
+            for &idx in &KNOWN_VARIANT_LEX_ORDER {
+                if known_present[idx] {
+                    let name = PACKET_VARIANT_IDS[idx];
+                    let w = known_sums[idx];
+                    total_weight += w;
+                    if best.is_none_or(|(bn, bw)| {
+                        w.total_cmp(&bw).then_with(|| name.cmp(bn)).is_gt()
+                    }) {
+                        best = Some((name, w));
+                    }
+                }
+            }
+            for (extra_idx, w) in extra_sums {
+                let name = acc.extra_variants[extra_idx].as_str();
+                total_weight += w;
+                if best.is_none_or(|(bn, bw)| {
+                    w.total_cmp(&bw).then_with(|| name.cmp(bn)).is_gt()
+                }) {
+                    best = Some((name, w));
+                }
+            }
+            let b200_weight = if known_present[BLUE_200_IDX] {
+                known_sums[BLUE_200_IDX]
+            } else {
+                0.0
+            };
+            let dom = best.map(|(n, _)| n).unwrap_or(fallback_clean);
+            (dom, total_weight, b200_weight)
+        };
+
+        let (mut weighted_dom, mut total_weight, mut b200_weight) =
+            summarize_variants(stabilized_pkts);
+
+        let expected_cap = expected_crate_pkts(weighted_dom);
         if weighted_dom != "blue_200" && stabilized_pkts > expected_cap {
             let overfill_req = if n_clean >= 6 {
                 (sustain_req + 1).max((0.42 * n_clean as f64).ceil() as usize)
@@ -514,38 +1207,52 @@ impl CrateAccuracyRegulator {
             } else {
                 sustain_req
             };
-            let exp_freq = hist_counts.get(&expected_cap).copied().unwrap_or(0);
-            let cur_freq = hist_counts.get(&stabilized_pkts).copied().unwrap_or(0);
+            let exp_freq = if is_clean_bucket(expected_cap) {
+                target_table
+                    .buckets
+                    .get(&expected_cap)
+                    .map(|b| b.freq)
+                    .unwrap_or(0)
+            } else {
+                0
+            };
+            let cur_freq = if is_clean_bucket(stabilized_pkts) {
+                target_table
+                    .buckets
+                    .get(&stabilized_pkts)
+                    .map(|b| b.freq)
+                    .unwrap_or(0)
+            } else {
+                0
+            };
             if cur_freq < overfill_req || (n_clean >= 6 && cur_freq <= exp_freq) {
-                stabilized_pkts = hist_counts
+                stabilized_pkts = target_table
+                    .buckets
                     .iter()
-                    .filter(|&(&cnt, &freq)| {
-                        freq >= overfill_req && (cnt <= expected_cap || freq > exp_freq || n_clean < 6)
+                    .filter(|&(&cnt, b)| {
+                        is_clean_bucket(cnt)
+                            && b.freq >= overfill_req
+                            && (cnt <= expected_cap || b.freq > exp_freq || n_clean < 6)
                     })
                     .map(|(&cnt, _)| cnt)
                     .max()
                     .unwrap_or(mode_pkts);
-                combined_variants = aggregate_variants(stabilized_pkts);
-                weighted_dom = combined_variants
-                    .iter()
-                    .max_by(|a, b| a.1.total_cmp(b.1))
-                    .map(|(k, _)| k.clone())
-                    .unwrap_or_else(|| fallback_clean.to_string());
+                (weighted_dom, total_weight, b200_weight) = summarize_variants(stabilized_pkts);
             }
         }
 
-        let total_weight: f64 = combined_variants.values().sum();
-        let b200_weight = combined_variants.get("blue_200").copied().unwrap_or(0.0);
         let b200_share = if total_weight > 0.0 {
             b200_weight / total_weight
         } else {
             0.0
         };
-        let b200_strong_frames = clean_obs
+        let b200_strong_frames: usize = target_table
+            .buckets
             .iter()
-            .filter(|o| o.variant_counts.get("blue_200").copied().unwrap_or(0) >= 3)
-            .count();
-        let b200_min_frames = if clean_obs.len() >= 3 { 2 } else { 1 };
+            .filter(|&(&c, _)| is_clean_bucket(c))
+            .map(|(_, b)| b.b200_strong_frames)
+            .sum();
+        let b200_min_frames = if n_clean >= 3 { 2 } else { 1 };
 
         let dom_id = if stabilized_pkts > 0
             && (weighted_dom == "blue_200"
@@ -555,42 +1262,56 @@ impl CrateAccuracyRegulator {
         } else if stabilized_pkts == 0 {
             "empty_crate".to_string()
         } else {
-            weighted_dom
+            weighted_dom.to_string()
         };
 
-        let (verif_pkts, exp_pkts, is_comp, overlap_note, v_counts_locked) = if dom_id == "empty_crate" {
-            (0, 24, false, "Empty Container".to_string(), BTreeMap::new())
-        } else {
-            let matching: Vec<&RoiObservation> = clean_obs
-                .iter()
-                .copied()
-                .filter(|o| o.raw_count == stabilized_pkts)
-                .collect();
-            let score_pool = if matching.is_empty() { &clean_obs } else { &matching };
-            let best_obs = score_pool
-                .iter()
-                .max_by(|a, b| {
-                    let av = a.variant_counts.get(&dom_id).copied().unwrap_or(0);
-                    let bv = b.variant_counts.get(&dom_id).copied().unwrap_or(0);
-                    av.cmp(&bv).then_with(|| a.conf_sum.total_cmp(&b.conf_sum))
-                })
+        let (verif_pkts, exp_pkts, is_comp, overlap_note, v_counts_locked) =
+            if dom_id == "empty_crate" {
+                (0, 24, false, "Empty Container".to_string(), BTreeMap::new())
+            } else {
+                let best_entry = if is_clean_bucket(stabilized_pkts)
+                    && let Some(bucket) = target_table.buckets.get(&stabilized_pkts)
+                {
+                    bucket.best_obs_for(&dom_id, &acc.extra_variants)
+                } else {
+                    let mut best: Option<BestObsEntry> = None;
+                    for (&c, b) in &target_table.buckets {
+                        if !is_clean_bucket(c) {
+                            continue;
+                        }
+                        if let Some(cand) = b.best_obs_for(&dom_id, &acc.extra_variants) {
+                            update_best_obs(&mut best, cand);
+                        }
+                    }
+                    best
+                }
                 .expect("non-empty score_pool");
-            let mut vc = best_obs.variant_counts.clone();
-            let sig_count = vc
-                .iter()
-                .filter(|(k, v)| **v >= 2 || k.as_str() == dom_id)
-                .count();
-            let is_pure_obs = sig_count <= 1;
-            let cap = resolve_crate_capacity(&dom_id, stabilized_pkts, false, error_correction && is_pure_obs);
-            if dom_id == "blue_200" && cap.verified == 60 {
-                vc.retain(|k, v| k != "blue_500" && *v >= 4);
-                vc.insert("blue_200".to_string(), 60);
-            } else if cap.is_compensated && dom_id != "blue_200" {
-                vc.clear();
-                vc.insert(dom_id.clone(), cap.verified);
-            }
-            (cap.verified, cap.expected, cap.is_compensated, cap.note, vc)
-        };
+
+                let base_seq = acc.next_seq - roi_observations.len() as u64;
+                let best_idx = (best_entry.seq - base_seq) as usize;
+                let best_obs = &roi_observations[best_idx];
+
+                let mut vc = best_obs.variant_counts.clone();
+                let sig_count = vc
+                    .iter()
+                    .filter(|(k, v)| **v >= 2 || k.as_str() == dom_id)
+                    .count();
+                let is_pure_obs = sig_count <= 1;
+                let cap = resolve_crate_capacity(
+                    &dom_id,
+                    stabilized_pkts,
+                    false,
+                    error_correction && is_pure_obs,
+                );
+                if dom_id == "blue_200" && cap.verified == 60 {
+                    vc.retain(|k, v| k != "blue_500" && *v >= 4);
+                    vc.insert("blue_200".to_string(), 60);
+                } else if cap.is_compensated && dom_id != "blue_200" {
+                    vc.clear();
+                    vc.insert(dom_id.clone(), cap.verified);
+                }
+                (cap.verified, cap.expected, cap.is_compensated, cap.note, vc)
+            };
 
         let comp_type = if is_comp {
             if dom_id != "blue_200" && verif_pkts != stabilized_pkts {
@@ -606,17 +1327,29 @@ impl CrateAccuracyRegulator {
             "OVERFILLED"
         };
 
-        let support_count = hist_counts.get(&stabilized_pkts).copied().unwrap_or(1);
-        let reg_conf = (all_obs.len() as f64 / 6.0)
+        let support_count = if is_clean_bucket(stabilized_pkts) {
+            target_table
+                .buckets
+                .get(&stabilized_pkts)
+                .map(|b| b.freq)
+                .unwrap_or(1)
+        } else {
+            1
+        };
+        let reg_conf = (roi_observations.len() as f64 / 6.0)
             .max(support_count as f64 / min_sustain.max(1) as f64)
             .min(1.0);
 
         ConsensusResult {
-            temporal_smoothed_packets: if dom_id == "blue_200" { verif_pkts } else { stabilized_pkts },
+            temporal_smoothed_packets: if dom_id == "blue_200" {
+                verif_pkts
+            } else {
+                stabilized_pkts
+            },
             raw_optical_packets: if dom_id != "blue_200" {
                 stabilized_pkts
             } else {
-                track.raw_optical_packets
+                track_raw_optical_packets
             },
             dominant_id: dom_id,
             stabilized_pkts,
@@ -1091,32 +1824,32 @@ impl CrateAccuracyRegulator {
 
             // Pre-compute consensus if needed (borrow checker separation)
             {
+                let current_axis = MotionAxis::from_str(&self.motion_axis);
                 let tr = self.tracks.get_mut(&tid).unwrap();
                 tr.in_roi = in_roi;
                 tr.is_edge_clipped = is_clipped;
                 push_bounded(&mut tr.raw_history, raw_pkt_count, 15);
-                push_bounded(&mut tr.variant_history, weighted_variants.clone(), 15);
                 tr.raw_optical_packets = raw_pkt_count;
 
                 if in_roi {
                     tr.frames_in_roi += 1;
                     tr.consecutive_roi_frames += 1;
                     if !(tr.is_passed_locked && tr.locked_result.is_some()) {
-                        push_bounded(&mut tr.roi_history, raw_pkt_count, 300);
-                        push_bounded(&mut tr.roi_variant_history, weighted_variants.clone(), 300);
+                        push_bounded(&mut tr.variant_history, weighted_variants.clone(), 15);
+                        push_bounded(&mut tr.roi_history, raw_pkt_count, ROI_RING_CAPACITY);
                         let conf_sum = weighted_variants.values().sum();
-                        push_bounded(
-                            &mut tr.roi_observations,
-                            RoiObservation {
-                                raw_count: raw_pkt_count,
-                                variant_counts_weighted: weighted_variants.clone(),
-                                variant_counts: cr.variant_counts.clone(),
-                                cx_norm: cx / (img_w.max(1) as f64),
-                                cy_norm: cy / (img_h.max(1) as f64),
-                                conf_sum,
-                            },
-                            300,
-                        );
+                        let obs = RoiObservation {
+                            raw_count: raw_pkt_count,
+                            variant_counts_weighted: weighted_variants,
+                            variant_counts: cr.variant_counts.clone(),
+                            cx_norm: cx / (img_w.max(1) as f64),
+                            cy_norm: cy / (img_h.max(1) as f64),
+                            conf_sum,
+                        };
+                        tr.consensus_acc
+                            .push_observation(&mut tr.roi_observations, obs, current_axis);
+                    } else {
+                        push_bounded(&mut tr.variant_history, weighted_variants, 15);
                     }
 
                     let bw_c = (roi_box[2] - roi_box[0]).max(1) as f64;
@@ -1165,12 +1898,14 @@ impl CrateAccuracyRegulator {
                         tr.entered_center_gate = true;
                     }
                 } else {
+                    push_bounded(&mut tr.variant_history, weighted_variants, 15);
                     tr.consecutive_roi_frames = 0;
                     if !tr.entered_center_gate && !tr.is_passed_locked {
                         tr.frames_in_roi = 0;
                         tr.roi_history.clear();
                         tr.roi_variant_history.clear();
                         tr.roi_observations.clear();
+                        tr.consensus_acc.clear(current_axis);
                         tr.locked_result = None;
                         tr.pass_confirm_frames = 0;
                         tr.best_snapshot_frame = None;
@@ -1239,9 +1974,13 @@ impl CrateAccuracyRegulator {
                 tr.verified_packets = consensus.verified_packets;
                 tr.expected_packets = consensus.expected_packets;
                 tr.is_compensated = consensus.is_compensated;
-                tr.regulation_note = consensus.regulation_note.clone();
+                if tr.regulation_note != consensus.regulation_note {
+                    tr.regulation_note.clone_from(&consensus.regulation_note);
+                }
                 tr.regulation_confidence = consensus.regulation_confidence;
-                tr.compensation_type = consensus.compensation_type.clone();
+                if tr.compensation_type != consensus.compensation_type {
+                    tr.compensation_type.clone_from(&consensus.compensation_type);
+                }
 
                 let sig_cons = consensus
                     .variant_counts
@@ -1275,18 +2014,24 @@ impl CrateAccuracyRegulator {
                     && tr.frames_in_roi >= 5;
 
                 if lock_ready || pass_lock_ready {
-                    tr.locked_result = Some(LockedResult {
-                        dominant_id: consensus.dominant_id.clone(),
-                        raw_optical_packets: consensus.raw_optical_packets,
-                        temporal_smoothed_packets: tr.temporal_smoothed_packets,
-                        verified_packets: consensus.verified_packets,
-                        expected_packets: consensus.expected_packets,
-                        is_compensated: consensus.is_compensated,
-                        compensation_type: tr.compensation_type.clone(),
-                        regulation_note: tr.regulation_note.clone(),
-                        regulation_confidence: tr.regulation_confidence,
-                        variant_counts: consensus.variant_counts.clone(),
-                    });
+                    let unchanged = tr
+                        .locked_result
+                        .as_ref()
+                        .is_some_and(|lr| lr.matches_consensus(&consensus));
+                    if !unchanged {
+                        tr.locked_result = Some(LockedResult {
+                            dominant_id: consensus.dominant_id.clone(),
+                            raw_optical_packets: consensus.raw_optical_packets,
+                            temporal_smoothed_packets: tr.temporal_smoothed_packets,
+                            verified_packets: consensus.verified_packets,
+                            expected_packets: consensus.expected_packets,
+                            is_compensated: consensus.is_compensated,
+                            compensation_type: tr.compensation_type.clone(),
+                            regulation_note: tr.regulation_note.clone(),
+                            regulation_confidence: tr.regulation_confidence,
+                            variant_counts: consensus.variant_counts.clone(),
+                        });
+                    }
                     if pass_lock_ready {
                         tr.is_passed_locked = true;
                     }
@@ -1397,6 +2142,7 @@ impl CrateAccuracyRegulator {
                         tr.roi_history.clear();
                         tr.roi_variant_history.clear();
                         tr.roi_observations.clear();
+                        tr.consensus_acc.clear(MotionAxis::from_str(&self.motion_axis));
                         tr.locked_result = None;
                         tr.pass_confirm_frames = 0;
                         tr.best_snapshot_frame = None;
