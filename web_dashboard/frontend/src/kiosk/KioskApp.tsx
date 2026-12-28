@@ -75,12 +75,23 @@ function selectKioskShiftTotals(stats: ProductionStats | null) {
   };
 }
 
+const telemetryTenthsFormat = new Intl.NumberFormat('en-IN', {
+  minimumFractionDigits: 1,
+  maximumFractionDigits: 1,
+});
+
+function roundTenth(value: number | undefined): number | undefined {
+  return typeof value === 'number' && Number.isFinite(value)
+    ? Math.round(value * 10) / 10
+    : value;
+}
+
 function selectKioskFooter(stats: ProductionStats | null) {
   const frame = stats?.current_frame;
   return {
     decode_mode: frame?.decode_mode,
-    inference_fps: frame?.inference_fps ?? frame?.fps,
-    latency_ms: frame?.latency_ms,
+    inference_fps: roundTenth(frame?.inference_fps ?? frame?.fps),
+    latency_ms: roundTenth(frame?.latency_ms),
   };
 }
 
@@ -285,8 +296,8 @@ const KioskFooterMetrics = memo(function KioskFooterMetrics({
   return (
     <dl className="flex flex-wrap gap-x-5 gap-y-1">
       <div className="flex gap-2"><dt>Decode</dt><dd className="font-mono font-semibold text-slate-900">{footer.decode_mode ?? '—'}</dd></div>
-      <div className="flex gap-2"><dt>Inference</dt><dd className="font-mono font-semibold text-slate-900">{footer.inference_fps == null ? '—' : <AnimatedCounter value={footer.inference_fps} decimals={1} grouping="indian" suffix=" fps" />}</dd></div>
-      <div className="flex gap-2"><dt>Latency</dt><dd className="font-mono font-semibold text-slate-900">{footer.latency_ms == null ? '—' : <AnimatedCounter value={footer.latency_ms} decimals={1} grouping="indian" suffix=" ms" />}</dd></div>
+      <div className="flex gap-2"><dt>Inference</dt><dd className="font-mono font-semibold tabular-nums text-slate-900">{footer.inference_fps == null ? '—' : `${telemetryTenthsFormat.format(footer.inference_fps)} fps`}</dd></div>
+      <div className="flex gap-2"><dt>Latency</dt><dd className="font-mono font-semibold tabular-nums text-slate-900">{footer.latency_ms == null ? '—' : `${telemetryTenthsFormat.format(footer.latency_ms)} ms`}</dd></div>
     </dl>
   );
 });
