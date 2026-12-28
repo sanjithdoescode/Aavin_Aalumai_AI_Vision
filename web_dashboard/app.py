@@ -62,10 +62,12 @@ import re
 import secrets
 import shutil
 import sqlite3
+import subprocess
 import tempfile
 import threading
 import time
 from typing import Any, Dict, List, Optional, Tuple
+from urllib.parse import urlsplit
 
 SERVER_BOOT_ID = secrets.token_hex(16)
 MAX_SSE_CLIENTS = max(4, int(os.environ.get("AAVIN_MAX_SSE_CLIENTS", str(max(6, (os.cpu_count() or 6))))))
@@ -181,10 +183,79 @@ def _allow_isolated_replay_persistence() -> bool:
 ALLOWED_VIDEO_EXTENSIONS = {".mp4", ".avi", ".mov", ".mkv", ".webm", ".ts", ".m4v"}
 MIN_FREE_DISK_BYTES = int(os.environ.get("AAVIN_MIN_FREE_DISK_BYTES", str(2 * 1024 * 1024 * 1024)))
 MAX_UPLOAD_DIR_BYTES = int(os.environ.get("AAVIN_MAX_UPLOAD_DIR_BYTES", str(4 * 1024 * 1024 * 1024)))
+MAX_UPLOAD_BYTES = 512 * 1024 * 1024
 _SESSION_COOKIE_NAME = "aavin_session"
 _SESSION_TTL_SECONDS = 12 * 3600
 _AUTH_FAILURES_LOCK = threading.Lock()
 _AUTH_FAILURES: Dict[str, List[float]] = {}
+
+
+def _parse_bool_env(raw: Optional[str]) -> bool:
+    return str(raw or "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def _cookie_secure_enabled() -> bool:
+    return _parse_bool_env(os.environ.get("AAVIN_COOKIE_SECURE", "0"))
+
+
+def _allowed_cors_origins() -> set[str]:
+    return {
+        o.strip()
+        for o in os.environ.get("AAVIN_CORS_ORIGINS", "").split(",")
+        if o.strip() and o.strip() != "*"
+    }
+
+
+def _origin_from_referer(referer: str) -> Optional[str]:
+    parsed = urlsplit((referer or "").strip())
+    if parsed.scheme.lower() not in ("http", "https") or not parsed.netloc:
+        return None
+    return f"{parsed.scheme.lower()}://{parsed.netloc}"
+
+
+def _is_origin_allowed_for_request(origin: str) -> bool:
+    trimmed = (origin or "").strip()
+    if not trimmed or trimmed.lower() == "null":
+        return False
+    allowed = {o.lower() for o in _allowed_cors_origins()}
+    if trimmed.lower() in allowed:
+        return True
+    parsed = urlsplit(trimmed)
+    origin_host = (parsed.netloc or "").strip().lower()
+    req_host = (request.headers.get("Host") or "").strip().lower()
+    return bool(origin_host and req_host and origin_host == req_host)
+
+
+def _enforce_csrf_for_browser_write(require_origin_when_no_token: bool):
+    allowed_lower = {o.lower() for o in _allowed_cors_origins()}
+    sfs = (request.headers.get("Sec-Fetch-Site") or "").strip().lower()
+    explicit_origin = (request.headers.get("Origin") or "").strip()
+    if sfs == "cross-site" and explicit_origin.lower() not in allowed_lower:
+        return jsonify({
+            "success": False,
+            "message": "Cross-origin or untrusted write request rejected",
+        }), 403
+    if explicit_origin:
+        if not _is_origin_allowed_for_request(explicit_origin):
+            return jsonify({
+                "success": False,
+                "message": "Cross-origin or untrusted write request rejected",
+            }), 403
+        return None
+    ref_origin = _origin_from_referer(request.headers.get("Referer") or "")
+    if ref_origin:
+        if not _is_origin_allowed_for_request(ref_origin):
+            return jsonify({
+                "success": False,
+                "message": "Cross-origin or untrusted write request rejected",
+            }), 403
+        return None
+    if require_origin_when_no_token and sfs not in ("same-origin", "same-site", "none"):
+        return jsonify({
+            "success": False,
+            "message": "Cross-origin or untrusted write request rejected",
+        }), 403
+    return None
 
 
 def _load_or_init_api_token(data_dir: Path) -> str:
@@ -239,7 +310,7 @@ def _mint_session_cookie_value() -> str:
     return f"{exp_str}.{mac_hex}"
 
 
-def is_operator_authorized() -> bool:
+def is_operator_token_authorized() -> bool:
     auth_hdr = (request.headers.get("Authorization") or "").strip()
     if len(auth_hdr) >= 7 and auth_hdr[:7].lower() == "bearer ":
         if _verify_operator_token(auth_hdr[7:]):
@@ -247,10 +318,16 @@ def is_operator_authorized() -> bool:
     tok_hdr = request.headers.get("X-Aavin-Token") or ""
     if _verify_operator_token(tok_hdr):
         return True
-    sess = request.cookies.get(_SESSION_COOKIE_NAME) or ""
-    if _verify_session_cookie(sess):
-        return True
     return False
+
+
+def is_operator_cookie_authorized() -> bool:
+    sess = request.cookies.get(_SESSION_COOKIE_NAME) or ""
+    return _verify_session_cookie(sess)
+
+
+def is_operator_authorized() -> bool:
+    return is_operator_token_authorized() or is_operator_cookie_authorized()
 
 
 def require_operator_auth(fn):
@@ -263,6 +340,24 @@ def require_operator_auth(fn):
                 "message": "Operator authentication required",
             }), 401
         return fn(*args, **kwargs)
+    return wrapper
+
+
+def require_operator_write_auth(fn):
+    @wraps(fn)
+    def wrapper(*args, **kwargs):
+        if is_operator_token_authorized():
+            return fn(*args, **kwargs)
+        if is_operator_cookie_authorized():
+            csrf_err = _enforce_csrf_for_browser_write(True)
+            if csrf_err is not None:
+                return csrf_err
+            return fn(*args, **kwargs)
+        return jsonify({
+            "success": False,
+            "auth_required": True,
+            "message": "Operator authentication required",
+        }), 401
     return wrapper
 
 
@@ -818,7 +913,8 @@ class ProductionState:
             pass
 
     def add_alert(self, message: str, level: str = "warning", crate_id: Optional[str] = None):
-        alert_item = self.make_alert(message, level, crate_id)
+        safe_message = mask_rtsp_url(str(message))
+        alert_item = self.make_alert(safe_message, level, crate_id)
         with self.lock:
             self.alerts.appendleft(alert_item)
             sid = self.shift_id if getattr(self, "hydrated", False) else None
@@ -983,7 +1079,7 @@ def build_stats_payload() -> Dict[str, Any]:
             "gpu_vram_mb": int(vram_mb),
             "gpu_total_mb": 8192,
             "gpu_name": "NVIDIA GeForce RTX 3050",
-            "camera_index": state.camera_index,
+            "camera_index": mask_rtsp_url(str(state.camera_index)),
             "confidence_threshold": float(state.confidence_threshold),
             "auto_log_enabled": bool(state.auto_log_enabled),
             "strict_counting": bool(state.strict_counting),
@@ -5366,7 +5462,7 @@ class VideoCameraStream:
         except Exception:
             pass
         try:
-            state.add_alert(f"Unresolved exit {cid} ({reason})", "defect", cid)
+            state.add_alert(f"Unresolved exit {cid} stored for manual review", "defect", cid)
         except Exception:
             pass
 
@@ -5819,7 +5915,12 @@ def healthz():
     inference_ready = bool(ai_engine.provider and ai_engine.provider.lower() not in
                            ("none", "disabled", "error", "initializing", "unavailable"))
     quarantined_cnt = outbox.quarantined_count()
-    corrupt_pending = outbox.list_quarantined() if quarantined_cnt else []
+    corrupt_pending: List[Dict[str, Any]] = []
+    if quarantined_cnt:
+        try:
+            corrupt_pending = outbox.list_quarantined_summary(limit=25, timeout_s=0.3)
+        except Exception:
+            corrupt_pending = []
     unresolved_cnt = outbox.unresolved_count()
     persistence_ok = (
         getattr(state, "hydrated", False)
@@ -5887,7 +5988,7 @@ def healthz():
         "source_kind": camera_stream.source_type,
         "logging_eligible": camera_stream._is_source_logging_eligible(),
         "inference_ready": inference_ready,
-        "active_source": camera_stream.active_source_label,
+        "active_source": mask_rtsp_url(str(camera_stream.active_source_label)),
         "app_version": APP_VERSION,
     })
     resp.status_code = 200 if healthy else 503
@@ -5905,6 +6006,9 @@ def auth_status():
 
 @app.route("/api/auth/login", methods=["POST"])
 def auth_login():
+    csrf_err = _enforce_csrf_for_browser_write(False)
+    if csrf_err is not None:
+        return csrf_err
     client_key = request.remote_addr or "unix"
     now = time.monotonic()
     with _AUTH_FAILURES_LOCK:
@@ -5946,7 +6050,7 @@ def auth_login():
         max_age=_SESSION_TTL_SECONDS,
         httponly=True,
         samesite="Strict",
-        secure=os.environ.get("AAVIN_COOKIE_SECURE", "0") == "1",
+        secure=_cookie_secure_enabled(),
         path="/",
     )
     return resp
@@ -5954,6 +6058,11 @@ def auth_login():
 
 @app.route("/api/auth/logout", methods=["POST"])
 def auth_logout():
+    uses_cookie = is_operator_cookie_authorized()
+    if not is_operator_token_authorized():
+        csrf_err = _enforce_csrf_for_browser_write(uses_cookie)
+        if csrf_err is not None:
+            return csrf_err
     resp = jsonify({"success": True, "authenticated": False})
     resp.set_cookie(
         _SESSION_COOKIE_NAME,
@@ -5961,6 +6070,7 @@ def auth_logout():
         max_age=0,
         httponly=True,
         samesite="Strict",
+        secure=_cookie_secure_enabled(),
         path="/",
     )
     return resp
@@ -6130,12 +6240,12 @@ def get_cameras():
     return jsonify(cameras)
 
 
-def _upload_dir_used_excluding(exclude_name: str) -> int:
+def _upload_dir_used_total() -> int:
     total = 0
     if not UPLOAD_DIR.exists():
         return 0
     for p in UPLOAD_DIR.iterdir():
-        if p.name == exclude_name or p.name.startswith(".") or not p.is_file():
+        if p.name.startswith(".") or not p.is_file():
             continue
         try:
             total += p.stat().st_size
@@ -6144,11 +6254,95 @@ def _upload_dir_used_excluding(exclude_name: str) -> int:
     return total
 
 
+def _probe_uploaded_video_before_publish(path: Path, timeout_s: float = 3.0) -> Tuple[bool, str]:
+    try:
+        proc = subprocess.run(
+            [
+                "ffprobe",
+                "-v",
+                "error",
+                "-select_streams",
+                "v:0",
+                "-show_entries",
+                "stream=codec_name,width,height",
+                "-of",
+                "json",
+                str(path),
+            ],
+            capture_output=True,
+            text=True,
+            timeout=max(0.5, float(timeout_s)),
+        )
+        if proc.returncode != 0:
+            return False, "Uploaded file is not a valid readable video"
+        info = json.loads(proc.stdout or "{}")
+        streams = info.get("streams") or []
+        if not streams:
+            return False, "Uploaded file contains no valid video stream"
+        st = streams[0]
+        if not str(st.get("codec_name") or "").strip() or int(st.get("width") or 0) <= 0 or int(st.get("height") or 0) <= 0:
+            return False, "Uploaded file contains no valid video stream"
+        return True, ""
+    except FileNotFoundError:
+        cap = cv2.VideoCapture(str(path))
+        try:
+            if not cap.isOpened():
+                return False, "Uploaded file is not a valid readable video"
+            ok, frame = cap.read()
+            if not ok or frame is None or frame.size == 0:
+                return False, "Uploaded file contains no readable video frames"
+            return True, ""
+        finally:
+            cap.release()
+    except subprocess.TimeoutExpired:
+        return False, "Uploaded video validation timed out"
+    except Exception:
+        return False, "Uploaded file could not be validated as a video"
+
+
+_upload_publish_seq = itertools.count(1)
+
+
+def _publish_unique_upload_file(upload_root: Path, tmp_path: Path, clean_name: str, active_cam: str) -> str:
+    active_val = f"file:{clean_name}"
+    base_target = upload_root / clean_name
+    if not base_target.exists() and str(active_cam) != active_val:
+        try:
+            os.link(str(tmp_path), str(base_target))
+            tmp_path.unlink(missing_ok=True)
+            return clean_name
+        except FileExistsError:
+            pass
+        except OSError:
+            if not base_target.exists():
+                os.replace(str(tmp_path), str(base_target))
+                return clean_name
+
+    p = Path(clean_name)
+    stem = p.stem or "upload"
+    suffix = p.suffix or ".mp4"
+    for _ in range(16):
+        seq = next(_upload_publish_seq)
+        candidate_name = f"{stem}_{time.time_ns()}_{os.getpid()}_{seq:04x}{suffix}"
+        candidate_path = upload_root / candidate_name
+        try:
+            os.link(str(tmp_path), str(candidate_path))
+            tmp_path.unlink(missing_ok=True)
+            return candidate_name
+        except FileExistsError:
+            continue
+        except OSError:
+            if not candidate_path.exists():
+                os.replace(str(tmp_path), str(candidate_path))
+                return candidate_name
+    raise OSError("Could not allocate unique upload filename")
+
+
 _upload_lock = threading.Lock()
 
 
 @app.route("/api/upload_video", methods=["POST"])
-@require_operator_auth
+@require_operator_write_auth
 def upload_video():
     """Upload a factory conveyor video for instant inspection testing and looping."""
     if not _upload_lock.acquire(blocking=False):
@@ -6184,14 +6378,18 @@ def _save_upload():
     existing = next((entry for entry in upload_root.iterdir() if entry.name == clean_name), None)
     if existing is not None and existing.is_symlink():
         return jsonify({"success": False, "message": "Invalid upload target path"}), 400
-    target_str = os.path.normpath(os.path.join(str(upload_root), clean_name))
-    if not target_str.startswith(str(upload_root) + os.sep):
-        return jsonify({"success": False, "message": "Invalid upload target path"}), 400
 
     available = shutil.disk_usage(upload_root).free - min_free
-    base_used = _upload_dir_used_excluding(clean_name)
+    base_used = _upload_dir_used_total()
     if base_used >= max_dir:
         return jsonify({"success": False, "message": "Upload directory storage quota reached"}), 507
+    req_len = request.content_length
+    if req_len is not None and req_len > MAX_UPLOAD_BYTES + 65536:
+        return jsonify({"success": False, "message": "Uploaded video exceeds 512 MiB limit"}), 413
+
+    chunk_timeout_s = max(0.05, float(os.environ.get("AAVIN_UPLOAD_CHUNK_TIMEOUT_MS", "15000")) / 1000.0)
+    total_timeout_s = max(0.05, float(os.environ.get("AAVIN_UPLOAD_TOTAL_TIMEOUT_MS", "120000")) / 1000.0)
+    deadline = time.monotonic() + total_timeout_s
 
     tmp_fd, tmp_str = tempfile.mkstemp(prefix=f".upload_{os.getpid()}_", suffix=".part", dir=str(upload_root))
     tmp_path = Path(tmp_str)
@@ -6199,10 +6397,20 @@ def _save_upload():
     try:
         with os.fdopen(tmp_fd, "wb") as out_f:
             while True:
+                t0 = time.monotonic()
+                if t0 > deadline:
+                    tmp_path.unlink(missing_ok=True)
+                    return jsonify({"success": False, "message": "Upload exceeded total timeout"}), 408
                 chunk = file.stream.read(1024 * 1024)
+                if (time.monotonic() - t0) > chunk_timeout_s or time.monotonic() > deadline:
+                    tmp_path.unlink(missing_ok=True)
+                    return jsonify({"success": False, "message": "Upload timed out"}), 408
                 if not chunk:
                     break
                 written += len(chunk)
+                if written > MAX_UPLOAD_BYTES:
+                    tmp_path.unlink(missing_ok=True)
+                    return jsonify({"success": False, "message": "Uploaded video exceeds 512 MiB limit"}), 413
                 if written > available or (base_used + written) > max_dir:
                     tmp_path.unlink(missing_ok=True)
                     return jsonify({"success": False, "message": "Upload directory storage quota exceeded"}), 507
@@ -6212,12 +6420,20 @@ def _save_upload():
         if shutil.disk_usage(upload_root).free < min_free:
             tmp_path.unlink(missing_ok=True)
             return jsonify({"success": False, "message": "Insufficient free disk space after upload write"}), 507
-        os.replace(tmp_path, target_str)
+
+        valid_ok, valid_err = _probe_uploaded_video_before_publish(tmp_path)
+        if not valid_ok:
+            tmp_path.unlink(missing_ok=True)
+            return jsonify({"success": False, "message": valid_err}), 400
+
+        with state.lock:
+            active_cam = str(state.camera_index)
+        clean_name = _publish_unique_upload_file(upload_root, tmp_path, clean_name, active_cam)
     except Exception:
         tmp_path.unlink(missing_ok=True)
         raise
 
-    print(f"[Upload] Saved conveyor video to: {target_str}")
+    print(f"[Upload] Saved conveyor video to: {upload_root / clean_name}")
     val = f"file:{clean_name}"
     success, msg = camera_stream.switch_source(val)
     return jsonify({
@@ -6313,7 +6529,7 @@ def get_alerts():
 
 
 @app.route("/api/trigger_crate", methods=["POST"])
-@require_operator_auth
+@require_operator_write_auth
 def trigger_crate():
     """Manual or hardware sensor trigger to log current crate."""
     with camera_stream.switch_lock:
@@ -6354,7 +6570,7 @@ def trigger_crate():
 
 
 @app.route("/api/reset_shift", methods=["POST"])
-@require_operator_auth
+@require_operator_write_auth
 def reset_shift():
     """Reset shift production counts."""
     with camera_stream.switch_lock:
@@ -6385,7 +6601,7 @@ def reset_shift():
 
 
 @app.route("/api/settings", methods=["POST"])
-@require_operator_auth
+@require_operator_write_auth
 def update_settings():
     """Update confidence threshold, camera source, ROI margin, strict/error-correction mode, or auto-log state."""
     data = request.get_json(silent=True)
@@ -6500,6 +6716,10 @@ def update_settings():
 def manage_booth():
     """Get or update active vehicle booth loading requirements."""
     if request.method == "POST":
+        if not is_operator_token_authorized():
+            csrf_err = _enforce_csrf_for_browser_write(True)
+            if csrf_err is not None:
+                return csrf_err
         data = request.json or {}
         with state.lock:
             booth = {**state.active_booth, "loaded": dict(state.active_booth["loaded"])}
@@ -6531,7 +6751,7 @@ def get_quarantined_outbox():
 
 
 @app.route("/api/outbox/quarantine/<crate_id>/resolve", methods=["POST"])
-@require_operator_auth
+@require_operator_write_auth
 def resolve_quarantined_outbox(crate_id: str):
     data = request.get_json(silent=True) or {}
     action = str(data.get("action", "")).strip().lower()
@@ -6555,7 +6775,7 @@ def resolve_quarantined_outbox(crate_id: str):
         note = str(data.get("note", "operator acknowledged unresolved quarantine")).strip()
         try:
             outbox.acknowledge_unresolved_quarantined(crate_id, note)
-            state.add_alert(f"Operator acknowledged unresolved outbox entry {crate_id}: {note}", "warn", crate_id)
+            state.add_alert(f"Operator acknowledged unresolved outbox entry {crate_id}", "warn", crate_id)
             return jsonify({"success": True, "action": "acknowledged_unresolved", "crate_id": crate_id})
         except ValueError:
             return jsonify({"success": False, "message": "Quarantined inspection entry not found"}), 404
@@ -6610,7 +6830,7 @@ def add_cors_headers(response):
     """Apply explicit CORS allowlist headers when configured (never wildcard *)."""
     origin = request.headers.get("Origin")
     if origin:
-        allowed = {o.strip() for o in os.environ.get("AAVIN_CORS_ORIGINS", "").split(",") if o.strip()}
+        allowed = _allowed_cors_origins()
         if origin in allowed:
             response.headers["Access-Control-Allow-Origin"] = origin
             response.headers["Vary"] = "Origin"

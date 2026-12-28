@@ -299,6 +299,10 @@ pub struct DiagnosticsData {
     pub stage_timings_ms: Option<BTreeMap<String, serde_json::Value>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub db_last_write_ms: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_persist_error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pipeline_error: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

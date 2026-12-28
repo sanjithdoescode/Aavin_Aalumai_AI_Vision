@@ -70,7 +70,7 @@ impl OperatorAuth {
         !cand.is_empty() && constant_time_eq(cand.as_bytes(), self.token.as_bytes())
     }
 
-    pub fn is_authorized_headers(&self, headers: &HeaderMap) -> bool {
+    pub fn is_token_header_authorized(&self, headers: &HeaderMap) -> bool {
         if let Some(auth_val) = headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()) {
             let trimmed = auth_val.trim();
             if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("bearer ")
@@ -84,6 +84,10 @@ impl OperatorAuth {
         {
             return true;
         }
+        false
+    }
+
+    pub fn is_cookie_authorized(&self, headers: &HeaderMap) -> bool {
         if let Some(cookie_hdr) = headers.get(header::COOKIE).and_then(|v| v.to_str().ok()) {
             for part in cookie_hdr.split(';') {
                 let kv = part.trim();
@@ -95,6 +99,10 @@ impl OperatorAuth {
             }
         }
         false
+    }
+
+    pub fn is_authorized_headers(&self, headers: &HeaderMap) -> bool {
+        self.is_token_header_authorized(headers) || self.is_cookie_authorized(headers)
     }
 
     pub fn check_rate_limit(&self, client_key: &str) -> Result<(), u64> {
@@ -140,11 +148,7 @@ impl OperatorAuth {
         let exp = now_s + SESSION_TTL_SECS;
         let payload = exp.to_string();
         let mac_hex = to_hex(&hmac_sha256(&self.hmac_key, payload.as_bytes()));
-        let secure = matches!(
-            std::env::var("AAVIN_COOKIE_SECURE").as_deref(),
-            Ok("1") | Ok("true") | Ok("TRUE")
-        );
-        if secure {
+        if Self::cookie_secure_enabled() {
             format!(
                 "{SESSION_COOKIE_NAME}={payload}.{mac_hex}; HttpOnly; SameSite=Strict; Secure; Path=/; Max-Age={SESSION_TTL_SECS}"
             )
@@ -155,8 +159,18 @@ impl OperatorAuth {
         }
     }
 
-    pub fn clear_session_cookie() -> &'static str {
-        "aavin_session=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0"
+    pub fn cookie_secure_enabled() -> bool {
+        std::env::var("AAVIN_COOKIE_SECURE")
+            .ok()
+            .is_some_and(|v| crate::config::parse_bool_env(&v))
+    }
+
+    pub fn clear_session_cookie() -> String {
+        if Self::cookie_secure_enabled() {
+            "aavin_session=; HttpOnly; SameSite=Strict; Secure; Path=/; Max-Age=0".to_string()
+        } else {
+            "aavin_session=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0".to_string()
+        }
     }
 
     fn verify_session_value(&self, raw: &str) -> bool {

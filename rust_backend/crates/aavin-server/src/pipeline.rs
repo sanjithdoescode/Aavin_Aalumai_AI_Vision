@@ -880,12 +880,12 @@ fn run_pipeline_loop(
                                 bgr_pool.recycle_arc(prev);
                             }
                             state.clear_switch_token(generation);
-                            state.add_alert(format!("Switched camera source: {new_label}"), "info", None);
+                            state.add_alert(format!("Switched camera source: {}", mask_rtsp_url(&new_label)), "info", None);
                             let _ = reply.send(Ok(format!("Switched to {new_label}")));
                         }
                         Err(err) => {
                             state.clear_switch_token(generation);
-                            state.add_alert(format!("Failed to switch camera source: {err}"), "warn", None);
+                            state.add_alert("Failed to switch camera source".to_string(), "warn", None);
                             let _ = reply.send(Err(err));
                         }
                     }

@@ -3,6 +3,14 @@ use std::path::{Path, PathBuf};
 
 pub const MAX_UPLOAD_BYTES: usize = 512 * 1024 * 1024; // 512 MiB
 
+/// Consistent case-insensitive truthy parser aligned across Rust and Python env flags.
+pub fn parse_bool_env(raw: &str) -> bool {
+    matches!(
+        raw.trim().to_ascii_lowercase().as_str(),
+        "1" | "true" | "yes" | "on"
+    )
+}
+
 /// Return true when `source_id` names a real production line camera (RTSP CCTV or USB/V4L2 webcam).
 pub fn source_is_production_eligible(source_id: &str) -> bool {
     let lower = source_id.trim().to_ascii_lowercase();
@@ -69,6 +77,8 @@ pub struct ServerConfig {
     pub infer_init_max_retries: u32,
     pub infer_init_retry_delay: std::time::Duration,
     pub mjpeg_idle_timeout: std::time::Duration,
+    pub upload_chunk_timeout: std::time::Duration,
+    pub upload_total_timeout: std::time::Duration,
     #[doc(hidden)]
     pub test_switch_open_delay: std::time::Duration,
 }
@@ -140,7 +150,7 @@ impl ServerConfig {
             .unwrap_or_default()
             .split(',')
             .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
+            .filter(|s| !s.is_empty() && s != "*")
             .collect();
         let min_free_disk_bytes: u64 = env::var("AAVIN_MIN_FREE_DISK_BYTES")
             .ok()
@@ -272,6 +282,20 @@ impl ServerConfig {
                 .filter(|&ms| ms > 0)
                 .unwrap_or(15_000),
         );
+        let upload_chunk_timeout = std::time::Duration::from_millis(
+            env::var("AAVIN_UPLOAD_CHUNK_TIMEOUT_MS")
+                .ok()
+                .and_then(|s| s.parse::<u64>().ok())
+                .filter(|&ms| ms > 0)
+                .unwrap_or(15_000),
+        );
+        let upload_total_timeout = std::time::Duration::from_millis(
+            env::var("AAVIN_UPLOAD_TOTAL_TIMEOUT_MS")
+                .ok()
+                .and_then(|s| s.parse::<u64>().ok())
+                .filter(|&ms| ms > 0)
+                .unwrap_or(120_000),
+        );
 
         let db_path = data_dir.join("aavin_production.db");
         let snapshot_dir = data_dir.join("snapshots");
@@ -313,6 +337,8 @@ impl ServerConfig {
             infer_init_max_retries: 3,
             infer_init_retry_delay: std::time::Duration::from_secs(5),
             mjpeg_idle_timeout,
+            upload_chunk_timeout,
+            upload_total_timeout,
             test_switch_open_delay: std::time::Duration::ZERO,
         }
     }
@@ -361,6 +387,8 @@ impl ServerConfig {
             infer_init_max_retries: 3,
             infer_init_retry_delay: std::time::Duration::from_secs(5),
             mjpeg_idle_timeout: std::time::Duration::from_secs(15),
+            upload_chunk_timeout: std::time::Duration::from_secs(15),
+            upload_total_timeout: std::time::Duration::from_secs(120),
             test_switch_open_delay: std::time::Duration::ZERO,
         }
     }

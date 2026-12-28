@@ -1088,7 +1088,9 @@ st = client.get("/api/auth/status").get_json()
 assert st["authenticated"] is False and st["auth_required"] is True
 lr = client.post("/api/auth/login", json={{"token": "test-portable-secret-token"}})
 assert lr.status_code == 200 and lr.get_json()["authenticated"] is True
-rst = client.post("/api/reset_shift", json={{}})
+no_orig = client.post("/api/reset_shift", json={{}})
+assert no_orig.status_code == 403
+rst = client.post("/api/reset_shift", json={{}}, headers={{"Origin": "http://localhost"}})
 assert rst.status_code == 200
 """
     res = subprocess.run([sys.executable, "-c", probe_script], capture_output=True, text=True, timeout=30)

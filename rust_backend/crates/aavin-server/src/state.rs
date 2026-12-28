@@ -910,7 +910,8 @@ impl AppState {
     }
 
     pub fn add_alert(&self, message: String, level: &str, crate_id: Option<&str>) {
-        let alert = Self::make_alert(message, level, crate_id);
+        let safe_message = mask_rtsp_url(&message);
+        let alert = Self::make_alert(safe_message, level, crate_id);
         let shift_id = {
             let mut rt = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
             if rt.alerts.len() >= RECENT_ALERTS_CAP {
@@ -1599,7 +1600,7 @@ impl AppState {
             let _ = writeln!(f, "{line}");
         }
         self.add_alert(
-            format!("Unresolved exit {crate_id} at shutdown ({reason})"),
+            format!("Unresolved exit {crate_id} stored for manual review"),
             "defect",
             Some(crate_id),
         );
@@ -2557,7 +2558,7 @@ impl AppState {
             gpu_vram_mb: gpu.used_mb,
             gpu_total_mb: gpu.total_mb,
             gpu_name: gpu.name,
-            camera_index: serde_json::Value::String(rt.camera_index.clone()),
+            camera_index: serde_json::Value::String(mask_rtsp_url(&rt.camera_index)),
             confidence_threshold: rt.confidence_threshold,
             auto_log_enabled: rt.auto_log_enabled,
             strict_counting: rt.strict_counting,
@@ -2582,7 +2583,7 @@ impl AppState {
 
     pub fn build_health_payload(&self) -> (bool, serde_json::Value) {
         self.build_health_payload_with_quarantine(|| {
-            serde_json::to_value(self.outbox.list_quarantined().unwrap_or_default())
+            serde_json::to_value(self.outbox.list_quarantined_summary(25).unwrap_or_default())
                 .unwrap_or_else(|_| serde_json::json!([]))
         })
     }
@@ -2657,8 +2658,8 @@ impl AppState {
                 "inference_ready": infer_ok && !self.cfg.no_infer,
                 "persistence_ok": persistence_ok,
                 "consecutive_db_failures": rt.consecutive_db_failures,
-                "last_persist_error": rt.last_persist_error,
-                "pipeline_error": pipe_err,
+                "has_persist_error": rt.last_persist_error.is_some(),
+                "has_pipeline_error": pipe_err.is_some(),
                 "gpu_pipeline": rt.gpu_pipeline,
                 "stage_timings_ms": stages,
                 "capture_errors": rt.capture_errors,
@@ -2687,7 +2688,7 @@ impl AppState {
                     s if s.starts_with("rtsp://") => "cctv",
                     _ => "camera",
                 },
-                "active_source": rt.active_source_label,
+                "active_source": mask_rtsp_url(&rt.active_source_label),
                 "app_version": APP_VERSION,
             });
             payload["pending_inspections"] = total_pending.into();
@@ -2717,17 +2718,52 @@ impl AppState {
 
         // Release `self.runtime` before any synchronous SQLite outbox query.
         payload["corrupt_pending"] = if quarantined_cnt > 0 {
-            list_quarantined()
+            Self::sanitize_quarantine_summary_json(list_quarantined())
         } else {
             serde_json::json!([])
         };
         (healthy, payload)
     }
 
+fn sanitize_quarantine_summary_json(val: serde_json::Value) -> serde_json::Value {
+    match val {
+        serde_json::Value::Array(items) => serde_json::Value::Array(
+            items
+                .into_iter()
+                .take(25)
+                .filter_map(|item| {
+                    let obj = item.as_object()?;
+                    let mut clean = serde_json::Map::new();
+                    if let Some(id) = obj.get("id") {
+                        clean.insert("id".to_string(), id.clone());
+                    }
+                    if let Some(cid) = obj.get("crate_id") {
+                        clean.insert("crate_id".to_string(), cid.clone());
+                    }
+                    if let Some(qat) = obj.get("quarantined_at") {
+                        clean.insert("quarantined_at".to_string(), qat.clone());
+                    }
+                    if let Some(age) = obj.get("age_seconds") {
+                        clean.insert("age_seconds".to_string(), age.clone());
+                    }
+                    Some(serde_json::Value::Object(clean))
+                })
+                .collect(),
+        ),
+        _ => serde_json::json!([]),
+    }
+}
+
     pub fn build_diagnostics_payload(&self) -> DiagnosticsData {
         let gpu = self.gpu.sample(true);
         let subs = self.jpeg_hub.subscriber_count();
         let stages = self.timings.snapshot();
+        let pipe_err = self
+            .pipeline_error
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_deref()
+            .map(mask_rtsp_url);
         let rt = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
         DiagnosticsData {
             gstreamer_caps: check_gstreamer_capabilities(),
@@ -2737,13 +2773,15 @@ impl AppState {
             gpu_name: gpu.name,
             model_mode: rt.model_mode.clone(),
             camera_source: serde_json::Value::String(mask_rtsp_url(&rt.camera_index)),
-            active_source_label: rt.active_source_label.clone(),
+            active_source_label: mask_rtsp_url(&rt.active_source_label),
             pipeline_status: rt.current_frame.pipeline_status.clone(),
             decode_mode: rt.current_frame.decode_mode.clone(),
             stream_subscribers: subs,
             app_version: APP_VERSION.to_string(),
             stage_timings_ms: Some(stages),
             db_last_write_ms: Some(self.db.last_write_ms()),
+            last_persist_error: rt.last_persist_error.as_deref().map(mask_rtsp_url),
+            pipeline_error: pipe_err,
         }
     }
 }

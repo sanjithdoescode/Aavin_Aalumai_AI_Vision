@@ -136,6 +136,14 @@ pub struct QuarantinedInspection {
 }
 
 #[derive(Debug, Clone, Serialize)]
+pub struct QuarantinedSummary {
+    pub id: i64,
+    pub crate_id: String,
+    pub quarantined_at: String,
+    pub age_seconds: i64,
+}
+
+#[derive(Debug, Clone, Serialize)]
 pub struct UnresolvedExitRecord {
     pub id: i64,
     pub crate_id: String,
@@ -739,6 +747,35 @@ impl InspectionOutbox {
                 quarantined_at,
                 resolved_at: r.get(9)?,
                 resolution: r.get(10)?,
+                age_seconds,
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    /// Bounded public-safe quarantine summary without `raw_record`, `reason`, or DB internals.
+    pub fn list_quarantined_summary(&self, limit: usize) -> Result<Vec<QuarantinedSummary>> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let cap = i64::try_from(limit.max(1)).unwrap_or(25);
+        let mut stmt = conn.prepare(
+            "SELECT id, crate_id, quarantined_at
+             FROM quarantined_pending WHERE resolved_at IS NULL ORDER BY id ASC LIMIT ?",
+        )?;
+        let now = Local::now();
+        let rows = stmt.query_map([cap], |r| {
+            let quarantined_at: String = r.get(2)?;
+            let age_seconds = quarantined_at
+                .parse::<DateTime<Local>>()
+                .map(|dt| (now - dt).num_seconds().max(0))
+                .unwrap_or(0);
+            Ok(QuarantinedSummary {
+                id: r.get(0)?,
+                crate_id: r.get(1)?,
+                quarantined_at,
                 age_seconds,
             })
         })?;

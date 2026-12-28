@@ -886,6 +886,34 @@ class InspectionOutbox:
                 })
             return out
 
+    def list_quarantined_summary(self, limit: int = 25, timeout_s: float = 0.3) -> List[Dict[str, Any]]:
+        """Return bounded public-safe quarantine metadata without raw_record or reason."""
+        now = datetime.now().astimezone()
+        with self._lock, closing(sqlite3.connect(self.path, timeout=max(0.05, float(timeout_s)))) as conn:
+            conn.row_factory = sqlite3.Row
+            rows = conn.execute(
+                "SELECT id, crate_id, quarantined_at "
+                "FROM quarantined_pending WHERE resolved_at IS NULL ORDER BY id ASC LIMIT ?",
+                (max(1, int(limit)),),
+            ).fetchall()
+            out = []
+            for r in rows:
+                age_s = 0
+                try:
+                    dt = datetime.fromisoformat(str(r["quarantined_at"]))
+                    if dt.tzinfo is None:
+                        dt = dt.astimezone()
+                    age_s = max(0, int((now - dt).total_seconds()))
+                except Exception:
+                    pass
+                out.append({
+                    "id": int(r["id"]),
+                    "crate_id": str(r["crate_id"]),
+                    "quarantined_at": str(r["quarantined_at"]),
+                    "age_seconds": age_s,
+                })
+            return out
+
     def replay_quarantined(self, crate_id: str, repaired_json: str) -> None:
         parsed = json.loads(repaired_json)
         if not isinstance(parsed, dict) or parsed.get("crate_id") != crate_id or not re.fullmatch(

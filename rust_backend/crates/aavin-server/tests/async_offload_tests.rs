@@ -326,14 +326,59 @@ async fn response_parity_path_traversal_and_cancelled_upload_cleanup() {
     // Valid upload succeeds and disarms PartialUpload cleanly
     {
         let boundary = "----AavinOkBoundary";
-        let body = format!(
-            "--{boundary}\r\nContent-Disposition: form-data; name=\"video\"; filename=\"good.mp4\"\r\nContent-Type: video/mp4\r\n\r\nFAKE_MP4_DATA\r\n--{boundary}--\r\n"
-        );
-        let req = format!(
-            "POST /api/upload_video HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {token}\r\nContent-Type: multipart/form-data; boundary={boundary}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        let hex = "\
+0000001c6674797069736f6d0000020069736f6d69736f326d7034310000000866726565\
+0000001a6d646174000001b3001007000001b610c0a3047b6fdf000003416d6f6f760000\
+006c6d766864000000000000000000000000000003e80000006400010000010000000000\
+000000000000000100000000000000000000000000000001000000000000000000000000\
+000040000000000000000000000000000000000000000000000000000000000000020000\
+026b7472616b0000005c746b686400000003000000000000000000000001000000000000\
+006400000000000000000000000000000000000100000000000000000000000000000001\
+000000000000000000000000000040000000001000000010000000000024656474730000\
+001c656c73740000000000000001000000640000000000010000000001e36d6469610000\
+00206d646864000000000000000000000000000028000000040055c400000000002d6864\
+6c72000000000000000076696465000000000000000000000000566964656f48616e646c\
+6572000000018e6d696e6600000014766d68640000000100000000000000000000002464\
+696e660000001c6472656600000000000000010000000c75726c20000000010000014e73\
+74626c000000ea737473640000000000000001000000da6d703476000000000000000100\
+000000000000000000000000000000001000100048000000480000000000000001134c61\
+766336322e32382e313032206d706567340000000000000000000000000018ffff000000\
+606573647300000000038080804f0001000480808041201100000000030d40000005a005\
+8080802f000001b001000001b58913000001000000012000c48d88005500840214630000\
+01b24c61766336322e32382e313032068080800102000000107061737000000001000000\
+0100000014627472740000000000030d40000005a0000000187374747300000000000000\
+0100000001000004000000001c7374736300000000000000010000000100000001000000\
+01000000147374737a000000000000001200000001000000147374636f00000000000000\
+010000002c00000062756474610000005a6d657461000000000000002168646c72000000\
+00000000006d6469726170706c0000000000000000000000002d696c737400000025a974\
+6f6f0000001d6461746100000001000000004c61766636322e31322e313032";
+        let valid_mp4: Vec<u8> = (0..hex.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
+            .collect();
+        assert_eq!(valid_mp4.len(), 895);
+        let mut body = format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"video\"; filename=\"good.mp4\"\r\nContent-Type: video/mp4\r\n\r\n"
+        )
+        .into_bytes();
+        body.extend_from_slice(&valid_mp4);
+        body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+        let mut req = format!(
+            "POST /api/upload_video HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {token}\r\nContent-Type: multipart/form-data; boundary={boundary}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
             body.len()
-        );
-        let (h, resp_body) = http_raw(port, &req).await;
+        )
+        .into_bytes();
+        req.extend_from_slice(&body);
+        let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .unwrap();
+        stream.write_all(&req).await.unwrap();
+        stream.flush().await.unwrap();
+        let mut raw_resp = Vec::new();
+        stream.read_to_end(&mut raw_resp).await.unwrap();
+        let split = raw_resp.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+        let h = String::from_utf8_lossy(&raw_resp[..split]).to_string();
+        let resp_body = raw_resp[split + 4..].to_vec();
         assert!(h.starts_with("HTTP/1.1 200 OK"), "{h}");
         let j: serde_json::Value = serde_json::from_slice(&resp_body).unwrap();
         assert_eq!(j["success"], true);

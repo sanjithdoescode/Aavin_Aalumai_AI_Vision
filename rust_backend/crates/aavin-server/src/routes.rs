@@ -36,6 +36,8 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .cfg
         .cors_allowed_origins
         .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty() && *s != "*")
         .filter_map(|o| HeaderValue::from_str(o).ok())
         .collect();
     let cors = CorsLayer::new()
@@ -105,6 +107,137 @@ fn require_operator_auth(state: &AppState, headers: &HeaderMap) -> Result<(), Re
         .into_response())
 }
 
+fn origin_from_referer(referer: &str) -> Option<String> {
+    let trimmed = referer.trim();
+    let (scheme, rest) = trimmed.split_once("://")?;
+    if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
+        return None;
+    }
+    let authority = rest.split(['/', '?', '#']).next()?.trim();
+    if authority.is_empty() {
+        return None;
+    }
+    Some(format!("{}://{}", scheme.to_ascii_lowercase(), authority))
+}
+
+fn is_origin_allowed_for_request(
+    origin: &str,
+    headers: &HeaderMap,
+    cors_allowed: &[String],
+) -> bool {
+    let trimmed = origin.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("null") {
+        return false;
+    }
+    if cors_allowed
+        .iter()
+        .any(|a| !a.is_empty() && a != "*" && a.eq_ignore_ascii_case(trimmed))
+    {
+        return true;
+    }
+    let Some((_, auth_part)) = trimmed.split_once("://") else {
+        return false;
+    };
+    let origin_host = auth_part.split('/').next().unwrap_or("").trim();
+    let req_host = headers
+        .get(header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .unwrap_or("");
+    !origin_host.is_empty() && !req_host.is_empty() && origin_host.eq_ignore_ascii_case(req_host)
+}
+
+#[allow(clippy::result_large_err)]
+fn enforce_csrf_for_browser_write(
+    state: &AppState,
+    headers: &HeaderMap,
+    require_origin_when_no_token: bool,
+) -> Result<(), Response> {
+    let forbidden = || {
+        (
+            StatusCode::FORBIDDEN,
+            axum::Json(serde_json::json!({
+                "success": false,
+                "message": "Cross-origin or untrusted write request rejected",
+            })),
+        )
+            .into_response()
+    };
+    if let Some(sfs) = headers.get("sec-fetch-site").and_then(|v| v.to_str().ok())
+        && sfs.trim().eq_ignore_ascii_case("cross-site")
+    {
+        let origin_ok = headers
+            .get(header::ORIGIN)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|o| {
+                state
+                    .cfg
+                    .cors_allowed_origins
+                    .iter()
+                    .any(|a| !a.is_empty() && a != "*" && a.eq_ignore_ascii_case(o.trim()))
+            });
+        if !origin_ok {
+            return Err(forbidden());
+        }
+    }
+    let explicit_origin = headers
+        .get(header::ORIGIN)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+    let referer_origin = headers
+        .get(header::REFERER)
+        .and_then(|v| v.to_str().ok())
+        .and_then(origin_from_referer);
+
+    if let Some(ref origin) = explicit_origin {
+        if !is_origin_allowed_for_request(origin, headers, &state.cfg.cors_allowed_origins) {
+            return Err(forbidden());
+        }
+        return Ok(());
+    }
+    if let Some(ref ref_orig) = referer_origin {
+        if !is_origin_allowed_for_request(ref_orig, headers, &state.cfg.cors_allowed_origins) {
+            return Err(forbidden());
+        }
+        return Ok(());
+    }
+    if require_origin_when_no_token {
+        let same_site_fetch = headers
+            .get("sec-fetch-site")
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| {
+                matches!(
+                    v.trim().to_ascii_lowercase().as_str(),
+                    "same-origin" | "same-site" | "none"
+                )
+            });
+        if !same_site_fetch {
+            return Err(forbidden());
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::result_large_err)]
+fn require_operator_write_auth(state: &AppState, headers: &HeaderMap) -> Result<(), Response> {
+    if state.auth.is_token_header_authorized(headers) {
+        return Ok(());
+    }
+    if state.auth.is_cookie_authorized(headers) {
+        enforce_csrf_for_browser_write(state, headers, true)?;
+        return Ok(());
+    }
+    Err((
+        StatusCode::UNAUTHORIZED,
+        axum::Json(serde_json::json!({
+            "success": false,
+            "auth_required": true,
+            "message": "Operator authentication required",
+        })),
+    )
+        .into_response())
+}
+
 /// Use the transport peer. An HTTP forwarding header is never an authenticated identity.
 #[derive(Clone)]
 pub struct LoginPeer(String);
@@ -137,9 +270,13 @@ struct AuthLoginBody {
 
 async fn auth_login(
     State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
     peer: Option<axum::Extension<axum::extract::ConnectInfo<LoginPeer>>>,
     body: Option<axum::Json<AuthLoginBody>>,
 ) -> Response {
+    if let Err(resp) = enforce_csrf_for_browser_write(&state, &headers, false) {
+        return resp;
+    }
     let key = peer.map_or_else(|| "direct".to_string(), |axum::Extension(axum::extract::ConnectInfo(LoginPeer(ip)))| ip);
     if let Err(retry_secs) = state.auth.check_rate_limit(&key) {
         let mut resp = (
@@ -187,7 +324,13 @@ async fn auth_login(
     resp
 }
 
-async fn auth_logout() -> Response {
+async fn auth_logout(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    let uses_cookie = state.auth.is_cookie_authorized(&headers);
+    if !state.auth.is_token_header_authorized(&headers)
+        && let Err(resp) = enforce_csrf_for_browser_write(&state, &headers, uses_cookie)
+    {
+        return resp;
+    }
     let mut resp = (
         StatusCode::OK,
         axum::Json(serde_json::json!({
@@ -196,10 +339,10 @@ async fn auth_logout() -> Response {
         })),
     )
         .into_response();
-    resp.headers_mut().insert(
-        header::SET_COOKIE,
-        HeaderValue::from_static(OperatorAuth::clear_session_cookie()),
-    );
+    let cleared = OperatorAuth::clear_session_cookie();
+    if let Ok(v) = HeaderValue::from_str(&cleared) {
+        resp.headers_mut().insert(header::SET_COOKIE, v);
+    }
     resp
 }
 
@@ -449,17 +592,38 @@ async fn livez(State(state): State<Arc<AppState>>) -> Response {
 }
 
 async fn healthz(State(state): State<Arc<AppState>>) -> Response {
-    let Ok((healthy, payload)) =
-        tokio::task::spawn_blocking(move || state.build_health_payload()).await
-    else {
-        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
-    };
-    let code = if healthy {
-        StatusCode::OK
-    } else {
-        StatusCode::SERVICE_UNAVAILABLE
-    };
-    (code, axum::Json(payload)).into_response()
+    let state_bg = state.clone();
+    let res = tokio::time::timeout(
+        Duration::from_millis(500),
+        tokio::task::spawn_blocking(move || state_bg.build_health_payload()),
+    )
+    .await;
+    match res {
+        Ok(Ok((healthy, payload))) => {
+            let code = if healthy {
+                StatusCode::OK
+            } else {
+                StatusCode::SERVICE_UNAVAILABLE
+            };
+            (code, axum::Json(payload)).into_response()
+        }
+        Ok(Err(_)) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+        Err(_) => {
+            let shutting_down = state
+                .shutting_down
+                .load(std::sync::atomic::Ordering::Acquire);
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                axum::Json(serde_json::json!({
+                    "status": "degraded",
+                    "ready": false,
+                    "live": !shutting_down,
+                    "health_timed_out": true,
+                })),
+            )
+                .into_response()
+        }
+    }
 }
 
 async fn diagnostics(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
@@ -627,16 +791,13 @@ async fn free_disk_bytes_async(dir: PathBuf) -> Option<u64> {
         .flatten()
 }
 
-fn upload_dir_bytes_excluding(dir: &Path, target: &Path) -> u64 {
+fn upload_dir_bytes_total(dir: &Path) -> u64 {
     let Ok(rd) = std::fs::read_dir(dir) else {
         return 0;
     };
     let mut sum = 0u64;
     for entry in rd.flatten() {
         let p = entry.path();
-        if p == target {
-            continue;
-        }
         if let Some(name) = p.file_name().and_then(|s| s.to_str())
             && name.starts_with('.')
         {
@@ -651,10 +812,146 @@ fn upload_dir_bytes_excluding(dir: &Path, target: &Path) -> u64 {
     sum
 }
 
-async fn upload_dir_bytes_excluding_async(dir: PathBuf, target: PathBuf) -> u64 {
-    tokio::task::spawn_blocking(move || upload_dir_bytes_excluding(&dir, &target))
+async fn upload_dir_bytes_total_async(dir: PathBuf) -> u64 {
+    tokio::task::spawn_blocking(move || upload_dir_bytes_total(&dir))
         .await
         .unwrap_or(0)
+}
+
+fn probe_uploaded_video_before_publish(path: &Path, timeout: Duration) -> Result<(), String> {
+    use std::io::Read;
+    use std::process::{Command, Stdio};
+    let mut child = Command::new("ffprobe")
+        .args([
+            "-v",
+            "error",
+            "-select_streams",
+            "v:0",
+            "-show_entries",
+            "stream=codec_name,width,height",
+            "-of",
+            "json",
+        ])
+        .arg(path)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| format!("ffprobe failed to start: {e}"))?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| "missing ffprobe stdout".to_string())?;
+    let reader_handle = std::thread::spawn(move || {
+        let mut s = String::new();
+        let mut r = stdout;
+        let _ = r.read_to_string(&mut s);
+        s
+    });
+    let deadline = std::time::Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) => {
+                if std::time::Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = reader_handle.join();
+                    return Err("Uploaded video probe timed out".to_string());
+                }
+                std::thread::sleep(Duration::from_millis(15));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = reader_handle.join();
+                return Err(format!("ffprobe wait failed: {e}"));
+            }
+        }
+    };
+    let out = reader_handle.join().unwrap_or_default();
+    if !status.success() {
+        return Err("Uploaded file is not a valid readable video".to_string());
+    }
+    let json: serde_json::Value = serde_json::from_str(&out)
+        .map_err(|_| "Uploaded file is not a valid readable video".to_string())?;
+    let valid_stream = json
+        .get("streams")
+        .and_then(|s| s.as_array())
+        .and_then(|arr| arr.first())
+        .is_some_and(|st| {
+            let codec_ok = st
+                .get("codec_name")
+                .and_then(|v| v.as_str())
+                .is_some_and(|c| !c.trim().is_empty());
+            let w_ok = st.get("width").and_then(|v| v.as_i64()).unwrap_or(0) > 0;
+            let h_ok = st.get("height").and_then(|v| v.as_i64()).unwrap_or(0) > 0;
+            codec_ok && w_ok && h_ok
+        });
+    if !valid_stream {
+        return Err("Uploaded file contains no valid video stream".to_string());
+    }
+    Ok(())
+}
+
+fn publish_unique_upload_file(
+    upload_dir: &Path,
+    tmp_path: &Path,
+    clean_name: &str,
+    active_cam: &str,
+) -> Result<String, String> {
+    let active_file_val = format!("file:{clean_name}");
+    let base_target = upload_dir.join(clean_name);
+    if !base_target.exists() && active_cam != active_file_val {
+        match std::fs::hard_link(tmp_path, &base_target) {
+            Ok(()) => {
+                let _ = std::fs::remove_file(tmp_path);
+                return Ok(clean_name.to_string());
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) if e.kind() == std::io::ErrorKind::Unsupported => {
+                std::fs::rename(tmp_path, &base_target)
+                    .map_err(|re| format!("rename failed: {re}"))?;
+                return Ok(clean_name.to_string());
+            }
+            Err(e) => return Err(format!("publish failed: {e}")),
+        }
+    }
+
+    let p = Path::new(clean_name);
+    let stem = p
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("upload");
+    let ext = p
+        .extension()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("mp4");
+
+    for _ in 0..16 {
+        let seq = UPLOAD_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0);
+        let candidate_name = format!("{stem}_{nanos}_{seq:04x}.{ext}");
+        let candidate_path = upload_dir.join(&candidate_name);
+        match std::fs::hard_link(tmp_path, &candidate_path) {
+            Ok(()) => {
+                let _ = std::fs::remove_file(tmp_path);
+                return Ok(candidate_name);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) if e.kind() == std::io::ErrorKind::Unsupported => {
+                std::fs::rename(tmp_path, &candidate_path)
+                    .map_err(|re| format!("rename failed: {re}"))?;
+                return Ok(candidate_name);
+            }
+            Err(e) => return Err(format!("publish failed: {e}")),
+        }
+    }
+    Err("Could not allocate unique upload filename".to_string())
 }
 
 // Clean up a cancelled multipart stream off Tokio worker threads.
@@ -689,18 +986,66 @@ async fn upload_video(
     headers: HeaderMap,
     mut multipart: Multipart,
 ) -> Response {
-    if let Err(resp) = require_operator_auth(&state, &headers) {
+    if let Err(resp) = require_operator_write_auth(&state, &headers) {
         return resp;
     }
-    // Serialize quota accounting and rename, without queuing extra request bodies.
+    let advertised_len = headers
+        .get(header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<u64>().ok());
+    if let Some(len) = advertised_len
+        && len > MAX_UPLOAD_BYTES as u64 + 65_536
+    {
+        return (
+            StatusCode::PAYLOAD_TOO_LARGE,
+            axum::Json(serde_json::json!({
+                "success": false,
+                "message": "Uploaded video exceeds 512 MiB limit",
+            })),
+        )
+            .into_response();
+    }
+    // Serialize quota accounting and publish, without queuing extra request bodies.
     let Ok(upload_guard) = state.upload_lock.try_lock() else {
         return (StatusCode::CONFLICT, axum::Json(serde_json::json!({
             "success": false, "message": "Another upload is in progress"
         }))).into_response();
     };
     let mut saved_name: Option<String> = None;
+    let total_deadline = tokio::time::Instant::now() + state.cfg.upload_total_timeout;
 
-    while let Ok(Some(mut field)) = multipart.next_field().await {
+    while let Some(next_field_res) = {
+        let now = tokio::time::Instant::now();
+        let wait = state
+            .cfg
+            .upload_chunk_timeout
+            .min(total_deadline.saturating_duration_since(now));
+        if wait.is_zero() {
+            return (
+                StatusCode::REQUEST_TIMEOUT,
+                axum::Json(serde_json::json!({
+                    "success": false,
+                    "message": "Upload timed out before receiving video header",
+                })),
+            )
+                .into_response();
+        }
+        match tokio::time::timeout(wait, multipart.next_field()).await {
+            Ok(Ok(opt)) => opt,
+            Ok(Err(_)) => None,
+            Err(_) => {
+                return (
+                    StatusCode::REQUEST_TIMEOUT,
+                    axum::Json(serde_json::json!({
+                        "success": false,
+                        "message": "Upload timed out waiting for multipart field",
+                    })),
+                )
+                    .into_response();
+            }
+        }
+    } {
+        let mut field = next_field_res;
         if field.name() != Some("video") {
             continue;
         }
@@ -753,9 +1098,7 @@ async fn upload_video(
                 .into_response();
         }
 
-        let target = state.cfg.upload_dir.join(&clean);
-        let base_dir_used =
-            upload_dir_bytes_excluding_async(state.cfg.upload_dir.clone(), target.clone()).await;
+        let base_dir_used = upload_dir_bytes_total_async(state.cfg.upload_dir.clone()).await;
         if base_dir_used >= state.cfg.max_upload_dir_bytes {
             return (
                 StatusCode::INSUFFICIENT_STORAGE,
@@ -790,10 +1133,29 @@ async fn upload_video(
             .saturating_sub(state.cfg.min_free_disk_bytes);
         let mut total = 0usize;
         loop {
-            match field.chunk().await {
-                Ok(Some(chunk)) => {
+            let now = tokio::time::Instant::now();
+            let step_timeout = state
+                .cfg
+                .upload_chunk_timeout
+                .min(total_deadline.saturating_duration_since(now));
+            if step_timeout.is_zero() {
+                drop(file);
+                let _ = tokio::fs::remove_file(&tmp).await;
+                partial.disarm();
+                return (
+                    StatusCode::REQUEST_TIMEOUT,
+                    axum::Json(serde_json::json!({
+                        "success": false,
+                        "message": "Upload exceeded total timeout",
+                    })),
+                )
+                    .into_response();
+            }
+            match tokio::time::timeout(step_timeout, field.chunk()).await {
+                Ok(Ok(Some(chunk))) => {
                     total += chunk.len();
                     if total > MAX_UPLOAD_BYTES {
+                        drop(file);
                         let _ = tokio::fs::remove_file(&tmp).await;
                         partial.disarm();
                         return (
@@ -806,6 +1168,7 @@ async fn upload_video(
                             .into_response();
                     }
                     if total as u64 > available || base_dir_used.saturating_add(total as u64) > state.cfg.max_upload_dir_bytes {
+                        drop(file);
                         let _ = tokio::fs::remove_file(&tmp).await;
                         partial.disarm();
                         return (
@@ -818,6 +1181,7 @@ async fn upload_video(
                             .into_response();
                     }
                     if let Err(e) = file.write_all(&chunk).await {
+                        drop(file);
                         let _ = tokio::fs::remove_file(&tmp).await;
                         partial.disarm();
                         return (
@@ -827,13 +1191,27 @@ async fn upload_video(
                             .into_response();
                     }
                 }
-                Ok(None) => break,
-                Err(e) => {
+                Ok(Ok(None)) => break,
+                Ok(Err(e)) => {
+                    drop(file);
                     let _ = tokio::fs::remove_file(&tmp).await;
                     partial.disarm();
                     return (
                         StatusCode::BAD_REQUEST,
                         axum::Json(serde_json::json!({ "success": false, "message": format!("upload stream error: {e}") })),
+                    )
+                        .into_response();
+                }
+                Err(_) => {
+                    drop(file);
+                    let _ = tokio::fs::remove_file(&tmp).await;
+                    partial.disarm();
+                    return (
+                        StatusCode::REQUEST_TIMEOUT,
+                        axum::Json(serde_json::json!({
+                            "success": false,
+                            "message": "Upload timed out waiting for data",
+                        })),
                     )
                         .into_response();
                 }
@@ -855,6 +1233,7 @@ async fn upload_video(
                 .into_response();
         }
         if let Err(e) = file.flush().await {
+            drop(file);
             let _ = tokio::fs::remove_file(&tmp).await;
             partial.disarm();
             return (
@@ -865,18 +1244,77 @@ async fn upload_video(
         }
         drop(file);
 
-        if let Err(e) = tokio::fs::rename(&tmp, &target).await {
-            let _ = tokio::fs::remove_file(&tmp).await;
-            partial.disarm();
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                axum::Json(serde_json::json!({ "success": false, "message": format!("rename failed: {e}") })),
-            )
-                .into_response();
+        let tmp_for_probe = tmp.clone();
+        let probe_res = tokio::task::spawn_blocking(move || {
+            probe_uploaded_video_before_publish(&tmp_for_probe, Duration::from_secs(3))
+        })
+        .await;
+        match probe_res {
+            Ok(Ok(())) => {}
+            Ok(Err(msg)) => {
+                let _ = tokio::fs::remove_file(&tmp).await;
+                partial.disarm();
+                return (
+                    StatusCode::BAD_REQUEST,
+                    axum::Json(serde_json::json!({
+                        "success": false,
+                        "message": msg,
+                    })),
+                )
+                    .into_response();
+            }
+            Err(_) => {
+                let _ = tokio::fs::remove_file(&tmp).await;
+                partial.disarm();
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    axum::Json(serde_json::json!({
+                        "success": false,
+                        "message": "Media validation worker failed",
+                    })),
+                )
+                    .into_response();
+            }
         }
-        partial.disarm();
-        saved_name = Some(clean);
-        break;
+
+        let active_cam = state
+            .runtime
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .camera_index
+            .clone();
+        let up_dir = state.cfg.upload_dir.clone();
+        let tmp_for_pub = tmp.clone();
+        let clean_for_pub = clean.clone();
+        let pub_res = tokio::task::spawn_blocking(move || {
+            publish_unique_upload_file(&up_dir, &tmp_for_pub, &clean_for_pub, &active_cam)
+        })
+        .await;
+        match pub_res {
+            Ok(Ok(final_name)) => {
+                partial.disarm();
+                saved_name = Some(final_name);
+                break;
+            }
+            Ok(Err(msg)) => {
+                let _ = tokio::fs::remove_file(&tmp).await;
+                partial.disarm();
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    axum::Json(serde_json::json!({ "success": false, "message": msg })),
+                )
+                    .into_response();
+            }
+            Err(_) => {
+                let _ = tokio::fs::remove_file(&tmp).await;
+                partial.disarm();
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    axum::Json(serde_json::json!({ "success": false, "message": "Upload publish worker failed" })),
+                )
+                    .into_response();
+            }
+        }
     }
 
     drop(upload_guard);
@@ -955,7 +1393,7 @@ async fn send_switch_source(state: &AppState, source: String) -> (bool, String) 
 }
 
 async fn trigger_crate(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
-    if let Err(resp) = require_operator_auth(&state, &headers) {
+    if let Err(resp) = require_operator_write_auth(&state, &headers) {
         return resp;
     }
     let Ok(result) = tokio::task::spawn_blocking(move || state.trigger_manual_inspection()).await else {
@@ -1012,7 +1450,7 @@ async fn trigger_crate(State(state): State<Arc<AppState>>, headers: HeaderMap) -
 }
 
 async fn reset_shift(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
-    if let Err(resp) = require_operator_auth(&state, &headers) {
+    if let Err(resp) = require_operator_write_auth(&state, &headers) {
         return resp;
     }
     let Ok(result) = tokio::task::spawn_blocking(move || state.reset_shift()).await else {
@@ -1061,7 +1499,7 @@ async fn update_settings(
     headers: HeaderMap,
     body: Option<axum::Json<SettingsPatch>>,
 ) -> Response {
-    if let Err(resp) = require_operator_auth(&state, &headers) {
+    if let Err(resp) = require_operator_write_auth(&state, &headers) {
         return resp;
     }
     let _settings_guard = state.settings_lock.lock().await;
@@ -1252,7 +1690,7 @@ async fn resolve_quarantined_outbox(
     AxumPath(crate_id): AxumPath<String>,
     body: axum::Json<ResolveQuarantineBody>,
 ) -> Response {
-    if let Err(resp) = require_operator_auth(&state, &headers) {
+    if let Err(resp) = require_operator_write_auth(&state, &headers) {
         return resp;
     }
     let action = body.action.trim().to_ascii_lowercase();
@@ -1302,7 +1740,7 @@ async fn resolve_quarantined_outbox(
                 .acknowledge_unresolved_quarantined(&crate_id, &note);
             if res.is_ok() {
                 state.add_alert(
-                    format!("Operator acknowledged unresolved outbox entry {crate_id}: {note}"),
+                    format!("Operator acknowledged unresolved outbox entry {crate_id}"),
                     "warn",
                     Some(&crate_id),
                 );
