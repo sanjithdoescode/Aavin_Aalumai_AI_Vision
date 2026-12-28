@@ -14,7 +14,7 @@ import {
   useStatsSelector,
   type StatsStore,
 } from './hooks/useSSE';
-import { getAuthStatus, loginOperator, logoutOperator, postJson } from './lib/api';
+import { getAuthGeneration, getAuthStatus, loginOperator, logoutOperator, postJson } from './lib/api';
 import { alertKey } from './lib/format';
 import type { CrateRecord } from './types';
 
@@ -113,13 +113,30 @@ export function App() {
   const [authPending, setAuthPending] = useState(false);
 
   useEffect(() => {
+    const initialAuthGen = getAuthGeneration();
     void getAuthStatus()
-      .then((res) => setAuthenticated(Boolean(res.authenticated)))
+      .then((res) => {
+        if (getAuthGeneration() === initialAuthGen) {
+          setAuthenticated(Boolean(res.authenticated));
+        }
+      })
       .catch(() => {});
-    const onRequired = () => setShowAuthModal(true);
+    const onRequired = (e: Event) => {
+      const detail = (e as CustomEvent<{ generation?: number }>).detail;
+      if (detail?.generation !== undefined && detail.generation !== getAuthGeneration()) {
+        return;
+      }
+      setAuthenticated(false);
+      setShowAuthModal(true);
+    };
     const onChanged = (e: Event) => {
       const detail = (e as CustomEvent<{ authenticated?: boolean }>).detail;
-      if (typeof detail?.authenticated === 'boolean') setAuthenticated(detail.authenticated);
+      if (typeof detail?.authenticated === 'boolean') {
+        setAuthenticated(detail.authenticated);
+        if (detail.authenticated) {
+          setShowAuthModal(false);
+        }
+      }
     };
     window.addEventListener('aavin-auth-required', onRequired);
     window.addEventListener('aavin-auth-changed', onChanged);

@@ -254,13 +254,24 @@ impl axum::extract::connect_info::Connected<axum::serve::IncomingStream<'_, toki
     }
 }
 
+fn no_store_json<T: serde::Serialize>(status: StatusCode, body: T) -> Response {
+    let mut resp = (status, axum::Json(body)).into_response();
+    resp.headers_mut().insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("no-cache, no-store, must-revalidate"),
+    );
+    resp
+}
+
 async fn auth_status(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
     let authed = state.auth.is_authorized_headers(&headers);
-    axum::Json(serde_json::json!({
-        "authenticated": authed,
-        "auth_required": true,
-    }))
-    .into_response()
+    no_store_json(
+        StatusCode::OK,
+        serde_json::json!({
+            "authenticated": authed,
+            "auth_required": true,
+        }),
+    )
 }
 
 #[derive(Deserialize, Default)]
@@ -630,10 +641,16 @@ async fn diagnostics(State(state): State<Arc<AppState>>, headers: HeaderMap) -> 
     if let Err(resp) = require_operator_auth(&state, &headers) {
         return resp;
     }
-    let data = tokio::task::spawn_blocking(move || state.build_diagnostics_payload())
-        .await
-        .expect("diagnostics task");
-    axum::Json(data).into_response()
+    match tokio::task::spawn_blocking(move || state.build_diagnostics_payload()).await {
+        Ok(data) => no_store_json(StatusCode::OK, data),
+        Err(_) => no_store_json(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            serde_json::json!({
+                "success": false,
+                "error": "Diagnostics collection failed.",
+            }),
+        ),
+    }
 }
 
 async fn get_stats(State(state): State<Arc<AppState>>) -> Response {
