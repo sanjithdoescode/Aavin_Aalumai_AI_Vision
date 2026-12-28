@@ -389,14 +389,15 @@ const ShiftResetControls = memo(function ShiftResetControls({
   );
 });
 
-export const LiveOperations = memo(function LiveOperations({ statsStore, live, onTriggerInspection, onResetShift, onTogglePrecision }: {
+export const LiveOperations = memo(function LiveOperations({ statsStore, live, cameraReconnectKey = 0, onTriggerInspection, onResetShift, onTogglePrecision }: {
   statsStore: StatsStore;
   live: boolean;
+  cameraReconnectKey?: number;
   onTriggerInspection: () => Promise<void>;
   onResetShift: () => Promise<void>;
   onTogglePrecision?: (enabled: boolean) => Promise<unknown>;
 }) {
-  const camera = useCameraFeed();
+  const camera = useCameraFeed(cameraReconnectKey);
 
   return (
     <div className="space-y-4">

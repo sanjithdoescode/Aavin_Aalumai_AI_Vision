@@ -121,11 +121,26 @@ describe('LazyMotion strict mode across dashboard routes', () => {
       value: (len: number) => ({ x: 0, y: len }),
     });
     vi.stubGlobal('fetch', vi.fn(async (url: string) => {
-      const data = url.includes('/api/crates') || url.includes('/api/alerts')
+      const data = url.includes('/api/crates') || url.includes('/api/alerts') || url.includes('/api/cameras')
         ? []
         : url.includes('/api/logs/hierarchy')
           ? { months: [] }
-          : url.includes('/api/auth/status')
+          : url.includes('/api/v1/diagnostics')
+            ? {
+                gstreamer_caps: { nvh265dec: true },
+                gstreamer_logs: [],
+                gpu_vram_mb: 1200,
+                gpu_total_mb: 8192,
+                gpu_name: 'RTX 4060',
+                model_mode: 'TensorRT FP16',
+                camera_source: '0',
+                active_source_label: 'Camera 0',
+                pipeline_status: 'LIVE',
+                decode_mode: 'NVDEC',
+                stream_subscribers: 1,
+                app_version: '2.0.0',
+              }
+            : url.includes('/api/auth/status')
           ? { authenticated: false }
           : {
               shift_start: '2026-12-24 06:00:00',

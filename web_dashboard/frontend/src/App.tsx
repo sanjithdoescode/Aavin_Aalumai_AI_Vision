@@ -102,7 +102,7 @@ const HealthBanners = memo(function HealthBanners({
 export function App() {
   const path = useDashboardPath();
   const showTelemetry = path !== '/audit';
-  const { statsStore, crates, cratesLoaded, alerts, errors, live, streamError, receivedTick, refreshCrates, retry } = useSSE({ showTelemetry });
+  const { statsStore, crates, cratesLoaded, alerts, errors, live, streamError, receivedTick, reconnectCount, refreshCrates, retry } = useSSE({ showTelemetry });
   const connectionSlice = useStatsSelector(statsStore, selectConnectionSlice, { enabled: showTelemetry });
   const { countingActive, connectionLabel } = deriveConnectionInfo(connectionSlice, live, streamError, receivedTick);
 
@@ -254,6 +254,7 @@ export function App() {
           <LiveOperations
             statsStore={statsStore}
             live={live}
+            cameraReconnectKey={reconnectCount}
             onTriggerInspection={inspect}
             onResetShift={resetShift}
             onTogglePrecision={handleTogglePrecision}
