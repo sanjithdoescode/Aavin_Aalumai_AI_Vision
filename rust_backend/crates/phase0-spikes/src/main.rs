@@ -167,6 +167,7 @@ struct CvParity {
 }
 
 #[derive(Deserialize)]
+#[allow(dead_code)]
 struct BilinearFixture {
     src_shape: [usize; 3],
     src_u8_b64: String,
@@ -177,6 +178,7 @@ struct BilinearFixture {
 }
 
 #[derive(Deserialize)]
+#[allow(dead_code)]
 struct ReplayOracle {
     demo_720p: ClipOracle,
     cctv_5mp_mkv: ClipOracle,
@@ -190,12 +192,14 @@ struct ClipOracle {
 }
 
 #[derive(Deserialize)]
+#[allow(dead_code)]
 struct FrameOracle {
     frame_idx: usize,
     pass1: DetSet,
 }
 
 #[derive(Deserialize)]
+#[allow(dead_code)]
 struct DetSet {
     boxes: Vec<[f32; 4]>,
     scores: Vec<f32>,
@@ -296,7 +300,7 @@ fn run_spike_a(root: &Path) -> Result<()> {
     let [sh, sw, _] = cv_fix.bilinear.src_shape;
     // Python fixture is RGB; swap to BGR for our bgr_to_nchw kernel
     let mut src_bgr = src_rgb.clone();
-    for px in src_bgr.chunks_exact_mut(3) {
+    for px in src_bgr.as_chunks_mut::<3>().0 {
         px.swap(0, 2);
     }
     let dev_bgr = stream.clone_htod(&src_bgr)?;
@@ -323,7 +327,9 @@ fn run_spike_a(root: &Path) -> Result<()> {
     let cuda_nchw = stream.clone_dtoh(&dev_out)?;
     let py_bytes = base64::engine::general_purpose::STANDARD.decode(&cv_fix.bilinear.up_f32_b64)?;
     let py_f32: Vec<f32> = py_bytes
-        .chunks_exact(4)
+        .as_chunks::<4>()
+        .0
+        .iter()
         .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
         .collect();
     let mean = [0.485f32, 0.456, 0.406];

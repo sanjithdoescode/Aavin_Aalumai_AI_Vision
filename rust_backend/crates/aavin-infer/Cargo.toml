@@ -8,5 +8,4 @@ aavin-core.workspace = true
 aavin-track.workspace = true
 anyhow.workspace = true
 cudarc.workspace = true
-fast_image_resize.workspace = true
 ort.workspace = true

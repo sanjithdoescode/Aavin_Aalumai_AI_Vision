@@ -26,7 +26,6 @@ dependencies = [
  "base64 0.23.1",
  "serde",
  "serde_json",
- "thiserror 2.0.24",
 ]
 
 [[package]]
@@ -37,7 +36,6 @@ dependencies = [
  "aavin-track",
  "anyhow",
  "cudarc",
- "fast_image_resize",
  "ort",
 ]
 

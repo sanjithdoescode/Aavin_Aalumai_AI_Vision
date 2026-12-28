@@ -125,7 +125,7 @@ jobs:
 
       - name: Run cargo clippy
         run: |
-          cargo clippy --manifest-path rust_backend/Cargo.toml --workspace --all-targets --locked
+          cargo clippy --manifest-path rust_backend/Cargo.toml --workspace --all-targets --locked -- -D warnings
 
       - name: Run Rust CPU/software workspace tests
         run: |

@@ -123,9 +123,13 @@ pub fn try_linear_sum_assignment_with_scratch(
         }
     }
 
-    for j in 1..=m {
-        if p[j] != 0 {
-            let (r, c) = if transposed { (j - 1, p[j] - 1) } else { (p[j] - 1, j - 1) };
+    for (j, &row_1based) in p.iter().enumerate().take(m + 1).skip(1) {
+        if row_1based != 0 {
+            let (r, c) = if transposed {
+                (j - 1, row_1based - 1)
+            } else {
+                (row_1based - 1, j - 1)
+            };
             pairs.push((r, c));
         }
     }

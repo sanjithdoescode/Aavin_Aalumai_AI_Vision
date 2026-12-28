@@ -147,20 +147,11 @@ impl ActiveProvider {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
+// Matches OpenCV cv2.VideoCapture default studio-range BT.601 decode (`full_range: false, bt709: false`) on untagged MKV.
+#[derive(Debug, Clone, Copy, Default)]
 pub struct Nv12ColorSpec {
     pub full_range: bool,
     pub bt709: bool,
-}
-
-impl Default for Nv12ColorSpec {
-    fn default() -> Self {
-        // Matches OpenCV cv2.VideoCapture default studio-range BT.601 decode on untagged MKV.
-        Self {
-            full_range: false,
-            bt709: false,
-        }
-    }
 }
 
 #[derive(Debug, Clone)]
@@ -914,6 +905,7 @@ impl InferenceEngine {
         res
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn launch_bgr_crop_kernel(
         &self,
         src_ptr: u64,

@@ -67,7 +67,7 @@ fn dummy_totals(crates: i64) -> ShiftTotalsUpdate {
 fn bug17_truncated_no_newline_csv_is_repaired_atomically_preserving_suspect_original() {
     let tmp = scratch_dir("truncated");
     let logs = tmp.join("logs");
-    let db = ProductionDB::open(&tmp.join("prod.db")).unwrap();
+    let db = ProductionDB::open(tmp.join("prod.db")).unwrap();
     let (cv, v) = ProductionDB::default_crate_and_variant_maps();
     let shift = db.get_or_create_active_shift(&cv, &v).unwrap();
     let booth = default_booth_state();
@@ -138,7 +138,7 @@ fn bug17_truncated_no_newline_csv_is_repaired_atomically_preserving_suspect_orig
 fn bug17_unrecognized_header_does_not_duplicate_and_duplicate_crate_ids_keep_distinct_timestamps() {
     let tmp = scratch_dir("header_dups");
     let logs = tmp.join("logs");
-    let db = ProductionDB::open(&tmp.join("prod.db")).unwrap();
+    let db = ProductionDB::open(tmp.join("prod.db")).unwrap();
     let (cv, v) = ProductionDB::default_crate_and_variant_maps();
     let shift = db.get_or_create_active_shift(&cv, &v).unwrap();
     let booth = default_booth_state();

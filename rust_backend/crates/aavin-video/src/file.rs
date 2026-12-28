@@ -458,13 +458,10 @@ fn run_one_file_pass(
 
     while running.load(Ordering::Acquire) {
         while let Some(msg) = bus.pop_filtered(&[gst::MessageType::Error]) {
-            match msg.view() {
-                gst::MessageView::Error(err) => {
-                    record_gst_diagnostic(format!("[file-gst-error] {}", err.error()));
-                    let _ = pipeline.set_state(gst::State::Null);
-                    return Ok((total_in_pass, had_any_frame));
-                }
-                _ => {}
+            if let gst::MessageView::Error(err) = msg.view() {
+                record_gst_diagnostic(format!("[file-gst-error] {}", err.error()));
+                let _ = pipeline.set_state(gst::State::Null);
+                return Ok((total_in_pass, had_any_frame));
             }
         }
 

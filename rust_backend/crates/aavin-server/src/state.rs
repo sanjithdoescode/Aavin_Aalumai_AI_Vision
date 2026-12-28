@@ -487,6 +487,12 @@ pub struct AppState {
     pub cmd_tx: Sender<PipelineCmd>,
 }
 
+type SourceSwitchSubscription = (
+    u64,
+    crossbeam_channel::Receiver<std::result::Result<String, String>>,
+    Arc<AtomicBool>,
+);
+
 impl AppState {
     pub fn init(
         cfg: ServerConfig,
@@ -722,14 +728,7 @@ impl AppState {
         &self,
         source: String,
         ttl: Duration,
-    ) -> std::result::Result<
-        (
-            u64,
-            crossbeam_channel::Receiver<std::result::Result<String, String>>,
-            Arc<AtomicBool>,
-        ),
-        (bool, String),
-    > {
+    ) -> std::result::Result<SourceSwitchSubscription, (bool, String)> {
         let _submit_guard = self
             .switch_submit_lock
             .lock()
@@ -1918,11 +1917,9 @@ impl AppState {
                 .worker_cmd_tx
                 .send(WorkerCmd::FlushStaging { reply: tx })
                 .is_ok()
+                && let Ok(res) = rx.recv()
             {
-                match rx.recv() {
-                    Ok(res) => return res,
-                    Err(_) => {}
-                }
+                return res;
             }
         }
         let _drain = self
@@ -1936,7 +1933,7 @@ impl AppState {
     fn compress_staged_exit_recoverable(
         staged: StagedExit,
         encoder: &mut Option<SnapshotEncoder>,
-    ) -> std::result::Result<PendingOutboxEntry, (StagedExit, anyhow::Error)> {
+    ) -> std::result::Result<PendingOutboxEntry, Box<(StagedExit, anyhow::Error)>> {
         let Some(ref bgr) = staged.frame else {
             return Ok(PendingOutboxEntry {
                 shift_id: staged.shift_id,
@@ -1949,7 +1946,7 @@ impl AppState {
             *encoder = SnapshotEncoder::new().ok();
         }
         let Some(enc) = encoder.as_mut() else {
-            return Err((staged, anyhow::anyhow!("JPEG compressor unavailable")));
+            return Err(Box::new((staged, anyhow::anyhow!("JPEG compressor unavailable"))));
         };
         match enc.encode(bgr) {
             Ok((snap_jpeg, thumb_jpeg)) => Ok(PendingOutboxEntry {
@@ -1963,7 +1960,7 @@ impl AppState {
                     thumb_jpeg,
                 }),
             }),
-            Err(e) => Err((staged, e)),
+            Err(e) => Err(Box::new((staged, e))),
         }
     }
 
@@ -1997,7 +1994,7 @@ impl AppState {
             if sq.items.is_empty() {
                 return Ok(0);
             }
-            let drained: VecDeque<StagingItem> = sq.items.drain(..).collect();
+            let drained: VecDeque<StagingItem> = std::mem::take(&mut sq.items);
             sq.inflight_count = sq.inflight_count.saturating_add(drained.len());
             self.staging_pending
                 .store(sq.items.len().saturating_add(sq.inflight_count), Ordering::Release);
@@ -2026,7 +2023,8 @@ impl AppState {
                 StagingItem::Compressed(entry) => to_push.push(entry),
                 StagingItem::Raw(staged) => match Self::compress_staged_exit_recoverable(staged, encoder) {
                     Ok(entry) => to_push.push(entry),
-                    Err((raw_back, e)) => {
+                    Err(err_box) => {
+                        let (raw_back, e) = *err_box;
                         taken.push_front(StagingItem::Raw(raw_back));
                         compress_err = Some(e);
                         break;
@@ -2268,11 +2266,9 @@ impl AppState {
                     reply: tx,
                 })
                 .is_ok()
+                && let Ok(res) = rx.recv()
             {
-                match rx.recv() {
-                    Ok(res) => return res,
-                    Err(_) => {}
-                }
+                return res;
             }
         }
         self.drain_batch_with_progress(max_batch).map(|(c, _)| c)
@@ -2299,7 +2295,7 @@ impl AppState {
     fn drain_batch_progress_direct(
         &self,
         max_batch: usize,
-        mut encoder: Option<&mut Option<SnapshotEncoder>>,
+        encoder: Option<&mut Option<SnapshotEncoder>>,
     ) -> Result<(usize, usize)> {
         if max_batch == 0 {
             return Ok((0, 0));
@@ -2307,7 +2303,7 @@ impl AppState {
         let mut deferred_flush_err: Option<anyhow::Error> = None;
         if self.staging_depth() > 0 {
             let outbox_empty = self.outbox.depth() == 0;
-            let flush_res = if let Some(enc) = encoder.as_deref_mut() {
+            let flush_res = if let Some(enc) = encoder {
                 self.flush_staging_impl(enc, outbox_empty)
             } else {
                 let mut local_enc = SnapshotEncoder::new().ok();
@@ -2492,12 +2488,13 @@ impl AppState {
             }
 
             let mut flush_err: Option<anyhow::Error> = None;
-            if self.staging_depth() > 0 && self.outbox.depth() < OUTBOX_CAPACITY {
-                if let Err(e) = self.flush_staging_impl(&mut encoder, false) {
-                    self.worker_failed.store(true, Ordering::Release);
-                    eprintln!("Staging flush to outbox failed, retrying in {backoff_ms}ms: {e:#}");
-                    flush_err = Some(e);
-                }
+            if self.staging_depth() > 0
+                && self.outbox.depth() < OUTBOX_CAPACITY
+                && let Err(e) = self.flush_staging_impl(&mut encoder, false)
+            {
+                self.worker_failed.store(true, Ordering::Release);
+                eprintln!("Staging flush to outbox failed, retrying in {backoff_ms}ms: {e:#}");
+                flush_err = Some(e);
             }
 
             if self.outbox.depth() > 0 {

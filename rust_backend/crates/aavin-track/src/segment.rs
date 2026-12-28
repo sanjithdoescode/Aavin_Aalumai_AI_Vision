@@ -385,14 +385,14 @@ fn find_split_coord_with_scratch(
                 for c in 0..cw {
                     let mut si = 0.0f32;
                     let mut sg = 0.0f32;
-                    for r in 0..ch {
+                    for (r, prev_slot) in ws.prev_line.iter_mut().enumerate().take(ch) {
                         let p = frame.pixel(rx1 + c, ry1 + r);
                         let v = bgr_to_gray_u8(p[0], p[1], p[2]);
                         si += v;
                         if c > 0 {
-                            sg += (v - ws.prev_line[r]).abs();
+                            sg += (v - *prev_slot).abs();
                         }
-                        ws.prev_line[r] = v;
+                        *prev_slot = v;
                     }
                     ws.prof_int[c] = si / ch as f32;
                     ws.prof_grad[c] = sg / ch as f32;
@@ -408,14 +408,14 @@ fn find_split_coord_with_scratch(
                 for r in 0..ch {
                     let mut si = 0.0f32;
                     let mut sg = 0.0f32;
-                    for c in 0..cw {
+                    for (c, prev_slot) in ws.prev_line.iter_mut().enumerate().take(cw) {
                         let p = frame.pixel(rx1 + c, ry1 + r);
                         let v = bgr_to_gray_u8(p[0], p[1], p[2]);
                         si += v;
                         if r > 0 {
-                            sg += (v - ws.prev_line[c]).abs();
+                            sg += (v - *prev_slot).abs();
                         }
-                        ws.prev_line[c] = v;
+                        *prev_slot = v;
                     }
                     ws.prof_int[r] = si / cw as f32;
                     ws.prof_grad[r] = sg / cw as f32;

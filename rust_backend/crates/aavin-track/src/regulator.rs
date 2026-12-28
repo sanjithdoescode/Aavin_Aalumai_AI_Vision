@@ -707,6 +707,8 @@ pub struct ExitRecord {
     pub snapshot_frame: Option<Arc<BgrImage>>,
 }
 
+pub type LockedAndDomHints = (Vec<[i32; 4]>, BTreeMap<(i32, i32), String>);
+
 #[derive(Debug, Clone)]
 pub struct CrateTrackRecord {
     pub track_id: i64,
@@ -993,7 +995,7 @@ impl CrateAccuracyRegulator {
         }
     }
 
-    pub fn get_locked_and_dom_hints(&self) -> (Vec<[i32; 4]>, BTreeMap<(i32, i32), String>) {
+    pub fn get_locked_and_dom_hints(&self) -> LockedAndDomHints {
         let mut locked = Vec::new();
         let mut hints = BTreeMap::new();
         for tr in self.tracks.values() {

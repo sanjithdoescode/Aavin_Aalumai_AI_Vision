@@ -536,25 +536,26 @@ async fn bug13_concurrent_settings_serialize_sql_and_runtime_with_4_decimal_roi(
     for h in handles {
         h.await.unwrap();
     }
-    let final_rt = state.runtime.lock().unwrap();
-    let db_roi_final: f64 = state
-        .db
-        .get_setting("roi_margin")
-        .unwrap()
-        .unwrap()
-        .parse()
-        .unwrap();
-    let db_strict = state.db.get_setting("strict_counting").unwrap().unwrap() == "1";
-    let db_ec = state
-        .db
-        .get_setting("error_correction_enabled")
-        .unwrap()
-        .unwrap()
-        == "1";
-    assert_eq!(final_rt.roi_margin, db_roi_final);
-    assert_eq!(final_rt.strict_counting, db_strict);
-    assert_eq!(final_rt.error_correction_enabled, db_ec);
-    drop(final_rt);
+    {
+        let final_rt = state.runtime.lock().unwrap();
+        let db_roi_final: f64 = state
+            .db
+            .get_setting("roi_margin")
+            .unwrap()
+            .unwrap()
+            .parse()
+            .unwrap();
+        let db_strict = state.db.get_setting("strict_counting").unwrap().unwrap() == "1";
+        let db_ec = state
+            .db
+            .get_setting("error_correction_enabled")
+            .unwrap()
+            .unwrap()
+            == "1";
+        assert_eq!(final_rt.roi_margin, db_roi_final);
+        assert_eq!(final_rt.strict_counting, db_strict);
+        assert_eq!(final_rt.error_correction_enabled, db_ec);
+    }
 
     let _ = sd_tx.send(());
     let _ = srv.await;

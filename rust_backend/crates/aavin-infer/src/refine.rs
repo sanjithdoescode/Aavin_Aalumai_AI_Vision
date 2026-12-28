@@ -104,6 +104,7 @@ fn get_dom_hint(cb: [f32; 4], hints: &BTreeMap<(i32, i32), String>) -> Option<St
     best_dom
 }
 
+#[allow(clippy::too_many_arguments)]
 fn map_and_filter(
     dets: &Detections,
     src_cw: usize,
@@ -205,6 +206,16 @@ fn is_candidate_in_roi(
     }
 }
 
+type CandidateSelection = (
+    Vec<usize>,
+    Vec<usize>,
+    BTreeMap<usize, usize>,
+    BTreeMap<usize, Vec<usize>>,
+    BTreeSet<usize>,
+    Vec<(usize, Option<String>)>,
+);
+
+#[allow(clippy::too_many_arguments)]
 fn select_candidates(
     pass1: &Detections,
     img_w: usize,
@@ -214,14 +225,7 @@ fn select_candidates(
     max_crops: usize,
     roi_margin: f64,
     motion_axis: MotionAxis,
-) -> (
-    Vec<usize>,
-    Vec<usize>,
-    BTreeMap<usize, usize>,
-    BTreeMap<usize, Vec<usize>>,
-    BTreeSet<usize>,
-    Vec<(usize, Option<String>)>,
-) {
+) -> CandidateSelection {
     let crate_indices: Vec<usize> = (0..pass1.len())
         .filter(|&i| is_crate_class(pass1.classes[i]))
         .collect();

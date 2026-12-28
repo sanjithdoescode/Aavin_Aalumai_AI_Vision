@@ -27,7 +27,9 @@ fn decode_b64(s: &str) -> Vec<u8> {
 
 fn decode_f32_b64(s: &str) -> Vec<f32> {
     decode_b64(s)
-        .chunks_exact(4)
+        .as_chunks::<4>()
+        .0
+        .iter()
         .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
         .collect()
 }

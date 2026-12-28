@@ -71,7 +71,7 @@ fn linear_to_srgb(v: f32) -> f32 {
 
 #[inline]
 fn lab_f(t: f32) -> f32 {
-    const T_THR: f32 = 0.008856451679035631; // (6/29)^3
+    const T_THR: f32 = 0.008_856_452; // (6/29)^3
     if t > T_THR {
         t.cbrt()
     } else {
@@ -92,7 +92,7 @@ fn lab_f_inv(t: f32) -> f32 {
 /// Convert BGR u8 to OpenCV 8-bit CIE Lab `(L in 0..255, a in 0..255, b in 0..255)`.
 pub fn bgr_to_lab_u8(src: &BgrImage) -> Vec<[u8; 3]> {
     let mut out = Vec::with_capacity(src.width * src.height);
-    for px in src.data.chunks_exact(3) {
+    for px in src.data.as_chunks::<3>().0 {
         let b = srgb_to_linear(px[0] as f32 / 255.0);
         let g = srgb_to_linear(px[1] as f32 / 255.0);
         let r = srgb_to_linear(px[2] as f32 / 255.0);
@@ -135,7 +135,7 @@ pub fn lab_u8_to_bgr(lab: &[[u8; 3]], width: usize, height: usize) -> BgrImage {
         let y = lab_f_inv(fy);
         let z = lab_f_inv(fz) * 1.088754;
 
-        let r = linear_to_srgb(3.240479 * x - 1.537150 * y - 0.498535 * z);
+        let r = linear_to_srgb(3.240479 * x - 1.537_15 * y - 0.498535 * z);
         let g = linear_to_srgb(-0.969256 * x + 1.875992 * y + 0.041556 * z);
         let b = linear_to_srgb(0.055648 * x - 0.204043 * y + 1.057311 * z);
 
@@ -1222,6 +1222,7 @@ fn calc_optical_flow_pyr_lk_with_pyramids(
 
 /// Pure-Rust 3-level pyramidal Lucas-Kanade optical flow (`cv2.calcOpticalFlowPyrLK` equivalent).
 /// Returns `(p1, status)` for each input point in `p0`.
+#[allow(clippy::too_many_arguments)]
 pub fn calc_optical_flow_pyr_lk(
     prev_gray: &[u8],
     curr_gray: &[u8],

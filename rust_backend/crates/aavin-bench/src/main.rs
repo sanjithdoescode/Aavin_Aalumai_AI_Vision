@@ -397,6 +397,7 @@ fn crate_pkt_counts(classes: &[i32]) -> (usize, usize) {
     (crates, classes.len() - crates)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn step_pipeline_with_gray_slice(
     reg: &mut CrateAccuracyRegulator,
     motion: &mut ConveyorMotionDetector,
@@ -482,6 +483,7 @@ fn step_pipeline_with_gray_slice(
     (outcome, logged)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn step_pipeline(
     reg: &mut CrateAccuracyRegulator,
     motion: &mut ConveyorMotionDetector,

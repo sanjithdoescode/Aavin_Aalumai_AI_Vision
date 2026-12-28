@@ -375,6 +375,7 @@ fn m3_non_finite_detections_filtered_before_nms() {
     assert!(out.boxes[0].iter().all(|v| v.is_finite()));
 }
 
+#[allow(clippy::too_many_arguments)]
 fn step_explicit_class2_trace(
     reg: &mut CrateAccuracyRegulator,
     x1: Option<i32>,

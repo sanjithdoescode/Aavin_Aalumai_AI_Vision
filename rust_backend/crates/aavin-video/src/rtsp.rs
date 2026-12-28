@@ -44,6 +44,7 @@ impl Default for RtspConfig {
 
 /// Native in-process `gstreamer-rs` RTSP reader using `rtspsrc` (TCP + SHA-256 Digest)
 /// + `nvh265dec` / `nvh264dec` zero-copy `GstCudaMemory` output.
+///
 /// Features a 4 s frame-age watchdog, bounded 100-line diagnostic log ring, and 1.5 s reconnect.
 pub struct GstRTSPReader {
     rtsp_url: String,

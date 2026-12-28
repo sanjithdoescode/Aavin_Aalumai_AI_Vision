@@ -502,7 +502,7 @@ fn reconcile_single_csv_entries(
     let mut existing_keys: HashSet<(String, String)> = HashSet::with_capacity(valid_rows.len() + entries.len());
     let mut merged_rows: Vec<Vec<String>> = Vec::with_capacity(valid_rows.len() + entries.len());
     for row in valid_rows {
-        let ts = row.get(0).map(String::as_str).unwrap_or("").trim().to_string();
+        let ts = row.first().map(String::as_str).unwrap_or("").trim().to_string();
         let cid = row.get(1).map(String::as_str).unwrap_or("").trim().to_string();
         if !ts.is_empty() && !cid.is_empty() && existing_keys.insert((ts, cid)) {
             merged_rows.push(row);
