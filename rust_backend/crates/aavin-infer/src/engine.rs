@@ -173,6 +173,100 @@ pub struct EngineConfig {
     pub device_id: i32,
 }
 
+impl EngineConfig {
+    /// Locate `libonnxruntime.so*` from `AAVIN_ORT_LIB`, the default venv path, or venv discovery.
+    pub fn discover_ort_lib(project_root: &Path) -> PathBuf {
+        if let Ok(override_path) = std::env::var("AAVIN_ORT_LIB")
+            && !override_path.trim().is_empty()
+        {
+            return PathBuf::from(override_path);
+        }
+        let default = project_root.join(
+            ".venv_linux/lib/python3.11/site-packages/onnxruntime/capi/libonnxruntime.so.1.31.0",
+        );
+        if default.exists() {
+            return default;
+        }
+        let venv_lib = project_root.join(".venv_linux/lib");
+        if let Ok(py_dirs) = std::fs::read_dir(&venv_lib) {
+            let mut candidates = Vec::new();
+            for py_dir in py_dirs.flatten() {
+                let capi = py_dir.path().join("site-packages/onnxruntime/capi");
+                if let Ok(entries) = std::fs::read_dir(&capi) {
+                    for ent in entries.flatten() {
+                        let name = ent.file_name();
+                        let name_s = name.to_string_lossy();
+                        if name_s.starts_with("libonnxruntime.so") && ent.path().is_file() {
+                            candidates.push(ent.path());
+                        }
+                    }
+                }
+            }
+            candidates.sort();
+            if let Some(found) = candidates.pop() {
+                return found;
+            }
+        }
+        default
+    }
+
+    /// Resolve inference paths, cache locations, CUDA device, and batched-TTA settings using
+    /// the production environment precedence rules (`AAVIN_ORT_LIB`, `AAVIN_MODEL_PATH`,
+    /// `AAVIN_TRT_CACHE`, `AAVIN_BATCHED_TTA`, `AAVIN_DYN_PASS2_ONNX`, `AAVIN_DYN_PASS2_CACHE`,
+    /// `AAVIN_CUDA_DEVICE_ID`), with optional caller override for batched TTA.
+    pub fn resolve_for_root(project_root: &Path, batched_tta_override: Option<bool>) -> Self {
+        let ort_lib_path = Self::discover_ort_lib(project_root);
+        let onnx_path = std::env::var("AAVIN_MODEL_PATH")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| project_root.join("model/rfdetr-nano-544.onnx"));
+        let trt_cache_dir = std::env::var("AAVIN_TRT_CACHE")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| project_root.join("model/trt_cache"));
+        let default_dyn_onnx = std::env::var("AAVIN_DYN_PASS2_ONNX")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| project_root.join("model/dyn_test/rfdetr-nano-544-dyn.onnx"));
+        let default_dyn_cache = std::env::var("AAVIN_DYN_PASS2_CACHE")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| project_root.join("model/dyn_test/trt_cache"));
+
+        let batched_tta = batched_tta_override.unwrap_or_else(|| match std::env::var("AAVIN_BATCHED_TTA") {
+            Ok(v) => aavin_core::parse_env_bool(&v).unwrap_or_else(|| default_dyn_onnx.exists()),
+            Err(_) => default_dyn_onnx.exists(),
+        });
+        let (dyn_pass2_onnx, dyn_pass2_cache_dir) = if batched_tta {
+            (Some(default_dyn_onnx), Some(default_dyn_cache))
+        } else {
+            (None, None)
+        };
+        let device_id = std::env::var("AAVIN_CUDA_DEVICE_ID")
+            .ok()
+            .and_then(|s| s.trim().parse::<i32>().ok())
+            .unwrap_or(0);
+
+        Self {
+            ort_lib_path,
+            onnx_path,
+            trt_cache_dir,
+            dyn_pass2_onnx,
+            dyn_pass2_cache_dir,
+            device_id,
+        }
+    }
+
+    /// Returns true when a dynamic batch=2 Pass-2 ONNX model is configured.
+    pub fn batched_tta_enabled(&self) -> bool {
+        self.dyn_pass2_onnx.is_some()
+    }
+}
+
 /// Decode `[300, 4]` boxes + `[300, 8]` logits into pre-NMS xyxy detections, failing cleanly
 /// on shape mismatches or any non-finite (`NaN`/`Inf`) coordinate/logit.
 pub fn try_decode_raw_slice(
@@ -1920,5 +2014,31 @@ mod tests {
             err.to_string().contains("Missing libonnxruntime"),
             "unexpected error: {err}"
         );
+    }
+
+    #[test]
+    fn resolve_for_root_discovers_ort_and_honors_batched_override() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("aavin_eng_cfg_{}_{}", std::process::id(), nanos));
+        let capi = root.join(".venv_linux/lib/python3.12/site-packages/onnxruntime/capi");
+        let dyn_dir = root.join("model/dyn_test");
+        std::fs::create_dir_all(&capi).unwrap();
+        std::fs::create_dir_all(&dyn_dir).unwrap();
+        let alt_ort = capi.join("libonnxruntime.so.1.99.0");
+        let dyn_onnx = dyn_dir.join("rfdetr-nano-544-dyn.onnx");
+        std::fs::write(&alt_ort, b"ort").unwrap();
+        std::fs::write(&dyn_onnx, b"dyn").unwrap();
+
+        let auto_cfg = EngineConfig::resolve_for_root(&root, None);
+        assert_eq!(auto_cfg.ort_lib_path, alt_ort);
+        assert_eq!(auto_cfg.dyn_pass2_onnx.as_deref(), Some(dyn_onnx.as_path()));
+
+        let disabled_cfg = EngineConfig::resolve_for_root(&root, Some(false));
+        assert!(!disabled_cfg.batched_tta_enabled());
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

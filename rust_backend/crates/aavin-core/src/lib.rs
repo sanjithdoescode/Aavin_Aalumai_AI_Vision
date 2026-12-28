@@ -8,6 +8,15 @@ pub const APP_VERSION: &str = "2.1.0-rs";
 pub const GPU_NAME_DEFAULT: &str = "NVIDIA GeForce RTX 3050";
 pub const GPU_TOTAL_MB_DEFAULT: i64 = 8192;
 
+/// Parse common boolean environment strings (`1`/`true`/`yes`/`on` vs `0`/`false`/`no`/`off`).
+pub fn parse_env_bool(raw: &str) -> Option<bool> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" | "on" => Some(true),
+        "0" | "false" | "no" | "off" => Some(false),
+        _ => None,
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct VariantSpec {
     pub class_id: usize,

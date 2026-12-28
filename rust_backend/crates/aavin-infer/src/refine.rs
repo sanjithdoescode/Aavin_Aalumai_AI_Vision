@@ -26,6 +26,20 @@ impl MotionAxis {
     }
 }
 
+/// Resolve the Pass-2 ROI gating axis identically to production (`aavin-server` / Python):
+/// explicit horizontal/vertical overrides win, live CCTV/RTSP defaults to horizontal,
+/// otherwise fall back to the tracker's detected axis.
+pub fn resolve_refine_motion_axis(cfg_axis: &str, is_live_cctv: bool, tracker_axis: &str) -> MotionAxis {
+    let trimmed = cfg_axis.trim();
+    if trimmed.eq_ignore_ascii_case("horizontal") || trimmed.eq_ignore_ascii_case("vertical") {
+        MotionAxis::from_axis_str(trimmed)
+    } else if is_live_cctv {
+        MotionAxis::Horizontal
+    } else {
+        MotionAxis::from_axis_str(tracker_axis)
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct RefineOptions {
     pub conf_thresh: f32,
@@ -783,5 +797,25 @@ mod tests {
         let (_, _, _, _, _, sel_ok) =
             select_candidates(&center_box, 1280, 720, &[], &hints, 1, 0.20, MotionAxis::Horizontal);
         assert_eq!(sel_ok.len(), 1);
+    }
+
+    #[test]
+    fn resolve_refine_motion_axis_matches_production_precedence() {
+        assert_eq!(
+            resolve_refine_motion_axis("vertical", true, "horizontal"),
+            MotionAxis::Vertical
+        );
+        assert_eq!(
+            resolve_refine_motion_axis("auto", true, "auto"),
+            MotionAxis::Horizontal
+        );
+        assert_eq!(
+            resolve_refine_motion_axis("auto", false, "vertical"),
+            MotionAxis::Vertical
+        );
+        assert_eq!(
+            resolve_refine_motion_axis("auto", false, "auto"),
+            MotionAxis::Auto
+        );
     }
 }

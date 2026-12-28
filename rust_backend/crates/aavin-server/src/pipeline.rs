@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use aavin_core::{BgrImage, evaluate_crate_fields, py_round};
 use aavin_infer::{
-    EngineConfig, InferenceEngine, MotionAxis, Nv12ColorSpec, Nv12ReadbackOptions, RefineOptions,
+    EngineConfig, InferenceEngine, Nv12ColorSpec, Nv12ReadbackOptions, RefineOptions,
     refine_small_crates_bgr, refine_small_crates_nv12,
 };
 use aavin_track::{
@@ -1125,17 +1125,11 @@ fn run_pipeline_loop(
         let mut gray_160_opt: Option<Vec<u8>> = None;
         let mut dets = Detections::empty();
         let mut valid = initial_frame_validity(state.cfg.no_infer);
-        let refine_motion_axis = {
-            let cfg_axis = state.cfg.conveyor_axis.as_str();
-            let active_axis = if cfg_axis == "horizontal" || cfg_axis == "vertical" {
-                cfg_axis
-            } else if matches!(active, ActiveSource::Rtsp(_)) {
-                "horizontal"
-            } else {
-                reg.motion_axis.as_str()
-            };
-            MotionAxis::from_axis_str(active_axis)
-        };
+        let refine_motion_axis = aavin_infer::resolve_refine_motion_axis(
+            state.cfg.conveyor_axis.as_str(),
+            matches!(active, ActiveSource::Rtsp(_)),
+            reg.motion_axis.as_str(),
+        );
         let (work_w, work_h): (usize, usize) = match payload {
             FramePayload::CudaNv12 { sample, info } => {
                 let Some((ww, wh)) =

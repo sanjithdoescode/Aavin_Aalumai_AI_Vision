@@ -898,7 +898,7 @@ impl CrateAccuracyRegulator {
             let b = tr.kf.as_ref().map(|k| k.get_bbox()).unwrap_or(tr.bbox);
             let cx = ((b[0] + b[2]) as f64 * 0.5) as i32;
             let cy = ((b[1] + b[3]) as f64 * 0.5) as i32;
-            if tr.is_passed_locked || tr.is_logged || tr.locked_result.is_some() {
+            if tr.is_passed_locked || tr.is_logged {
                 locked.push(b);
             }
             if let Some(lr) = &tr.locked_result
@@ -2424,10 +2424,13 @@ mod tests {
         reg.tracks.insert(5, stale);
 
         let (locked, hints) = reg.get_locked_and_dom_hints();
-        assert_eq!(locked.len(), 3, "expected pass-locked, defect-locked, and logged tracks");
+        assert_eq!(locked.len(), 2, "expected only pass-locked and logged tracks in locked skip list");
         assert!(locked.contains(&[420, 200, 720, 500]));
-        assert!(locked.contains(&[440, 200, 740, 500]));
         assert!(locked.contains(&[460, 200, 760, 500]));
+        assert!(
+            !locked.contains(&[440, 200, 740, 500]),
+            "un-passed stabilized defect track must remain eligible for Pass-2 occlusion recovery"
+        );
         assert!(!locked.contains(&[400, 200, 700, 500]), "active un-locked track must remain eligible");
         assert!(!locked.contains(&[480, 200, 780, 500]), "stale track must be omitted");
 
@@ -2490,11 +2493,14 @@ mod tests {
             );
         }
 
-        // Frame 6 inside ROI center gate: locked_result stabilizes -> track is now exported.
+        // Frame 6 inside ROI center gate: consensus stabilizes, while remaining un-passed and
+        // therefore eligible for Pass-2 occlusion recovery (never exported as pass-locked).
         let mut crates = vec![make_defect_crate(460)];
         reg.update_and_regulate(&mut crates, 1280, 720, "horizontal", 0.20, true);
-        let (locked, _) = reg.get_locked_and_dom_hints();
-        assert_eq!(locked.len(), 1, "frame 6: stabilized locked-defect track must be exported");
+        let (locked, hints) = reg.get_locked_and_dom_hints();
+        assert!(reg.tracks[&1].is_stable_locked, "frame 6: defect track must lock consensus");
+        assert!(locked.is_empty(), "frame 6: un-passed defect track must stay eligible for Pass-2 recovery");
+        assert_eq!(hints.values().next().map(String::as_str), Some("blue_500"));
         assert!(!crates[0].is_passed_locked, "defect track should not be pass-locked");
     }
 }

@@ -1963,7 +1963,7 @@ class CrateAccuracyRegulator:
             box = [int(v) for v in (tr.kf.get_bbox() if tr.kf is not None else tr.bbox)]
             cx = int((box[0] + box[2]) * 0.5)
             cy = int((box[1] + box[3]) * 0.5)
-            if tr.is_passed_locked or tr.is_logged or tr.locked_result is not None:
+            if tr.is_passed_locked or tr.is_logged:
                 locked_boxes.append(box)
             if tr.locked_result and tr.locked_result.get("dominant_id") not in (None, "none", "empty_crate"):
                 dom_hints[(cx, cy)] = str(tr.locked_result["dominant_id"])

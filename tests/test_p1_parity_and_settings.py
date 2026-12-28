@@ -132,7 +132,8 @@ def test_bug15_python_pass2_edge_clearance_and_locked_hint_parity():
         np.array([450.0, 150.0, 750.0, 450.0]), 1280, 720, roi_margin=0.20, motion_axis="horizontal"
     )
 
-    # Stabilized locked defect track must be exported by get_locked_and_dom_hints matching Rust regulator.rs
+    # Un-passed stabilized defect track keeps dominant SKU hints while staying eligible for
+    # Pass-2 occlusion recovery; only pass-locked or logged tracks skip Pass-2.
     reg = dash_app.CrateAccuracyRegulator()
     tr = dash_app.CrateTrackRecord(
         track_id=9,
@@ -144,5 +145,8 @@ def test_bug15_python_pass2_edge_clearance_and_locked_hint_parity():
     )
     reg.tracks[9] = tr
     locked, hints = reg.get_locked_and_dom_hints()
-    assert [440, 200, 740, 500] in locked, "stabilized defect lock should be exported matching Rust"
+    assert [440, 200, 740, 500] not in locked, "un-passed defect track must stay eligible for Pass-2 recovery"
     assert hints.get((590, 350)) == "blue_500"
+    tr.is_passed_locked = True
+    locked2, _ = reg.get_locked_and_dom_hints()
+    assert [440, 200, 740, 500] in locked2, "pass-locked track must be exported to skip Pass-2"

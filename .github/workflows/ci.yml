@@ -116,6 +116,7 @@ jobs:
 
       - name: Prepare synthetic video fixture for replay integration test
         run: |
+          echo "GST_REGISTRY_1_0=${RUNNER_TEMP:-/tmp}/gst-registry-ci.bin" >> "$GITHUB_ENV"
           if [ ! -f web_dashboard/uploads/conveyor_inspection_demo.mp4 ]; then
             mkdir -p web_dashboard/uploads
             ffmpeg -loglevel error -f lavfi -i testsrc=duration=2:size=320x180:rate=15 \

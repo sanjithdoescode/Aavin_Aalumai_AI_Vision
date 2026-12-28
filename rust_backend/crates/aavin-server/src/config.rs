@@ -5,10 +5,7 @@ pub const MAX_UPLOAD_BYTES: usize = 512 * 1024 * 1024; // 512 MiB
 
 /// Consistent case-insensitive truthy parser aligned across Rust and Python env flags.
 pub fn parse_bool_env(raw: &str) -> bool {
-    matches!(
-        raw.trim().to_ascii_lowercase().as_str(),
-        "1" | "true" | "yes" | "on"
-    )
+    aavin_core::parse_env_bool(raw) == Some(true)
 }
 
 /// Return true when `source_id` names a real production line camera (RTSP CCTV or USB/V4L2 webcam).
@@ -94,19 +91,10 @@ impl ServerConfig {
         let frontend_dist = env::var("AAVIN_FRONTEND_DIST")
             .map(PathBuf::from)
             .unwrap_or_else(|_| project_root.join("web_dashboard/frontend/dist"));
-        let ort_lib_path = env::var("AAVIN_ORT_LIB")
-            .map(PathBuf::from)
-            .unwrap_or_else(|_| {
-                project_root.join(
-                    ".venv_linux/lib/python3.11/site-packages/onnxruntime/capi/libonnxruntime.so.1.31.0",
-                )
-            });
-        let onnx_path = env::var("AAVIN_MODEL_PATH")
-            .map(PathBuf::from)
-            .unwrap_or_else(|_| project_root.join("model/rfdetr-nano-544.onnx"));
-        let trt_cache_dir = env::var("AAVIN_TRT_CACHE")
-            .map(PathBuf::from)
-            .unwrap_or_else(|_| project_root.join("model/trt_cache"));
+        let mut resolved_engine = aavin_infer::EngineConfig::resolve_for_root(&project_root, None);
+        let ort_lib_path = resolved_engine.ort_lib_path.clone();
+        let onnx_path = resolved_engine.onnx_path.clone();
+        let trt_cache_dir = resolved_engine.trt_cache_dir.clone();
 
         let mut host = env::var("AAVIN_HOST").unwrap_or_else(|_| "127.0.0.1".to_string());
         let mut port: u16 = env::var("AAVIN_PORT")
@@ -131,16 +119,7 @@ impl ServerConfig {
             env::var("AAVIN_NO_INFER").as_deref(),
             Ok("1") | Ok("true") | Ok("TRUE")
         );
-        let default_dyn_onnx = project_root.join("model/dyn_test/rfdetr-nano-544-dyn.onnx");
-        let mut batched_tta = match env::var("AAVIN_BATCHED_TTA") {
-            Ok(v) => match v.trim().to_ascii_lowercase().as_str() {
-                "" => default_dyn_onnx.exists(),
-                "0" | "false" | "no" | "off" => false,
-                "1" | "true" | "yes" | "on" => true,
-                _ => default_dyn_onnx.exists(),
-            },
-            Err(_) => default_dyn_onnx.exists(),
-        };
+        let mut batched_tta = resolved_engine.batched_tta_enabled();
         let mut max_fps: Option<f64> = env::var("AAVIN_MAX_FPS").ok().and_then(|s| s.parse().ok());
         let jpeg_quality: i32 = env::var("AAVIN_JPEG_QUALITY")
             .ok()
@@ -255,6 +234,7 @@ impl ServerConfig {
                 }
                 "--no-infer" => no_infer = true,
                 "--batched-tta" => batched_tta = true,
+                "--no-batched-tta" => batched_tta = false,
                 "--max-fps" => {
                     if let Some(v) = args.get(i + 1).and_then(|s| s.parse().ok()) {
                         max_fps = Some(v);
@@ -266,14 +246,12 @@ impl ServerConfig {
             i += 1;
         }
 
-        let (dyn_pass2_onnx, dyn_pass2_cache_dir) = if batched_tta {
-            (
-                Some(project_root.join("model/dyn_test/rfdetr-nano-544-dyn.onnx")),
-                Some(project_root.join("model/dyn_test/trt_cache")),
-            )
-        } else {
-            (None, None)
-        };
+        if batched_tta != resolved_engine.batched_tta_enabled() {
+            resolved_engine =
+                aavin_infer::EngineConfig::resolve_for_root(&project_root, Some(batched_tta));
+        }
+        let (dyn_pass2_onnx, dyn_pass2_cache_dir) =
+            (resolved_engine.dyn_pass2_onnx, resolved_engine.dyn_pass2_cache_dir);
 
         let mjpeg_idle_timeout = std::time::Duration::from_millis(
             env::var("AAVIN_MJPEG_IDLE_TIMEOUT_MS")
