@@ -57,6 +57,7 @@ from pathlib import Path
 import re
 import secrets
 import shutil
+import tempfile
 import threading
 import time
 from typing import Any, Dict, List, Optional, Tuple
@@ -93,6 +94,7 @@ except Exception:
     pass
 
 from flask import Flask, Response, jsonify, render_template, request, send_from_directory
+from werkzeug.utils import secure_filename
 import numpy as np
 from PIL import Image
 
@@ -159,7 +161,7 @@ def _load_or_init_api_token(data_dir: Path) -> str:
 
 
 API_TOKEN = _load_or_init_api_token(DATA_DIR)
-_SESSION_HMAC_KEY = hashlib.sha256(f"aavin-session:{API_TOKEN}".encode("utf-8")).digest()
+_SESSION_HMAC_KEY = hmac.digest(API_TOKEN.encode("utf-8"), b"aavin-session", hashlib.sha256)
 
 
 def _verify_operator_token(candidate: str) -> bool:
@@ -212,6 +214,26 @@ def require_operator_auth(fn):
             }), 401
         return fn(*args, **kwargs)
     return wrapper
+
+
+def _resolve_upload_file(raw_name: str) -> Optional[Path]:
+    name = raw_name[5:] if raw_name.startswith("file:") else raw_name
+    name = name.strip()
+    if not name or "\x00" in name or "/" in name or "\\" in name or ".." in name:
+        return None
+    ext = f".{name.rsplit('.', 1)[1].lower()}" if "." in name else ""
+    if ext not in ALLOWED_VIDEO_EXTENSIONS:
+        return None
+    try:
+        upload_root = UPLOAD_DIR.resolve()
+        if not upload_root.is_dir():
+            return None
+        for entry in upload_root.iterdir():
+            if entry.name == name and not entry.is_symlink() and entry.is_file():
+                return entry
+        return None
+    except OSError:
+        return None
 
 # Import Conveyor Tracking & Motion Detector Engine
 sys.path.insert(0, str(ROOT_DIR / "scripts"))
@@ -1065,7 +1087,10 @@ class VideoCameraStream:
                 self.standby_cam_id = None
                 self.current_video_path = None
                 self.active_source_label = "Hi-Focus CCTV Camera (192.168.1.2)"
-                state.camera_index = "cctv" if is_alias else masked_rtsp
+                if is_alias:
+                    state.camera_index = "cctv"
+                else:
+                    state.camera_index = masked_rtsp
                 state.add_alert("Connected to Hi-Focus CCTV Camera (HIPC-T4515-ADLS-I2 @ 192.168.1.2) - Live feed active", "pass")
                 self._reset_motion_detector()
             return True, "Connected to Hi-Focus CCTV Camera (192.168.1.2)"
@@ -1084,21 +1109,15 @@ class VideoCameraStream:
                 self._reset_motion_detector()
             return True, "Switched to Continuous Conveyor Dataset Stream"
 
-        # 2. Video File (Uploaded or Prerecorded)
-        if str_source.startswith("file:") or str_source.lower().endswith((".mp4", ".avi", ".mov", ".mkv")):
-            file_name = str_source.replace("file:", "").strip()
-            video_path = UPLOAD_DIR / file_name if not Path(file_name).is_absolute() else Path(file_name)
-            if not video_path.exists():
-                alt_path = ROOT_DIR / file_name
-                if alt_path.exists():
-                    video_path = alt_path
-
-            if not video_path.exists():
-                return False, f"Video file not found: {file_name}"
+        # 2. Video File (Uploaded directory strictly confined)
+        if str_source.startswith("file:") or Path(str_source).suffix.lower() in ALLOWED_VIDEO_EXTENSIONS:
+            video_path = _resolve_upload_file(str_source)
+            if video_path is None:
+                return False, f"Video file not found or outside uploads directory: {str_source}"
 
             new_cap = cv2.VideoCapture(str(video_path))
             if not new_cap.isOpened():
-                return False, f"Could not decode video file: {file_name}"
+                return False, f"Could not decode video file: {video_path.name}"
 
             with self.switch_lock:
                 if self.reader is not None:
@@ -1108,7 +1127,7 @@ class VideoCameraStream:
                 self.source_type = "video"
                 self.current_video_path = str(video_path)
                 self.active_source_label = f"Video: {video_path.name}"
-                state.camera_index = str_source
+                state.camera_index = f"file:{video_path.name}"
                 state.add_alert(f"Loaded conveyor test video: {video_path.name}", "info")
                 self._reset_motion_detector()
             return True, f"Loaded conveyor test video: {video_path.name}"
@@ -2117,15 +2136,32 @@ def upload_video():
     if not file or file.filename == "":
         return jsonify({"success": False, "message": "No file selected"}), 400
 
-    raw_name = Path(file.filename).name
-    clean_name = "".join(c for c in raw_name if c.isalnum() or c in (".", "_", "-")).lstrip(".")
-    if not clean_name or Path(clean_name).suffix.lower() not in ALLOWED_VIDEO_EXTENSIONS:
+    base_name = Path(file.filename).name
+    clean_name = secure_filename(base_name)
+    ext = f".{clean_name.rsplit('.', 1)[1].lower()}" if "." in clean_name else ""
+    if not clean_name or ".." in clean_name or ext not in ALLOWED_VIDEO_EXTENSIONS:
         return jsonify({"success": False, "message": "Invalid or unsupported video filename"}), 400
-    target_path = (UPLOAD_DIR / clean_name).resolve()
-    if not target_path.is_relative_to(UPLOAD_DIR.resolve()):
+    UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
+    upload_root = UPLOAD_DIR.resolve()
+    existing = next((entry for entry in upload_root.iterdir() if entry.name == clean_name), None)
+    if existing is not None and existing.is_symlink():
         return jsonify({"success": False, "message": "Invalid upload target path"}), 400
-    file.save(str(target_path))
-    print(f"[Upload] Saved conveyor video to: {target_path}")
+    target_str = os.path.normpath(os.path.join(str(upload_root), clean_name))
+    if not target_str.startswith(str(upload_root) + os.sep):
+        return jsonify({"success": False, "message": "Invalid upload target path"}), 400
+
+    tmp_fd, tmp_str = tempfile.mkstemp(prefix=f".upload_{os.getpid()}_", suffix=".part", dir=str(upload_root))
+    tmp_path = Path(tmp_str)
+    try:
+        with os.fdopen(tmp_fd, "wb") as out_f:
+            file.save(out_f)
+            out_f.flush()
+            os.fsync(out_f.fileno())
+        os.replace(tmp_path, target_str)
+    except Exception:
+        tmp_path.unlink(missing_ok=True)
+        raise
+    print(f"[Upload] Saved conveyor video to: {target_str}")
 
     val = f"file:{clean_name}"
     success, msg = camera_stream.switch_source(val)
