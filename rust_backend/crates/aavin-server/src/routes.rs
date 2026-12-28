@@ -1060,6 +1060,7 @@ async fn update_settings(
     if let Err(resp) = require_operator_auth(&state, &headers) {
         return resp;
     }
+    let _settings_guard = state.settings_lock.lock().await;
     let data = body.map(|b| b.0).unwrap_or_default();
     if let Some(c) = data.confidence_threshold
         && !c.is_finite()
@@ -1096,9 +1097,11 @@ async fn update_settings(
             if ec { "1".into() } else { "0".into() },
         ));
     }
-    if let Some(m) = data.roi_margin {
-        let clamped = m.clamp(0.08, 0.35);
-        pairs_owned.push(("roi_margin", format!("{clamped:.4}")));
+    let rounded_roi = data
+        .roi_margin
+        .map(|m| aavin_core::py_round(m.clamp(0.08, 0.35), 4));
+    if let Some(rm) = rounded_roi {
+        pairs_owned.push(("roi_margin", format!("{rm:.4}")));
     }
     if !pairs_owned.is_empty() {
         let db = state.db.clone();
@@ -1145,8 +1148,8 @@ async fn update_settings(
         if let Some(ec) = data.error_correction_enabled {
             rt.error_correction_enabled = ec;
         }
-        if let Some(m) = data.roi_margin {
-            rt.roi_margin = m.clamp(0.08, 0.35);
+        if let Some(rm) = rounded_roi {
+            rt.roi_margin = rm;
         }
         let new_effective = rt.error_correction_enabled && !rt.strict_counting;
         unlock_needed = prev_effective && !new_effective;

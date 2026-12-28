@@ -1229,6 +1229,10 @@ pub fn calc_optical_flow_pyr_lk(
     max_iters: usize,
     eps: f32,
 ) -> (Vec<[f32; 2]>, Vec<bool>) {
+    let expected = w.saturating_mul(h);
+    if w == 0 || h == 0 || prev_gray.len() < expected || curr_gray.len() < expected {
+        return (p0.to_vec(), vec![false; p0.len()]);
+    }
     let mut pyr_prev = ImagePyramid::default();
     let mut pyr_curr = ImagePyramid::default();
     let mut derivs = PyramidDerivs::default();
@@ -1361,6 +1365,22 @@ impl ConveyorMotionDetector {
         self.prev_derivs_valid = false;
     }
 
+    pub fn has_valid_pyramid_cache(&self) -> bool {
+        self.prev_pyr_valid
+    }
+
+    pub fn reset(&mut self) {
+        self.history.clear();
+        self.vx_history.clear();
+        self.vy_history.clear();
+        self.prev_gray = None;
+        self.last_frame_dims = None;
+        self.invalidate_pyramid_cache();
+        self.current_state = ConveyorState::Unknown;
+        self.current_speed_px = 0.0;
+        self.dominant_axis = "auto".to_string();
+    }
+
     fn update_gray_160x120_core(
         &mut self,
         roi_curr: &[u8],
@@ -1370,6 +1390,10 @@ impl ConveyorMotionDetector {
         dt: Option<f64>,
         crate_vectors: Option<&[(f64, f64)]>,
     ) -> ConveyorState {
+        if orig_w < 2 || orig_h < 2 {
+            self.reset();
+            return ConveyorState::Unknown;
+        }
         if self.last_frame_dims != Some((orig_w, orig_h)) {
             self.invalidate_pyramid_cache();
             self.last_frame_dims = Some((orig_w, orig_h));

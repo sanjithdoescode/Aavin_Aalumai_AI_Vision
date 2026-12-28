@@ -130,6 +130,22 @@ UPLOAD_DIR = DATA_DIR / "uploads"
 UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
 AUDIT_LOG_CSV = DATA_DIR / "aavin_production_audit.csv"
 
+
+def _is_isolated_data_dir() -> bool:
+    prod_dir = BASE_DIR.resolve()
+    curr_dir = Path(os.environ.get("AAVIN_DATA_DIR", str(DATA_DIR))).resolve()
+    return curr_dir != prod_dir and not curr_dir.is_relative_to(prod_dir)
+
+
+def _allow_isolated_replay_persistence() -> bool:
+    requested = os.environ.get("AAVIN_ALLOW_REPLAY_PERSISTENCE", "0").strip().lower() in ("1", "true", "yes")
+    if not requested:
+        return False
+    if not _is_isolated_data_dir():
+        print("[SECURITY] Ignoring AAVIN_ALLOW_REPLAY_PERSISTENCE on portable base directory")
+        return False
+    return True
+
 ALLOWED_VIDEO_EXTENSIONS = {".mp4", ".avi", ".mov", ".mkv", ".webm", ".ts", ".m4v"}
 _SESSION_COOKIE_NAME = "aavin_session"
 _SESSION_TTL_SECONDS = 12 * 3600
@@ -288,7 +304,7 @@ VARIANTS = {
     },
     2: {
         "id": "blue_500",
-        "name": "Blue (Standard Toned 500ml)",
+        "name": "Aavin Delite 500ml",
         "sku": "Purple_Packet",
         "is_crate": False,
         "volume_l": 0.5,
@@ -299,7 +315,7 @@ VARIANTS = {
     },
     3: {
         "id": "blue_200",
-        "name": "Blue (Standard Toned 200ml)",
+        "name": "Aavin Delite 200ml",
         "sku": "Purple_Packet_200",
         "is_crate": False,
         "volume_l": 0.2,
@@ -310,7 +326,7 @@ VARIANTS = {
     },
     4: {
         "id": "red_1000",
-        "name": "Red (Full Cream 1L)",
+        "name": "Aavin TeaMate 1000ml",
         "sku": "Red_Packet",
         "is_crate": False,
         "volume_l": 1.0,
@@ -321,7 +337,7 @@ VARIANTS = {
     },
     5: {
         "id": "red_500",
-        "name": "Red (Full Cream 500ml)",
+        "name": "Aavin TeaMate 500ml",
         "sku": "Red_Packet_500",
         "is_crate": False,
         "volume_l": 0.5,
@@ -332,7 +348,7 @@ VARIANTS = {
     },
     6: {
         "id": "gold_500",
-        "name": "Gold (Rich Special 500ml)",
+        "name": "Aavin Gold 500ml",
         "sku": "Yellow_Packet",
         "is_crate": False,
         "volume_l": 0.5,
@@ -1806,8 +1822,13 @@ class VideoCameraStream:
 
         return cv_frame, summary
 
+    def _is_source_logging_eligible(self) -> bool:
+        return self.source_type in ("camera", "cctv") or _allow_isolated_replay_persistence()
+
     def _handle_crate_lifecycle(self, summary: Dict[str, Any], frame_to_save: np.ndarray):
         """Auto-logs crate upon stabilization and fires alerts on defects."""
+        if not self._is_source_logging_eligible():
+            return
         now = time.time()
         if not summary.get("has_crate", False):
             state.steady_count_history.clear()
@@ -2198,6 +2219,11 @@ def get_alerts():
 @require_operator_auth
 def trigger_crate():
     """Manual or hardware sensor trigger to log current crate."""
+    if not camera_stream._is_source_logging_eligible():
+        return jsonify({
+            "success": False,
+            "message": "Replay and simulation sources are not eligible for production logging",
+        }), 409
     with camera_stream.frame_lock:
         frame = camera_stream.current_annotated_frame
     summary = state.current_frame_status

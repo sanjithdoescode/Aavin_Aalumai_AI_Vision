@@ -443,3 +443,122 @@ async fn bug09_expired_and_cancelled_switch_during_open_delay_do_not_commit() {
     drop(state);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn bug13_concurrent_settings_serialize_sql_and_runtime_with_4_decimal_roi() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let dir = temp_data_dir("bug13_settings");
+    let mut cfg = ServerConfig::for_test(dir.clone(), real_frontend_dist());
+    cfg.initial_camera_source = "-1".to_string();
+
+    let enc = MjpegEncoder::start(DEFAULT_JPEG_QUALITY).unwrap();
+    let hub = enc.hub();
+    let (tx, _rx) = bounded::<PipelineCmd>(16);
+    let state = AppState::init(cfg, hub.clone(), tx).unwrap();
+    let router = build_router(state.clone());
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (sd_tx, sd_rx) = tokio::sync::oneshot::channel::<()>();
+    let srv = tokio::spawn(async move {
+        let _ = axum::serve(listener, router)
+            .with_graceful_shutdown(async move {
+                let _ = sd_rx.await;
+            })
+            .await;
+    });
+
+    async fn post_settings(port: u16, token: &str, body: &str) -> (u16, serde_json::Value) {
+        let mut s = tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .unwrap();
+        let req = format!(
+            "POST /api/settings HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        s.write_all(req.as_bytes()).await.unwrap();
+        s.flush().await.unwrap();
+        let mut buf = Vec::new();
+        s.read_to_end(&mut buf).await.unwrap();
+        let split = buf.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+        let head = String::from_utf8_lossy(&buf[..split]);
+        let code: u16 = head
+            .lines()
+            .next()
+            .unwrap()
+            .split_whitespace()
+            .nth(1)
+            .unwrap()
+            .parse()
+            .unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&buf[split + 4..]).unwrap();
+        (code, json)
+    }
+
+    let token = state.api_token().to_string();
+    let roi_val = 0.123456_f64;
+    let body_one = serde_json::json!({
+        "roi_margin": roi_val,
+        "strict_counting": true,
+        "error_correction_enabled": false,
+    })
+    .to_string();
+    let (code, payload) = post_settings(port, &token, &body_one).await;
+    assert_eq!(code, 200);
+    let rt_roi = state.runtime.lock().unwrap().roi_margin;
+    let db_roi_str = state.db.get_setting("roi_margin").unwrap().unwrap();
+    let db_roi: f64 = db_roi_str.parse().unwrap();
+    assert_eq!(
+        rt_roi, db_roi,
+        "runtime roi_margin={rt_roi} must exactly equal 4-decimal SQLite value={db_roi}"
+    );
+    assert_eq!(payload["settings"]["roi_margin"].as_f64(), Some(db_roi));
+
+    // Fire 16 concurrent updates and verify final SQLite and runtime states NEVER diverge
+    let mut handles = Vec::new();
+    for i in 0..16usize {
+        let tok = token.clone();
+        let rm = 0.10 + (i as f64) * 0.01111;
+        let strict = i % 2 == 0;
+        let ec = i % 3 == 0;
+        handles.push(tokio::spawn(async move {
+            let body = serde_json::json!({
+                "roi_margin": rm,
+                "strict_counting": strict,
+                "error_correction_enabled": ec,
+            })
+            .to_string();
+            let (c, _) = post_settings(port, &tok, &body).await;
+            assert_eq!(c, 200);
+        }));
+    }
+    for h in handles {
+        h.await.unwrap();
+    }
+    let final_rt = state.runtime.lock().unwrap();
+    let db_roi_final: f64 = state
+        .db
+        .get_setting("roi_margin")
+        .unwrap()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let db_strict = state.db.get_setting("strict_counting").unwrap().unwrap() == "1";
+    let db_ec = state
+        .db
+        .get_setting("error_correction_enabled")
+        .unwrap()
+        .unwrap()
+        == "1";
+    assert_eq!(final_rt.roi_margin, db_roi_final);
+    assert_eq!(final_rt.strict_counting, db_strict);
+    assert_eq!(final_rt.error_correction_enabled, db_ec);
+    drop(final_rt);
+
+    let _ = sd_tx.send(());
+    let _ = srv.await;
+    hub.close();
+    drop(state);
+    let _ = std::fs::remove_dir_all(&dir);
+}

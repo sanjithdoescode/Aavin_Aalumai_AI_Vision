@@ -1,10 +1,26 @@
 /// Exact rectangular minimum-cost linear sum assignment (Hungarian / Kuhn-Munkres).
 /// Returns `(row_ind, col_ind)` pairs sorted by row index, matching
 /// `scipy.optimize.linear_sum_assignment` semantics for minimizing total cost.
-pub fn linear_sum_assignment(rows: usize, cols: usize, costs: &[f64]) -> Vec<(usize, usize)> {
-    assert_eq!(costs.len(), rows * cols);
+///
+/// Validates shape bounds (`rows * cols == costs.len()`), finiteness of all costs, and
+/// finite progress in the augmenting path search. Returns `Err` cleanly instead of panicking
+/// or hanging on invalid/non-finite matrices.
+pub fn try_linear_sum_assignment(
+    rows: usize,
+    cols: usize,
+    costs: &[f64],
+) -> Result<Vec<(usize, usize)>, &'static str> {
+    let expected = rows
+        .checked_mul(cols)
+        .ok_or("assignment matrix dimensions overflow")?;
+    if costs.len() != expected {
+        return Err("assignment cost matrix length mismatch");
+    }
     if rows == 0 || cols == 0 {
-        return Vec::new();
+        return Ok(Vec::new());
+    }
+    if costs.iter().any(|c| !c.is_finite()) {
+        return Err("assignment cost matrix contains non-finite cost");
     }
 
     let transposed = rows > cols;
@@ -47,6 +63,10 @@ pub fn linear_sum_assignment(rows: usize, cols: usize, costs: &[f64]) -> Vec<(us
                 }
             }
 
+            if j1 == 0 || !delta.is_finite() {
+                return Err("hungarian solver failed to make finite progress");
+            }
+
             for j in 0..=m {
                 if used[j] {
                     u[p[j]] += delta;
@@ -80,5 +100,11 @@ pub fn linear_sum_assignment(rows: usize, cols: usize, costs: &[f64]) -> Vec<(us
         }
     }
     pairs.sort_unstable_by_key(|&(r, _)| r);
-    pairs
+    Ok(pairs)
+}
+
+/// Safe wrapper returning `(row_ind, col_ind)` pairs sorted by row index, or empty `Vec`
+/// if dimensions are zero/mismatched or costs contain non-finite values.
+pub fn linear_sum_assignment(rows: usize, cols: usize, costs: &[f64]) -> Vec<(usize, usize)> {
+    try_linear_sum_assignment(rows, cols, costs).unwrap_or_default()
 }

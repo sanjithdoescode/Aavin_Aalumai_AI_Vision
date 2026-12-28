@@ -758,6 +758,7 @@ pub struct CrateAccuracyRegulator {
     ref_h_samples: VecDeque<f64>,
     pub ref_crate_w: Option<f64>,
     pub ref_crate_h: Option<f64>,
+    last_img_dims: Option<(usize, usize)>,
     roi_span_reject_streak: usize,
 }
 
@@ -784,6 +785,7 @@ impl CrateAccuracyRegulator {
             ref_h_samples: VecDeque::with_capacity(30),
             ref_crate_w: None,
             ref_crate_h: None,
+            last_img_dims: None,
             roi_span_reject_streak: 0,
         }
     }
@@ -800,6 +802,7 @@ impl CrateAccuracyRegulator {
         self.ref_h_samples.clear();
         self.ref_crate_w = None;
         self.ref_crate_h = None;
+        self.last_img_dims = None;
         self.roi_span_reject_streak = 0;
     }
 
@@ -1501,6 +1504,9 @@ impl CrateAccuracyRegulator {
         belt_direction: &str,
         min_clean_frames: i64,
     ) -> Vec<ExitRecord> {
+        if img_w < 2 || img_h < 2 {
+            return Vec::new();
+        }
         let tids: Vec<i64> = self.tracks.keys().copied().collect();
         for tid in tids {
             let track = &self.tracks[&tid];
@@ -1675,14 +1681,15 @@ impl CrateAccuracyRegulator {
     }
 
     pub fn compute_iou(a: [i32; 4], b: [i32; 4]) -> f64 {
-        let xa = a[0].max(b[0]);
-        let ya = a[1].max(b[1]);
-        let xb = a[2].min(b[2]);
-        let yb = a[3].min(b[3]);
-        let inter = (xb - xa).max(0) as i64 * (yb - ya).max(0) as i64;
-        let area_a = ((a[2] - a[0]) as i64 * (a[3] - a[1]) as i64).max(1);
-        let area_b = ((b[2] - b[0]) as i64 * (b[3] - b[1]) as i64).max(1);
-        inter as f64 / (area_a + area_b - inter) as f64
+        let xa = a[0].max(b[0]) as i64;
+        let ya = a[1].max(b[1]) as i64;
+        let xb = a[2].min(b[2]) as i64;
+        let yb = a[3].min(b[3]) as i64;
+        let inter = (xb - xa).max(0) * (yb - ya).max(0);
+        let area_a = ((a[2] as i64 - a[0] as i64).max(0) * (a[3] as i64 - a[1] as i64).max(0)).max(1);
+        let area_b = ((b[2] as i64 - b[0] as i64).max(0) * (b[3] as i64 - b[1] as i64).max(0)).max(1);
+        let union = (area_a + area_b - inter).max(1);
+        inter as f64 / union as f64
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1695,6 +1702,20 @@ impl CrateAccuracyRegulator {
         roi_margin: f64,
         error_correction_enabled: bool,
     ) -> (Vec<f64>, Vec<(f64, f64)>) {
+        if img_w < 2 || img_h < 2 {
+            return (Vec::new(), Vec::new());
+        }
+        if let Some((prev_w, prev_h)) = self.last_img_dims
+            && (prev_w, prev_h) != (img_w, img_h)
+        {
+            self.on_camera_reconnect_or_stall(prev_w, prev_h, "auto");
+            self.ref_w_samples.clear();
+            self.ref_h_samples.clear();
+            self.ref_crate_w = None;
+            self.ref_crate_h = None;
+            self.roi_span_reject_streak = 0;
+        }
+        self.last_img_dims = Some((img_w, img_h));
         if axis_hint == "horizontal" || axis_hint == "vertical" {
             self.motion_axis = axis_hint.to_string();
         }
@@ -1731,21 +1752,37 @@ impl CrateAccuracyRegulator {
             for (c_idx, cr) in segmented_crates.iter().enumerate() {
                 let c_box = cr.bbox;
                 let (cx, cy) = cr.center;
-                let c_diag = ((c_box[2] - c_box[0]) as f64)
-                    .hypot((c_box[3] - c_box[1]) as f64)
-                    .max(40.0);
+                if !cx.is_finite()
+                    || !cy.is_finite()
+                    || c_box[2] <= c_box[0]
+                    || c_box[3] <= c_box[1]
+                {
+                    continue;
+                }
+                let c_diag = ((c_box[2] as f64 - c_box[0] as f64)
+                    .hypot(c_box[3] as f64 - c_box[1] as f64))
+                .max(40.0);
+                if !c_diag.is_finite() {
+                    continue;
+                }
 
                 for (t_col, &tid) in track_ids.iter().enumerate() {
                     let tr = &self.tracks[&tid];
                     let pred_box = predicted_boxes[&tid];
-                    let pred_cx = (pred_box[0] + pred_box[2]) as f64 / 2.0;
-                    let pred_cy = (pred_box[1] + pred_box[3]) as f64 / 2.0;
+                    let pred_cx = (pred_box[0] as f64 + pred_box[2] as f64) * 0.5;
+                    let pred_cy = (pred_box[1] as f64 + pred_box[3] as f64) * 0.5;
 
                     let iou = Self::compute_iou(c_box, pred_box).max(Self::compute_iou(c_box, tr.bbox));
                     let dist = (cx - pred_cx).hypot(cy - pred_cy);
                     let norm_dist = dist / c_diag;
-                    if iou >= self.iou_thresh || norm_dist <= 0.45 {
-                        cost_mat[c_idx * n_tracks + t_col] = (1.0 - iou) + 0.5 * norm_dist.min(1.0);
+                    if iou.is_finite()
+                        && norm_dist.is_finite()
+                        && (iou >= self.iou_thresh || norm_dist <= 0.45)
+                    {
+                        let cost = (1.0 - iou) + 0.5 * norm_dist.min(1.0);
+                        if cost.is_finite() {
+                            cost_mat[c_idx * n_tracks + t_col] = cost;
+                        }
                     }
                 }
             }
@@ -1769,21 +1806,33 @@ impl CrateAccuracyRegulator {
             let tid = if let Some(&matched_tid) = crate_to_tid.get(&c_idx) {
                 let tr = self.tracks.get_mut(&matched_tid).unwrap();
                 let gap = (tr.frames_since_seen + 1).max(1) as f64;
-                let raw_dx = (cx - tr.center.0) / gap;
-                let raw_dy = (cy - tr.center.1) / gap;
+                let raw_dx = if cx.is_finite() && tr.center.0.is_finite() {
+                    (cx - tr.center.0) / gap
+                } else {
+                    0.0
+                };
+                let raw_dy = if cy.is_finite() && tr.center.1.is_finite() {
+                    (cy - tr.center.1) / gap
+                } else {
+                    0.0
+                };
                 let disp = raw_dx.hypot(raw_dy);
-                displacements.push(disp);
-                vectors.push((raw_dx, raw_dy));
+                if disp.is_finite() {
+                    displacements.push(disp);
+                    vectors.push((raw_dx, raw_dy));
+                }
 
-                if let Some(kf) = &mut tr.kf {
-                    kf.update(c_box);
-                    tr.velocity = kf.velocity();
-                } else if tr.frames_seen >= 1 {
-                    let alpha = 0.45;
-                    tr.velocity = (
-                        alpha * raw_dx + (1.0 - alpha) * tr.velocity.0,
-                        alpha * raw_dy + (1.0 - alpha) * tr.velocity.1,
-                    );
+                if c_box[2] > c_box[0] && c_box[3] > c_box[1] {
+                    if let Some(kf) = &mut tr.kf {
+                        kf.update(c_box);
+                        tr.velocity = kf.velocity();
+                    } else if tr.frames_seen >= 1 {
+                        let alpha = 0.45;
+                        tr.velocity = (
+                            alpha * raw_dx + (1.0 - alpha) * tr.velocity.0,
+                            alpha * raw_dy + (1.0 - alpha) * tr.velocity.1,
+                        );
+                    }
                 }
 
                 if axis_hint == "auto" && disp >= 1.5 {

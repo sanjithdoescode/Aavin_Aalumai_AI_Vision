@@ -503,9 +503,19 @@ pub fn segment_crates_and_packets(
     raw_frame_bgr: Option<&BgrImage>,
     predicted_centers: Option<&[(i64, (f64, f64))]>,
 ) -> Vec<SegmentedCrate> {
+    if img_w < 2 || img_h < 2 {
+        return Vec::new();
+    }
     let mut raw_crates = Vec::new();
     let mut raw_packets = Vec::new();
-    for i in 0..boxes.len() {
+    for i in 0..boxes.len().min(scores.len()).min(classes.len()) {
+        if !scores[i].is_finite()
+            || !boxes[i].iter().all(|v| v.is_finite())
+            || boxes[i][2] <= boxes[i][0]
+            || boxes[i][3] <= boxes[i][1]
+        {
+            continue;
+        }
         let cl = classes[i];
         if is_crate_class(cl) {
             raw_crates.push((boxes[i], scores[i], cl));

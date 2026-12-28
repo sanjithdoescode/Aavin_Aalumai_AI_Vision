@@ -628,6 +628,7 @@ CLASS_NAME_MAP = {
 class ProductionState:
     def __init__(self):
         self.lock = threading.RLock()
+        self.settings_update_lock = threading.Lock()
         self.shift_start = datetime.now()
         
         # Overall KPIs
@@ -1863,7 +1864,7 @@ class CrateAccuracyRegulator:
             box = [int(v) for v in (tr.kf.get_bbox() if tr.kf is not None else tr.bbox)]
             cx = int((box[0] + box[2]) * 0.5)
             cy = int((box[1] + box[3]) * 0.5)
-            if tr.is_passed_locked:
+            if tr.is_passed_locked or tr.is_logged or tr.locked_result is not None:
                 locked_boxes.append(box)
             if tr.locked_result and tr.locked_result.get("dominant_id") not in (None, "none", "empty_crate"):
                 dom_hints[(cx, cy)] = str(tr.locked_result["dominant_id"])
@@ -3958,6 +3959,12 @@ class VideoCameraStream:
                 # 3. Run AI Model Inference directly on GPU (working resolution <= 1280px wide)
                 t0 = time.perf_counter()
                 locked_pass_boxes, track_dom_hints = self.accuracy_regulator.get_locked_and_dom_hints()
+                cfg_axis = str(getattr(state, "conveyor_axis", "auto")).lower()
+                refine_axis = (
+                    cfg_axis
+                    if cfg_axis in ("horizontal", "vertical")
+                    else ("horizontal" if source_type == "cctv" else str(self.accuracy_regulator.motion_axis))
+                )
                 boxes, scores, classes = ai_engine.predict_bgr(frame, state.confidence_threshold)
                 boxes, scores, classes = self._refine_small_crates(
                     frame,
@@ -3970,6 +3977,8 @@ class VideoCameraStream:
                     locked_pass_boxes=locked_pass_boxes,
                     track_dom_hints=track_dom_hints,
                     allow_tta=should_allow_tta(processed_frame_idx),
+                    roi_margin=float(state.roi_margin),
+                    motion_axis=refine_axis,
                 )
                 latency_ms = (time.perf_counter() - t0) * 1000.0
                 ai_engine.record_latency(latency_ms)
@@ -4077,6 +4086,41 @@ class VideoCameraStream:
         sse_broker.publish("tick", build_stats_payload())
 
     @staticmethod
+    def _is_candidate_in_roi(
+        cb: np.ndarray,
+        img_w: int,
+        img_h: int,
+        roi_margin: float = 0.20,
+        motion_axis: str = "auto",
+    ) -> bool:
+        fw = float(max(1, int(img_w)))
+        fh = float(max(1, int(img_h)))
+        cx = (float(cb[0]) + float(cb[2])) * 0.5
+        cy = (float(cb[1]) + float(cb[3])) * 0.5
+        rm = float(roi_margin)
+        if not np.isfinite(rm):
+            rm = 0.20
+        rm = max(0.08, min(0.35, rm))
+        mx = float(max(24, int(fw * 0.045)))
+        my = float(max(20, int(fh * 0.045)))
+        clipped_x = float(cb[0]) <= mx or float(cb[2]) >= fw - mx
+        clipped_y = float(cb[1]) <= my or float(cb[3]) >= fh - my
+        axis = str(motion_axis).lower()
+        if axis == "horizontal":
+            return (rm * fw <= cx <= (1.0 - rm) * fw) and not clipped_x
+        if axis == "vertical":
+            return (rm * fh <= cy <= (1.0 - rm) * fh) and not clipped_y
+        bw = max(1.0, float(cb[2] - cb[0]))
+        bh = max(1.0, float(cb[3] - cb[1]))
+        if bw >= 0.72 * fw and bh >= 0.72 * fh:
+            return (0.15 * fw <= cx <= 0.85 * fw) and (0.15 * fh <= cy <= 0.85 * fh)
+        return (
+            rm * fw <= cx <= (1.0 - rm) * fw
+            and rm * fh <= cy <= (1.0 - rm) * fh
+            and not (clipped_x or clipped_y)
+        )
+
+    @staticmethod
     def _refine_small_crates(
         frame_bgr: np.ndarray,
         boxes: np.ndarray,
@@ -4089,6 +4133,8 @@ class VideoCameraStream:
         locked_pass_boxes: Optional[List[List[int]]] = None,
         track_dom_hints: Optional[Dict[Tuple[int, int], str]] = None,
         allow_tta: bool = True,
+        roi_margin: float = 0.20,
+        motion_axis: str = "auto",
     ) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
         """Run high-res crate-crop Pass 2 on active un-passed ROI crates with glare/TTA recovery."""
         if (
@@ -4181,8 +4227,6 @@ class VideoCameraStream:
             return best_dom
 
         # Select unclipped active ROI crates for high-resolution Pass-2 crop inference
-        edge_x = max(16.0, img_w * 0.03)
-        edge_y = max(16.0, img_h * 0.03)
         candidates: List[Tuple[int, float, int]] = []
         crate_dom_hints: Dict[int, Optional[str]] = {}
         for ci in crate_indices:
@@ -4195,7 +4239,9 @@ class VideoCameraStream:
                 continue
             if cw < 0.10 * img_w or ch < 0.10 * img_h:
                 continue
-            if cb[0] <= edge_x or cb[2] >= img_w - edge_x or cb[1] <= edge_y or cb[3] >= img_h - edge_y:
+            if not VideoCameraStream._is_candidate_in_roi(
+                cb, img_w, img_h, roi_margin=roi_margin, motion_axis=motion_axis
+            ):
                 continue
             if _is_crate_passed_locked(cb):
                 continue
@@ -6290,7 +6336,7 @@ def update_settings():
         raw_m = data["roi_margin"]
         if isinstance(raw_m, bool) or not isinstance(raw_m, (int, float)) or not bool(np.isfinite(float(raw_m))):
             return jsonify({"success": False, "message": "Invalid non-finite roi_margin"}), 400
-        parsed_roi = max(0.08, min(0.35, float(raw_m)))
+        parsed_roi = round(max(0.08, min(0.35, float(raw_m))), 4)
     if "auto_log_enabled" in data:
         if not isinstance(data["auto_log_enabled"], bool):
             return jsonify({"success": False, "message": "auto_log_enabled must be a boolean"}), 400
@@ -6313,63 +6359,67 @@ def update_settings():
         db_pairs.append(("roi_margin", f"{parsed_roi:.4f}"))
 
     unlock_needed = False
-    with state.lock:
-        if db_pairs:
-            try:
-                db.set_settings_batch(db_pairs)
-            except sqlite3.Error as e:
-                print(f"[Settings DB Persist Error]: {e}")
-                return jsonify({
-                    "success": False,
-                    "durable_settings_saved": False,
-                    "message": "Could not persist settings to database",
-                }), 503
+    settings_lock = getattr(state, "settings_update_lock", None)
+    if settings_lock is None:
+        settings_lock = state.lock
+    with settings_lock:
+        with state.lock:
+            if db_pairs:
+                try:
+                    db.set_settings_batch(db_pairs)
+                except sqlite3.Error as e:
+                    print(f"[Settings DB Persist Error]: {e}")
+                    return jsonify({
+                        "success": False,
+                        "durable_settings_saved": False,
+                        "message": "Could not persist settings to database",
+                    }), 503
 
-        prev_effective = bool(state.error_correction_enabled) and not bool(state.strict_counting)
-        if parsed_conf is not None:
-            state.confidence_threshold = parsed_conf
-        if parsed_autolog is not None:
-            state.auto_log_enabled = parsed_autolog
-        if parsed_strict is not None:
-            state.strict_counting = parsed_strict
-        if parsed_ec is not None:
-            state.error_correction_enabled = parsed_ec
-        if parsed_roi is not None:
-            state.roi_margin = parsed_roi
-        state.settings_revision = int(getattr(state, "settings_revision", 0)) + 1
-        rev = state.settings_revision
-        new_effective = bool(state.error_correction_enabled) and not bool(state.strict_counting)
-        unlock_needed = prev_effective and not new_effective
+            prev_effective = bool(state.error_correction_enabled) and not bool(state.strict_counting)
+            if parsed_conf is not None:
+                state.confidence_threshold = parsed_conf
+            if parsed_autolog is not None:
+                state.auto_log_enabled = parsed_autolog
+            if parsed_strict is not None:
+                state.strict_counting = parsed_strict
+            if parsed_ec is not None:
+                state.error_correction_enabled = parsed_ec
+            if parsed_roi is not None:
+                state.roi_margin = parsed_roi
+            state.settings_revision = int(getattr(state, "settings_revision", 0)) + 1
+            rev = state.settings_revision
+            new_effective = bool(state.error_correction_enabled) and not bool(state.strict_counting)
+            unlock_needed = prev_effective and not new_effective
 
-    if unlock_needed:
-        with camera_stream.switch_lock:
-            camera_stream.accuracy_regulator.unlock_tolerance_tracks()
+        if unlock_needed:
+            with camera_stream.switch_lock:
+                camera_stream.accuracy_regulator.unlock_tolerance_tracks()
 
-    success = True
-    msg = "Settings updated successfully"
-    source_switched = None
-    if "camera_index" in data:
-        success, msg = camera_stream.switch_source(data["camera_index"])
-        source_switched = bool(success)
+        success = True
+        msg = "Settings updated successfully"
+        source_switched = None
+        if "camera_index" in data:
+            success, msg = camera_stream.switch_source(data["camera_index"])
+            source_switched = bool(success)
 
-    return jsonify({
-        "success": success,
-        "durable_settings_saved": True,
-        "source_switched": source_switched,
-        "settings_revision": rev,
-        "message": msg,
-        "settings": {
-            "confidence_threshold": state.confidence_threshold,
-            "auto_log_enabled": state.auto_log_enabled,
-            "strict_counting": state.strict_counting,
-            "error_correction_enabled": state.error_correction_enabled,
-            "effective_error_correction": bool(state.error_correction_enabled and not state.strict_counting),
-            "roi_margin": state.roi_margin,
-            "conveyor_axis": state.conveyor_axis,
-            "belt_direction": state.belt_direction,
-            "camera_index": state.camera_index,
-        }
-    }), (200 if success else 400)
+        return jsonify({
+            "success": success,
+            "durable_settings_saved": True,
+            "source_switched": source_switched,
+            "settings_revision": rev,
+            "message": msg,
+            "settings": {
+                "confidence_threshold": state.confidence_threshold,
+                "auto_log_enabled": state.auto_log_enabled,
+                "strict_counting": state.strict_counting,
+                "error_correction_enabled": state.error_correction_enabled,
+                "effective_error_correction": bool(state.error_correction_enabled and not state.strict_counting),
+                "roi_margin": state.roi_margin,
+                "conveyor_axis": state.conveyor_axis,
+                "belt_direction": state.belt_direction,
+                "camera_index": state.camera_index,
+            }
+        }), (200 if success else 400)
 
 
 @app.route("/api/booth", methods=["GET", "POST"])

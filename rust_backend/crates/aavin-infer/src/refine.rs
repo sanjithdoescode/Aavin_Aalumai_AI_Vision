@@ -769,4 +769,19 @@ mod tests {
             select_candidates(&inside, w, h, &locked_far, &hints, 1, 0.20, MotionAxis::Auto);
         assert_eq!(sel.len(), 1, "non-overlapping locked track must not block active crate");
     }
+
+    #[test]
+    fn bug15_candidate_selection_boundary_trace() {
+        let hints = BTreeMap::new();
+        // Horizontal 1280x720: [50, 150, 350, 430] is clipped at left 4.5% edge (57.6) and cx=200 < 256
+        let edge_box = crate_det(vec![[50.0, 150.0, 350.0, 430.0]]);
+        let (_, _, _, _, _, sel) =
+            select_candidates(&edge_box, 1280, 720, &[], &hints, 1, 0.20, MotionAxis::Horizontal);
+        assert!(sel.is_empty(), "[50,150,350,430] must fail horizontal edge & ROI band check");
+
+        let center_box = crate_det(vec![[450.0, 150.0, 750.0, 450.0]]);
+        let (_, _, _, _, _, sel_ok) =
+            select_candidates(&center_box, 1280, 720, &[], &hints, 1, 0.20, MotionAxis::Horizontal);
+        assert_eq!(sel_ok.len(), 1);
+    }
 }
