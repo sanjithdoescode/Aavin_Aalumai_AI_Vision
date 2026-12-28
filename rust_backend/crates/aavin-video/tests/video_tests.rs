@@ -926,3 +926,50 @@ async fn bug11_session_fence_blocks_stale_frames_and_gates_zero_subscribers() {
     drop(sub_new);
     enc.stop();
 }
+
+#[tokio::test]
+async fn perf10_mjpeg_encoder_tracks_metrics_and_reuses_worker_buffer() {
+    use aavin_core::BgrImage;
+
+    let mut enc = MjpegEncoder::start(DEFAULT_JPEG_QUALITY).expect("start MjpegEncoder");
+    let hub = enc.hub();
+    let mut sub = hub.subscribe();
+    let img = Arc::new(BgrImage::new(640, 480, 96));
+
+    // Rapidly submit several frames for session 1 so drop-oldest mailbox backpressure triggers
+    // and ensure a stale session 0 submission increments superseded_drops.
+    enc.submit_for_session(Arc::clone(&img), Instant::now(), 0);
+    for _ in 0..8 {
+        enc.submit_for_session(Arc::clone(&img), Instant::now(), 1);
+    }
+
+    let frame = tokio::time::timeout(Duration::from_secs(2), sub.recv())
+        .await
+        .expect("encoded frame timeout")
+        .expect("encoded frame");
+    assert_eq!(frame.session_id, 1);
+    assert!(frame.bytes.starts_with(&[0xff, 0xd8]));
+    assert!(frame.bytes.ends_with(&[0xff, 0xd9]));
+
+    // Verify zero-copy subslice relationship: `bytes` resides directly inside `multipart_chunk`
+    // immediately before the trailing `\r\n`.
+    let chunk_start = frame.multipart_chunk.as_ptr() as usize;
+    let chunk_end = chunk_start + frame.multipart_chunk.len();
+    let bytes_start = frame.bytes.as_ptr() as usize;
+    let bytes_end = bytes_start + frame.bytes.len();
+    assert!(
+        bytes_start > chunk_start && bytes_end + 2 == chunk_end,
+        "frame.bytes must be an interior zero-copy subslice of frame.multipart_chunk"
+    );
+
+    let metrics = enc.metrics();
+    assert!(metrics.encoded_frames >= 1);
+    assert_eq!(metrics.encode_errors, 0);
+    assert!(metrics.superseded_drops >= 1);
+    assert_eq!(metrics.last_jpeg_bytes, frame.bytes.len());
+    assert!(metrics.total_jpeg_bytes >= frame.bytes.len() as u64);
+    assert!(hub.metrics().published_frames >= 1);
+
+    drop(sub);
+    enc.stop();
+}

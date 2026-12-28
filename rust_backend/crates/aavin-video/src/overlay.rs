@@ -317,41 +317,52 @@ impl HudRenderer {
             }
 
             if c.is_active {
-                let tid_str = c
-                    .track_id
-                    .map(|id| format!("#{id} "))
-                    .unwrap_or_default();
-                let act_prefix = if c.is_passed_locked {
-                    format!("PASS LOCKED {tid_str}")
-                } else {
-                    format!("ACTIVE {tid_str}")
-                };
-                let label = format!(
-                    "[{act_prefix}] {}: {} Pkts | {}",
-                    c.dominant_name, c.verified_packets, c.verdict
-                );
-                let (lw, lh) = self.measure_text(false, 13.0, &label);
-                let lbl_y = (hud_h as i32 + lh + 4).max(by1 - 6);
-                {
-                    let mut img = make_bgr_canvas(frame);
-                    fill_rect_clamped(
-                        &mut img,
-                        bx1,
-                        lbl_y - lh - 4,
-                        bx1 + lw + 8,
-                        lbl_y + 4,
-                        color,
-                    );
-                }
-                self.draw_text_with_cache(
-                    &mut cache,
-                    frame,
-                    false,
-                    13.0,
-                    bx1 + 4,
-                    lbl_y,
-                    &label,
-                    [255, 255, 255],
+                with_hud_text_scratch(
+                    |s| {
+                        let _ = std::fmt::Write::write_str(
+                            s,
+                            if c.is_passed_locked {
+                                "[PASS LOCKED "
+                            } else {
+                                "[ACTIVE "
+                            },
+                        );
+                        if let Some(id) = c.track_id {
+                            let _ = std::fmt::Write::write_fmt(s, format_args!("#{id} "));
+                        }
+                        let _ = std::fmt::Write::write_fmt(
+                            s,
+                            format_args!(
+                                "] {}: {} Pkts | {}",
+                                c.dominant_name, c.verified_packets, c.verdict
+                            ),
+                        );
+                    },
+                    |label| {
+                        let (lw, lh) = self.measure_text(false, 13.0, label);
+                        let lbl_y = (hud_h as i32 + lh + 4).max(by1 - 6);
+                        {
+                            let mut img = make_bgr_canvas(frame);
+                            fill_rect_clamped(
+                                &mut img,
+                                bx1,
+                                lbl_y - lh - 4,
+                                bx1 + lw + 8,
+                                lbl_y + 4,
+                                color,
+                            );
+                        }
+                        self.draw_text_with_cache(
+                            &mut cache,
+                            frame,
+                            false,
+                            13.0,
+                            bx1 + 4,
+                            lbl_y,
+                            label,
+                            [255, 255, 255],
+                        );
+                    },
                 );
 
                 for p in &c.packets {
@@ -362,63 +373,81 @@ impl HudRenderer {
                     let p_info = variant_by_class(p.class_id).unwrap_or(&VARIANTS[2]);
                     let p_col = p_info.color_bgr;
                     let tag = p_info.name.split_whitespace().next().unwrap_or("Pkt");
-                    let p_txt = format!("{tag} {:.2}", p.score);
-                    let (tw, th) = self.measure_text(false, 10.8, &p_txt);
-                    {
-                        let mut img = make_bgr_canvas(frame);
-                        draw_thick_rect(&mut img, px1, py1, px2, py2, p_col, 2);
-                        fill_rect_clamped(
-                            &mut img,
-                            px1,
-                            py1,
-                            px1 + tw + 4,
-                            py1 + th + 4,
-                            p_col,
-                        );
-                    }
-                    self.draw_text_with_cache(
-                        &mut cache,
-                        frame,
-                        false,
-                        10.8,
-                        px1 + 2,
-                        py1 + th + 1,
-                        &p_txt,
-                        [255, 255, 255],
+                    with_hud_text_scratch(
+                        |s| {
+                            let _ = std::fmt::Write::write_fmt(
+                                s,
+                                format_args!("{tag} {:.2}", p.score),
+                            );
+                        },
+                        |p_txt| {
+                            let (tw, th) = self.measure_text(false, 10.8, p_txt);
+                            {
+                                let mut img = make_bgr_canvas(frame);
+                                draw_thick_rect(&mut img, px1, py1, px2, py2, p_col, 2);
+                                fill_rect_clamped(
+                                    &mut img,
+                                    px1,
+                                    py1,
+                                    px1 + tw + 4,
+                                    py1 + th + 4,
+                                    p_col,
+                                );
+                            }
+                            self.draw_text_with_cache(
+                                &mut cache,
+                                frame,
+                                false,
+                                10.8,
+                                px1 + 2,
+                                py1 + th + 1,
+                                p_txt,
+                                [255, 255, 255],
+                            );
+                        },
                     );
                 }
             } else {
-                let q_lbl = format!(
-                    "[{}] {}: {} Pkts",
-                    c.gate_status, c.dominant_name, c.verified_packets
-                );
-                let (lw, lh) = self.measure_text(false, 12.0, &q_lbl);
-                let lbl_y = (hud_h as i32 + lh + 4).max(by1 - 6);
-                let (q_bg, q_fg) = if c.is_passed_locked {
-                    ([16, 160, 24], [255, 255, 255])
-                } else {
-                    ([51, 65, 85], [226, 232, 240])
-                };
-                {
-                    let mut img = make_bgr_canvas(frame);
-                    fill_rect_clamped(
-                        &mut img,
-                        bx1,
-                        lbl_y - lh - 4,
-                        bx1 + lw + 6,
-                        lbl_y + 4,
-                        q_bg,
-                    );
-                }
-                self.draw_text_with_cache(
-                    &mut cache,
-                    frame,
-                    false,
-                    12.0,
-                    bx1 + 3,
-                    lbl_y,
-                    &q_lbl,
-                    q_fg,
+                with_hud_text_scratch(
+                    |s| {
+                        let _ = std::fmt::Write::write_fmt(
+                            s,
+                            format_args!(
+                                "[{}] {}: {} Pkts",
+                                c.gate_status, c.dominant_name, c.verified_packets
+                            ),
+                        );
+                    },
+                    |q_lbl| {
+                        let (lw, lh) = self.measure_text(false, 12.0, q_lbl);
+                        let lbl_y = (hud_h as i32 + lh + 4).max(by1 - 6);
+                        let (q_bg, q_fg) = if c.is_passed_locked {
+                            ([16, 160, 24], [255, 255, 255])
+                        } else {
+                            ([51, 65, 85], [226, 232, 240])
+                        };
+                        {
+                            let mut img = make_bgr_canvas(frame);
+                            fill_rect_clamped(
+                                &mut img,
+                                bx1,
+                                lbl_y - lh - 4,
+                                bx1 + lw + 6,
+                                lbl_y + 4,
+                                q_bg,
+                            );
+                        }
+                        self.draw_text_with_cache(
+                            &mut cache,
+                            frame,
+                            false,
+                            12.0,
+                            bx1 + 3,
+                            lbl_y,
+                            q_lbl,
+                            q_fg,
+                        );
+                    },
                 );
 
                 let mut img = make_bgr_canvas(frame);
@@ -456,52 +485,73 @@ impl HudRenderer {
             fill_rect_clamped(&mut img, wi - 180, 8, wi - 10, 46, motion_bg);
         }
 
-        let title = format!("AAVIN VISION: {}", input.verdict);
-        self.draw_text_with_cache(
-            &mut cache,
-            frame,
-            true,
-            16.5,
-            12,
-            24,
-            &title,
-            [255, 255, 255],
+        with_hud_text_scratch(
+            |s| {
+                let _ = std::fmt::Write::write_fmt(s, format_args!("AAVIN VISION: {}", input.verdict));
+            },
+            |title| {
+                self.draw_text_with_cache(
+                    &mut cache,
+                    frame,
+                    true,
+                    16.5,
+                    12,
+                    24,
+                    title,
+                    [255, 255, 255],
+                );
+            },
         );
 
-        let crate_count_str = if input.crates.len() > 1 {
-            format!(" | Total Crates in View: {}", input.crates.len())
-        } else {
-            String::new()
-        };
-        let breakdown = format!(
-            "Crate: {} pkts | Vol: {:.1}L | Val: Rs.{:.0} | Latency: {:.1}ms{}",
-            input.verified_packets,
-            input.verified_liters,
-            input.verified_value,
-            input.latency_ms,
-            crate_count_str
-        );
-        self.draw_text_with_cache(
-            &mut cache,
-            frame,
-            false,
-            12.0,
-            12,
-            46,
-            &breakdown,
-            [226, 232, 240],
+        with_hud_text_scratch(
+            |s| {
+                let _ = std::fmt::Write::write_fmt(
+                    s,
+                    format_args!(
+                        "Crate: {} pkts | Vol: {:.1}L | Val: Rs.{:.0} | Latency: {:.1}ms",
+                        input.verified_packets,
+                        input.verified_liters,
+                        input.verified_value,
+                        input.latency_ms
+                    ),
+                );
+                if input.crates.len() > 1 {
+                    let _ = std::fmt::Write::write_fmt(
+                        s,
+                        format_args!(" | Total Crates in View: {}", input.crates.len()),
+                    );
+                }
+            },
+            |breakdown| {
+                self.draw_text_with_cache(
+                    &mut cache,
+                    frame,
+                    false,
+                    12.0,
+                    12,
+                    46,
+                    breakdown,
+                    [226, 232, 240],
+                );
+            },
         );
 
-        let belt_lbl = format!("BELT: {}", input.conveyor_state);
-        self.draw_text_with_cache(
-            &mut cache,
-            frame,
-            true,
-            13.5,
-            wi - 172,
-            32,
-            &belt_lbl,
-            [255, 255, 255],
+        with_hud_text_scratch(
+            |s| {
+                let _ = std::fmt::Write::write_fmt(s, format_args!("BELT: {}", input.conveyor_state));
+            },
+            |belt_lbl| {
+                self.draw_text_with_cache(
+                    &mut cache,
+                    frame,
+                    true,
+                    13.5,
+                    wi - 172,
+                    32,
+                    belt_lbl,
+                    [255, 255, 255],
+                );
+            },
         );
 
         // 4. Stalled feed banner
@@ -647,6 +697,19 @@ impl HudRenderer {
 fn make_bgr_canvas(frame: &mut BgrImage) -> ImageBuffer<Rgb<u8>, &mut [u8]> {
     ImageBuffer::from_raw(frame.width as u32, frame.height as u32, frame.data.as_mut_slice())
         .expect("BgrImage buffer length matches width * height * 3")
+}
+
+fn with_hud_text_scratch<R>(fill: impl FnOnce(&mut String), use_text: impl FnOnce(&str) -> R) -> R {
+    thread_local! {
+        static HUD_TEXT_SCRATCH: std::cell::RefCell<String> =
+            std::cell::RefCell::new(String::with_capacity(256));
+    }
+    HUD_TEXT_SCRATCH.with(|cell| {
+        let mut scratch = cell.borrow_mut();
+        scratch.clear();
+        fill(&mut scratch);
+        use_text(&scratch)
+    })
 }
 
 fn build_banner_lut(channel: u8, alpha_q: u32, inv_q: u32) -> [u8; 256] {
