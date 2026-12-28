@@ -4,7 +4,7 @@ use std::fs;
 use std::io::ErrorKind;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime};
@@ -105,12 +105,14 @@ pub fn new_snapshot_compressors() -> anyhow::Result<(turbojpeg::Compressor, turb
 
 /// Background disk writer & incremental retention pruner (7 days / 5 GiB) matching `AsyncSnapshotWriter`.
 pub struct AsyncSnapshotWriter {
-    tx: Option<Sender<SnapshotBatchJob>>,
+    tx: Mutex<Option<Sender<SnapshotBatchJob>>>,
     failures: Arc<AtomicUsize>,
     dir_syncs: Arc<AtomicUsize>,
     shutdown: Arc<AtomicBool>,
-    handle: Option<JoinHandle<()>>,
-    pruner_handle: Option<JoinHandle<()>>,
+    writer_done: Arc<(Mutex<bool>, std::sync::Condvar)>,
+    pruner_done: Arc<(Mutex<bool>, std::sync::Condvar)>,
+    handle: Mutex<Option<JoinHandle<()>>>,
+    pruner_handle: Mutex<Option<JoinHandle<()>>>,
 }
 
 pub fn free_disk_bytes(path: &Path) -> Option<u64> {
@@ -519,7 +521,11 @@ fn cleanup_abandoned_partials(dir: &Path) {
 }
 
 impl AsyncSnapshotWriter {
-    pub fn start(snapshot_dir: impl AsRef<Path>, max_age_days: u64, max_bytes: u64) -> Self {
+    pub fn start(
+        snapshot_dir: impl AsRef<Path>,
+        max_age_days: u64,
+        max_bytes: u64,
+    ) -> anyhow::Result<Self> {
         Self::start_with_config(
             snapshot_dir,
             Duration::from_secs(max_age_days.saturating_mul(86_400)),
@@ -533,10 +539,42 @@ impl AsyncSnapshotWriter {
         max_age: Duration,
         max_bytes: u64,
         reconcile_interval: Duration,
-    ) -> Self {
+    ) -> anyhow::Result<Self> {
+        Self::start_with_spawn_control(snapshot_dir, max_age, max_bytes, reconcile_interval, false, false)
+    }
+
+    #[doc(hidden)]
+    pub fn start_with_spawn_failure_for_test(
+        snapshot_dir: impl AsRef<Path>,
+        fail_pruner: bool,
+        fail_writer: bool,
+    ) -> anyhow::Result<Self> {
+        Self::start_with_spawn_control(
+            snapshot_dir,
+            Duration::from_secs(7 * 86_400),
+            5 * 1024 * 1024 * 1024,
+            DEFAULT_RECONCILE_INTERVAL,
+            fail_pruner,
+            fail_writer,
+        )
+    }
+
+    fn start_with_spawn_control(
+        snapshot_dir: impl AsRef<Path>,
+        max_age: Duration,
+        max_bytes: u64,
+        reconcile_interval: Duration,
+        fail_pruner: bool,
+        fail_writer: bool,
+    ) -> anyhow::Result<Self> {
+        use anyhow::Context as _;
         let dir = snapshot_dir.as_ref().to_path_buf();
-        let _ = fs::create_dir_all(&dir);
+        fs::create_dir_all(&dir)
+            .with_context(|| format!("failed to create snapshot directory {}", dir.display()))?;
         cleanup_abandoned_partials(&dir);
+        let _ = new_snapshot_compressors()
+            .context("failed to initialize TurboJPEG snapshot compressors")?;
+
         let (tx, rx) = bounded::<SnapshotBatchJob>(32);
         let (pruner_tx, pruner_rx) = bounded::<PruneEvent>(PRUNER_CHANNEL_CAPACITY);
         let failures = Arc::new(AtomicUsize::new(0));
@@ -548,97 +586,167 @@ impl AsyncSnapshotWriter {
         let shutdown = Arc::new(AtomicBool::new(false));
         let pruner_shutdown = Arc::clone(&shutdown);
         let pruner_dir = dir.clone();
+        let writer_done = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+        let writer_done_worker = Arc::clone(&writer_done);
+        let pruner_done = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+        let pruner_done_worker = Arc::clone(&pruner_done);
 
-        let pruner_handle = thread::Builder::new()
-            .name("SnapshotPruner".to_string())
-            .spawn(move || {
-                run_pruner_loop(
-                    pruner_dir,
-                    pruner_rx,
-                    dirty,
-                    pruner_shutdown,
-                    max_age,
-                    max_bytes,
-                    reconcile_interval,
-                );
-            })
-            .ok();
+        let pruner_handle = if fail_pruner {
+            return Err(anyhow::anyhow!("injected SnapshotPruner spawn failure"));
+        } else {
+            thread::Builder::new()
+                .name("SnapshotPruner".to_string())
+                .spawn(move || {
+                    struct SignalOnDrop(Arc<(Mutex<bool>, std::sync::Condvar)>);
+                    impl Drop for SignalOnDrop {
+                        fn drop(&mut self) {
+                            let mut g = self.0.0.lock().unwrap_or_else(|e| e.into_inner());
+                            *g = true;
+                            self.0.1.notify_all();
+                        }
+                    }
+                    let _signal = SignalOnDrop(pruner_done_worker);
+                    run_pruner_loop(
+                        pruner_dir,
+                        pruner_rx,
+                        dirty,
+                        pruner_shutdown,
+                        max_age,
+                        max_bytes,
+                        reconcile_interval,
+                    );
+                })
+                .context("failed to spawn SnapshotPruner thread")?
+        };
 
-        let handle = thread::Builder::new()
-            .name("SnapshotWriter".to_string())
-            .spawn(move || {
-                let mut comp_snap = turbojpeg::Compressor::new().ok();
-                if let Some(c) = comp_snap.as_mut() {
-                    let _ = c.set_quality(92);
-                }
-                let mut comp_thumb = turbojpeg::Compressor::new().ok();
-                if let Some(c) = comp_thumb.as_mut() {
-                    let _ = c.set_quality(80);
-                }
-
-                while let Ok(job) = rx.recv() {
-                    let has_space = free_disk_bytes(&dir)
-                        .map(|b| b >= 500 * 1024 * 1024)
-                        .unwrap_or(true);
-                    let write_outcome = if has_space {
-                        write_snapshot_batch(
-                            &job.items,
-                            comp_snap.as_mut(),
-                            comp_thumb.as_mut(),
-                            &dir_syncs_worker,
-                        )
-                    } else {
-                        Err(anyhow::anyhow!("snapshot disk reserve reached"))
-                    };
-                    let sizes = match &write_outcome {
-                        Ok(sizes) => Some(sizes.clone()),
-                        Err(_) => {
-                            failures_worker.fetch_add(1, Ordering::Relaxed);
-                            None
+        let (init_tx, init_rx) = bounded::<anyhow::Result<()>>(1);
+        let handle = if fail_writer {
+            shutdown.store(true, Ordering::Release);
+            drop(pruner_tx);
+            let _ = pruner_handle.join();
+            return Err(anyhow::anyhow!("injected SnapshotWriter spawn failure"));
+        } else {
+            match thread::Builder::new()
+                .name("SnapshotWriter".to_string())
+                .spawn(move || {
+                    struct SignalOnDrop(Arc<(Mutex<bool>, std::sync::Condvar)>);
+                    impl Drop for SignalOnDrop {
+                        fn drop(&mut self) {
+                            let mut g = self.0.0.lock().unwrap_or_else(|e| e.into_inner());
+                            *g = true;
+                            self.0.1.notify_all();
+                        }
+                    }
+                    let _signal = SignalOnDrop(writer_done_worker);
+                    let (mut comp_snap, mut comp_thumb) = match new_snapshot_compressors() {
+                        Ok(pair) => {
+                            let _ = init_tx.send(Ok(()));
+                            pair
+                        }
+                        Err(e) => {
+                            let _ = init_tx.send(Err(anyhow::anyhow!(
+                                "failed to initialize snapshot JPEG compressors: {e}"
+                            )));
+                            return;
                         }
                     };
-                    let _ = job.reply.send(write_outcome.map(|_| ()));
 
-                    if let Some(batch_sizes) = sizes {
-                        let mtime = SystemTime::now();
-                        for (item, (snap_size, thumb_size)) in
-                            job.items.into_iter().zip(batch_sizes)
-                        {
-                            let event = PruneEvent {
-                                files: [
-                                    WrittenFile {
-                                        path: item.snap_path,
-                                        mtime,
-                                        size: snap_size,
-                                    },
-                                    WrittenFile {
-                                        path: item.thumb_path,
-                                        mtime,
-                                        size: thumb_size,
-                                    },
-                                ],
-                            };
-                            if pruner_tx.try_send(event).is_err() {
-                                writer_dirty.store(true, Ordering::Release);
+                    while let Ok(job) = rx.recv() {
+                        let has_space = free_disk_bytes(&dir)
+                            .map(|b| b >= 500 * 1024 * 1024)
+                            .unwrap_or(true);
+                        let write_outcome = if has_space {
+                            write_snapshot_batch(
+                                &job.items,
+                                Some(&mut comp_snap),
+                                Some(&mut comp_thumb),
+                                &dir_syncs_worker,
+                            )
+                        } else {
+                            Err(anyhow::anyhow!("snapshot disk reserve reached"))
+                        };
+                        let sizes = match &write_outcome {
+                            Ok(sizes) => Some(sizes.clone()),
+                            Err(_) => {
+                                failures_worker.fetch_add(1, Ordering::Relaxed);
+                                None
+                            }
+                        };
+                        let _ = job.reply.send(write_outcome.map(|_| ()));
+
+                        if let Some(batch_sizes) = sizes {
+                            let mtime = SystemTime::now();
+                            for (item, (snap_size, thumb_size)) in
+                                job.items.into_iter().zip(batch_sizes)
+                            {
+                                let event = PruneEvent {
+                                    files: [
+                                        WrittenFile {
+                                            path: item.snap_path,
+                                            mtime,
+                                            size: snap_size,
+                                        },
+                                        WrittenFile {
+                                            path: item.thumb_path,
+                                            mtime,
+                                            size: thumb_size,
+                                        },
+                                    ],
+                                };
+                                if pruner_tx.try_send(event).is_err() {
+                                    writer_dirty.store(true, Ordering::Release);
+                                }
                             }
                         }
                     }
+                }) {
+                Ok(h) => h,
+                Err(e) => {
+                    shutdown.store(true, Ordering::Release);
+                    let _ = pruner_handle.join();
+                    return Err(e).context("failed to spawn SnapshotWriter thread");
                 }
-            })
-            .ok();
+            }
+        };
 
-        Self {
-            tx: Some(tx),
+        match init_rx.recv() {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => {
+                shutdown.store(true, Ordering::Release);
+                drop(tx);
+                let _ = handle.join();
+                let _ = pruner_handle.join();
+                return Err(e);
+            }
+            Err(e) => {
+                shutdown.store(true, Ordering::Release);
+                drop(tx);
+                let _ = handle.join();
+                let _ = pruner_handle.join();
+                return Err(anyhow::anyhow!(
+                    "SnapshotWriter failed before completing initialization: {e}"
+                ));
+            }
+        }
+
+        Ok(Self {
+            tx: Mutex::new(Some(tx)),
             failures,
             dir_syncs,
             shutdown,
-            handle,
-            pruner_handle,
-        }
+            writer_done,
+            pruner_done,
+            handle: Mutex::new(Some(handle)),
+            pruner_handle: Mutex::new(Some(pruner_handle)),
+        })
     }
 
     pub fn queue_depth(&self) -> usize {
-        self.tx.as_ref().map_or(0, Sender::len)
+        self.tx
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map_or(0, Sender::len)
     }
 
     pub fn failure_count(&self) -> usize {
@@ -647,6 +755,59 @@ impl AsyncSnapshotWriter {
 
     pub fn dir_sync_count(&self) -> usize {
         self.dir_syncs.load(Ordering::Relaxed)
+    }
+
+    /// Stop accepting new snapshot jobs, flush already queued items, and join both
+    /// background threads within `timeout`.
+    pub fn shutdown_and_join(&self, timeout: Duration) -> anyhow::Result<()> {
+        let deadline = Instant::now() + timeout;
+        self.shutdown.store(true, Ordering::Release);
+        {
+            self.tx.lock().unwrap_or_else(|e| e.into_inner()).take();
+        }
+        Self::wait_and_join(
+            &self.writer_done,
+            &self.handle,
+            deadline,
+            "SnapshotWriter",
+        )?;
+        Self::wait_and_join(
+            &self.pruner_done,
+            &self.pruner_handle,
+            deadline,
+            "SnapshotPruner",
+        )?;
+        Ok(())
+    }
+
+    fn wait_and_join(
+        done_flag: &(Mutex<bool>, std::sync::Condvar),
+        handle_slot: &Mutex<Option<JoinHandle<()>>>,
+        deadline: Instant,
+        name: &str,
+    ) -> anyhow::Result<()> {
+        let mut guard = done_flag.0.lock().unwrap_or_else(|e| e.into_inner());
+        while !*guard {
+            let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                anyhow::bail!("{name} shutdown exceeded deadline");
+            };
+            if rem.is_zero() {
+                anyhow::bail!("{name} shutdown exceeded deadline");
+            }
+            let (next_g, wait_res) = done_flag
+                .1
+                .wait_timeout(guard, rem)
+                .unwrap_or_else(|e| e.into_inner());
+            guard = next_g;
+            if wait_res.timed_out() && !*guard {
+                anyhow::bail!("{name} shutdown exceeded deadline");
+            }
+        }
+        drop(guard);
+        if let Some(h) = handle_slot.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            let _ = h.join();
+        }
+        Ok(())
     }
 
     /// Called on the persistence worker, never on the inference thread.
@@ -689,11 +850,16 @@ impl AsyncSnapshotWriter {
         if items.is_empty() {
             return Ok(());
         }
+        let tx = {
+            self.tx
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_ref()
+                .cloned()
+        }
+        .ok_or_else(|| anyhow::anyhow!("snapshot writer stopped"))?;
         let (reply, done) = bounded(1);
-        self.tx
-            .as_ref()
-            .ok_or_else(|| anyhow::anyhow!("snapshot writer stopped"))?
-            .try_send(SnapshotBatchJob { items, reply })
+        tx.try_send(SnapshotBatchJob { items, reply })
             .map_err(|_| anyhow::anyhow!("snapshot writer unavailable or busy"))?;
         done.recv()?
     }
@@ -701,14 +867,7 @@ impl AsyncSnapshotWriter {
 
 impl Drop for AsyncSnapshotWriter {
     fn drop(&mut self) {
-        self.shutdown.store(true, Ordering::Release);
-        self.tx.take();
-        if let Some(h) = self.handle.take() {
-            let _ = h.join();
-        }
-        if let Some(h) = self.pruner_handle.take() {
-            let _ = h.join();
-        }
+        let _ = self.shutdown_and_join(Duration::from_secs(5));
     }
 }
 
@@ -780,7 +939,8 @@ mod tests {
             Duration::from_secs(60),
             max_bytes,
             Duration::from_millis(150),
-        );
+        )
+        .expect("start snapshot writer");
 
         // Stage 6 files of 5 KiB each (30 KiB > 20 KiB cap) outside the `.jpg` filter,
         // then rename them together so a periodic tick cannot prune half the batch early.
@@ -910,7 +1070,8 @@ mod tests {
     #[test]
     fn write_batch_publishes_all_files_with_single_directory_sync() {
         let dir = test_dir("batch_sync");
-        let writer = AsyncSnapshotWriter::start(&dir, 7, 5 * 1024 * 1024 * 1024);
+        let writer = AsyncSnapshotWriter::start(&dir, 7, 5 * 1024 * 1024 * 1024)
+            .expect("start snapshot writer");
         assert_eq!(writer.dir_sync_count(), 0);
 
         let items: Vec<SnapshotBatchItem> = (0..16)

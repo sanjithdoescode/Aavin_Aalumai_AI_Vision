@@ -53,6 +53,7 @@ impl Default for VideoFileConfig {
 
 pub struct VideoFileReader {
     running: Arc<AtomicBool>,
+    finished: Arc<AtomicBool>,
     rx: Receiver<CapturedVideoFrame>,
     decode_mode: Arc<Mutex<String>>,
     loop_epoch: Arc<AtomicU64>,
@@ -61,23 +62,72 @@ pub struct VideoFileReader {
 }
 
 fn probe_codec_and_fps(path: &Path) -> (String, f64) {
-    let out = Command::new("ffprobe")
-        .args([
-            "-v",
-            "error",
-            "-select_streams",
-            "v:0",
-            "-show_entries",
-            "stream=codec_name,r_frame_rate",
-            "-of",
-            "csv=p=0",
-            &path.to_string_lossy(),
-        ])
-        .output();
-    let Ok(out) = out else {
+    probe_codec_and_fps_with_bin_timeout(
+        path,
+        std::ffi::OsStr::new("ffprobe"),
+        Duration::from_secs(3),
+    )
+}
+
+#[doc(hidden)]
+pub fn probe_codec_and_fps_with_bin_timeout(
+    path: &Path,
+    bin: &std::ffi::OsStr,
+    timeout: Duration,
+) -> (String, f64) {
+    let mut cmd = Command::new(bin);
+    cmd.args([
+        "-v",
+        "error",
+        "-select_streams",
+        "v:0",
+        "-show_entries",
+        "stream=codec_name,r_frame_rate",
+        "-of",
+        "csv=p=0",
+    ])
+    .arg(path)
+    .stdout(std::process::Stdio::piped())
+    .stderr(std::process::Stdio::null());
+    let Ok(mut child) = cmd.spawn() else {
         return (String::new(), 25.0);
     };
-    let s = String::from_utf8_lossy(&out.stdout);
+    let stdout_pipe = child.stdout.take();
+    let reader = std::thread::spawn(move || {
+        use std::io::Read as _;
+        let mut buf = Vec::with_capacity(256);
+        if let Some(out) = stdout_pipe {
+            let _ = out.take(64 * 1024).read_to_end(&mut buf);
+        }
+        buf
+    });
+    let deadline = Instant::now() + timeout;
+    let exited_ok = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status.success(),
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = reader.join();
+                    record_gst_diagnostic("ffprobe timed out and was terminated cleanly");
+                    return (String::new(), 25.0);
+                }
+                thread::sleep(Duration::from_millis(15));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = reader.join();
+                return (String::new(), 25.0);
+            }
+        }
+    };
+    let raw = reader.join().unwrap_or_default();
+    if !exited_ok {
+        return (String::new(), 25.0);
+    }
+    let s = String::from_utf8_lossy(&raw);
     let mut parts = s.trim().split(',');
     let codec = parts.next().unwrap_or("").trim().to_ascii_lowercase();
     let fps_str = parts.next().unwrap_or("25/1").trim();
@@ -182,26 +232,68 @@ fn build_file_pipeline_desc(path: &Path, codec: &str, use_nvdec: bool) -> (Strin
     )
 }
 
+const DEFAULT_FILE_NO_PROGRESS_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_EMPTY_FILE_PASSES: u32 = 3;
+
 impl VideoFileReader {
-    pub fn start(path: PathBuf, cfg: VideoFileConfig) -> Self {
+    pub fn start(path: PathBuf, cfg: VideoFileConfig) -> Result<Self> {
+        Self::start_with_spawn_control(path, cfg, DEFAULT_FILE_NO_PROGRESS_TIMEOUT, false)
+    }
+
+    #[doc(hidden)]
+    pub fn start_with_spawn_failure_for_test(path: PathBuf, cfg: VideoFileConfig) -> Result<Self> {
+        Self::start_with_spawn_control(path, cfg, DEFAULT_FILE_NO_PROGRESS_TIMEOUT, true)
+    }
+
+    #[doc(hidden)]
+    pub fn start_with_no_progress_timeout(
+        path: PathBuf,
+        cfg: VideoFileConfig,
+        no_progress_timeout: Duration,
+    ) -> Result<Self> {
+        Self::start_with_spawn_control(path, cfg, no_progress_timeout, false)
+    }
+
+    fn start_with_spawn_control(
+        path: PathBuf,
+        cfg: VideoFileConfig,
+        no_progress_timeout: Duration,
+        fail_spawn: bool,
+    ) -> Result<Self> {
+        gst::init().context("gst::init failed")?;
         let running = Arc::new(AtomicBool::new(true));
+        let finished = Arc::new(AtomicBool::new(false));
         let (tx, rx) = bounded::<CapturedVideoFrame>(4);
         let decode_mode = Arc::new(Mutex::new("PROBING".to_string()));
         let loop_epoch = Arc::new(AtomicU64::new(0));
         let frame_id = Arc::new(AtomicU64::new(0));
 
         let r_run = Arc::clone(&running);
+        let r_fin = Arc::clone(&finished);
         let r_mode = Arc::clone(&decode_mode);
         let r_epoch = Arc::clone(&loop_epoch);
         let r_fid = Arc::clone(&frame_id);
 
+        if fail_spawn {
+            anyhow::bail!("injected VideoFileReader spawn failure");
+        }
+
         let worker = thread::Builder::new()
             .name("VideoFileReader".to_string())
             .spawn(move || {
+                struct MarkFinishedOnDrop(Arc<AtomicBool>);
+                impl Drop for MarkFinishedOnDrop {
+                    fn drop(&mut self) {
+                        self.0.store(true, Ordering::Release);
+                    }
+                }
+                let _fin_guard = MarkFinishedOnDrop(r_fin);
                 let (codec, fps) = probe_codec_and_fps(&path);
                 let frame_interval = Duration::from_secs_f64(1.0 / fps);
                 let mut nvdec_allowed = cfg.prefer_nvdec;
                 let mut loops_done = 0u64;
+                let mut consecutive_empty = 0u32;
+                let mut total_produced = 0u64;
 
                 while r_run.load(Ordering::Acquire) {
                     if let Some(max_l) = cfg.max_loops
@@ -216,12 +308,13 @@ impl VideoFileReader {
                         "VIDEO".to_string()
                     };
 
-                    let produced = run_one_file_pass(
+                    let (produced, pass_had_frames) = run_one_file_pass(
                         &path,
                         &desc,
                         is_nvdec,
                         cfg.paced,
                         frame_interval,
+                        no_progress_timeout,
                         &r_run,
                         &tx,
                         &r_fid,
@@ -230,31 +323,51 @@ impl VideoFileReader {
                     )
                     .unwrap_or_else(|e| {
                         record_gst_diagnostic(format!("VideoFileReader error: {e:#}"));
-                        0
+                        (0, false)
                     });
 
-                    if produced == 0 && nvdec_allowed {
-                        nvdec_allowed = false;
-                        record_gst_diagnostic("NVDEC file pass produced 0 frames; falling back to software decodebin");
+                    total_produced += produced;
+                    if !pass_had_frames {
+                        if nvdec_allowed {
+                            nvdec_allowed = false;
+                            record_gst_diagnostic("NVDEC file pass produced 0 frames; falling back to software decodebin");
+                            continue;
+                        }
+                        consecutive_empty = consecutive_empty.saturating_add(1);
+                        record_gst_diagnostic(format!(
+                            "VideoFileReader pass produced 0 frames ({consecutive_empty}/{MAX_EMPTY_FILE_PASSES})"
+                        ));
+                        if let Some(max_l) = cfg.max_loops {
+                            loops_done = r_epoch.fetch_add(1, Ordering::AcqRel) + 1;
+                            if loops_done >= max_l || consecutive_empty >= MAX_EMPTY_FILE_PASSES {
+                                break;
+                            }
+                        } else if total_produced == 0 && consecutive_empty >= MAX_EMPTY_FILE_PASSES {
+                            r_epoch.fetch_max(1, Ordering::AcqRel);
+                            break;
+                        }
+                        sleep_interruptible(&r_run, Duration::from_millis(100));
                         continue;
                     }
-                    if produced == 0 {
-                        thread::sleep(Duration::from_millis(50));
-                        continue;
-                    }
+                    consecutive_empty = 0;
                     loops_done = r_epoch.fetch_add(1, Ordering::AcqRel) + 1;
                 }
             })
-            .ok();
+            .context("failed to spawn VideoFileReader thread")?;
 
-        Self {
+        Ok(Self {
             running,
+            finished,
             rx,
             decode_mode,
             loop_epoch,
             frame_id,
-            worker,
-        }
+            worker: Some(worker),
+        })
+    }
+
+    pub fn is_finished(&self) -> bool {
+        self.finished.load(Ordering::Acquire)
     }
 
     pub fn next_frame(&self, timeout: Duration) -> Option<CapturedVideoFrame> {
@@ -279,6 +392,18 @@ impl VideoFileReader {
         if let Some(h) = self.worker.take() {
             let _ = h.join();
         }
+        while self.rx.try_recv().is_ok() {}
+    }
+}
+
+fn sleep_interruptible(running: &AtomicBool, dur: Duration) {
+    let deadline = Instant::now() + dur;
+    while running.load(Ordering::Acquire) {
+        let now = Instant::now();
+        if now >= deadline {
+            break;
+        }
+        thread::sleep((deadline - now).min(Duration::from_millis(25)));
     }
 }
 
@@ -295,12 +420,13 @@ fn run_one_file_pass(
     is_nvdec: bool,
     paced: bool,
     frame_interval: Duration,
+    no_progress_timeout: Duration,
     running: &AtomicBool,
     tx: &Sender<CapturedVideoFrame>,
     frame_id: &AtomicU64,
     loop_epoch: &AtomicU64,
     max_loops: Option<u64>,
-) -> Result<u64> {
+) -> Result<(u64, bool)> {
     gst::init().context("gst::init failed")?;
     let pipeline = gst::parse::launch(desc)
         .with_context(|| format!("parse file pipeline: {desc}"))?
@@ -315,9 +441,20 @@ fn run_one_file_pass(
         .map_err(|_| anyhow::anyhow!("not an appsink"))?;
     let bus = pipeline.bus().context("missing bus")?;
 
+    struct PipelineResetGuard(gst::Pipeline);
+    impl Drop for PipelineResetGuard {
+        fn drop(&mut self) {
+            let _ = self.0.set_state(gst::State::Null);
+        }
+    }
+    let _reset_guard = PipelineResetGuard(pipeline.clone());
+
     pipeline.set_state(gst::State::Playing)?;
     let mut produced = 0u64;
+    let mut total_in_pass = 0u64;
+    let mut had_any_frame = false;
     let mut next_emit = Instant::now();
+    let mut last_progress = Instant::now();
 
     while running.load(Ordering::Acquire) {
         while let Some(msg) = bus.pop_filtered(&[gst::MessageType::Error]) {
@@ -325,7 +462,7 @@ fn run_one_file_pass(
                 gst::MessageView::Error(err) => {
                     record_gst_diagnostic(format!("[file-gst-error] {}", err.error()));
                     let _ = pipeline.set_state(gst::State::Null);
-                    return Ok(produced);
+                    return Ok((total_in_pass, had_any_frame));
                 }
                 _ => {}
             }
@@ -343,7 +480,14 @@ fn run_one_file_pass(
                 }
                 loop_epoch.store(next, Ordering::Release);
                 next_emit = Instant::now();
+                last_progress = Instant::now();
                 produced = 0;
+            } else if last_progress.elapsed() >= no_progress_timeout {
+                record_gst_diagnostic(
+                    "VideoFileReader stalled with no frame progress; resetting pipeline",
+                );
+                let _ = pipeline.set_state(gst::State::Null);
+                return Ok((total_in_pass, had_any_frame));
             }
             continue;
         };
@@ -409,13 +553,16 @@ fn run_one_file_pass(
                 Err(crossbeam_channel::SendTimeoutError::Timeout(returned)) => msg = returned,
                 Err(crossbeam_channel::SendTimeoutError::Disconnected(_)) => {
                     let _ = pipeline.set_state(gst::State::Null);
-                    return Ok(produced);
+                    return Ok((total_in_pass, had_any_frame));
                 }
             }
         }
+        last_progress = Instant::now();
         produced += 1;
+        total_in_pass += 1;
+        had_any_frame = true;
     }
 
     let _ = pipeline.set_state(gst::State::Null);
-    Ok(produced)
+    Ok((total_in_pass, had_any_frame))
 }

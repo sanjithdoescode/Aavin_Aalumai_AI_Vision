@@ -122,7 +122,8 @@ fn rtsp_reconnect_and_watchdog_stress() {
             reconnect_delay: Duration::from_millis(120),
             use_h264: false,
         },
-    );
+    )
+    .expect("start GstRTSPReader");
     let deadline = Instant::now() + Duration::from_secs(8);
     while Instant::now() < deadline && reader.telemetry().reconnect_count < 2 {
         thread::sleep(Duration::from_millis(50));
@@ -170,7 +171,8 @@ fn rtsp_reconnect_and_watchdog_stress() {
             reconnect_delay: Duration::from_millis(120),
             use_h264: false,
         },
-    );
+    )
+    .expect("start GstRTSPReader watchdog");
     let wd_deadline = Instant::now() + Duration::from_secs(10);
     while Instant::now() < wd_deadline && wd_reader.telemetry().reconnect_count < 2 {
         thread::sleep(Duration::from_millis(50));
@@ -283,7 +285,7 @@ fn simulation_hud_overlay_and_turbojpeg_gating() {
     assert_eq!(&one_shot[one_shot.len() - 2..], &[0xFF, 0xD9]);
 
     // Subscriber-gated MjpegEncoder check
-    let mut enc = MjpegEncoder::start(DEFAULT_JPEG_QUALITY);
+    let mut enc = MjpegEncoder::start(DEFAULT_JPEG_QUALITY).expect("start MjpegEncoder");
     let hub = enc.hub();
     assert_eq!(hub.subscriber_count(), 0);
     assert!(!enc.submit_if_needed(&overlaid, Instant::now(), false));
@@ -329,7 +331,8 @@ fn video_file_5mp_nvdec_multi_loop_soak() {
             max_loops: Some(max_loops),
             prefer_nvdec: true,
         },
-    );
+    )
+    .expect("start VideoFileReader");
 
     let mut frames_per_loop = vec![0usize; max_loops as usize];
     let mut rss_per_loop = vec![0u64; max_loops as usize];
@@ -588,4 +591,251 @@ async fn jpeg_stream_hub_watch_slow_subscriber_skips_superseded_and_wakes_on_clo
     drop(sub_slow);
     assert_eq!(hub.subscriber_count(), 0);
     assert!(!hub.should_encode(false));
+}
+
+#[test]
+fn bug10_zero_frame_corrupt_file_bounds_empty_passes_without_infinite_spin() {
+    let dir = std::env::temp_dir().join(format!(
+        "aavin_bug10_empty_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let corrupt_mkv = dir.join("empty_corrupt.mkv");
+    std::fs::write(&corrupt_mkv, b"").unwrap();
+
+    let mut reader = VideoFileReader::start(
+        corrupt_mkv.clone(),
+        VideoFileConfig {
+            paced: false,
+            max_loops: Some(1),
+            prefer_nvdec: false,
+        },
+    )
+    .expect("start VideoFileReader");
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline && reader.loop_epoch() < 1 {
+        let _ = reader.next_frame(Duration::from_millis(50));
+    }
+    let epoch = reader.loop_epoch();
+    let t_stop = Instant::now();
+    reader.stop();
+    let _ = std::fs::remove_dir_all(&dir);
+
+    assert!(
+        epoch >= 1,
+        "zero-frame corrupt video with max_loops=Some(1) spun indefinitely without advancing loop_epoch (epoch={epoch})"
+    );
+    assert!(
+        t_stop.elapsed() < Duration::from_secs(1),
+        "VideoFileReader::stop took too long: {:?}",
+        t_stop.elapsed()
+    );
+}
+
+#[test]
+fn bug08_video_workers_and_encoder_propagate_spawn_failures() {
+    use aavin_video::WebcamReader;
+
+    assert!(MjpegEncoder::start_with_spawn_failure_for_test(DEFAULT_JPEG_QUALITY).is_err());
+    assert!(
+        VideoFileReader::start_with_spawn_failure_for_test(
+            PathBuf::from("/nonexistent/video.mkv"),
+            VideoFileConfig::default(),
+        )
+        .is_err()
+    );
+    assert!(
+        GstRTSPReader::start_with_spawn_failure_for_test(
+            "rtsp://127.0.0.1:554/live/ch0".to_string(),
+            RtspConfig::default(),
+        )
+        .is_err()
+    );
+    assert!(WebcamReader::start_with_spawn_failure_for_test(0, 640, 480).is_err());
+}
+
+#[test]
+fn bug10_ffprobe_timeout_kills_and_reaps_hung_child() {
+    use aavin_video::file::probe_codec_and_fps_with_bin_timeout;
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = std::env::temp_dir().join(format!(
+        "aavin_bug10_ffprobe_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let pid_file = dir.join("child.pid");
+    let script = dir.join("hung_ffprobe.sh");
+    std::fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\necho $$ > \"{}\"\nexec sleep 30\n",
+            pid_file.display()
+        ),
+    )
+    .unwrap();
+    let mut perms = std::fs::metadata(&script).unwrap().permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&script, perms).unwrap();
+
+    let dummy_vid = dir.join("clip.mkv");
+    std::fs::write(&dummy_vid, b"dummy").unwrap();
+
+    let t0 = Instant::now();
+    let (codec, fps) = probe_codec_and_fps_with_bin_timeout(
+        &dummy_vid,
+        script.as_os_str(),
+        Duration::from_millis(120),
+    );
+    let elapsed = t0.elapsed();
+    assert_eq!(codec, "");
+    assert_eq!(fps, 25.0);
+    assert!(
+        elapsed < Duration::from_secs(1),
+        "hung ffprobe exceeded timeout significantly: {elapsed:?}"
+    );
+
+    if let Ok(pid_str) = std::fs::read_to_string(&pid_file) {
+        let pid = pid_str.trim();
+        let proc_dir = PathBuf::from(format!("/proc/{pid}"));
+        let gone = !proc_dir.exists()
+            || std::fs::read_to_string(proc_dir.join("stat"))
+                .map(|s| !s.contains(" R ") && !s.contains(" S ") && !s.contains(" Z "))
+                .unwrap_or(true);
+        assert!(
+            gone,
+            "hung ffprobe child pid {pid} was not killed and reaped cleanly"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn bug10_hundred_start_stop_cycles_do_not_hang_or_leak_fds() {
+    let dir = std::env::temp_dir().join(format!(
+        "aavin_bug10_cycles_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let dummy = dir.join("nonexistent_clip.mkv");
+
+    let count_open_fds = || -> usize {
+        std::fs::read_dir("/proc/self/fd")
+            .map(|rd| rd.count())
+            .unwrap_or(0)
+    };
+    // Warm up GStreamer once before measuring baseline FDs
+    {
+        let mut warm = VideoFileReader::start(
+            dummy.clone(),
+            VideoFileConfig {
+                paced: false,
+                max_loops: Some(1),
+                prefer_nvdec: false,
+            },
+        )
+        .unwrap();
+        warm.stop();
+    }
+    let fd_before = count_open_fds();
+    let t0 = Instant::now();
+    for _ in 0..100 {
+        let mut r = VideoFileReader::start(
+            dummy.clone(),
+            VideoFileConfig {
+                paced: false,
+                max_loops: Some(1),
+                prefer_nvdec: false,
+            },
+        )
+        .expect("start cycle");
+        r.stop();
+    }
+    let elapsed = t0.elapsed();
+    let fd_after = count_open_fds();
+    let _ = std::fs::remove_dir_all(&dir);
+
+    assert!(
+        elapsed < Duration::from_secs(10),
+        "100 VideoFileReader start/stop cycles took too long: {elapsed:?}"
+    );
+    assert!(
+        fd_after <= fd_before + 16,
+        "FD leak across 100 VideoFileReader start/stop cycles: before={fd_before}, after={fd_after}"
+    );
+}
+
+#[tokio::test]
+async fn bug11_session_fence_blocks_stale_frames_and_gates_zero_subscribers() {
+    use aavin_core::BgrImage;
+    use bytes::Bytes;
+
+    let mut enc = MjpegEncoder::start(DEFAULT_JPEG_QUALITY).expect("start MjpegEncoder");
+    let hub = enc.hub();
+    let img_s1 = Arc::new(BgrImage::new(160, 120, 10));
+    let img_s2 = Arc::new(BgrImage::new(160, 120, 200));
+
+    // Zero subscribers -> encoding suppressed
+    assert!(!enc.submit_if_needed_for_session(&img_s1, Instant::now(), false, 1));
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    assert!(hub.latest().is_none(), "zero subscribers must suppress encoding");
+
+    // Subscribe in session 1 and receive frame 1
+    let mut sub_active = hub.subscribe();
+    let mut sub_slow = hub.subscribe();
+    enc.submit_for_session(Arc::clone(&img_s1), Instant::now(), 1);
+    let f1 = tokio::time::timeout(Duration::from_secs(2), sub_active.recv())
+        .await
+        .expect("s1 frame timeout")
+        .expect("s1 frame");
+    assert_eq!(f1.session_id, 1);
+
+    // Switch session 1 -> 2 BEFORE sub_slow reads session 1's frame
+    hub.set_active_session(2);
+    // Attempt late/stale session 1 publish directly and via encoder
+    assert!(
+        !hub.publish_for_session(1, Bytes::from_static(b"\xff\xd8\xff\xd9"), 160, 120, Instant::now()),
+        "hub must reject direct publication for superseded session 1"
+    );
+    enc.submit_for_session(Arc::clone(&img_s1), Instant::now(), 1);
+
+    // New viewer attaching right after session switch must NOT see session 1
+    let mut sub_new = hub.subscribe();
+    assert!(
+        tokio::time::timeout(Duration::from_millis(80), sub_new.recv())
+            .await
+            .is_err(),
+        "newly attached viewer must not receive cached session 1 frame"
+    );
+
+    // Now publish valid session 2 frame
+    enc.submit_for_session(Arc::clone(&img_s2), Instant::now(), 2);
+    let f_slow = tokio::time::timeout(Duration::from_secs(2), sub_slow.recv())
+        .await
+        .expect("slow sub s2 timeout")
+        .expect("slow sub s2 frame");
+    let f_new = tokio::time::timeout(Duration::from_secs(2), sub_new.recv())
+        .await
+        .expect("new sub s2 timeout")
+        .expect("new sub s2 frame");
+    assert_eq!(f_slow.session_id, 2, "slow viewer must skip stale session 1 frame");
+    assert_eq!(f_new.session_id, 2, "new viewer must receive session 2 frame");
+
+    drop(sub_active);
+    drop(sub_slow);
+    drop(sub_new);
+    enc.stop();
 }

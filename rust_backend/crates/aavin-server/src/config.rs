@@ -66,6 +66,10 @@ pub struct ServerConfig {
     pub roi_margin_default: f64,
     pub conveyor_axis: String,
     pub belt_direction: String,
+    pub infer_init_max_retries: u32,
+    pub infer_init_retry_delay: std::time::Duration,
+    #[doc(hidden)]
+    pub test_switch_open_delay: std::time::Duration,
 }
 
 impl ServerConfig {
@@ -297,6 +301,9 @@ impl ServerConfig {
             roi_margin_default,
             conveyor_axis,
             belt_direction,
+            infer_init_max_retries: 3,
+            infer_init_retry_delay: std::time::Duration::from_secs(5),
+            test_switch_open_delay: std::time::Duration::ZERO,
         }
     }
 
@@ -341,6 +348,9 @@ impl ServerConfig {
             roi_margin_default: 0.20,
             conveyor_axis: "auto".to_string(),
             belt_direction: "auto".to_string(),
+            infer_init_max_retries: 3,
+            infer_init_retry_delay: std::time::Duration::from_secs(5),
+            test_switch_open_delay: std::time::Duration::ZERO,
         }
     }
 }

@@ -110,7 +110,7 @@ async fn full_react_api_contract_sse_mjpeg_and_unix_socket() {
 
     let mut cfg = ServerConfig::for_test(data_dir.clone(), dist);
     cfg.initial_camera_source = "cctv".to_string();
-    let mut encoder = MjpegEncoder::start(DEFAULT_JPEG_QUALITY);
+    let mut encoder = MjpegEncoder::start(DEFAULT_JPEG_QUALITY).unwrap();
     let jpeg_hub = encoder.hub();
     let (cmd_tx, cmd_rx) = bounded::<PipelineCmd>(16);
 

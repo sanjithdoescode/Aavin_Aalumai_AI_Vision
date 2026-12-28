@@ -458,7 +458,7 @@ fn bug18_snapshot_batch_fault_injection_and_pair_eviction() {
     assert!(dir.join("thumb_CR-SYNC-03.jpg").is_file());
 
     // Starting writer cleans up stale .partial and evicts by pair under tight quota
-    let writer = AsyncSnapshotWriter::start(&dir, 7, 15 * 1024);
+    let writer = AsyncSnapshotWriter::start(&dir, 7, 15 * 1024).unwrap();
     assert!(!stale_partial.exists(), "startup must clean abandoned .partial files");
 
     for i in 0..4 {

@@ -66,7 +66,7 @@ fn writes_25_and_26_do_not_stall_with_5000_existing_jpegs() {
     prepopulate_jpegs(&dir, 5_000, &seed_bytes);
 
     // Use a generous cap so the 5,000 seed files remain in the directory during the test.
-    let writer = AsyncSnapshotWriter::start(&dir, 7, 5 * 1024 * 1024 * 1024);
+    let writer = AsyncSnapshotWriter::start(&dir, 7, 5 * 1024 * 1024 * 1024).unwrap();
 
     // Give the background pruner a brief moment to finish its initial startup seed
     // so we measure steady-state writes without startup I/O contention.
@@ -152,7 +152,7 @@ fn background_pruner_evicts_expired_and_over_cap_files_to_85_percent() {
         ordered_paths.push(p);
     }
 
-    let writer = AsyncSnapshotWriter::start(&dir, 7, max_bytes);
+    let writer = AsyncSnapshotWriter::start(&dir, 7, max_bytes).unwrap();
 
     // Wait for background pruner to evict expired files and trim bytes down to <= 85% of max_bytes.
     let pruned = wait_until(Duration::from_secs(5), || {
@@ -207,7 +207,7 @@ fn dropping_writer_exits_both_threads_promptly() {
     let dir = scratch_dir("shutdown");
     prepopulate_jpegs(&dir, 1_000, &[0x55u8; 128]);
 
-    let writer = AsyncSnapshotWriter::start(&dir, 7, 5 * 1024 * 1024 * 1024);
+    let writer = AsyncSnapshotWriter::start(&dir, 7, 5 * 1024 * 1024 * 1024).unwrap();
     writer
         .write_precompressed(
             dir.join("crate_shutdown.jpg"),
@@ -228,5 +228,23 @@ fn dropping_writer_exits_both_threads_promptly() {
     assert!(dir.join("crate_shutdown.jpg").exists());
     assert!(dir.join("thumb_shutdown.jpg").exists());
 
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn bug08_snapshot_writer_propagates_spawn_failure_and_stops_cleanly() {
+    let dir = scratch_dir("bug08_spawn_fail");
+    assert!(
+        AsyncSnapshotWriter::start_with_spawn_failure_for_test(&dir, true, false).is_err(),
+        "SnapshotPruner spawn failure must return Err"
+    );
+    assert!(
+        AsyncSnapshotWriter::start_with_spawn_failure_for_test(&dir, false, true).is_err(),
+        "SnapshotWriter spawn failure must return Err and join pruner"
+    );
+    let writer = AsyncSnapshotWriter::start(&dir, 7, 5 * 1024 * 1024 * 1024).unwrap();
+    writer
+        .shutdown_and_join(Duration::from_secs(2))
+        .expect("shutdown_and_join should complete cleanly within deadline");
     let _ = fs::remove_dir_all(&dir);
 }

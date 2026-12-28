@@ -441,6 +441,8 @@ pub struct AppState {
     pub unlock_tolerance_epoch: AtomicU64,
     pub settings_revision: AtomicU64,
     pub next_source_generation: AtomicU64,
+    switch_submit_lock: Mutex<()>,
+    switch_tokens: Mutex<HashMap<u64, Arc<AtomicBool>>>,
     pub fatal_inference_exit: AtomicBool,
     pub pipeline_started: AtomicBool,
     pub pipeline_exited: AtomicBool,
@@ -496,7 +498,7 @@ impl AppState {
             .unwrap_or(cfg.roi_margin_default);
 
         let snapshot_writer =
-            AsyncSnapshotWriter::start(&cfg.snapshot_dir, 7, 5 * 1024 * 1024 * 1024);
+            AsyncSnapshotWriter::start(&cfg.snapshot_dir, 7, 5 * 1024 * 1024 * 1024)?;
         let (sse_tx, _) = broadcast::channel::<SseEvent>(256);
         let (shutdown_tx, _) = watch::channel(false);
 
@@ -611,6 +613,8 @@ impl AppState {
             unlock_tolerance_epoch: AtomicU64::new(0),
             settings_revision: AtomicU64::new(0),
             next_source_generation: AtomicU64::new(0),
+            switch_submit_lock: Mutex::new(()),
+            switch_tokens: Mutex::new(HashMap::new()),
             fatal_inference_exit: AtomicBool::new(false),
             pipeline_started: AtomicBool::new(false),
             pipeline_exited: AtomicBool::new(false),
@@ -623,6 +627,99 @@ impl AppState {
 
     pub fn api_token(&self) -> &str {
         self.auth.token()
+    }
+
+    /// Serialize source-switch enqueueing and allocate `next_source_generation` ONLY if
+    /// `cmd_tx.try_send` succeeds. Rejected or shutting-down callers never advance generation.
+    pub fn reserve_and_send_switch_source(
+        &self,
+        source: String,
+        ttl: Duration,
+    ) -> std::result::Result<
+        (
+            u64,
+            crossbeam_channel::Receiver<std::result::Result<String, String>>,
+            Arc<AtomicBool>,
+        ),
+        (bool, String),
+    > {
+        let _submit_guard = self
+            .switch_submit_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if self.shutting_down.load(Ordering::Acquire) {
+            return Err((false, "Server is shutting down".to_string()));
+        }
+        let next_gen = self
+            .next_source_generation
+            .load(Ordering::Acquire)
+            .saturating_add(1);
+        let expires_at = std::time::Instant::now() + ttl;
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        {
+            let mut tokens = self
+                .switch_tokens
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            tokens.retain(|&g, _| g.saturating_add(64) >= next_gen);
+            tokens.insert(next_gen, Arc::clone(&cancel_flag));
+        }
+        let (rtx, rrx) = bounded(1);
+        match self.cmd_tx.try_send(PipelineCmd::SwitchSource {
+            source,
+            generation: next_gen,
+            expires_at,
+            reply: rtx,
+        }) {
+            Ok(()) => {
+                self.next_source_generation
+                    .store(next_gen, Ordering::Release);
+                Ok((next_gen, rrx, cancel_flag))
+            }
+            Err(crossbeam_channel::TrySendError::Full(_)) => {
+                self.switch_tokens
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&next_gen);
+                Err((
+                    false,
+                    "Pipeline busy processing another command; try switching source again"
+                        .to_string(),
+                ))
+            }
+            Err(crossbeam_channel::TrySendError::Disconnected(_)) => {
+                self.switch_tokens
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&next_gen);
+                Err((false, "Vision pipeline offline".to_string()))
+            }
+        }
+    }
+
+    pub fn is_switch_stale_or_cancelled(
+        &self,
+        generation: u64,
+        expires_at: std::time::Instant,
+    ) -> bool {
+        if self.shutting_down.load(Ordering::Acquire)
+            || std::time::Instant::now() >= expires_at
+            || generation < self.next_source_generation.load(Ordering::Acquire)
+        {
+            return true;
+        }
+        self.switch_tokens
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&generation)
+            .is_some_and(|flag| flag.load(Ordering::Acquire))
+    }
+
+    pub fn clear_switch_token(&self, generation: u64) {
+        self.switch_tokens
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&generation);
     }
 
     pub fn is_csv_reconcile_needed(&self) -> bool {

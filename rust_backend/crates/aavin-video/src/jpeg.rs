@@ -1,6 +1,6 @@
 use std::fmt::Write as _;
 use std::future::Future;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::task::{Context, Poll, Wake, Waker};
 use std::thread::{self, JoinHandle};
@@ -22,6 +22,7 @@ pub struct EncodedFrame {
     /// Pre-framed HTTP `multipart/x-mixed-replace` chunk ready to stream directly.
     pub multipart_chunk: Bytes,
     pub seq: u64,
+    pub session_id: u64,
     pub width: usize,
     pub height: usize,
     pub captured_at: Instant,
@@ -34,10 +35,21 @@ struct HubMetrics {
     last_encode_at: Option<Instant>,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 struct WatchState {
     latest: Option<EncodedFrame>,
+    active_session: u64,
     closed: bool,
+}
+
+impl Default for WatchState {
+    fn default() -> Self {
+        Self {
+            latest: None,
+            active_session: 1,
+            closed: false,
+        }
+    }
 }
 
 struct ThreadWaker(thread::Thread);
@@ -56,6 +68,7 @@ impl Wake for ThreadWaker {
 /// with RAII subscriber gating.
 pub struct JpegStreamHub {
     subscribers: AtomicUsize,
+    active_session: AtomicU64,
     metrics: Mutex<HubMetrics>,
     tx: watch::Sender<WatchState>,
 }
@@ -72,7 +85,8 @@ impl SubscriberGuard {
     /// Asynchronously wait for the next unpublished frame without blocking OS threads.
     ///
     /// Slow subscribers automatically skip superseded frames and receive only the latest
-    /// published frame. Returns `None` immediately when `JpegStreamHub::close` is called.
+    /// published frame for the active source session. Returns `None` immediately when
+    /// `JpegStreamHub::close` is called.
     pub async fn recv(&mut self) -> Option<EncodedFrame> {
         loop {
             {
@@ -81,6 +95,7 @@ impl SubscriberGuard {
                     return None;
                 }
                 if let Some(ref frame) = state.latest
+                    && frame.session_id == state.active_session
                     && frame.seq > self.last_seq
                 {
                     self.last_seq = frame.seq;
@@ -111,9 +126,30 @@ impl JpegStreamHub {
         let (tx, _rx) = watch::channel(WatchState::default());
         Self {
             subscribers: AtomicUsize::new(0),
+            active_session: AtomicU64::new(1),
             metrics: Mutex::new(HubMetrics::default()),
             tx,
         }
+    }
+
+    #[inline]
+    pub fn active_session(&self) -> u64 {
+        self.active_session.load(Ordering::Acquire)
+    }
+
+    /// Fence subsequent MJPEG publications to `session_id` and discard any cached
+    /// frame from a previous session so slow or new viewers never observe stale frames.
+    pub fn set_active_session(&self, session_id: u64) {
+        self.active_session.store(session_id, Ordering::Release);
+        self.tx.send_modify(|s| {
+            s.active_session = session_id;
+            if s.latest
+                .as_ref()
+                .is_some_and(|f| f.session_id != session_id)
+            {
+                s.latest = None;
+            }
+        });
     }
 
     pub fn subscribe(self: &Arc<Self>) -> SubscriberGuard {
@@ -144,10 +180,31 @@ impl JpegStreamHub {
     }
 
     pub fn latest(&self) -> Option<EncodedFrame> {
-        self.tx.borrow().latest.clone()
+        let state = self.tx.borrow();
+        state
+            .latest
+            .as_ref()
+            .filter(|f| f.session_id == state.active_session)
+            .cloned()
     }
 
     pub fn publish(&self, bytes: Bytes, width: usize, height: usize, captured_at: Instant) {
+        let session_id = self.active_session();
+        let _ = self.publish_for_session(session_id, bytes, width, height, captured_at);
+    }
+
+    /// Publish an encoded frame only if `session_id` still matches the hub's active session.
+    pub fn publish_for_session(
+        &self,
+        session_id: u64,
+        bytes: Bytes,
+        width: usize,
+        height: usize,
+        captured_at: Instant,
+    ) -> bool {
+        if self.active_session.load(Ordering::Acquire) != session_id || self.is_closed() {
+            return false;
+        }
         let jpeg_len = bytes.len();
         // "--frame\r\nContent-Type: image/jpeg\r\nContent-Length: " (51) + decimal len (<=20) + "\r\n\r\n" (4) + "\r\n" (2) = <=77 bytes.
         let mut buf = BytesMut::with_capacity(80 + jpeg_len);
@@ -181,13 +238,22 @@ impl JpegStreamHub {
             bytes: raw_jpeg,
             multipart_chunk,
             seq: g.seq,
+            session_id,
             width,
             height,
             captured_at,
         };
-        self.tx.send_modify(|s| {
+        drop(g);
+        let mut accepted = false;
+        self.tx.send_if_modified(|s| {
+            if s.closed || s.active_session != session_id {
+                return false;
+            }
             s.latest = Some(frame);
+            accepted = true;
+            true
         });
+        accepted
     }
 
     /// Synchronous helper for non-async callers and tests, backed by `tokio::sync::watch`.
@@ -200,6 +266,7 @@ impl JpegStreamHub {
             {
                 let state = rx.borrow_and_update();
                 if let Some(ref f) = state.latest
+                    && f.session_id == state.active_session
                     && f.seq > after_seq
                 {
                     return Some(f.clone());
@@ -239,6 +306,7 @@ impl JpegStreamHub {
 struct PendingFrame {
     frame: Arc<BgrImage>,
     captured_at: Instant,
+    session_id: u64,
 }
 
 #[derive(Default)]
@@ -259,8 +327,28 @@ pub struct MjpegEncoder {
 }
 
 impl MjpegEncoder {
-    pub fn start(quality: i32) -> Self {
+    pub fn start(quality: i32) -> Result<Self> {
+        Self::start_with_spawn_control(quality, false)
+    }
+
+    #[doc(hidden)]
+    pub fn start_with_spawn_failure_for_test(quality: i32) -> Result<Self> {
+        Self::start_with_spawn_control(quality, true)
+    }
+
+    fn start_with_spawn_control(quality: i32, fail_spawn: bool) -> Result<Self> {
         let q = quality.clamp(10, 100);
+        // Fail fast if libjpeg-turbo cannot initialize in this environment.
+        let mut probe = turbojpeg::Compressor::new()
+            .map_err(|e| anyhow::anyhow!("turbojpeg Compressor::new failed: {e}"))?;
+        probe
+            .set_quality(q)
+            .map_err(|e| anyhow::anyhow!("turbojpeg set_quality({q}) failed: {e}"))?;
+        probe
+            .set_subsamp(turbojpeg::Subsamp::Sub2x2)
+            .map_err(|e| anyhow::anyhow!("turbojpeg set_subsamp failed: {e}"))?;
+        drop(probe);
+
         let running = Arc::new(AtomicBool::new(true));
         let mailbox = Arc::new((Mutex::new(MailboxState::default()), Condvar::new()));
         let hub = Arc::new(JpegStreamHub::new());
@@ -269,20 +357,35 @@ impl MjpegEncoder {
         let r_mb = Arc::clone(&mailbox);
         let r_hub = Arc::clone(&hub);
 
+        if fail_spawn {
+            anyhow::bail!("injected MjpegEncoder spawn failure");
+        }
+
+        let (init_tx, init_rx) = std::sync::mpsc::sync_channel::<Result<()>>(1);
         let worker = thread::Builder::new()
             .name("MjpegEncoder".to_string())
             .spawn(move || {
                 let mut compressor = match turbojpeg::Compressor::new() {
                     Ok(mut c) => {
                         if let Err(e) = c.set_quality(q) {
-                            record_gst_diagnostic(format!("turbojpeg set_quality({q}) failed: {e}"));
+                            let _ = init_tx.send(Err(anyhow::anyhow!(
+                                "turbojpeg set_quality({q}) failed: {e}"
+                            )));
+                            return;
                         }
                         if let Err(e) = c.set_subsamp(turbojpeg::Subsamp::Sub2x2) {
-                            record_gst_diagnostic(format!("turbojpeg set_subsamp failed: {e}"));
+                            let _ = init_tx.send(Err(anyhow::anyhow!(
+                                "turbojpeg set_subsamp failed: {e}"
+                            )));
+                            return;
                         }
+                        let _ = init_tx.send(Ok(()));
                         c
                     }
                     Err(e) => {
+                        let _ = init_tx.send(Err(anyhow::anyhow!(
+                            "turbojpeg Compressor::new failed: {e}"
+                        )));
                         record_gst_diagnostic(format!("turbojpeg Compressor::new failed: {e}"));
                         return;
                     }
@@ -303,6 +406,9 @@ impl MjpegEncoder {
                     let Some(item) = pending else {
                         continue;
                     };
+                    if item.session_id != r_hub.active_session() {
+                        continue;
+                    }
                     let img = turbojpeg::Image {
                         pixels: item.frame.data.as_slice(),
                         width: item.frame.width,
@@ -312,7 +418,8 @@ impl MjpegEncoder {
                     };
                     match compressor.compress_to_vec(img) {
                         Ok(buf) => {
-                            r_hub.publish(
+                            let _ = r_hub.publish_for_session(
+                                item.session_id,
                                 Bytes::from(buf),
                                 item.frame.width,
                                 item.frame.height,
@@ -325,14 +432,28 @@ impl MjpegEncoder {
                     }
                 }
             })
-            .ok();
+            .map_err(|e| anyhow::anyhow!("failed to spawn MjpegEncoder thread: {e}"))?;
 
-        Self {
+        match init_rx.recv() {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => {
+                running.store(false, Ordering::Release);
+                let _ = worker.join();
+                return Err(e);
+            }
+            Err(e) => {
+                running.store(false, Ordering::Release);
+                let _ = worker.join();
+                return Err(anyhow::anyhow!("MjpegEncoder exited during initialization: {e}"));
+            }
+        }
+
+        Ok(Self {
             running,
             mailbox,
             hub,
-            worker,
-        }
+            worker: Some(worker),
+        })
     }
 
     pub fn hub(&self) -> Arc<JpegStreamHub> {
@@ -340,11 +461,29 @@ impl MjpegEncoder {
     }
 
     pub fn submit(&self, frame: impl Into<Arc<BgrImage>>, captured_at: Instant) {
+        let session_id = self.hub.active_session();
+        self.submit_for_session(frame, captured_at, session_id);
+    }
+
+    /// Submit a frame tagged with `session_id`; frames from superseded sessions are dropped.
+    pub fn submit_for_session(
+        &self,
+        frame: impl Into<Arc<BgrImage>>,
+        captured_at: Instant,
+        session_id: u64,
+    ) {
+        if session_id != self.hub.active_session() || self.hub.is_closed() {
+            return;
+        }
         let (lock, cv) = &*self.mailbox;
         let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if g.closed {
+            return;
+        }
         g.pending = Some(PendingFrame {
             frame: frame.into(),
             captured_at,
+            session_id,
         });
         cv.notify_one();
     }
@@ -356,10 +495,24 @@ impl MjpegEncoder {
         captured_at: Instant,
         force_snapshot: bool,
     ) -> bool {
-        if !self.hub.should_encode(force_snapshot) {
+        let session_id = self.hub.active_session();
+        self.submit_if_needed_for_session(frame, captured_at, force_snapshot, session_id)
+    }
+
+    pub fn submit_if_needed_for_session(
+        &self,
+        frame: &BgrImage,
+        captured_at: Instant,
+        force_snapshot: bool,
+        session_id: u64,
+    ) -> bool {
+        if !self.hub.should_encode(force_snapshot)
+            || session_id != self.hub.active_session()
+            || self.hub.is_closed()
+        {
             return false;
         }
-        self.submit(Arc::new(frame.clone()), captured_at);
+        self.submit_for_session(Arc::new(frame.clone()), captured_at, session_id);
         true
     }
 

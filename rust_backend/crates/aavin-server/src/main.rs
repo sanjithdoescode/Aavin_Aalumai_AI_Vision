@@ -1,4 +1,3 @@
-use aavin_server::routes::LoginPeer;
 use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 use std::time::Duration;
 
@@ -13,7 +12,7 @@ use tokio::net::{TcpListener, UnixListener};
 #[tokio::main]
 async fn main() -> Result<()> {
     let cfg = ServerConfig::from_env_and_args();
-    let encoder = MjpegEncoder::start(cfg.jpeg_quality);
+    let encoder = MjpegEncoder::start(cfg.jpeg_quality).context("MjpegEncoder init failed")?;
     let jpeg_hub = encoder.hub();
     let (cmd_tx, cmd_rx) = bounded::<PipelineCmd>(32);
 
@@ -50,7 +49,7 @@ async fn main() -> Result<()> {
         Endpoint::Tcp(listener)
     };
 
-    let mut pipeline = VisionPipeline::start(state.clone(), cmd_rx, encoder)?;
+    let pipeline = VisionPipeline::start(state.clone(), cmd_rx, encoder)?;
 
     let worker_state = state.clone();
     let persistence = std::thread::Builder::new()
@@ -102,79 +101,42 @@ async fn main() -> Result<()> {
     );
     println!("======================================================================\n");
 
-    let serve_res = match endpoint {
-        Endpoint::Unix(listener) => serve(listener, app, &state).await,
-        Endpoint::Tcp(listener) => serve(listener, app, &state).await,
+    let (serve_res, stop_deadline) = match endpoint {
+        Endpoint::Unix(listener) => {
+            aavin_server::shutdown::serve_with_shutdown(
+                listener,
+                app,
+                &state,
+                shutdown_signal(),
+                aavin_server::shutdown::DEFAULT_STOP_BUDGET,
+            )
+            .await
+        }
+        Endpoint::Tcp(listener) => {
+            aavin_server::shutdown::serve_with_shutdown(
+                listener,
+                app,
+                &state,
+                shutdown_signal(),
+                aavin_server::shutdown::DEFAULT_STOP_BUDGET,
+            )
+            .await
+        }
     };
 
-    tick_task.abort();
-    state.request_shutdown();
-    let _ = tokio::time::timeout(Duration::from_millis(500), gpu_poller_task).await;
-    let shutdown_state = state.clone();
-    let join_res = tokio::time::timeout(
-        Duration::from_secs(3),
-        tokio::task::spawn_blocking(move || {
-            let result = pipeline.join();
-            // Wake persistence worker so it runs its shutdown drain after VisionPipeline stops.
-            shutdown_state.wake_persistence_worker();
-            persistence
-                .join()
-                .map_err(|_| anyhow::anyhow!("inspection writer panicked"))?;
-            shutdown_state.final_shutdown_flush()?;
-            result
-        }),
+    aavin_server::shutdown::coordinate_shutdown(
+        state,
+        &cfg,
+        tick_task,
+        gpu_poller_task,
+        pipeline,
+        persistence,
+        stop_deadline,
+        serve_res,
     )
-    .await;
-    if cfg.use_socket {
-        let _ = std::fs::remove_file(&cfg.socket_path);
-    }
-    serve_res.context("axum::serve error")?;
-    join_res
-        .context("pipeline shutdown deadline exceeded")?
-        .context("pipeline join task failed")??;
-    if state
-        .shutdown_admission_failed
-        .load(std::sync::atomic::Ordering::Acquire)
-    {
-        anyhow::bail!("Server exiting with unresolved shutdown inspection exits recorded in unresolved_exits");
-    }
-    if state
-        .fatal_inference_exit
-        .load(std::sync::atomic::Ordering::Acquire)
-    {
-        anyhow::bail!("Server exiting after exhausting inference recovery attempts");
-    }
-    Ok(())
-}
+    .await?;
 
-async fn serve<L: axum::serve::Listener>(
-    listener: L,
-    app: axum::Router,
-    state: &AppState,
-) -> std::io::Result<()>
-where
-    L::Addr: std::fmt::Debug,
-    for<'a> LoginPeer: axum::extract::connect_info::Connected<axum::serve::IncomingStream<'a, L>>,
-{
-    use std::future::IntoFuture;
-    let (tx, rx) = tokio::sync::oneshot::channel::<()>();
-    let server = axum::serve(
-        listener,
-        app.into_make_service_with_connect_info::<LoginPeer>(),
-    )
-    .with_graceful_shutdown(async {
-        let _ = rx.await;
-    })
-    .into_future();
-    tokio::pin!(server);
-    tokio::select! {
-        result = &mut server => return result,
-        _ = shutdown_signal() => state.request_shutdown(),
-    }
-    let _ = tx.send(());
-    tokio::time::timeout(Duration::from_secs(5), server)
-        .await
-        .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "HTTP drain timed out"))?
+    Ok(())
 }
 
 async fn shutdown_signal() {

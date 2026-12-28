@@ -83,7 +83,7 @@ impl InferenceRecoveryTracker {
 
     pub fn record_reinit_success(&mut self) {
         self.consecutive_failures = 0;
-        self.reinit_attempts = 0;
+        self.reinit_attempts = self.reinit_attempts.saturating_add(1);
         self.prolonged_notified = false;
     }
 
@@ -108,11 +108,25 @@ fn build_engine_config(state: &AppState) -> EngineConfig {
     }
 }
 
-/// Compute inspection gate coordinates relative to the active frame's working dimensions.
+fn source_state_for_opened(active: &ActiveSource, pipe_status: &str) -> String {
+    if pipe_status == "STANDBY" && matches!(active, ActiveSource::Unavailable) {
+        "standby".to_string()
+    } else if matches!(active, ActiveSource::Unavailable) {
+        "error".to_string()
+    } else {
+        "opening".to_string()
+    }
+}
+
+#[inline]
+pub(crate) fn initial_frame_validity(no_infer: bool) -> bool {
+    no_infer
+}
 pub fn should_allow_tta(processed_frame_idx: u64) -> bool {
     processed_frame_idx.is_multiple_of(2)
 }
 
+/// Compute inspection gate coordinates relative to the active frame's working dimensions.
 pub fn compute_gate_coords(work_w: usize, work_h: usize) -> (f64, f64) {
     (work_w as f64 * 0.50, work_h as f64 * 0.52)
 }
@@ -528,7 +542,8 @@ fn open_source(
         } else {
             masked.clone()
         };
-        let reader = GstRTSPReader::start(url, RtspConfig::default());
+        let reader = GstRTSPReader::start(url, RtspConfig::default())
+            .map_err(|e| format!("RTSP reader failed to start: {e:#}"))?;
         return Ok((
             ActiveSource::Rtsp(reader),
             stored_index,
@@ -547,7 +562,8 @@ fn open_source(
                 max_loops: video_max_loops,
                 prefer_nvdec: true,
             },
-        );
+        )
+        .map_err(|e| format!("Video file reader failed to start: {e:#}"))?;
         return Ok((
             ActiveSource::File {
                 reader,
@@ -560,7 +576,8 @@ fn open_source(
     }
 
     if let Ok(idx) = trimmed.parse::<u32>() {
-        let reader = WebcamReader::start(idx, DEFAULT_WORK_W as u32, DEFAULT_WORK_H as u32);
+        let reader = WebcamReader::start(idx, DEFAULT_WORK_W as u32, DEFAULT_WORK_H as u32)
+            .map_err(|e| format!("Webcam reader failed to start: {e:#}"))?;
         return Ok((
             ActiveSource::Webcam(reader),
             idx.to_string(),
@@ -609,13 +626,21 @@ fn run_pipeline_loop(
                     rt.current_frame.has_crate = false;
                 }
                 *state.pipeline_error.lock().unwrap_or_else(|l| l.into_inner()) = Some(msg);
-                // Bounded retry (up to 3 attempts spaced 5s apart) while keeping /livez=200 & /healthz=503
+                // Bounded retry (up to cfg.infer_init_max_retries attempts spaced by cfg.infer_init_retry_delay)
+                // while keeping /livez=200 & /healthz=503 until exhausted.
                 let mut recovered: Option<InferenceEngine> = None;
                 let mut init_retries = 0u32;
                 let mut last_attempt = Instant::now();
                 let mut shutdown_requested = false;
-                while !state.shutting_down.load(Ordering::Acquire) {
-                    if init_retries < 3 && last_attempt.elapsed() >= Duration::from_secs(5) {
+                if state.cfg.infer_init_max_retries == 0 {
+                    state.fatal_inference_exit.store(true, Ordering::Release);
+                    state.request_shutdown();
+                    shutdown_requested = true;
+                }
+                while !shutdown_requested && !state.shutting_down.load(Ordering::Acquire) {
+                    if init_retries < state.cfg.infer_init_max_retries
+                        && last_attempt.elapsed() >= state.cfg.infer_init_retry_delay
+                    {
                         init_retries += 1;
                         last_attempt = Instant::now();
                         match InferenceEngine::new(&build_engine_config(&state)) {
@@ -636,14 +661,21 @@ fn run_pipeline_loop(
                             }
                             Err(retry_err) => {
                                 let rmsg = format!(
-                                    "InferenceEngine retry {init_retries}/3 failed: {retry_err:#}"
+                                    "InferenceEngine retry {init_retries}/{} failed: {retry_err:#}",
+                                    state.cfg.infer_init_max_retries
                                 );
                                 record_gst_diagnostic(&rmsg);
                                 *state.pipeline_error.lock().unwrap_or_else(|l| l.into_inner()) = Some(rmsg);
+                                if init_retries >= state.cfg.infer_init_max_retries {
+                                    state.fatal_inference_exit.store(true, Ordering::Release);
+                                    state.request_shutdown();
+                                    shutdown_requested = true;
+                                    break;
+                                }
                             }
                         }
                     }
-                    let cmd = match cmd_rx.recv_timeout(Duration::from_millis(100)) {
+                    let cmd = match cmd_rx.recv_timeout(Duration::from_millis(50)) {
                         Ok(cmd) => cmd,
                         Err(crossbeam_channel::RecvTimeoutError::Timeout) => continue,
                         Err(_) => {
@@ -696,14 +728,7 @@ fn run_pipeline_loop(
         rt.camera_index = init_id;
         rt.active_source_label = init_label;
         rt.source_logging_eligible = init_eligible;
-        rt.source_state = if matches!(active, ActiveSource::Unavailable) {
-            "error"
-        } else if pipe_status == "STANDBY" {
-            "opening"
-        } else {
-            "ready"
-        }
-        .to_string();
+        rt.source_state = source_state_for_opened(&active, &pipe_status);
         rt.current_frame.pipeline_status = pipe_status.clone();
         rt.current_frame.logging_eligible = init_eligible || state.effective_allow_replay_persistence();
     }
@@ -773,23 +798,16 @@ fn run_pipeline_loop(
                     expires_at,
                     reply,
                 } => {
-                    if Instant::now() > expires_at {
+                    if state.is_switch_stale_or_cancelled(generation, expires_at) {
+                        state.clear_switch_token(generation);
                         let _ = reply.send(Err(
-                            "Timed out switching camera source (expired in queue)".to_string(),
+                            "Timed out or superseded switching camera source (expired in queue)"
+                                .to_string(),
                         ));
                         continue;
                     }
-                    let latest_gen = state.next_source_generation.load(Ordering::Acquire);
-                    if generation < latest_gen {
-                        let _ = reply.send(Err(
-                            "Superseded by newer camera switch request".to_string(),
-                        ));
-                        continue;
-                    }
-                    {
-                        let mut rt = state.runtime.lock().unwrap_or_else(|e| e.into_inner());
-                        rt.source_generation = generation;
-                        rt.source_state = "opening".to_string();
+                    if !state.cfg.test_switch_open_delay.is_zero() {
+                        thread::sleep(state.cfg.test_switch_open_delay);
                     }
                     match open_source(
                         &source,
@@ -797,7 +815,24 @@ fn run_pipeline_loop(
                         state.cfg.max_fps,
                         state.cfg.video_max_loops,
                     ) {
-                        Ok((new_src, new_id, new_label, new_status)) => {
+                        Ok((mut new_src, new_id, new_label, new_status)) => {
+                            if state.is_switch_stale_or_cancelled(generation, expires_at) {
+                                new_src.stop();
+                                state.clear_switch_token(generation);
+                                let _ = reply.send(Err(
+                                    "Timed out or superseded switching camera source before commit"
+                                        .to_string(),
+                                ));
+                                continue;
+                            }
+                            if !frozen_pending.is_empty() {
+                                let _ = flush_frozen_queue_inner(
+                                    &state,
+                                    &mut reg,
+                                    &mut frozen_pending,
+                                    false,
+                                );
+                            }
                             active.stop();
                             active = new_src;
                             pipe_status = new_status;
@@ -819,12 +854,9 @@ fn run_pipeline_loop(
                                 let mut rt = state.runtime.lock().unwrap_or_else(|e| e.into_inner());
                                 rt.source_session_id = rt.source_session_id.saturating_add(1);
                                 source_session_id = rt.source_session_id;
+                                state.jpeg_hub.set_active_session(source_session_id);
                                 rt.source_generation = generation;
-                                rt.source_state = if pipe_status == "STANDBY" {
-                                    "opening".to_string()
-                                } else {
-                                    "ready".to_string()
-                                };
+                                rt.source_state = source_state_for_opened(&active, &pipe_status);
                                 rt.source_logging_eligible = new_eligible;
                                 rt.active_track_id = None;
                                 rt.active_track_logged = false;
@@ -847,12 +879,13 @@ fn run_pipeline_loop(
                             if let Some(prev) = prev_annotated {
                                 bgr_pool.recycle_arc(prev);
                             }
+                            state.clear_switch_token(generation);
                             state.add_alert(format!("Switched camera source: {new_label}"), "info", None);
                             let _ = reply.send(Ok(format!("Switched to {new_label}")));
                         }
                         Err(err) => {
-                            let mut rt = state.runtime.lock().unwrap_or_else(|e| e.into_inner());
-                            rt.source_state = "error".to_string();
+                            state.clear_switch_token(generation);
+                            state.add_alert(format!("Failed to switch camera source: {err}"), "warn", None);
                             let _ = reply.send(Err(err));
                         }
                     }
@@ -1091,7 +1124,7 @@ fn run_pipeline_loop(
         let mut host_bgr_opt: Option<BgrImage> = None;
         let mut gray_160_opt: Option<Vec<u8>> = None;
         let mut dets = Detections::empty();
-        let mut valid = engine.is_none();
+        let mut valid = initial_frame_validity(state.cfg.no_infer);
         let refine_motion_axis = {
             let cfg_axis = state.cfg.conveyor_axis.as_str();
             let active_axis = if cfg_axis == "horizontal" || cfg_axis == "vertical" {
@@ -1668,7 +1701,7 @@ fn run_pipeline_loop(
                 if has_crate {
                     annotated_for_trigger = Some(Arc::clone(&shared));
                 }
-                encoder.submit(Arc::clone(&shared), captured_at);
+                encoder.submit_for_session(Arc::clone(&shared), captured_at, source_session_id);
                 if let Some(prev) = last_stream_frame.replace(shared) {
                     bgr_pool.recycle_arc(prev);
                 }
@@ -2248,5 +2281,14 @@ mod tests {
         // 5. Becoming active crate
         let inactive = roi_snapshot_score(false, 25, 25, true, 0.0);
         assert!(s1 > inactive);
+    }
+
+    #[test]
+    fn bug07_engine_none_in_infer_mode_does_not_mark_frame_valid() {
+        assert!(super::initial_frame_validity(true));
+        assert!(
+            !super::initial_frame_validity(false),
+            "non-no_infer mode must NEVER treat missing engine as valid frame"
+        );
     }
 }

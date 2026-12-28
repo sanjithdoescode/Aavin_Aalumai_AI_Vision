@@ -2,6 +2,7 @@ pub mod auth;
 pub mod config;
 pub mod pipeline;
 pub mod routes;
+pub mod shutdown;
 pub mod state;
 pub mod telemetry;
 

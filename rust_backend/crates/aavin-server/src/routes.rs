@@ -908,30 +908,40 @@ async fn upload_video(
         .into_response()
 }
 
-pub async fn send_switch_source_now(state: &AppState, source: String) -> (bool, String) {
-    let generation = state.next_source_generation.fetch_add(1, Ordering::AcqRel) + 1;
-    let expires_at = std::time::Instant::now() + Duration::from_secs(5);
-    let (rtx, rrx) = crossbeam_channel::bounded(1);
-    match state.cmd_tx.try_send(PipelineCmd::SwitchSource {
-        source,
-        generation,
-        expires_at,
-        reply: rtx,
-    }) {
-        Ok(()) => {}
-        Err(crossbeam_channel::TrySendError::Full(_)) => {
-            return (
-                false,
-                "Pipeline control queue is busy; try switching source again shortly".to_string(),
-            );
-        }
-        Err(crossbeam_channel::TrySendError::Disconnected(_)) => {
-            return (false, "Vision pipeline is not running".to_string());
+struct SwitchCancelGuard {
+    state_flag: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    defused: bool,
+}
+
+impl Drop for SwitchCancelGuard {
+    fn drop(&mut self) {
+        if !self.defused {
+            self.state_flag.store(true, Ordering::Release);
         }
     }
+}
+
+pub async fn send_switch_source_now(state: &AppState, source: String) -> (bool, String) {
+    let (generation, rrx, cancel_flag) =
+        match state.reserve_and_send_switch_source(source, Duration::from_secs(5)) {
+            Ok(ok) => ok,
+            Err(err_resp) => return err_resp,
+        };
+    let mut cancel_guard = SwitchCancelGuard {
+        state_flag: cancel_flag,
+        defused: false,
+    };
     match tokio::task::spawn_blocking(move || rrx.recv_timeout(Duration::from_secs(5))).await {
-        Ok(Ok(Ok(msg))) => (true, msg),
-        Ok(Ok(Err(msg))) => (false, msg),
+        Ok(Ok(Ok(msg))) => {
+            cancel_guard.defused = true;
+            state.clear_switch_token(generation);
+            (true, msg)
+        }
+        Ok(Ok(Err(msg))) => {
+            cancel_guard.defused = true;
+            state.clear_switch_token(generation);
+            (false, msg)
+        }
         _ => (false, "Timed out switching camera source".to_string()),
     }
 }

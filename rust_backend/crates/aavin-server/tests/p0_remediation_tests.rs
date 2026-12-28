@@ -165,7 +165,7 @@ async fn bug01_quarantine_replay_coordinates_capacity_and_drain_makes_progress()
     let dir = temp_data_dir("bug01");
     let mut cfg = ServerConfig::for_test(dir.clone(), real_frontend_dist());
     cfg.initial_camera_source = "cctv".to_string();
-    let mut enc = MjpegEncoder::start(DEFAULT_JPEG_QUALITY);
+    let mut enc = MjpegEncoder::start(DEFAULT_JPEG_QUALITY).unwrap();
     let hub = enc.hub();
     let (tx, _rx) = bounded::<PipelineCmd>(16);
     let state = AppState::init(cfg.clone(), hub.clone(), tx).unwrap();
@@ -294,7 +294,7 @@ fn bug02_compression_failure_preserves_raw_exit_and_retries() {
     let dir = temp_data_dir("bug02_compress");
     let mut cfg = ServerConfig::for_test(dir.clone(), real_frontend_dist());
     cfg.initial_camera_source = "cctv".to_string();
-    let mut enc = MjpegEncoder::start(DEFAULT_JPEG_QUALITY);
+    let mut enc = MjpegEncoder::start(DEFAULT_JPEG_QUALITY).unwrap();
     let hub = enc.hub();
     let (tx, _rx) = bounded::<PipelineCmd>(16);
     let state = AppState::init(cfg.clone(), hub.clone(), tx).unwrap();
@@ -352,7 +352,7 @@ async fn bug03_reset_shift_refuses_without_pipeline_pause_ack_and_returns_503() 
     let dir = temp_data_dir("bug03_no_pause");
     let mut cfg = ServerConfig::for_test(dir.clone(), real_frontend_dist());
     cfg.initial_camera_source = "cctv".to_string();
-    let mut enc = MjpegEncoder::start(DEFAULT_JPEG_QUALITY);
+    let mut enc = MjpegEncoder::start(DEFAULT_JPEG_QUALITY).unwrap();
     let hub = enc.hub();
     let (tx, _rx) = bounded::<PipelineCmd>(16);
     let state = AppState::init(cfg.clone(), hub.clone(), tx).unwrap();
@@ -416,7 +416,7 @@ fn bug04_manual_reservation_failure_does_not_drop_competing_automatic_exit() {
         let dir = temp_data_dir(&format!("bug04_{fail_mode}"));
         let mut cfg = ServerConfig::for_test(dir.clone(), real_frontend_dist());
         cfg.initial_camera_source = "cctv".to_string();
-        let mut enc = MjpegEncoder::start(DEFAULT_JPEG_QUALITY);
+        let mut enc = MjpegEncoder::start(DEFAULT_JPEG_QUALITY).unwrap();
         let hub = enc.hub();
         let (tx, _rx) = bounded::<PipelineCmd>(16);
         let state = AppState::init(cfg.clone(), hub.clone(), tx).unwrap();
@@ -535,7 +535,7 @@ fn bug02_mixed_batch_preserves_fifo_and_undurable_shutdown_fails_explicitly() {
     let dir = temp_data_dir("bug02_mixed_undurable");
     let mut cfg = ServerConfig::for_test(dir.clone(), real_frontend_dist());
     cfg.initial_camera_source = "cctv".to_string();
-    let mut enc = MjpegEncoder::start(DEFAULT_JPEG_QUALITY);
+    let mut enc = MjpegEncoder::start(DEFAULT_JPEG_QUALITY).unwrap();
     let hub = enc.hub();
     let (tx, _rx) = bounded::<PipelineCmd>(16);
     let state = AppState::init(cfg.clone(), hub.clone(), tx).unwrap();
@@ -617,7 +617,7 @@ async fn bug03_live_quiesce_drains_pre_boundary_and_serializes_concurrent_resets
     let dir = temp_data_dir("bug03_live_quiesce");
     let mut cfg = ServerConfig::for_test(dir.clone(), real_frontend_dist());
     cfg.initial_camera_source = "cctv".to_string();
-    let mut enc = MjpegEncoder::start(DEFAULT_JPEG_QUALITY);
+    let mut enc = MjpegEncoder::start(DEFAULT_JPEG_QUALITY).unwrap();
     let hub = enc.hub();
     let (tx, _rx) = bounded::<PipelineCmd>(16);
     let state = AppState::init(cfg.clone(), hub.clone(), tx).unwrap();
@@ -672,7 +672,7 @@ fn bug04_manual_success_full_cmd_queue_and_session_track_reuse() {
     let dir = temp_data_dir("bug04_success_fullcmd");
     let mut cfg = ServerConfig::for_test(dir.clone(), real_frontend_dist());
     cfg.initial_camera_source = "cctv".to_string();
-    let mut enc = MjpegEncoder::start(DEFAULT_JPEG_QUALITY);
+    let mut enc = MjpegEncoder::start(DEFAULT_JPEG_QUALITY).unwrap();
     let hub = enc.hub();
     // Full command channel (capacity 1)
     let (tx, _rx) = bounded::<PipelineCmd>(1);

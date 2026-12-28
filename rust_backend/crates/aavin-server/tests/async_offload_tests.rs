@@ -112,7 +112,7 @@ async fn response_parity_path_traversal_and_cancelled_upload_cleanup() {
 
     let mut cfg = ServerConfig::for_test(data_dir.clone(), dist.clone());
     cfg.initial_camera_source = "cctv".to_string();
-    let encoder = MjpegEncoder::start(DEFAULT_JPEG_QUALITY);
+    let encoder = MjpegEncoder::start(DEFAULT_JPEG_QUALITY).unwrap();
     let jpeg_hub = encoder.hub();
     let (cmd_tx, cmd_rx) = bounded::<PipelineCmd>(16);
 
@@ -360,7 +360,7 @@ async fn single_threaded_runtime_stays_responsive_under_blocking_sqlite_and_nvml
 
     let mut cfg = ServerConfig::for_test(data_dir.clone(), dist);
     cfg.initial_camera_source = "cctv".to_string();
-    let encoder = MjpegEncoder::start(DEFAULT_JPEG_QUALITY);
+    let encoder = MjpegEncoder::start(DEFAULT_JPEG_QUALITY).unwrap();
     let jpeg_hub = encoder.hub();
     let (cmd_tx, _cmd_rx) = bounded::<PipelineCmd>(8);
 
@@ -543,7 +543,7 @@ fn bench_concurrent_stats_and_sse_under_blocking_io() {
 
         let mut cfg = ServerConfig::for_test(data_dir.clone(), dist);
         cfg.initial_camera_source = "cctv".to_string();
-        let encoder = MjpegEncoder::start(DEFAULT_JPEG_QUALITY);
+        let encoder = MjpegEncoder::start(DEFAULT_JPEG_QUALITY).unwrap();
         let jpeg_hub = encoder.hub();
         let (cmd_tx, _cmd_rx) = bounded::<PipelineCmd>(8);
         let state = AppState::init(cfg, jpeg_hub.clone(), cmd_tx).unwrap();
