@@ -25,10 +25,14 @@ pub enum SnapshotPayload {
     },
 }
 
-pub struct SnapshotJob {
+pub struct SnapshotBatchItem {
     pub snap_path: PathBuf,
     pub thumb_path: PathBuf,
     pub payload: SnapshotPayload,
+}
+
+struct SnapshotBatchJob {
+    items: Vec<SnapshotBatchItem>,
     reply: Sender<anyhow::Result<()>>,
 }
 
@@ -101,8 +105,9 @@ pub fn new_snapshot_compressors() -> anyhow::Result<(turbojpeg::Compressor, turb
 
 /// Background disk writer & incremental retention pruner (7 days / 5 GiB) matching `AsyncSnapshotWriter`.
 pub struct AsyncSnapshotWriter {
-    tx: Option<Sender<SnapshotJob>>,
+    tx: Option<Sender<SnapshotBatchJob>>,
     failures: Arc<AtomicUsize>,
+    dir_syncs: Arc<AtomicUsize>,
     shutdown: Arc<AtomicBool>,
     handle: Option<JoinHandle<()>>,
     pruner_handle: Option<JoinHandle<()>>,
@@ -307,31 +312,52 @@ fn publish(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn write_snapshot_and_thumb(
-    job: &SnapshotJob,
+fn write_snapshot_batch(
+    items: &[SnapshotBatchItem],
     comp_snap: Option<&mut turbojpeg::Compressor>,
     comp_thumb: Option<&mut turbojpeg::Compressor>,
-) -> anyhow::Result<(u64, u64)> {
-    let sizes = match &job.payload {
-        SnapshotPayload::RawBgr(frame) => {
-            let cs = comp_snap.ok_or_else(|| anyhow::anyhow!("JPEG compressor unavailable"))?;
-            let ct = comp_thumb.ok_or_else(|| anyhow::anyhow!("JPEG compressor unavailable"))?;
-            let (snap_jpeg, thumb_jpeg) = encode_snapshot_and_thumb(frame, cs, ct)?;
-            publish(&job.snap_path, &snap_jpeg)?;
-            publish(&job.thumb_path, &thumb_jpeg)?;
-            (snap_jpeg.len() as u64, thumb_jpeg.len() as u64)
+    dir_syncs: &AtomicUsize,
+) -> anyhow::Result<Vec<(u64, u64)>> {
+    let mut comp_snap = comp_snap;
+    let mut comp_thumb = comp_thumb;
+    let mut sizes = Vec::with_capacity(items.len());
+    let mut dirs_to_sync: BTreeSet<&Path> = BTreeSet::new();
+
+    for item in items {
+        let pair_sizes = match &item.payload {
+            SnapshotPayload::RawBgr(frame) => {
+                let cs = comp_snap
+                    .as_deref_mut()
+                    .ok_or_else(|| anyhow::anyhow!("JPEG compressor unavailable"))?;
+                let ct = comp_thumb
+                    .as_deref_mut()
+                    .ok_or_else(|| anyhow::anyhow!("JPEG compressor unavailable"))?;
+                let (snap_jpeg, thumb_jpeg) = encode_snapshot_and_thumb(frame, cs, ct)?;
+                publish(&item.snap_path, &snap_jpeg)?;
+                publish(&item.thumb_path, &thumb_jpeg)?;
+                (snap_jpeg.len() as u64, thumb_jpeg.len() as u64)
+            }
+            SnapshotPayload::Precompressed {
+                snap_jpeg,
+                thumb_jpeg,
+            } => {
+                publish(&item.snap_path, snap_jpeg)?;
+                publish(&item.thumb_path, thumb_jpeg)?;
+                (snap_jpeg.len() as u64, thumb_jpeg.len() as u64)
+            }
+        };
+        if let Some(dir) = item.snap_path.parent() {
+            dirs_to_sync.insert(dir);
         }
-        SnapshotPayload::Precompressed {
-            snap_jpeg,
-            thumb_jpeg,
-        } => {
-            publish(&job.snap_path, snap_jpeg)?;
-            publish(&job.thumb_path, thumb_jpeg)?;
-            (snap_jpeg.len() as u64, thumb_jpeg.len() as u64)
+        if let Some(dir) = item.thumb_path.parent() {
+            dirs_to_sync.insert(dir);
         }
-    };
-    if let Some(dir) = job.snap_path.parent() {
+        sizes.push(pair_sizes);
+    }
+
+    for dir in dirs_to_sync {
         fs::File::open(dir)?.sync_all()?;
+        dir_syncs.fetch_add(1, Ordering::Relaxed);
     }
     Ok(sizes)
 }
@@ -354,10 +380,12 @@ impl AsyncSnapshotWriter {
     ) -> Self {
         let dir = snapshot_dir.as_ref().to_path_buf();
         let _ = fs::create_dir_all(&dir);
-        let (tx, rx) = bounded::<SnapshotJob>(32);
+        let (tx, rx) = bounded::<SnapshotBatchJob>(32);
         let (pruner_tx, pruner_rx) = bounded::<PruneEvent>(PRUNER_CHANNEL_CAPACITY);
         let failures = Arc::new(AtomicUsize::new(0));
         let failures_worker = Arc::clone(&failures);
+        let dir_syncs = Arc::new(AtomicUsize::new(0));
+        let dir_syncs_worker = Arc::clone(&dir_syncs);
         let dirty = Arc::new(AtomicBool::new(false));
         let writer_dirty = Arc::clone(&dirty);
         let shutdown = Arc::new(AtomicBool::new(false));
@@ -396,12 +424,17 @@ impl AsyncSnapshotWriter {
                         .map(|b| b >= 500 * 1024 * 1024)
                         .unwrap_or(true);
                     let write_outcome = if has_space {
-                        write_snapshot_and_thumb(&job, comp_snap.as_mut(), comp_thumb.as_mut())
+                        write_snapshot_batch(
+                            &job.items,
+                            comp_snap.as_mut(),
+                            comp_thumb.as_mut(),
+                            &dir_syncs_worker,
+                        )
                     } else {
                         Err(anyhow::anyhow!("snapshot disk reserve reached"))
                     };
                     let sizes = match &write_outcome {
-                        Ok(sizes) => Some(*sizes),
+                        Ok(sizes) => Some(sizes.clone()),
                         Err(_) => {
                             failures_worker.fetch_add(1, Ordering::Relaxed);
                             None
@@ -409,24 +442,28 @@ impl AsyncSnapshotWriter {
                     };
                     let _ = job.reply.send(write_outcome.map(|_| ()));
 
-                    if let Some((snap_size, thumb_size)) = sizes {
+                    if let Some(batch_sizes) = sizes {
                         let mtime = SystemTime::now();
-                        let event = PruneEvent {
-                            files: [
-                                WrittenFile {
-                                    path: job.snap_path,
-                                    mtime,
-                                    size: snap_size,
-                                },
-                                WrittenFile {
-                                    path: job.thumb_path,
-                                    mtime,
-                                    size: thumb_size,
-                                },
-                            ],
-                        };
-                        if pruner_tx.try_send(event).is_err() {
-                            writer_dirty.store(true, Ordering::Release);
+                        for (item, (snap_size, thumb_size)) in
+                            job.items.into_iter().zip(batch_sizes)
+                        {
+                            let event = PruneEvent {
+                                files: [
+                                    WrittenFile {
+                                        path: item.snap_path,
+                                        mtime,
+                                        size: snap_size,
+                                    },
+                                    WrittenFile {
+                                        path: item.thumb_path,
+                                        mtime,
+                                        size: thumb_size,
+                                    },
+                                ],
+                            };
+                            if pruner_tx.try_send(event).is_err() {
+                                writer_dirty.store(true, Ordering::Release);
+                            }
                         }
                     }
                 }
@@ -436,6 +473,7 @@ impl AsyncSnapshotWriter {
         Self {
             tx: Some(tx),
             failures,
+            dir_syncs,
             shutdown,
             handle,
             pruner_handle,
@@ -450,6 +488,10 @@ impl AsyncSnapshotWriter {
         self.failures.load(Ordering::Relaxed)
     }
 
+    pub fn dir_sync_count(&self) -> usize {
+        self.dir_syncs.load(Ordering::Relaxed)
+    }
+
     /// Called on the persistence worker, never on the inference thread.
     pub fn write(
         &self,
@@ -457,7 +499,11 @@ impl AsyncSnapshotWriter {
         thumb_path: PathBuf,
         frame: impl Into<Arc<BgrImage>>,
     ) -> anyhow::Result<()> {
-        self.write_payload(snap_path, thumb_path, SnapshotPayload::RawBgr(frame.into()))
+        self.write_batch(vec![SnapshotBatchItem {
+            snap_path,
+            thumb_path,
+            payload: SnapshotPayload::RawBgr(frame.into()),
+        }])
     }
 
     /// Publish pre-compressed full and thumbnail JPEG buffers atomically without re-encoding.
@@ -469,32 +515,28 @@ impl AsyncSnapshotWriter {
         snap_jpeg: Vec<u8>,
         thumb_jpeg: Vec<u8>,
     ) -> anyhow::Result<()> {
-        self.write_payload(
+        self.write_batch(vec![SnapshotBatchItem {
             snap_path,
             thumb_path,
-            SnapshotPayload::Precompressed {
+            payload: SnapshotPayload::Precompressed {
                 snap_jpeg,
                 thumb_jpeg,
             },
-        )
+        }])
     }
 
-    fn write_payload(
-        &self,
-        snap_path: PathBuf,
-        thumb_path: PathBuf,
-        payload: SnapshotPayload,
-    ) -> anyhow::Result<()> {
+    /// Publish a batch of full and thumbnail snapshots via atomic `.jpg.partial` renames,
+    /// followed by a single `sync_all` per parent directory.
+    /// Called on the persistence worker, never on the inference thread.
+    pub fn write_batch(&self, items: Vec<SnapshotBatchItem>) -> anyhow::Result<()> {
+        if items.is_empty() {
+            return Ok(());
+        }
         let (reply, done) = bounded(1);
         self.tx
             .as_ref()
             .ok_or_else(|| anyhow::anyhow!("snapshot writer stopped"))?
-            .try_send(SnapshotJob {
-                snap_path,
-                thumb_path,
-                payload,
-                reply,
-            })
+            .try_send(SnapshotBatchJob { items, reply })
             .map_err(|_| anyhow::anyhow!("snapshot writer unavailable or busy"))?;
         done.recv()?
     }
@@ -705,6 +747,42 @@ mod tests {
             jpg_total_bytes(&dir),
             dirty.load(Ordering::Acquire)
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn write_batch_publishes_all_files_with_single_directory_sync() {
+        let dir = test_dir("batch_sync");
+        let writer = AsyncSnapshotWriter::start(&dir, 7, 5 * 1024 * 1024 * 1024);
+        assert_eq!(writer.dir_sync_count(), 0);
+
+        let items: Vec<SnapshotBatchItem> = (0..16)
+            .map(|i| SnapshotBatchItem {
+                snap_path: dir.join(format!("crate_CR-BATCH-{i:04}.jpg")),
+                thumb_path: dir.join(format!("thumb_CR-BATCH-{i:04}.jpg")),
+                payload: SnapshotPayload::Precompressed {
+                    snap_jpeg: vec![0xFF, 0xD8, 0xFF, 0xE0, i as u8, 0xFF, 0xD9],
+                    thumb_jpeg: vec![0xFF, 0xD8, 0xFF, 0xE0, (i + 16) as u8, 0xFF, 0xD9],
+                },
+            })
+            .collect();
+
+        writer.write_batch(items).unwrap();
+        assert_eq!(
+            writer.dir_sync_count(),
+            1,
+            "16-item batch in one directory must execute exactly 1 directory sync_all"
+        );
+        assert_eq!(writer.failure_count(), 0);
+
+        for i in 0..16 {
+            assert!(dir.join(format!("crate_CR-BATCH-{i:04}.jpg")).is_file());
+            assert!(dir.join(format!("thumb_CR-BATCH-{i:04}.jpg")).is_file());
+            assert!(!dir.join(format!("crate_CR-BATCH-{i:04}.jpg.partial")).exists());
+            assert!(!dir.join(format!("thumb_CR-BATCH-{i:04}.jpg.partial")).exists());
+        }
+
+        drop(writer);
         let _ = fs::remove_dir_all(&dir);
     }
 }
