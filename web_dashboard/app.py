@@ -328,44 +328,95 @@ class InspectionWriter:
         self._writes_since_prune = 0
         self.thread = None
         self._lock = threading.Lock()
+        self._cleanup_abandoned_partials()
+
+    def _cleanup_abandoned_partials(self) -> None:
+        try:
+            for p in self.snapshot_dir.glob("*.partial"):
+                try:
+                    p.unlink(missing_ok=True)
+                except OSError:
+                    pass
+        except OSError:
+            pass
 
     def start(self, stream):
         self.thread = threading.Thread(target=self._worker, args=(stream,), daemon=True, name="InspectionWriter")
         self.thread.start()
 
-    def save(self, crate_id, frame):
-        with self._lock:
-            if shutil.disk_usage(self.snapshot_dir).free < 500 * 1024 * 1024:
-                raise OSError("snapshot disk reserve reached")
-            th_h = max(1, int(frame.shape[0] * (160 / frame.shape[1])))
-            thumb = cv2.resize(frame, (160, th_h), interpolation=cv2.INTER_AREA)
-            for prefix, image, quality in (("crate", frame, 95), ("thumb", thumb, 80)):
-                path = self.snapshot_dir / f"{prefix}_{crate_id}.jpg"
-                ok, encoded = cv2.imencode(".jpg", image, [cv2.IMWRITE_JPEG_QUALITY, quality])
-                if not ok:
-                    raise OSError("JPEG encoding failed")
-                tmp = path.with_suffix(".jpg.partial")
-                tmp.unlink(missing_ok=True)
-                with tmp.open("xb") as f:
-                    f.write(encoded)
+    def _publish_jpeg_pair(self, crate_id: str, snap_jpeg: bytes, thumb_jpeg: bytes) -> None:
+        if shutil.disk_usage(self.snapshot_dir).free < 500 * 1024 * 1024:
+            raise OSError("snapshot disk reserve reached")
+        snap_path = self.snapshot_dir / f"crate_{crate_id}.jpg"
+        thumb_path = self.snapshot_dir / f"thumb_{crate_id}.jpg"
+        snap_partial = snap_path.with_suffix(".jpg.partial")
+        thumb_partial = thumb_path.with_suffix(".jpg.partial")
+        snap_existed = snap_path.exists()
+        thumb_existed = thumb_path.exists()
+        snap_renamed = False
+        thumb_renamed = False
+        try:
+            for partial_path, payload in ((snap_partial, snap_jpeg), (thumb_partial, thumb_jpeg)):
+                partial_path.unlink(missing_ok=True)
+                with partial_path.open("xb") as f:
+                    f.write(payload)
                     f.flush()
                     os.fsync(f.fileno())
-                tmp.replace(path)
+            snap_partial.replace(snap_path)
+            snap_renamed = True
+            thumb_partial.replace(thumb_path)
+            thumb_renamed = True
             if os.name == "posix":
                 fd = os.open(self.snapshot_dir, os.O_RDONLY)
                 try:
                     os.fsync(fd)
                 finally:
                     os.close(fd)
-            self._writes_since_prune += 1
-            if self._writes_since_prune >= 25:
-                self._writes_since_prune = 0
-                self._prune_old_files()
+        except Exception:
+            if snap_renamed and not thumb_renamed and not snap_existed:
+                snap_path.unlink(missing_ok=True)
+            if thumb_renamed and not snap_renamed and not thumb_existed:
+                thumb_path.unlink(missing_ok=True)
+            raise
+        finally:
+            snap_partial.unlink(missing_ok=True)
+            thumb_partial.unlink(missing_ok=True)
+
+        self._writes_since_prune += 1
+        if self._writes_since_prune >= 25:
+            self._writes_since_prune = 0
+            self._prune_old_files()
+
+    def save(self, crate_id, frame):
+        with self._lock:
+            th_h = max(1, int(frame.shape[0] * (160 / frame.shape[1])))
+            thumb = cv2.resize(frame, (160, th_h), interpolation=cv2.INTER_AREA)
+            ok_s, enc_s = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, 95])
+            ok_t, enc_t = cv2.imencode(".jpg", thumb, [cv2.IMWRITE_JPEG_QUALITY, 80])
+            if not ok_s or not ok_t:
+                raise OSError("JPEG encoding failed")
+            self._publish_jpeg_pair(crate_id, bytes(enc_s), bytes(enc_t))
+
+    def save_precompressed(self, crate_id: str, snap_jpeg: bytes, thumb_jpeg: bytes) -> None:
+        from db import InspectionOutbox
+        if not InspectionOutbox.is_valid_jpeg_bytes(snap_jpeg) or not InspectionOutbox.is_valid_jpeg_bytes(thumb_jpeg):
+            raise OSError(f"invalid precompressed JPEG evidence for {crate_id}")
+        with self._lock:
+            self._publish_jpeg_pair(crate_id, snap_jpeg, thumb_jpeg)
+
+    @staticmethod
+    def _pair_key(path: Path) -> str:
+        name = path.name
+        if name.startswith("crate_") and name.endswith(".jpg"):
+            return f"pair:{name[len('crate_'):-4]}"
+        if name.startswith("thumb_") and name.endswith(".jpg"):
+            return f"pair:{name[len('thumb_'):-4]}"
+        return f"file:{name}"
 
     def _prune_old_files(self) -> None:
         try:
             now = time.time()
-            files = []
+            groups: Dict[str, List[tuple]] = {}
             total_size = 0
             for p in self.snapshot_dir.glob("*.jpg"):
                 try:
@@ -373,30 +424,51 @@ class InspectionWriter:
                 except OSError:
                     continue
                 if (now - st.st_mtime) > self.max_age_s:
-                    p.unlink(missing_ok=True)
+                    key = self._pair_key(p)
+                    for member in self._pair_paths(key, p):
+                        member.unlink(missing_ok=True)
                     continue
-                files.append((st.st_mtime, st.st_size, p))
+                key = self._pair_key(p)
+                groups.setdefault(key, []).append((st.st_mtime, st.st_size, p))
                 total_size += st.st_size
             if total_size > self.max_bytes:
-                files.sort(key=lambda x: x[0])
-                for _mtime, sz, p in files:
+                ordered = sorted(
+                    groups.values(),
+                    key=lambda entries: min(item[0] for item in entries),
+                )
+                for entries in ordered:
                     if total_size <= self.max_bytes * 0.85:
                         break
-                    p.unlink(missing_ok=True)
-                    total_size -= sz
+                    for _mtime, sz, p in entries:
+                        p.unlink(missing_ok=True)
+                        total_size -= sz
         except Exception as e:
             print(f"[Snapshot Prune Note]: {e}")
 
+    def _pair_paths(self, pair_key: str, fallback: Path) -> List[Path]:
+        if pair_key.startswith("pair:"):
+            stem = pair_key[5:]
+            return [self.snapshot_dir / f"crate_{stem}.jpg", self.snapshot_dir / f"thumb_{stem}.jpg"]
+        return [fallback]
+
     def drain_one(self, stream):
+        from db import CompressedJpegPayload
         item = outbox.next_valid_or_quarantine()
         if item is None:
             return False
-        crate_id, shift_id, observed, record, w, h, pixels = item
+        crate_id, shift_id, observed, record, w, h, evidence = item
         if not db.get_crates_by_ids([crate_id]):
             if shift_id != state.shift_id:
                 raise ValueError("pending inspection belongs to a different shift")
-            if pixels is not None:
-                self.save(crate_id, np.frombuffer(pixels, dtype=np.uint8).reshape(h, w, 3))
+            if isinstance(evidence, CompressedJpegPayload):
+                self.save_precompressed(crate_id, evidence.snap_jpeg, evidence.thumb_jpeg)
+            elif isinstance(evidence, (bytes, bytearray, memoryview)):
+                self.save(crate_id, np.frombuffer(evidence, dtype=np.uint8).reshape(h, w, 3))
+            elif record.get("snapshot_url") or record.get("thumbnail_url"):
+                snap_p = self.snapshot_dir / f"crate_{crate_id}.jpg"
+                thumb_p = self.snapshot_dir / f"thumb_{crate_id}.jpg"
+                if not snap_p.is_file() or not thumb_p.is_file():
+                    raise OSError(f"promised snapshot evidence missing for {crate_id}")
             stream._commit_crate(record, datetime.fromisoformat(observed).astimezone())
         outbox.acknowledge(crate_id)
         return True

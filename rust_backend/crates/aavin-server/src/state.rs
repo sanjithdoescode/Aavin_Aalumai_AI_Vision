@@ -2060,26 +2060,35 @@ impl AppState {
                     ));
                     break;
                 }
-                if !already_in_db
-                    && let Some(frame) = item.frame.take()
-                {
-                    let payload = match frame {
-                        OutboxFrame::RawBgr(img) => SnapshotPayload::RawBgr(Arc::new(img)),
-                        OutboxFrame::CompressedJpeg {
-                            snap_jpeg,
-                            thumb_jpeg,
-                            ..
-                        } => SnapshotPayload::Precompressed {
-                            snap_jpeg,
-                            thumb_jpeg,
-                        },
-                    };
+                if !already_in_db {
                     let id = &item.record.crate_id;
-                    snapshot_items.push(SnapshotBatchItem {
-                        snap_path: self.cfg.snapshot_dir.join(format!("crate_{id}.jpg")),
-                        thumb_path: self.cfg.snapshot_dir.join(format!("thumb_{id}.jpg")),
-                        payload,
-                    });
+                    let snap_path = self.cfg.snapshot_dir.join(format!("crate_{id}.jpg"));
+                    let thumb_path = self.cfg.snapshot_dir.join(format!("thumb_{id}.jpg"));
+                    if let Some(frame) = item.frame.take() {
+                        let payload = match frame {
+                            OutboxFrame::RawBgr(img) => SnapshotPayload::RawBgr(Arc::new(img)),
+                            OutboxFrame::CompressedJpeg {
+                                snap_jpeg,
+                                thumb_jpeg,
+                                ..
+                            } => SnapshotPayload::Precompressed {
+                                snap_jpeg,
+                                thumb_jpeg,
+                            },
+                        };
+                        snapshot_items.push(SnapshotBatchItem {
+                            snap_path,
+                            thumb_path,
+                            payload,
+                        });
+                    } else if !item.record.snapshot_url.is_empty()
+                        && (!snap_path.is_file() || !thumb_path.is_file())
+                    {
+                        shift_err = Some(anyhow::anyhow!(
+                            "promised snapshot evidence missing for pending inspection {id}"
+                        ));
+                        break;
+                    }
                 }
                 to_process.push(item);
             }

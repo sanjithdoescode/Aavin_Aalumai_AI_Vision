@@ -134,19 +134,41 @@ struct PruneEvent {
     files: [WrittenFile; 2],
 }
 
+fn pair_key_for_path(path: &Path) -> String {
+    let name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or_default();
+    if let Some(rest) = name.strip_prefix("crate_")
+        && let Some(stem) = rest.strip_suffix(".jpg")
+    {
+        return format!("pair:{stem}");
+    }
+    if let Some(rest) = name.strip_prefix("thumb_")
+        && let Some(stem) = rest.strip_suffix(".jpg")
+    {
+        return format!("pair:{stem}");
+    }
+    format!("file:{name}")
+}
+
 #[derive(Default)]
 struct SnapshotIndex {
     by_time: BTreeSet<(SystemTime, Arc<Path>)>,
     by_path: HashMap<Arc<Path>, (SystemTime, u64)>,
+    by_pair: HashMap<String, Vec<Arc<Path>>>,
     total_bytes: u64,
 }
 
 impl SnapshotIndex {
     fn insert(&mut self, path: PathBuf, mtime: SystemTime, size: u64) {
+        let pair_key = pair_key_for_path(&path);
         let key: Arc<Path> = Arc::from(path.into_boxed_path());
         if let Some((old_mtime, old_size)) = self.by_path.insert(Arc::clone(&key), (mtime, size)) {
             self.by_time.remove(&(old_mtime, Arc::clone(&key)));
             self.total_bytes = self.total_bytes.saturating_sub(old_size);
+        } else {
+            self.by_pair.entry(pair_key).or_default().push(Arc::clone(&key));
         }
         self.by_time.insert((mtime, key));
         self.total_bytes = self.total_bytes.saturating_add(size);
@@ -167,6 +189,7 @@ impl SnapshotIndex {
     fn reconcile(&mut self, dir: &Path, shutdown: &AtomicBool) -> bool {
         self.by_time.clear();
         self.by_path.clear();
+        self.by_pair.clear();
         self.total_bytes = 0;
 
         let Ok(rd) = fs::read_dir(dir) else {
@@ -193,6 +216,38 @@ impl SnapshotIndex {
         !shutdown.load(Ordering::Acquire)
     }
 
+    fn remove_pair_for_path(&mut self, path: &Path, dirty: &AtomicBool) {
+        let pair_key = pair_key_for_path(path);
+        let members = self
+            .by_pair
+            .remove(&pair_key)
+            .unwrap_or_else(|| vec![Arc::from(path.to_path_buf().into_boxed_path())]);
+        let mut failed_members = Vec::new();
+        for member in members {
+            let Some((mtime, sz)) = self.by_path.remove(&member) else {
+                continue;
+            };
+            self.by_time.remove(&(mtime, Arc::clone(&member)));
+            match fs::remove_file(member.as_ref()) {
+                Ok(()) => {
+                    self.total_bytes = self.total_bytes.saturating_sub(sz);
+                }
+                Err(e) if e.kind() == ErrorKind::NotFound => {
+                    self.total_bytes = self.total_bytes.saturating_sub(sz);
+                }
+                Err(_) => {
+                    self.by_path.insert(Arc::clone(&member), (mtime, sz));
+                    self.by_time.insert((mtime, Arc::clone(&member)));
+                    failed_members.push(member);
+                    dirty.store(true, Ordering::Release);
+                }
+            }
+        }
+        if !failed_members.is_empty() {
+            self.by_pair.insert(pair_key, failed_members);
+        }
+    }
+
     fn evict(
         &mut self,
         now: SystemTime,
@@ -201,7 +256,7 @@ impl SnapshotIndex {
         dirty: &AtomicBool,
         shutdown: &AtomicBool,
     ) {
-        // 1. Evict expired files older than `max_age` from the oldest end of the index.
+        // 1. Evict expired files older than `max_age` by full evidence pair.
         while !shutdown.load(Ordering::Relaxed) {
             let Some((mtime, _)) = self.by_time.first() else {
                 break;
@@ -212,43 +267,23 @@ impl SnapshotIndex {
             let Some((_, path)) = self.by_time.pop_first() else {
                 break;
             };
-            let Some((_, sz)) = self.by_path.remove(&path) else {
+            if !self.by_path.contains_key(&path) {
                 continue;
-            };
-            match fs::remove_file(path.as_ref()) {
-                Ok(()) => {
-                    self.total_bytes = self.total_bytes.saturating_sub(sz);
-                }
-                Err(e) if e.kind() == ErrorKind::NotFound => {
-                    self.total_bytes = self.total_bytes.saturating_sub(sz);
-                }
-                Err(_) => {
-                    dirty.store(true, Ordering::Release);
-                }
             }
+            self.remove_pair_for_path(path.as_ref(), dirty);
         }
 
-        // 2. Evict oldest files when tracked bytes exceed `max_bytes`, trimming down to 85%.
+        // 2. Evict oldest pairs when tracked bytes exceed `max_bytes`, trimming down to 85%.
         if self.total_bytes > max_bytes {
             let target = (max_bytes as f64 * PRUNE_TARGET_RATIO) as u64;
             while !shutdown.load(Ordering::Relaxed) && self.total_bytes > target {
                 let Some((_, path)) = self.by_time.pop_first() else {
                     break;
                 };
-                let Some((_, sz)) = self.by_path.remove(&path) else {
+                if !self.by_path.contains_key(&path) {
                     continue;
-                };
-                match fs::remove_file(path.as_ref()) {
-                    Ok(()) => {
-                        self.total_bytes = self.total_bytes.saturating_sub(sz);
-                    }
-                    Err(e) if e.kind() == ErrorKind::NotFound => {
-                        self.total_bytes = self.total_bytes.saturating_sub(sz);
-                    }
-                    Err(_) => {
-                        dirty.store(true, Ordering::Release);
-                    }
                 }
+                self.remove_pair_for_path(path.as_ref(), dirty);
             }
         }
     }
@@ -301,15 +336,59 @@ fn run_pruner_loop(
     }
 }
 
-fn publish(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
-    use std::io::Write;
-    let tmp = path.with_extension("jpg.partial");
-    let _ = fs::remove_file(&tmp);
-    let mut file = fs::File::create_new(&tmp)?;
-    file.write_all(bytes)?;
-    file.sync_all()?;
-    fs::rename(tmp, path)?;
-    Ok(())
+struct StagedPartialsGuard {
+    paths: Vec<PathBuf>,
+}
+
+impl StagedPartialsGuard {
+    fn new() -> Self {
+        Self { paths: Vec::new() }
+    }
+
+    fn stage_file(&mut self, final_path: &Path, bytes: &[u8]) -> anyhow::Result<PathBuf> {
+        use std::io::Write;
+        let tmp = final_path.with_extension("jpg.partial");
+        let _ = fs::remove_file(&tmp);
+        self.paths.push(tmp.clone());
+        let mut file = fs::File::create_new(&tmp)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        Ok(tmp)
+    }
+}
+
+impl Drop for StagedPartialsGuard {
+    fn drop(&mut self) {
+        for p in &self.paths {
+            let _ = fs::remove_file(p);
+        }
+    }
+}
+
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SnapshotPublishFault {
+    FailBeforeSecondWrite,
+    FailBeforeFirstRename,
+    FailBeforeSecondRename,
+    FailBeforeDirSync,
+}
+
+#[doc(hidden)]
+pub fn write_snapshot_batch_for_test(
+    items: &[SnapshotBatchItem],
+    dir_syncs: &AtomicUsize,
+    fault: Option<SnapshotPublishFault>,
+) -> anyhow::Result<Vec<(u64, u64)>> {
+    let mut comp_snap = turbojpeg::Compressor::new().ok();
+    if let Some(c) = comp_snap.as_mut() {
+        let _ = c.set_quality(92);
+    }
+    let mut comp_thumb = turbojpeg::Compressor::new().ok();
+    if let Some(c) = comp_thumb.as_mut() {
+        let _ = c.set_quality(80);
+    }
+    write_snapshot_batch_with_fault(items, comp_snap.as_mut(), comp_thumb.as_mut(), dir_syncs, fault)
 }
 
 fn write_snapshot_batch(
@@ -318,13 +397,37 @@ fn write_snapshot_batch(
     comp_thumb: Option<&mut turbojpeg::Compressor>,
     dir_syncs: &AtomicUsize,
 ) -> anyhow::Result<Vec<(u64, u64)>> {
+    write_snapshot_batch_with_fault(items, comp_snap, comp_thumb, dir_syncs, None)
+}
+
+fn write_snapshot_batch_with_fault(
+    items: &[SnapshotBatchItem],
+    comp_snap: Option<&mut turbojpeg::Compressor>,
+    comp_thumb: Option<&mut turbojpeg::Compressor>,
+    dir_syncs: &AtomicUsize,
+    fault: Option<SnapshotPublishFault>,
+) -> anyhow::Result<Vec<(u64, u64)>> {
     let mut comp_snap = comp_snap;
     let mut comp_thumb = comp_thumb;
-    let mut sizes = Vec::with_capacity(items.len());
+    struct PreparedPair<'a> {
+        snap_path: &'a Path,
+        thumb_path: &'a Path,
+        snap_partial: PathBuf,
+        thumb_partial: PathBuf,
+        snap_existed: bool,
+        thumb_existed: bool,
+        snap_size: u64,
+        thumb_size: u64,
+    }
+
+    let mut partials = StagedPartialsGuard::new();
+    let mut prepared = Vec::with_capacity(items.len());
     let mut dirs_to_sync: BTreeSet<&Path> = BTreeSet::new();
 
     for item in items {
-        let pair_sizes = match &item.payload {
+        let snap_existed = item.snap_path.exists();
+        let thumb_existed = item.thumb_path.exists();
+        let (snap_partial, thumb_partial, snap_size, thumb_size) = match &item.payload {
             SnapshotPayload::RawBgr(frame) => {
                 let cs = comp_snap
                     .as_deref_mut()
@@ -333,17 +436,23 @@ fn write_snapshot_batch(
                     .as_deref_mut()
                     .ok_or_else(|| anyhow::anyhow!("JPEG compressor unavailable"))?;
                 let (snap_jpeg, thumb_jpeg) = encode_snapshot_and_thumb(frame, cs, ct)?;
-                publish(&item.snap_path, &snap_jpeg)?;
-                publish(&item.thumb_path, &thumb_jpeg)?;
-                (snap_jpeg.len() as u64, thumb_jpeg.len() as u64)
+                let sp = partials.stage_file(&item.snap_path, &snap_jpeg)?;
+                if fault == Some(SnapshotPublishFault::FailBeforeSecondWrite) {
+                    anyhow::bail!("injected fault before second partial write");
+                }
+                let tp = partials.stage_file(&item.thumb_path, &thumb_jpeg)?;
+                (sp, tp, snap_jpeg.len() as u64, thumb_jpeg.len() as u64)
             }
             SnapshotPayload::Precompressed {
                 snap_jpeg,
                 thumb_jpeg,
             } => {
-                publish(&item.snap_path, snap_jpeg)?;
-                publish(&item.thumb_path, thumb_jpeg)?;
-                (snap_jpeg.len() as u64, thumb_jpeg.len() as u64)
+                let sp = partials.stage_file(&item.snap_path, snap_jpeg)?;
+                if fault == Some(SnapshotPublishFault::FailBeforeSecondWrite) {
+                    anyhow::bail!("injected fault before second partial write");
+                }
+                let tp = partials.stage_file(&item.thumb_path, thumb_jpeg)?;
+                (sp, tp, snap_jpeg.len() as u64, thumb_jpeg.len() as u64)
             }
         };
         if let Some(dir) = item.snap_path.parent() {
@@ -352,14 +461,61 @@ fn write_snapshot_batch(
         if let Some(dir) = item.thumb_path.parent() {
             dirs_to_sync.insert(dir);
         }
-        sizes.push(pair_sizes);
+        prepared.push(PreparedPair {
+            snap_path: &item.snap_path,
+            thumb_path: &item.thumb_path,
+            snap_partial,
+            thumb_partial,
+            snap_existed,
+            thumb_existed,
+            snap_size,
+            thumb_size,
+        });
     }
 
+    let mut sizes = Vec::with_capacity(prepared.len());
+    for pair in &prepared {
+        if fault == Some(SnapshotPublishFault::FailBeforeFirstRename) {
+            anyhow::bail!("injected fault before first rename");
+        }
+        fs::rename(&pair.snap_partial, pair.snap_path)?;
+        if fault == Some(SnapshotPublishFault::FailBeforeSecondRename) {
+            if !pair.snap_existed {
+                let _ = fs::remove_file(pair.snap_path);
+            }
+            anyhow::bail!("injected fault before second rename");
+        }
+        if let Err(e) = fs::rename(&pair.thumb_partial, pair.thumb_path) {
+            if !pair.snap_existed {
+                let _ = fs::remove_file(pair.snap_path);
+            }
+            if !pair.thumb_existed {
+                let _ = fs::remove_file(pair.thumb_path);
+            }
+            return Err(e.into());
+        }
+        sizes.push((pair.snap_size, pair.thumb_size));
+    }
+
+    if fault == Some(SnapshotPublishFault::FailBeforeDirSync) {
+        anyhow::bail!("injected fault before dir sync");
+    }
     for dir in dirs_to_sync {
         fs::File::open(dir)?.sync_all()?;
         dir_syncs.fetch_add(1, Ordering::Relaxed);
     }
     Ok(sizes)
+}
+
+fn cleanup_abandoned_partials(dir: &Path) {
+    if let Ok(rd) = fs::read_dir(dir) {
+        for entry in rd.flatten() {
+            let p = entry.path();
+            if p.extension().and_then(|e| e.to_str()) == Some("partial") {
+                let _ = fs::remove_file(p);
+            }
+        }
+    }
 }
 
 impl AsyncSnapshotWriter {
@@ -380,6 +536,7 @@ impl AsyncSnapshotWriter {
     ) -> Self {
         let dir = snapshot_dir.as_ref().to_path_buf();
         let _ = fs::create_dir_all(&dir);
+        cleanup_abandoned_partials(&dir);
         let (tx, rx) = bounded::<SnapshotBatchJob>(32);
         let (pruner_tx, pruner_rx) = bounded::<PruneEvent>(PRUNER_CHANNEL_CAPACITY);
         let failures = Arc::new(AtomicUsize::new(0));

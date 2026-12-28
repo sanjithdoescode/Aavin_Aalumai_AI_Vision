@@ -64,13 +64,21 @@ if [ ! -d "$SCRIPT_DIR/web_dashboard/frontend/dist" ] && command -v npm >/dev/nu
     (cd "$SCRIPT_DIR/web_dashboard/frontend" && npm run build)
 fi
 
-RUST_BIN="$SCRIPT_DIR/rust_backend/target/release/aavin-server"
+RUST_BIN="${AAVIN_RUST_BIN:-$SCRIPT_DIR/rust_backend/target/release/aavin-server}"
 SITE_PKGS="$SCRIPT_DIR/.venv_linux/lib/python3.11/site-packages"
+DATA_DIR_CHECK="${AAVIN_DATA_DIR:-$SCRIPT_DIR/web_dashboard}"
+
+if [[ -e "$DATA_DIR_CHECK/.restore_swap_plan.json" ]]; then
+    echo -e "${RED}[ERROR] Incomplete database restore swap plan found at $DATA_DIR_CHECK/.restore_swap_plan.json.${NC}" >&2
+    echo -e "${RED}[ERROR] Run ./scripts/backup_and_cutover.sh --recover-swap before starting any backend.${NC}" >&2
+    exit 1
+fi
 
 if [[ "$BACKEND" == "rust" ]]; then
     if [[ ! -x "$RUST_BIN" ]]; then
-        echo -e "${YELLOW}[!] Rust binary not found at $RUST_BIN; falling back to Python backend.${NC}"
-        BACKEND="python"
+        echo -e "${RED}[ERROR] BACKEND=rust requested, but Rust binary missing/not executable: $RUST_BIN${NC}" >&2
+        echo -e "${RED}[ERROR] Refusing automatic fallback to Python backend to protect shared journal compatibility.${NC}" >&2
+        exit 1
     fi
 fi
 

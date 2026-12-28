@@ -13,11 +13,82 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use aavin_core::{BgrImage, CrateRecord};
 use anyhow::{Result, ensure};
 use chrono::{DateTime, Local};
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, params, types::ValueRef};
 use serde::Serialize;
 
 pub const OUTBOX_CAPACITY: usize = 128;
 pub const OUTBOX_WARN_THRESHOLD: usize = 96;
+const MAX_JPEG_BYTES: usize = 16 * 1024 * 1024;
+
+type MalformedPendingRow = (
+    i64,
+    String,
+    i64,
+    String,
+    String,
+    i64,
+    i64,
+    Option<Vec<u8>>,
+    Option<Vec<u8>>,
+    Option<Vec<u8>>,
+    String,
+);
+
+fn is_valid_jpeg_bytes(bytes: &[u8]) -> bool {
+    if bytes.len() < 4 || bytes.len() > MAX_JPEG_BYTES {
+        return false;
+    }
+    if !bytes.starts_with(&[0xFF, 0xD8, 0xFF]) || !bytes.ends_with(&[0xFF, 0xD9]) {
+        return false;
+    }
+    if bytes.len() <= 32 {
+        return true;
+    }
+    let has_sof = bytes
+        .windows(2)
+        .any(|w| w[0] == 0xFF && matches!(w[1], 0xC0..=0xC3));
+    let has_sos = bytes.windows(2).any(|w| w[0] == 0xFF && w[1] == 0xDA);
+    has_sof && has_sos
+}
+
+fn validate_record_urls(crate_id: &str, record: &CrateRecord) -> Result<()> {
+    let snap_empty = record.snapshot_url.is_empty();
+    let thumb_empty = record.thumbnail_url.is_empty();
+    ensure!(
+        snap_empty == thumb_empty,
+        "inconsistent snapshot and thumbnail URLs for {crate_id}"
+    );
+    if !snap_empty {
+        ensure!(
+            record.snapshot_url == format!("/snapshots/crate_{crate_id}.jpg")
+                && record.thumbnail_url == format!("/snapshots/thumb_{crate_id}.jpg"),
+            "snapshot/thumbnail URL mismatch for {crate_id}"
+        );
+    }
+    Ok(())
+}
+
+fn row_req_text(row: &rusqlite::Row<'_>, col: &str) -> Result<String> {
+    match row.get_ref(col)? {
+        ValueRef::Text(bytes) => Ok(std::str::from_utf8(bytes)?.to_string()),
+        other => anyhow::bail!("expected TEXT column {col}, got {:?}", other.data_type()),
+    }
+}
+
+fn row_req_i64(row: &rusqlite::Row<'_>, col: &str) -> Result<i64> {
+    match row.get_ref(col)? {
+        ValueRef::Integer(v) => Ok(v),
+        other => anyhow::bail!("expected INTEGER column {col}, got {:?}", other.data_type()),
+    }
+}
+
+fn row_opt_blob(row: &rusqlite::Row<'_>, col: &str) -> Result<Option<Vec<u8>>> {
+    match row.get_ref(col)? {
+        ValueRef::Null => Ok(None),
+        ValueRef::Blob(bytes) => Ok(Some(bytes.to_vec())),
+        other => anyhow::bail!("expected BLOB/NULL column {col}, got {:?}", other.data_type()),
+    }
+}
 
 pub struct PendingInspection {
     pub shift_id: i64,
@@ -315,10 +386,11 @@ impl InspectionOutbox {
     }
 
     fn decode_pending_entry_row(row: &rusqlite::Row<'_>) -> Result<PendingOutboxEntry> {
-        let crate_id: String = row.get("crate_id")?;
-        let shift_id: i64 = row.get("shift_id")?;
-        let obs_raw: String = row.get("observed")?;
-        let raw_record: String = row.get("record")?;
+        let crate_id = row_req_text(row, "crate_id")?;
+        let shift_id = row_req_i64(row, "shift_id")?;
+        ensure!(shift_id > 0, "invalid pending shift_id {shift_id}");
+        let obs_raw = row_req_text(row, "observed")?;
+        let raw_record = row_req_text(row, "record")?;
         let record: CrateRecord = serde_json::from_str(&raw_record)?;
         ensure!(
             record.crate_id == crate_id
@@ -329,31 +401,48 @@ impl InspectionOutbox {
                     .all(|b| b.is_ascii_alphanumeric() || b == b'-'),
             "invalid pending inspection identifier"
         );
+        validate_record_urls(&crate_id, &record)?;
         let observed: DateTime<Local> = obs_raw.parse()?;
-        let snap_jpeg: Option<Vec<u8>> = row.get("snap_jpeg")?;
-        let thumb_jpeg: Option<Vec<u8>> = row.get("thumb_jpeg")?;
-        let frame = if let Some(snap) = snap_jpeg {
-            let thumb = thumb_jpeg.ok_or_else(|| anyhow::anyhow!("missing pending thumbnail jpeg"))?;
-            let width: usize = row.get("width")?;
-            let height: usize = row.get("height")?;
+
+        let width_raw = row_req_i64(row, "width")?;
+        let height_raw = row_req_i64(row, "height")?;
+        let bgr = row_opt_blob(row, "bgr")?;
+        let snap_jpeg = row_opt_blob(row, "snap_jpeg")?;
+        let thumb_jpeg = row_opt_blob(row, "thumb_jpeg")?;
+
+        ensure!(
+            !(bgr.is_some() && (snap_jpeg.is_some() || thumb_jpeg.is_some())),
+            "mutually exclusive bgr and jpeg payloads"
+        );
+        ensure!(
+            snap_jpeg.is_some() == thumb_jpeg.is_some(),
+            "incomplete jpeg pair: orphan snapshot or thumbnail"
+        );
+
+        let frame = if let (Some(snap), Some(thumb)) = (snap_jpeg, thumb_jpeg) {
             ensure!(
-                snap.len() >= 2 && snap[0] == 0xFF && snap[1] == 0xD8
-                    && thumb.len() >= 2 && thumb[0] == 0xFF && thumb[1] == 0xD8,
+                (1..=16384).contains(&width_raw) && (1..=16384).contains(&height_raw),
+                "invalid pending jpeg dimensions"
+            );
+            ensure!(
+                is_valid_jpeg_bytes(&snap) && is_valid_jpeg_bytes(&thumb),
                 "invalid pending jpeg payload"
             );
             Some(OutboxFrame::CompressedJpeg {
-                width,
-                height,
+                width: width_raw as usize,
+                height: height_raw as usize,
                 snap_jpeg: snap,
                 thumb_jpeg: thumb,
             })
-        } else if let Some(data) = row.get::<_, Option<Vec<u8>>>("bgr")? {
-            let width: usize = row.get("width")?;
-            let height: usize = row.get("height")?;
+        } else if let Some(data) = bgr {
             ensure!(
-                width > 0
-                    && height > 0
-                    && width.checked_mul(height).and_then(|v| v.checked_mul(3)) == Some(data.len()),
+                (1..=16384).contains(&width_raw) && (1..=16384).contains(&height_raw),
+                "invalid pending bgr dimensions"
+            );
+            let width = width_raw as usize;
+            let height = height_raw as usize;
+            ensure!(
+                width.checked_mul(height).and_then(|v| v.checked_mul(3)) == Some(data.len()),
                 "invalid pending snapshot"
             );
             Some(OutboxFrame::RawBgr(BgrImage {
@@ -362,6 +451,10 @@ impl InspectionOutbox {
                 data,
             }))
         } else {
+            ensure!(
+                width_raw == 0 && height_raw == 0,
+                "unexpected dimensions without frame payload"
+            );
             None
         };
         Ok(PendingOutboxEntry {
@@ -370,6 +463,105 @@ impl InspectionOutbox {
             record,
             frame,
         })
+    }
+
+    fn lossy_text_col(row: &rusqlite::Row<'_>, col: &str) -> (String, Option<String>) {
+        match row.get_ref(col) {
+            Ok(ValueRef::Text(b)) => (String::from_utf8_lossy(b).into_owned(), None),
+            Ok(ValueRef::Integer(i)) => (i.to_string(), Some(format!("{col}=Integer({i})"))),
+            Ok(ValueRef::Real(f)) => (f.to_string(), Some(format!("{col}=Real({f})"))),
+            Ok(ValueRef::Blob(b)) => (
+                format!("<blob:{}B>", b.len()),
+                Some(format!("{col}=Blob({}B)", b.len())),
+            ),
+            Ok(ValueRef::Null) => (String::new(), Some(format!("{col}=Null"))),
+            Err(e) => (String::new(), Some(format!("{col}=Err({e})"))),
+        }
+    }
+
+    fn lossy_i64_col(row: &rusqlite::Row<'_>, col: &str) -> (i64, Option<String>) {
+        match row.get_ref(col) {
+            Ok(ValueRef::Integer(i)) => (i, None),
+            Ok(ValueRef::Real(f)) => (-1, Some(format!("{col}=Real({f})"))),
+            Ok(ValueRef::Text(b)) => (
+                -1,
+                Some(format!("{col}=Text({})", String::from_utf8_lossy(b))),
+            ),
+            Ok(ValueRef::Blob(b)) => (-1, Some(format!("{col}=Blob({}B)", b.len()))),
+            Ok(ValueRef::Null) => (-1, Some(format!("{col}=Null"))),
+            Err(e) => (-1, Some(format!("{col}=Err({e})"))),
+        }
+    }
+
+    fn lossy_blob_col(row: &rusqlite::Row<'_>, col: &str) -> (Option<Vec<u8>>, Option<String>) {
+        match row.get_ref(col) {
+            Ok(ValueRef::Null) => (None, None),
+            Ok(ValueRef::Blob(b)) => (Some(b.to_vec()), None),
+            Ok(ValueRef::Text(t)) => (Some(t.to_vec()), Some(format!("{col}=Text({}B)", t.len()))),
+            Ok(ValueRef::Integer(i)) => (None, Some(format!("{col}=Integer({i})"))),
+            Ok(ValueRef::Real(f)) => (None, Some(format!("{col}=Real({f})"))),
+            Err(e) => (None, Some(format!("{col}=Err({e})"))),
+        }
+    }
+
+    fn capture_raw_pending_row(
+        row: &rusqlite::Row<'_>,
+        row_id: i64,
+        base_reason: &str,
+    ) -> MalformedPendingRow {
+        let mut notes = vec![base_reason.to_string()];
+        let (mut crate_id, n1) = Self::lossy_text_col(row, "crate_id");
+        if crate_id.is_empty() {
+            crate_id = format!("CORRUPT-ROW-{row_id}");
+        }
+        if let Some(n) = n1 {
+            notes.push(n);
+        }
+        let (shift_id, n2) = Self::lossy_i64_col(row, "shift_id");
+        if let Some(n) = n2 {
+            notes.push(n);
+        }
+        let (observed, n3) = Self::lossy_text_col(row, "observed");
+        if let Some(n) = n3 {
+            notes.push(n);
+        }
+        let (raw_record, n4) = Self::lossy_text_col(row, "record");
+        if let Some(n) = n4 {
+            notes.push(n);
+        }
+        let (width, n5) = Self::lossy_i64_col(row, "width");
+        if let Some(n) = n5 {
+            notes.push(n);
+        }
+        let (height, n6) = Self::lossy_i64_col(row, "height");
+        if let Some(n) = n6 {
+            notes.push(n);
+        }
+        let (bgr, n7) = Self::lossy_blob_col(row, "bgr");
+        if let Some(n) = n7 {
+            notes.push(n);
+        }
+        let (snap_jpeg, n8) = Self::lossy_blob_col(row, "snap_jpeg");
+        if let Some(n) = n8 {
+            notes.push(n);
+        }
+        let (thumb_jpeg, n9) = Self::lossy_blob_col(row, "thumb_jpeg");
+        if let Some(n) = n9 {
+            notes.push(n);
+        }
+        (
+            row_id,
+            crate_id,
+            shift_id,
+            observed,
+            raw_record,
+            width,
+            height,
+            bgr,
+            snap_jpeg,
+            thumb_jpeg,
+            notes.join("; "),
+        )
     }
 
     fn entry_to_legacy(entry: PendingOutboxEntry) -> PendingInspection {
@@ -428,19 +620,6 @@ impl InspectionOutbox {
         if limit == 0 {
             return Ok(Vec::new());
         }
-        type MalformedPendingRow = (
-            i64,
-            String,
-            i64,
-            String,
-            String,
-            i64,
-            i64,
-            Option<Vec<u8>>,
-            Option<Vec<u8>>,
-            Option<Vec<u8>>,
-            String,
-        );
         let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let mut valid = Vec::with_capacity(limit);
         let mut to_quarantine: Vec<MalformedPendingRow> = Vec::new();
@@ -467,27 +646,10 @@ impl InspectionOutbox {
                     match Self::decode_pending_entry_row(row) {
                         Ok(entry) => valid.push(entry),
                         Err(reason) => {
-                            let crate_id: String = row.get("crate_id")?;
-                            let shift_id: i64 = row.get("shift_id")?;
-                            let observed: String = row.get("observed")?;
-                            let raw_record: String = row.get("record")?;
-                            let width: i64 = row.get("width")?;
-                            let height: i64 = row.get("height")?;
-                            let bgr: Option<Vec<u8>> = row.get("bgr")?;
-                            let snap_jpeg: Option<Vec<u8>> = row.get("snap_jpeg")?;
-                            let thumb_jpeg: Option<Vec<u8>> = row.get("thumb_jpeg")?;
-                            to_quarantine.push((
+                            to_quarantine.push(Self::capture_raw_pending_row(
+                                row,
                                 row_id,
-                                crate_id,
-                                shift_id,
-                                observed,
-                                raw_record,
-                                width,
-                                height,
-                                bgr,
-                                snap_jpeg,
-                                thumb_jpeg,
-                                reason.to_string(),
+                                &reason.to_string(),
                             ));
                         }
                     }
@@ -613,6 +775,7 @@ impl InspectionOutbox {
                     .all(|b| b.is_ascii_alphanumeric() || b == b'-'),
             "repaired record crate_id must match quarantined identifier"
         );
+        validate_record_urls(crate_id, &parsed)?;
         let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let n = self.depth.load(Ordering::Acquire);
         ensure!(n < OUTBOX_CAPACITY, "inspection journal full");

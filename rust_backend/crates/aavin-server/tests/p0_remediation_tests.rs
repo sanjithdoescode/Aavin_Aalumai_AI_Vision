@@ -171,15 +171,18 @@ async fn bug01_quarantine_replay_coordinates_capacity_and_drain_makes_progress()
     let state = AppState::init(cfg.clone(), hub.clone(), tx).unwrap();
     let shift_id = state.runtime.lock().unwrap().shift_id;
 
-    // 1. Create a quarantined row while retaining its valid JSON for replay.
+    // 1. Create a quarantined row with compressed JPEG evidence while retaining its valid JSON for replay.
+    let frame_small = BgrImage::new(160, 90, 96);
+    let mut snap_enc = SnapshotEncoder::new().unwrap();
+    let (snap_jpeg, thumb_jpeg) = snap_enc.encode(&frame_small).unwrap();
     let q_id = "CR-BUG01-Q-0001";
     let valid_json = serde_json::to_string(&sample_record(q_id)).unwrap();
     {
         let conn = rusqlite::Connection::open(dir.join("pending_inspections.db")).unwrap();
         conn.execute(
-            "INSERT INTO pending(crate_id, shift_id, observed, record, width, height, bgr)
-             VALUES (?, ?, ?, '{bad-json', 0, 0, NULL)",
-            rusqlite::params![q_id, shift_id, chrono::Local::now().to_rfc3339()],
+            "INSERT INTO pending(crate_id, shift_id, observed, record, width, height, bgr, snap_jpeg, thumb_jpeg)
+             VALUES (?, ?, ?, '{bad-json', 160, 90, NULL, ?, ?)",
+            rusqlite::params![q_id, shift_id, chrono::Local::now().to_rfc3339(), &snap_jpeg, &thumb_jpeg],
         )
         .unwrap();
     }
@@ -191,9 +194,6 @@ async fn bug01_quarantine_replay_coordinates_capacity_and_drain_makes_progress()
     assert_eq!(state.outbox.depth(), 0);
 
     // 2. Fill outbox to 127 pending entries and stage 1 valid 720p automatic exit (total = 128).
-    let frame_small = BgrImage::new(160, 90, 96);
-    let mut snap_enc = SnapshotEncoder::new().unwrap();
-    let (snap_jpeg, thumb_jpeg) = snap_enc.encode(&frame_small).unwrap();
     let entries: Vec<PendingOutboxEntry> = (1..=127)
         .map(|i| PendingOutboxEntry {
             shift_id,
