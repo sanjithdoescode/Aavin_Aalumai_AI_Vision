@@ -204,7 +204,43 @@ fn csv_narrow_projection_is_byte_identical_to_full_scan() {
             full_bytes, narrow_bytes,
             "narrow 7-column CSV export must be byte-identical to 19-column scan for filter={filter:?}"
         );
+
+        // Verify keyset pagination across multiple small pages produces byte-identical CSV.
+        for page_size in [1usize, 2, 3, 10] {
+            let mut paged_rows = Vec::new();
+            let mut after_id = None;
+            loop {
+                let page = db
+                    .fetch_shift_crates_for_csv_page(filter, after_id, page_size)
+                    .unwrap();
+                assert!(page.len() <= page_size);
+                if page.is_empty() {
+                    break;
+                }
+                for w in page.windows(2) {
+                    assert!(w[0].0 < w[1].0, "page IDs must be strictly ascending");
+                }
+                if let Some(prev) = after_id {
+                    assert!(page[0].0 > prev, "next page must advance past previous cursor");
+                }
+                after_id = page.last().map(|(id, _)| *id);
+                paged_rows.extend(page.into_iter().map(|(_, r)| r));
+            }
+            let paged_bytes = format_csv_from_narrow(paged_rows);
+            assert_eq!(
+                narrow_bytes, paged_bytes,
+                "keyset-paginated CSV (page_size={page_size}) must be byte-identical for filter={filter:?}"
+            );
+        }
     }
+
+    // Empty shift returns empty page cleanly.
+    let shift3 = db.start_new_shift(&dc, &dv).unwrap();
+    assert!(
+        db.fetch_shift_crates_for_csv_page(Some(shift3.shift_id), None, 100)
+            .unwrap()
+            .is_empty()
+    );
 
     drop(db);
     let _ = std::fs::remove_dir_all(&dir);

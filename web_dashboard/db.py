@@ -12,7 +12,7 @@ import re
 import sqlite3
 import threading
 import time
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, Iterator, List, Optional
 
 DATA_DIR_LOCK_FILENAME = ".aavin_data_dir.lock"
 
@@ -521,6 +521,12 @@ class ProductionDB:
                     item["record"]["id_ambiguous"] = True
         return result
 
+    def _connect_readonly(self) -> sqlite3.Connection:
+        conn = sqlite3.connect(str(self.db_path), timeout=10.0, check_same_thread=False)
+        conn.execute("PRAGMA query_only=ON;")
+        conn.execute("PRAGMA busy_timeout=5000;")
+        return conn
+
     def iter_shift_crates_for_csv(self, shift_id: Optional[int] = None) -> List[Dict[str, Any]]:
         with self._lock:
             with self._connect() as conn:
@@ -532,6 +538,43 @@ class ProductionDB:
                 else:
                     rows = conn.execute("SELECT * FROM crates ORDER BY id ASC").fetchall()
                 return [dict(r) for r in rows]
+
+    def iter_shift_crates_for_csv_batches(
+        self,
+        shift_id: Optional[int] = None,
+        batch_size: int = 1000,
+    ) -> Iterator[List[tuple[Any, ...]]]:
+        """Yield bounded batches of the 7 CSV export columns without acquiring self._lock."""
+        size = max(1, int(batch_size))
+        conn = self._connect_readonly()
+        try:
+            if shift_id is not None:
+                cursor = conn.execute(
+                    """
+                    SELECT created_at, crate_id, verdict, verified_packets,
+                           total_liters, total_value_rs, breakdown_json
+                    FROM crates
+                    WHERE shift_id = ?
+                    ORDER BY id ASC
+                    """,
+                    (int(shift_id),),
+                )
+            else:
+                cursor = conn.execute(
+                    """
+                    SELECT created_at, crate_id, verdict, verified_packets,
+                           total_liters, total_value_rs, breakdown_json
+                    FROM crates
+                    ORDER BY id ASC
+                    """
+                )
+            while True:
+                batch = cursor.fetchmany(size)
+                if not batch:
+                    break
+                yield batch
+        finally:
+            conn.close()
 
     def get_setting(self, key: str, default: Optional[str] = None) -> Optional[str]:
         with self._lock:

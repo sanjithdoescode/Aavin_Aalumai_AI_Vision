@@ -100,7 +100,7 @@ try:
 except Exception:
     pass
 
-from flask import Flask, Response, abort, jsonify, render_template, request, send_from_directory
+from flask import Flask, Response, abort, jsonify, render_template, request, send_from_directory, stream_with_context
 from werkzeug.utils import secure_filename
 import numpy as np
 from PIL import Image
@@ -6045,6 +6045,31 @@ def get_shift_folder_records():
     return jsonify(records)
 
 
+CSV_EXPORT_BATCH_SIZE = 1000
+CSV_FILE_STREAM_CHUNK_BYTES = 64 * 1024
+
+
+def _stream_csv_file_response(file_path: Path, filename: str) -> Response:
+    """Stream an existing CSV file from disk in fixed 64 KiB chunks."""
+    file_obj = open(file_path, "rb")
+
+    def _generate():
+        try:
+            while True:
+                chunk = file_obj.read(CSV_FILE_STREAM_CHUNK_BYTES)
+                if not chunk:
+                    break
+                yield chunk
+        finally:
+            file_obj.close()
+
+    return Response(
+        stream_with_context(_generate()),
+        mimetype="text/csv",
+        headers={"Content-disposition": f"attachment; filename={filename}"},
+    )
+
+
 @app.route("/api/logs/export")
 def export_shift_folder_csv():
     """Download the audit_log.csv for a specific month/week/day/shift folder."""
@@ -6055,14 +6080,11 @@ def export_shift_folder_csv():
     csv_path = resolve_shift_csv_path(LOGS_DIR, month, week, day, shift)
     if csv_path is None or not csv_path.exists():
         return "No audit logs available for this shift folder.", 404
-    with open(csv_path, "r", encoding="utf-8") as f:
-        content = f.read()
     filename = f"aavin_audit_{day}_{shift}.csv"
-    return Response(
-        content,
-        mimetype="text/csv",
-        headers={"Content-disposition": f"attachment; filename={filename}"},
-    )
+    try:
+        return _stream_csv_file_response(csv_path, filename)
+    except OSError:
+        return "No audit logs available for this shift folder.", 404
 
 
 @app.route("/api/telemetry")
@@ -6323,38 +6345,51 @@ def resolve_quarantined_outbox(crate_id: str):
 @app.route("/api/export_csv")
 def export_csv():
     """Download shift audit CSV log (backed by SQLite WAL with flat CSV fallback)."""
+    filename = f"aavin_audit_{datetime.now().strftime('%Y%m%d')}.csv"
+    batch_iter = None
     try:
-        rows = db.iter_shift_crates_for_csv(getattr(state, "shift_id", None))
-        if rows:
-            buf = io.StringIO()
-            writer = csv.writer(buf)
-            writer.writerow(["Timestamp", "Crate_ID", "Verdict", "Total_Packets", "Liters", "Value_Rs", "Breakdown"])
-            for r in rows:
-                writer.writerow([
-                    r["created_at"],
-                    r["crate_id"],
-                    r["verdict"],
-                    r["verified_packets"],
-                    r["total_liters"],
-                    r["total_value_rs"],
-                    r["breakdown_json"],
-                ])
+        batch_iter = db.iter_shift_crates_for_csv_batches(
+            getattr(state, "shift_id", None),
+            batch_size=CSV_EXPORT_BATCH_SIZE,
+        )
+        first_batch = next(batch_iter, None)
+        if first_batch:
+            def _generate_csv():
+                buf = io.StringIO()
+                writer = csv.writer(buf)
+                try:
+                    writer.writerow(["Timestamp", "Crate_ID", "Verdict", "Total_Packets", "Liters", "Value_Rs", "Breakdown"])
+                    writer.writerows(first_batch)
+                    yield buf.getvalue()
+                    buf.seek(0)
+                    buf.truncate(0)
+                    for batch in batch_iter:
+                        writer.writerows(batch)
+                        yield buf.getvalue()
+                        buf.seek(0)
+                        buf.truncate(0)
+                finally:
+                    batch_iter.close()
+
             return Response(
-                buf.getvalue(),
+                stream_with_context(_generate_csv()),
                 mimetype="text/csv",
-                headers={"Content-disposition": f"attachment; filename=aavin_audit_{datetime.now().strftime('%Y%m%d')}.csv"},
+                headers={"Content-disposition": f"attachment; filename={filename}"},
             )
+        batch_iter.close()
     except Exception as e:
+        if batch_iter is not None:
+            try:
+                batch_iter.close()
+            except Exception:
+                pass
         print(f"[CSV DB Export Note]: {e}")
     if not AUDIT_LOG_CSV.exists():
         return "No audit logs available yet.", 404
-    with open(AUDIT_LOG_CSV, "r", encoding="utf-8") as f:
-        content = f.read()
-    return Response(
-        content,
-        mimetype="text/csv",
-        headers={"Content-disposition": f"attachment; filename=aavin_audit_{datetime.now().strftime('%Y%m%d')}.csv"},
-    )
+    try:
+        return _stream_csv_file_response(AUDIT_LOG_CSV, filename)
+    except OSError:
+        return "No audit logs available yet.", 404
 
 
 @app.after_request

@@ -1012,3 +1012,197 @@ async fn bench_logs_hierarchy_dirty_gated_vs_unconditional_reconcile() {
     }
 }
 
+fn decode_http_chunked_body(raw: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i < raw.len() {
+        let line_end = raw[i..]
+            .windows(2)
+            .position(|w| w == b"\r\n")
+            .expect("chunk size CRLF");
+        let size_str = std::str::from_utf8(&raw[i..i + line_end])
+            .expect("utf8 chunk size")
+            .split(';')
+            .next()
+            .unwrap()
+            .trim();
+        let chunk_len = usize::from_str_radix(size_str, 16).expect("hex chunk size");
+        i += line_end + 2;
+        if chunk_len == 0 {
+            break;
+        }
+        out.extend_from_slice(&raw[i..i + chunk_len]);
+        i += chunk_len + 2; // trailing CRLF
+    }
+    out
+}
+
+#[tokio::test]
+async fn csv_export_and_logs_export_stream_chunked_and_match_full_output() {
+    let data_dir = temp_data_dir("csv_stream");
+    let dist = real_frontend_dist();
+    let cfg = ServerConfig::for_test(data_dir.clone(), dist);
+    let encoder = MjpegEncoder::start(DEFAULT_JPEG_QUALITY);
+    let jpeg_hub = encoder.hub();
+    let (cmd_tx, _cmd_rx) = bounded::<PipelineCmd>(8);
+
+    let state = AppState::init(cfg, jpeg_hub, cmd_tx).expect("AppState::init");
+    let shift_id = state.runtime.lock().unwrap().shift_id;
+    let app = build_router(state.clone());
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+    let srv = tokio::spawn(async move {
+        axum::serve(listener, app)
+            .with_graceful_shutdown(async move {
+                let _ = shutdown_rx.await;
+            })
+            .await
+            .unwrap();
+    });
+
+    // 1. Empty shift with no flat audit_log.csv -> 404.
+    let (h, _) = http_get(port, "/api/export_csv").await;
+    assert!(h.starts_with("HTTP/1.1 404"), "expected 404 on empty shift, got: {h}");
+
+    // 2. Empty shift with flat audit_log.csv (> 64 KiB) -> chunked streaming fallback.
+    let flat_csv_path = state.cfg.logs_dir.join("audit_log.csv");
+    let mut flat_expected = String::from(
+        "Timestamp,Crate_ID,Verdict,Total_Packets,Liters,Value_Rs,Breakdown\n",
+    );
+    for i in 0..1200 {
+        flat_expected.push_str(&format!(
+            "2026-12-24 12:00:00,FLAT-CR-{i:05},PASSED (12.0L / 24 Pkts),24,12.0,528.0,\"{{\"\"blue_500\"\":24}}\"\n"
+        ));
+    }
+    assert!(flat_expected.len() > 64 * 1024);
+    std::fs::write(&flat_csv_path, &flat_expected).unwrap();
+
+    let (h, raw_b) = http_get(port, "/api/export_csv").await;
+    assert!(h.starts_with("HTTP/1.1 200 OK"), "{h}");
+    assert!(h.to_ascii_lowercase().contains("text/csv"), "{h}");
+    assert!(h.to_ascii_lowercase().contains("transfer-encoding: chunked"), "{h}");
+    assert_eq!(decode_http_chunked_body(&raw_b), flat_expected.as_bytes());
+
+    // 3. /api/logs/export streams large shift CSV (> 64 KiB) in chunks.
+    let shift_folder = state
+        .cfg
+        .logs_dir
+        .join("2026-12")
+        .join("Week_52")
+        .join("2026-12-24")
+        .join("Shift_1_Morning");
+    std::fs::create_dir_all(&shift_folder).unwrap();
+    std::fs::write(shift_folder.join("audit_log.csv"), &flat_expected).unwrap();
+    let (h, raw_b) = http_get(
+        port,
+        "/api/logs/export?month=2026-12&week=Week_52&day=2026-12-24&shift=Shift_1_Morning",
+    )
+    .await;
+    assert!(h.starts_with("HTTP/1.1 200 OK"), "{h}");
+    assert!(h.to_ascii_lowercase().contains("text/csv"), "{h}");
+    assert!(
+        h.to_ascii_lowercase()
+            .contains("content-disposition: attachment; filename=\"aavin_audit_2026-12-24_shift_1_morning.csv\"")
+            || h.contains("filename=\"aavin_audit_2026-12-24_Shift_1_Morning.csv\""),
+        "{h}"
+    );
+    assert!(h.to_ascii_lowercase().contains("transfer-encoding: chunked"), "{h}");
+    assert_eq!(decode_http_chunked_body(&raw_b), flat_expected.as_bytes());
+
+    // 4. Multi-page SQLite shift (> 1000 rows) streams byte-identical CSV via /api/export_csv.
+    let db_path = data_dir.join("aavin_production.db");
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute_batch("PRAGMA synchronous=OFF; BEGIN TRANSACTION;")
+            .unwrap();
+        {
+            let mut stmt = conn
+                .prepare(
+                    "INSERT INTO crates (
+                        shift_id, crate_id, created_at, timestamp_str,
+                        dominant_id, dominant_name, raw_optical_packets,
+                        verified_packets, expected_packets, total_liters,
+                        total_value_rs, is_compensated, overlap_note,
+                        verdict, verdict_level, breakdown_json,
+                        snapshot_url, thumbnail_url
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                )
+                .unwrap();
+            for i in 0..2350 {
+                let cid = format!("STRM-CR-{i:05}");
+                let verdict = if i % 7 == 0 {
+                    "EMPTY CRATE, \"CHECK\""
+                } else {
+                    "PASSED (12.0L / 24 Pkts)"
+                };
+                stmt.execute(rusqlite::params![
+                    shift_id,
+                    cid,
+                    "2026-12-24 12:00:00",
+                    "12:00:00",
+                    "blue_500",
+                    "Aavin Delite 500ml",
+                    24i64,
+                    24i64,
+                    24i64,
+                    12.0f64,
+                    528.0f64,
+                    0i64,
+                    "",
+                    verdict,
+                    "pass",
+                    r#"{"blue_500":24}"#,
+                    "",
+                    "",
+                ])
+                .unwrap();
+            }
+        }
+        conn.execute_batch("COMMIT;").unwrap();
+    }
+
+    let expected_rows = state
+        .db
+        .iter_shift_crates_for_csv_export(Some(shift_id))
+        .unwrap();
+    assert_eq!(expected_rows.len(), 2350);
+    let mut wtr = csv::Writer::from_writer(Vec::new());
+    wtr.write_record([
+        "Timestamp",
+        "Crate_ID",
+        "Verdict",
+        "Total_Packets",
+        "Liters",
+        "Value_Rs",
+        "Breakdown",
+    ])
+    .unwrap();
+    for r in expected_rows {
+        wtr.write_record([
+            r.created_at,
+            r.crate_id,
+            r.verdict,
+            r.verified_packets.to_string(),
+            r.total_liters.to_string(),
+            r.total_value_rs.to_string(),
+            r.breakdown_json,
+        ])
+        .unwrap();
+    }
+    let expected_csv = wtr.into_inner().unwrap();
+
+    let (h, raw_b) = http_get(port, "/api/export_csv").await;
+    assert!(h.starts_with("HTTP/1.1 200 OK"), "{h}");
+    assert!(h.to_ascii_lowercase().contains("text/csv"), "{h}");
+    assert!(h.to_ascii_lowercase().contains("transfer-encoding: chunked"), "{h}");
+    assert_eq!(decode_http_chunked_body(&raw_b), expected_csv);
+
+    let _ = shutdown_tx.send(());
+    let _ = srv.await;
+    drop(state);
+    let _ = std::fs::remove_dir_all(&data_dir);
+}
+
+

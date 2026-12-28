@@ -6,7 +6,8 @@ use std::time::Duration;
 
 use aavin_core::CameraOption;
 use aavin_store::{
-    build_logs_hierarchy, free_disk_bytes, read_shift_folder_records, resolve_shift_csv_path,
+    CsvExportRow, ProductionDB, build_logs_hierarchy, free_disk_bytes, read_shift_folder_records,
+    resolve_shift_csv_path,
 };
 use aavin_video::{check_cctv_online, default_cctv_rtsp, detect_hardware_cameras};
 use axum::Router;
@@ -21,7 +22,7 @@ use bytes::Bytes;
 use chrono::Local;
 use futures_util::stream;
 use serde::Deserialize;
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::broadcast::error::RecvError;
 use tower_http::cors::{AllowOrigin, CorsLayer};
 
@@ -1352,6 +1353,9 @@ async fn logs_records(
     }
 }
 
+const CSV_EXPORT_PAGE_SIZE: usize = 1000;
+const CSV_FILE_STREAM_CHUNK_BYTES: usize = 64 * 1024;
+
 async fn logs_export(
     State(state): State<Arc<AppState>>,
     Query(q): Query<LogFolderQuery>,
@@ -1373,30 +1377,31 @@ async fn logs_export(
         )
             .into_response();
     };
-    let Ok(content) = tokio::fs::read(&csv_path).await else {
-        return (
+    let filename = format!("aavin_audit_{}_{}.csv", q.day, q.shift);
+    match stream_csv_file(&csv_path, &filename).await {
+        Ok(resp) => resp,
+        Err(_) => (
             StatusCode::NOT_FOUND,
             "No audit logs available for this shift folder.",
         )
-            .into_response();
-    };
-    let filename = format!("aavin_audit_{}_{}.csv", q.day, q.shift);
-    csv_download_response(content, &filename)
+            .into_response(),
+    }
 }
 
-async fn export_csv(State(state): State<Arc<AppState>>) -> Response {
-    let shift_id = state
-        .runtime
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .shift_id;
-    let db = state.db.clone();
-    let built = tokio::task::spawn_blocking(move || -> anyhow::Result<Option<Vec<u8>>> {
-        let rows = db.iter_shift_crates_for_csv_export(Some(shift_id))?;
-        if rows.is_empty() {
-            return Ok(None);
-        }
-        let mut wtr = csv::Writer::from_writer(Vec::new());
+struct CsvPageStreamState {
+    db: ProductionDB,
+    shift_id: i64,
+    pending_first_page: Option<Vec<(i64, CsvExportRow)>>,
+    after_id: Option<i64>,
+    done: bool,
+}
+
+fn encode_csv_page(
+    rows: &[(i64, CsvExportRow)],
+    include_header: bool,
+) -> std::io::Result<Bytes> {
+    let mut wtr = csv::Writer::from_writer(Vec::new());
+    if include_header {
         wtr.write_record([
             "Timestamp",
             "Crate_ID",
@@ -1405,37 +1410,127 @@ async fn export_csv(State(state): State<Arc<AppState>>) -> Response {
             "Liters",
             "Value_Rs",
             "Breakdown",
-        ])?;
-        for r in rows {
-            wtr.write_record([
-                r.created_at,
-                r.crate_id,
-                r.verdict,
-                r.verified_packets.to_string(),
-                r.total_liters.to_string(),
-                r.total_value_rs.to_string(),
-                r.breakdown_json,
-            ])?;
-        }
-        Ok(Some(wtr.into_inner()?))
+        ])
+        .map_err(std::io::Error::other)?;
+    }
+    for (_, r) in rows {
+        wtr.write_record([
+            r.created_at.as_str(),
+            r.crate_id.as_str(),
+            r.verdict.as_str(),
+            &r.verified_packets.to_string(),
+            &r.total_liters.to_string(),
+            &r.total_value_rs.to_string(),
+            r.breakdown_json.as_str(),
+        ])
+        .map_err(std::io::Error::other)?;
+    }
+    let bytes = wtr.into_inner().map_err(std::io::Error::other)?;
+    Ok(Bytes::from(bytes))
+}
+
+async fn export_csv(State(state): State<Arc<AppState>>) -> Response {
+    let shift_id = state
+        .runtime
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .shift_id;
+    let first_page = tokio::task::spawn_blocking({
+        let db = state.db.clone();
+        move || db.fetch_shift_crates_for_csv_page(Some(shift_id), None, CSV_EXPORT_PAGE_SIZE)
     })
     .await
     .ok()
-    .and_then(|r| r.ok())
-    .flatten();
+    .and_then(|r| r.ok());
 
     let filename = format!("aavin_audit_{}.csv", Local::now().format("%Y%m%d"));
-    if let Some(bytes) = built {
-        return csv_download_response(bytes, &filename);
+    if let Some(first_rows) = first_page
+        && !first_rows.is_empty()
+    {
+        let initial_state = CsvPageStreamState {
+            db: state.db.clone(),
+            shift_id,
+            pending_first_page: Some(first_rows),
+            after_id: None,
+            done: false,
+        };
+        let body_stream = stream::unfold(initial_state, |mut st| async move {
+            if let Some(first_rows) = st.pending_first_page.take() {
+                let is_last = first_rows.len() < CSV_EXPORT_PAGE_SIZE;
+                st.after_id = first_rows.last().map(|(id, _)| *id);
+                st.done = is_last || st.after_id.is_none();
+                return match encode_csv_page(&first_rows, true) {
+                    Ok(chunk) => Some((Ok::<Bytes, std::io::Error>(chunk), st)),
+                    Err(err) => {
+                        st.done = true;
+                        Some((Err(err), st))
+                    }
+                };
+            }
+            if st.done {
+                return None;
+            }
+            let db = st.db.clone();
+            let shift_id = st.shift_id;
+            let after_id = st.after_id;
+            let page_res = tokio::task::spawn_blocking(move || {
+                db.fetch_shift_crates_for_csv_page(Some(shift_id), after_id, CSV_EXPORT_PAGE_SIZE)
+            })
+            .await;
+            match page_res {
+                Ok(Ok(rows)) if rows.is_empty() => None,
+                Ok(Ok(rows)) => {
+                    let is_last = rows.len() < CSV_EXPORT_PAGE_SIZE;
+                    st.after_id = rows.last().map(|(id, _)| *id);
+                    st.done = is_last || st.after_id.is_none();
+                    match encode_csv_page(&rows, false) {
+                        Ok(chunk) => Some((Ok(chunk), st)),
+                        Err(err) => {
+                            st.done = true;
+                            Some((Err(err), st))
+                        }
+                    }
+                }
+                Ok(Err(err)) => {
+                    st.done = true;
+                    Some((Err(std::io::Error::other(err.to_string())), st))
+                }
+                Err(err) => {
+                    st.done = true;
+                    Some((Err(std::io::Error::other(err.to_string())), st))
+                }
+            }
+        });
+        return csv_download_response(Body::from_stream(body_stream), &filename);
     }
+
     let flat_csv = state.cfg.logs_dir.join("audit_log.csv");
-    if let Ok(bytes) = tokio::fs::read(&flat_csv).await {
-        return csv_download_response(bytes, &filename);
+    if let Ok(resp) = stream_csv_file(&flat_csv, &filename).await {
+        return resp;
     }
     (StatusCode::NOT_FOUND, "No audit logs available yet.").into_response()
 }
 
-fn csv_download_response(body: Vec<u8>, filename: &str) -> Response {
+async fn stream_csv_file(path: &Path, filename: &str) -> std::io::Result<Response> {
+    let file = tokio::fs::File::open(path).await?;
+    let body_stream = stream::unfold(
+        Some((file, vec![0u8; CSV_FILE_STREAM_CHUNK_BYTES])),
+        |state| async move {
+            let (mut file, mut buf) = state?;
+            match file.read(&mut buf).await {
+                Ok(0) => None,
+                Ok(n) => Some((
+                    Ok::<Bytes, std::io::Error>(Bytes::copy_from_slice(&buf[..n])),
+                    Some((file, buf)),
+                )),
+                Err(err) => Some((Err(err), None)),
+            }
+        },
+    );
+    Ok(csv_download_response(Body::from_stream(body_stream), filename))
+}
+
+fn csv_download_response(body: Body, filename: &str) -> Response {
     let mut headers = HeaderMap::new();
     headers.insert(
         header::CONTENT_TYPE,

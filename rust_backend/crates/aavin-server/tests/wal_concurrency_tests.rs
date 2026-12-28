@@ -35,6 +35,31 @@ fn real_frontend_dist() -> PathBuf {
         .join("web_dashboard/frontend/dist")
 }
 
+fn decode_chunked(raw: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i < raw.len() {
+        let line_end = raw[i..]
+            .windows(2)
+            .position(|w| w == b"\r\n")
+            .expect("chunk size CRLF");
+        let size_str = std::str::from_utf8(&raw[i..i + line_end])
+            .expect("utf8 chunk size")
+            .split(';')
+            .next()
+            .unwrap()
+            .trim();
+        let chunk_len = usize::from_str_radix(size_str, 16).expect("hex chunk size");
+        i += line_end + 2;
+        if chunk_len == 0 {
+            break;
+        }
+        out.extend_from_slice(&raw[i..i + chunk_len]);
+        i += chunk_len + 2;
+    }
+    out
+}
+
 async fn http_raw(port: u16, req: &str) -> (String, Vec<u8>) {
     let mut stream = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
     stream.write_all(req.as_bytes()).await.unwrap();
@@ -45,7 +70,12 @@ async fn http_raw(port: u16, req: &str) -> (String, Vec<u8>) {
         .position(|w| w == b"\r\n\r\n")
         .expect("HTTP header separator");
     let head = String::from_utf8_lossy(&buf[..sep]).to_string();
-    let body = buf[sep + 4..].to_vec();
+    let raw_body = &buf[sep + 4..];
+    let body = if head.to_ascii_lowercase().contains("transfer-encoding: chunked") {
+        decode_chunked(raw_body)
+    } else {
+        raw_body.to_vec()
+    };
     (head, body)
 }
 

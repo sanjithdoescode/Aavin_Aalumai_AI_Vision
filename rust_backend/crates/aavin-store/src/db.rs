@@ -756,6 +756,53 @@ impl ProductionDB {
         Ok(out)
     }
 
+    /// Fetch a bounded keyset-paginated page of the 7 CSV export columns plus `id`,
+    /// ordered by `id ASC`. The pooled WAL reader is released immediately on return
+    /// so slow HTTP download clients never hold a `ReaderPool` slot across chunks.
+    pub fn fetch_shift_crates_for_csv_page(
+        &self,
+        shift_id: Option<i64>,
+        after_id: Option<i64>,
+        limit: usize,
+    ) -> Result<Vec<(i64, CsvExportRow)>> {
+        let page_limit = limit.max(1);
+        let cursor = after_id.unwrap_or(i64::MIN);
+        let conn = self.readers.acquire()?;
+        let map_row = |r: &rusqlite::Row<'_>| -> rusqlite::Result<(i64, CsvExportRow)> {
+            Ok((
+                r.get(0)?,
+                CsvExportRow {
+                    created_at: r.get(1)?,
+                    crate_id: r.get(2)?,
+                    verdict: r.get(3)?,
+                    verified_packets: r.get(4)?,
+                    total_liters: r.get(5)?,
+                    total_value_rs: r.get(6)?,
+                    breakdown_json: r.get(7)?,
+                },
+            ))
+        };
+        let mut out = Vec::with_capacity(page_limit.min(1024));
+        if let Some(sid) = shift_id {
+            let mut stmt = conn.prepare(
+                "SELECT id, created_at, crate_id, verdict, verified_packets, total_liters, total_value_rs, breakdown_json
+                 FROM crates WHERE shift_id = ? AND id > ? ORDER BY id ASC LIMIT ?",
+            )?;
+            for r in stmt.query_map(params![sid, cursor, page_limit as i64], map_row)? {
+                out.push(r?);
+            }
+        } else {
+            let mut stmt = conn.prepare(
+                "SELECT id, created_at, crate_id, verdict, verified_packets, total_liters, total_value_rs, breakdown_json
+                 FROM crates WHERE id > ? ORDER BY id ASC LIMIT ?",
+            )?;
+            for r in stmt.query_map(params![cursor, page_limit as i64], map_row)? {
+                out.push(r?);
+            }
+        }
+        Ok(out)
+    }
+
     pub fn count_all_crates(&self) -> Result<i64> {
         let conn = self.readers.acquire()?;
         Ok(conn.query_row("SELECT COUNT(*) FROM crates", [], |r| r.get(0))?)
