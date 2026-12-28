@@ -101,6 +101,7 @@ except Exception:
     pass
 
 from flask import Flask, Response, abort, jsonify, render_template, request, send_from_directory
+from werkzeug.utils import secure_filename
 import numpy as np
 from PIL import Image
 from scipy.optimize import linear_sum_assignment
@@ -207,7 +208,7 @@ def _load_or_init_api_token(data_dir: Path) -> str:
 
 
 API_TOKEN = _load_or_init_api_token(DATA_DIR)
-_SESSION_HMAC_KEY = hashlib.sha256(f"aavin-session:{API_TOKEN}".encode("utf-8")).digest()
+_SESSION_HMAC_KEY = hmac.digest(API_TOKEN.encode("utf-8"), b"aavin-session", hashlib.sha256)
 
 
 def _verify_operator_token(candidate: str) -> bool:
@@ -272,15 +273,17 @@ def _resolve_upload_file(raw_name: str) -> Optional[Path]:
     name = name.strip()
     if not name or "\x00" in name or "/" in name or "\\" in name or ".." in name:
         return None
-    rel = Path(name)
-    if rel.parts != (name,) or rel.suffix.lower() not in ALLOWED_VIDEO_EXTENSIONS:
+    ext = f".{name.rsplit('.', 1)[1].lower()}" if "." in name else ""
+    if ext not in ALLOWED_VIDEO_EXTENSIONS:
         return None
     try:
         upload_root = UPLOAD_DIR.resolve()
-        candidate = (upload_root / rel).resolve()
-        if not candidate.is_relative_to(upload_root) or not candidate.is_file():
+        if not upload_root.is_dir():
             return None
-        return candidate
+        for entry in upload_root.iterdir():
+            if entry.name == name and not entry.is_symlink() and entry.is_file():
+                return entry
+        return None
     except OSError:
         return None
 
@@ -447,7 +450,18 @@ except Exception as e:
     def has_cctv_credentials(url: str = "") -> bool:
         return False
     def mask_rtsp_url(url: str) -> str:
-        return re.sub(r"://([^:/@]+):[^@]+@", r"://\1:****@", url) if url else url
+        if url and url.lower().startswith(("rtsp://", "rtsps://")):
+            for sep in ("?", "#"):
+                if sep in url:
+                    url = url.split(sep, 1)[0]
+        if not url or "://" not in url or "@" not in url.split("://", 1)[1]:
+            return url
+        scheme, rest = url.split("://", 1)
+        userinfo, host_part = rest.rsplit("@", 1)
+        if ":" in userinfo:
+            user, _ = userinfo.split(":", 1)
+            return f"{scheme}://{user}:****@{host_part}"
+        return f"{scheme}://****@{host_part}"
 
 # -----------------------------------------------------------------------------
 # Aavin Milk Variant & Crate Specifications (7-Class Final Model)
@@ -3413,7 +3427,10 @@ class VideoCameraStream:
                 self.current_video_path = None
                 self.active_source_label = f"CCTV RTSP ({masked_rtsp})"
                 state.raw_camera_source = "cctv" if is_alias else str_source
-                state.camera_index = "cctv" if is_alias else masked_rtsp
+                if is_alias:
+                    state.camera_index = "cctv"
+                else:
+                    state.camera_index = masked_rtsp
                 state.add_alert(f"Connected to CCTV RTSP ({masked_rtsp}) - Live feed active", "pass")
                 self._reset_source_frame()
             return True, f"Connected to CCTV RTSP ({masked_rtsp})"
@@ -3674,7 +3691,7 @@ class VideoCameraStream:
                                         pass
                                     self.reader = None
                                     self.source_type = "standby"
-                                    self.standby_cam_id = state.camera_index if isinstance(state.camera_index, int) else 0
+                                    self.standby_cam_id = int(state.camera_index) if isinstance(state.camera_index, int) else 0
                                     self.active_source_label = f"Camera {self.standby_cam_id} (Recovering)"
                                     self._publish_stalled(reader, now - last_frame_received)
                             continue
@@ -5899,12 +5916,12 @@ def get_cameras():
     return jsonify(cameras)
 
 
-def _upload_dir_used_excluding(target_path: Path) -> int:
+def _upload_dir_used_excluding(exclude_name: str) -> int:
     total = 0
     if not UPLOAD_DIR.exists():
         return 0
     for p in UPLOAD_DIR.iterdir():
-        if p == target_path or p.name.startswith(".") or not p.is_file():
+        if p.name == exclude_name or p.name.startswith(".") or not p.is_file():
             continue
         try:
             total += p.stat().st_size
@@ -5936,28 +5953,33 @@ def _save_upload():
         return jsonify({"success": False, "message": "No file selected"}), 400
 
     base_name = Path(file.filename).name
-    clean_name = "".join(c for c in base_name if c.isalnum() or c in (".", "_", "-")).strip(".")
-    if not clean_name:
+    clean_name = secure_filename(base_name)
+    ext = f".{clean_name.rsplit('.', 1)[1].lower()}" if "." in clean_name else ""
+    if not clean_name or ".." in clean_name:
         return jsonify({"success": False, "message": "Invalid video filename"}), 400
-    if Path(clean_name).suffix.lower() not in ALLOWED_VIDEO_EXTENSIONS:
-        return jsonify({"success": False, "message": f"Unsupported video extension '{Path(clean_name).suffix}'"}), 400
+    if ext not in ALLOWED_VIDEO_EXTENSIONS:
+        return jsonify({"success": False, "message": f"Unsupported video extension '{Path(base_name).suffix}'"}), 400
 
     UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
+    upload_root = UPLOAD_DIR.resolve()
     min_free = int(os.environ.get("AAVIN_MIN_FREE_DISK_BYTES", str(MIN_FREE_DISK_BYTES)))
     max_dir = int(os.environ.get("AAVIN_MAX_UPLOAD_DIR_BYTES", str(MAX_UPLOAD_DIR_BYTES)))
-    if shutil.disk_usage(UPLOAD_DIR).free <= min_free:
+    if shutil.disk_usage(upload_root).free <= min_free:
         return jsonify({"success": False, "message": "Insufficient free disk space to accept uploaded video"}), 507
 
-    target_path = UPLOAD_DIR / clean_name
-    if target_path.is_symlink() or not target_path.resolve().is_relative_to(UPLOAD_DIR.resolve()):
+    existing = next((entry for entry in upload_root.iterdir() if entry.name == clean_name), None)
+    if existing is not None and existing.is_symlink():
+        return jsonify({"success": False, "message": "Invalid upload target path"}), 400
+    target_str = os.path.normpath(os.path.join(str(upload_root), clean_name))
+    if not target_str.startswith(str(upload_root) + os.sep):
         return jsonify({"success": False, "message": "Invalid upload target path"}), 400
 
-    available = shutil.disk_usage(UPLOAD_DIR).free - min_free
-    base_used = _upload_dir_used_excluding(target_path)
+    available = shutil.disk_usage(upload_root).free - min_free
+    base_used = _upload_dir_used_excluding(clean_name)
     if base_used >= max_dir:
         return jsonify({"success": False, "message": "Upload directory storage quota reached"}), 507
 
-    tmp_fd, tmp_str = tempfile.mkstemp(prefix=f".upload_{os.getpid()}_", suffix=".part", dir=str(UPLOAD_DIR))
+    tmp_fd, tmp_str = tempfile.mkstemp(prefix=f".upload_{os.getpid()}_", suffix=".part", dir=str(upload_root))
     tmp_path = Path(tmp_str)
     written = 0
     try:
@@ -5973,15 +5995,15 @@ def _save_upload():
                 out_f.write(chunk)
             out_f.flush()
             os.fsync(out_f.fileno())
-        if shutil.disk_usage(UPLOAD_DIR).free < min_free:
+        if shutil.disk_usage(upload_root).free < min_free:
             tmp_path.unlink(missing_ok=True)
             return jsonify({"success": False, "message": "Insufficient free disk space after upload write"}), 507
-        os.replace(tmp_path, target_path)
+        os.replace(tmp_path, target_str)
     except Exception:
         tmp_path.unlink(missing_ok=True)
         raise
 
-    print(f"[Upload] Saved conveyor video to: {target_path}")
+    print(f"[Upload] Saved conveyor video to: {target_str}")
     val = f"file:{clean_name}"
     success, msg = camera_stream.switch_source(val)
     return jsonify({
@@ -6272,16 +6294,29 @@ def resolve_quarantined_outbox(crate_id: str):
         try:
             outbox.replay_quarantined(crate_id, record_json)
             return jsonify({"success": True, "action": "replayed", "crate_id": crate_id})
+        except (ValueError, json.JSONDecodeError) as exc:
+            print(f"[Quarantine Replay Validation Error]: {exc}")
+            return jsonify({"success": False, "message": "Invalid quarantined record payload or crate identifier"}), 400
+        except sqlite3.Error as exc:
+            print(f"[Quarantine Replay DB Error]: {exc}")
+            return jsonify({"success": False, "message": "Database error while replaying quarantined inspection"}), 503
         except Exception as exc:
-            return jsonify({"success": False, "message": str(exc)}), 400
+            print(f"[Quarantine Replay Error]: {exc}")
+            return jsonify({"success": False, "message": "Failed to replay quarantined inspection"}), 500
     if action == "acknowledge_unresolved":
         note = str(data.get("note", "operator acknowledged unresolved quarantine")).strip()
         try:
             outbox.acknowledge_unresolved_quarantined(crate_id, note)
             state.add_alert(f"Operator acknowledged unresolved outbox entry {crate_id}: {note}", "warn", crate_id)
             return jsonify({"success": True, "action": "acknowledged_unresolved", "crate_id": crate_id})
+        except ValueError:
+            return jsonify({"success": False, "message": "Quarantined inspection entry not found"}), 404
+        except sqlite3.Error as exc:
+            print(f"[Quarantine Acknowledge DB Error]: {exc}")
+            return jsonify({"success": False, "message": "Database error while acknowledging quarantined inspection"}), 503
         except Exception as exc:
-            return jsonify({"success": False, "message": str(exc)}), 404
+            print(f"[Quarantine Acknowledge Error]: {exc}")
+            return jsonify({"success": False, "message": "Failed to acknowledge quarantined inspection"}), 500
     return jsonify({"success": False, "message": "Invalid resolution action"}), 400
 
 
@@ -6342,9 +6377,29 @@ def catch_all_spa(path):
     """HTML5 pushState router fallback for client-side routing."""
     if path.startswith("api/") or path.startswith("snapshots/") or path.startswith("assets/"):
         abort(404)
-    file_in_dist = FRONTEND_DIST / path
-    if file_in_dist.is_file():
-        return send_from_directory(FRONTEND_DIST, path, max_age=0 if file_in_dist.suffix == ".html" else None)
+    dist_root = FRONTEND_DIST.resolve()
+    if dist_root.is_dir() and not path.endswith(("/", "\\")):
+        rel_parts = tuple(p for p in path.replace("\\", "/").split("/") if p)
+        if rel_parts and all(p not in (".", "..") for p in rel_parts):
+            curr = dist_root
+            for idx, part in enumerate(rel_parts):
+                is_last = idx == len(rel_parts) - 1
+                match = next(
+                    (
+                        entry for entry in curr.iterdir()
+                        if entry.name == part
+                        and not entry.is_symlink()
+                        and (entry.is_file() if is_last else entry.is_dir())
+                    ),
+                    None,
+                )
+                if match is None:
+                    curr = None
+                    break
+                curr = match
+            if curr is not None:
+                rel_safe = curr.relative_to(dist_root).as_posix()
+                return send_from_directory(dist_root, rel_safe, max_age=0 if curr.suffix == ".html" else None)
     dist_index = FRONTEND_DIST / "index.html"
     if dist_index.exists():
         return send_from_directory(FRONTEND_DIST, "index.html", max_age=0)

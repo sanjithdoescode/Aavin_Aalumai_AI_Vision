@@ -444,15 +444,31 @@ def resolve_shift_csv_path(
     day: str,
     shift: str,
 ) -> Optional[Path]:
-    """Safely resolve a shift folder's CSV path, rejecting any path traversal."""
+    """Safely resolve a shift folder's CSV path via allowlisted directory traversal."""
     segments = (month, week, day, shift)
-    if not all(seg and _SAFE_SEGMENT_RE.match(seg) for seg in segments):
+    if not all(seg and _SAFE_SEGMENT_RE.fullmatch(seg) for seg in segments):
         return None
-    logs_root = Path(logs_dir).resolve()
-    target = (logs_root / month / week / day / shift / "audit_log.csv").resolve()
-    if logs_root not in target.parents:
+    curr = Path(logs_dir).resolve()
+    if not curr.is_dir():
         return None
-    return target
+    for seg in segments:
+        match = next(
+            (
+                entry for entry in curr.iterdir()
+                if entry.name == seg and entry.is_dir() and not entry.is_symlink()
+            ),
+            None,
+        )
+        if match is None:
+            return None
+        curr = match
+    return next(
+        (
+            entry for entry in curr.iterdir()
+            if entry.name == "audit_log.csv" and entry.is_file() and not entry.is_symlink()
+        ),
+        None,
+    )
 
 
 _VARIANT_DISPLAY_NAMES = {
