@@ -490,79 +490,104 @@ pub fn reconcile_db_to_shift_logs(
     db: &ProductionDB,
     shift_id: Option<i64>,
 ) -> Result<usize> {
-    let rows = db.iter_shift_crates_for_csv_export(shift_id)?;
-    if rows.is_empty() {
+    reconcile_db_to_shift_logs_scoped(logs_dir, db, shift_id.as_ref().map(std::slice::from_ref))
+}
+
+fn reconcile_single_csv_entries(
+    csv_path: &Path,
+    entries: Vec<(String, String, crate::db::CsvExportRow, ShiftInfo)>,
+) -> Result<usize> {
+    let _guard = LOG_WRITE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let (is_healthy, valid_rows) = inspect_existing_csv(csv_path)?;
+    let mut existing_keys: HashSet<(String, String)> = HashSet::with_capacity(valid_rows.len() + entries.len());
+    let mut merged_rows: Vec<Vec<String>> = Vec::with_capacity(valid_rows.len() + entries.len());
+    for row in valid_rows {
+        let ts = row.get(0).map(String::as_str).unwrap_or("").trim().to_string();
+        let cid = row.get(1).map(String::as_str).unwrap_or("").trim().to_string();
+        if !ts.is_empty() && !cid.is_empty() && existing_keys.insert((ts, cid)) {
+            merged_rows.push(row);
+        }
+    }
+
+    let mut added_for_file = 0usize;
+    for (ts_str, cid, r, info) in entries {
+        if existing_keys.insert((ts_str.trim().to_string(), cid.trim().to_string())) {
+            merged_rows.push(vec![
+                ts_str,
+                cid,
+                info.label,
+                r.verdict,
+                r.verified_packets.to_string(),
+                r.total_liters.to_string(),
+                r.total_value_rs.to_string(),
+                r.breakdown_json,
+            ]);
+            added_for_file += 1;
+        }
+    }
+
+    if is_healthy && added_for_file == 0 {
+        return Ok(0);
+    }
+    let existed_nonempty =
+        csv_path.exists() && fs::metadata(csv_path).map(|m| m.len() > 0).unwrap_or(false);
+    if !is_healthy && existed_nonempty {
+        quarantine_corrupt_csv(csv_path);
+    }
+    atomic_write_csv(csv_path, &merged_rows)?;
+    Ok(added_for_file)
+}
+
+pub fn reconcile_db_to_shift_logs_scoped(
+    logs_dir: &Path,
+    db: &ProductionDB,
+    shift_ids: Option<&[i64]>,
+) -> Result<usize> {
+    let target_shifts: Vec<i64> = match shift_ids {
+        Some(ids) => ids.to_vec(),
+        None => db.list_shift_ids_with_crates()?,
+    };
+    if target_shifts.is_empty() {
         return Ok(0);
     }
 
-    let mut grouped: BTreeMap<PathBuf, Vec<(String, String, crate::db::CsvExportRow, ShiftInfo)>> =
-        BTreeMap::new();
-    for r in rows {
-        let Some(dt) = parse_timestamp(&r.created_at) else {
-            continue;
-        };
-        let ts_str = dt.format("%Y-%m-%d %H:%M:%S").to_string();
-        let info = classify_shift(dt);
-        let csv_path = logs_dir.join(shift_rel_dir(&info)).join("audit_log.csv");
-        grouped
-            .entry(csv_path)
-            .or_default()
-            .push((ts_str, r.crate_id.clone(), r, info));
-    }
-
-    let _guard = LOG_WRITE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut appended = 0usize;
     let mut folder_errors: Vec<String> = Vec::new();
-    for (csv_path, entries) in grouped {
-        let inspect_res = inspect_existing_csv(&csv_path);
-        let (is_healthy, valid_rows) = match inspect_res {
-            Ok(v) => v,
-            Err(e) => {
-                folder_errors.push(format!("{}: {e}", csv_path.display()));
-                continue;
-            }
+    for sid in target_shifts {
+        let Some(max_id) = db.max_crate_rowid(Some(sid))? else {
+            continue;
         };
-
-        let mut existing_keys: HashSet<(String, String)> = HashSet::new();
-        let mut merged_rows: Vec<Vec<String>> = Vec::with_capacity(valid_rows.len() + entries.len());
-        for row in valid_rows {
-            let ts = row.get(0).map(String::as_str).unwrap_or("").trim().to_string();
-            let cid = row.get(1).map(String::as_str).unwrap_or("").trim().to_string();
-            if !ts.is_empty() && !cid.is_empty() && existing_keys.insert((ts, cid)) {
-                merged_rows.push(row);
+        let mut grouped: BTreeMap<PathBuf, Vec<(String, String, crate::db::CsvExportRow, ShiftInfo)>> =
+            BTreeMap::new();
+        let mut after_id = 0i64;
+        loop {
+            let page = db.fetch_crates_export_page(Some(sid), after_id, max_id, 4096)?;
+            if page.is_empty() {
+                break;
+            }
+            after_id = page.last().map(|(id, _)| *id).unwrap_or(max_id);
+            for (_, r) in page {
+                let Some(dt) = parse_timestamp(&r.created_at) else {
+                    continue;
+                };
+                let ts_str = dt.format("%Y-%m-%d %H:%M:%S").to_string();
+                let info = classify_shift(dt);
+                let csv_path = logs_dir.join(shift_rel_dir(&info)).join("audit_log.csv");
+                grouped
+                    .entry(csv_path)
+                    .or_default()
+                    .push((ts_str, r.crate_id.clone(), r, info));
+            }
+            if after_id >= max_id {
+                break;
             }
         }
-
-        let mut added_for_file = 0usize;
-        for (ts_str, cid, r, info) in entries {
-            if existing_keys.insert((ts_str.trim().to_string(), cid.trim().to_string())) {
-                merged_rows.push(vec![
-                    ts_str,
-                    cid,
-                    info.label,
-                    r.verdict,
-                    r.verified_packets.to_string(),
-                    r.total_liters.to_string(),
-                    r.total_value_rs.to_string(),
-                    r.breakdown_json,
-                ]);
-                added_for_file += 1;
+        for (csv_path, entries) in grouped {
+            match reconcile_single_csv_entries(&csv_path, entries) {
+                Ok(n) => appended += n,
+                Err(e) => folder_errors.push(format!("{}: {e}", csv_path.display())),
             }
         }
-
-        if is_healthy && added_for_file == 0 {
-            continue;
-        }
-        let existed_nonempty =
-            csv_path.exists() && fs::metadata(&csv_path).map(|m| m.len() > 0).unwrap_or(false);
-        if !is_healthy && existed_nonempty {
-            quarantine_corrupt_csv(&csv_path);
-        }
-        if let Err(e) = atomic_write_csv(&csv_path, &merged_rows) {
-            folder_errors.push(format!("{}: {e}", csv_path.display()));
-            continue;
-        }
-        appended += added_for_file;
     }
     if !folder_errors.is_empty() {
         anyhow::bail!("Failed to repair shift CSV(s): {}", folder_errors.join("; "));

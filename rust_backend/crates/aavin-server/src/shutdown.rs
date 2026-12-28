@@ -122,7 +122,12 @@ pub async fn coordinate_shutdown(
         shutdown_state
             .snapshot_writer
             .shutdown_and_join(snap_rem)?;
-        shutdown_state.final_shutdown_flush()?;
+        let flush_res = shutdown_state.final_shutdown_flush();
+        let alert_wait = stop_deadline
+            .saturating_duration_since(Instant::now())
+            .min(Duration::from_millis(750));
+        shutdown_state.shutdown_alert_writer(alert_wait);
+        flush_res?;
         pipe_res
     });
 

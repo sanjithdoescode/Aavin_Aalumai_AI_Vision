@@ -45,7 +45,33 @@ async fn http_raw(port: u16, req: &str) -> (String, Vec<u8>) {
         .position(|w| w == b"\r\n\r\n")
         .expect("HTTP header separator");
     let head = String::from_utf8_lossy(&buf[..sep]).to_string();
-    let body = buf[sep + 4..].to_vec();
+    let raw_body = &buf[sep + 4..];
+    let body = if head.to_ascii_lowercase().contains("transfer-encoding: chunked") {
+        let mut decoded = Vec::new();
+        let mut pos = 0usize;
+        while pos < raw_body.len() {
+            let crlf = raw_body[pos..]
+                .windows(2)
+                .position(|w| w == b"\r\n")
+                .expect("chunk size CRLF");
+            let size_hex = std::str::from_utf8(&raw_body[pos..pos + crlf])
+                .unwrap()
+                .split(';')
+                .next()
+                .unwrap()
+                .trim();
+            let len = usize::from_str_radix(size_hex, 16).expect("valid chunk hex length");
+            pos += crlf + 2;
+            if len == 0 {
+                break;
+            }
+            decoded.extend_from_slice(&raw_body[pos..pos + len]);
+            pos += len + 2;
+        }
+        decoded
+    } else {
+        raw_body.to_vec()
+    };
     (head, body)
 }
 

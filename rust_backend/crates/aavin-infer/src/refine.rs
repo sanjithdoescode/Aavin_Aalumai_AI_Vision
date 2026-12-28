@@ -6,7 +6,7 @@ use aavin_track::{
 };
 use anyhow::Result;
 
-use crate::engine::{InferenceEngine, MODEL_IN_H, MODEL_IN_W, Nv12ColorSpec};
+use crate::engine::{InferenceEngine, MODEL_IN_H, MODEL_IN_W, Nv12ColorSpec, UploadedBgrFrame};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum MotionAxis {
@@ -378,6 +378,31 @@ pub fn refine_small_crates_bgr(
     dom_hints: &BTreeMap<(i32, i32), String>,
     opts: RefineOptions,
 ) -> Result<Detections> {
+    refine_small_crates_bgr_with_upload(
+        engine,
+        frame_bgr,
+        hq_frame_bgr,
+        None,
+        pass1,
+        locked_boxes,
+        dom_hints,
+        opts,
+    )
+}
+
+/// Same Pass-2 refinement as `refine_small_crates_bgr`, optionally reusing `uploaded_base`
+/// from Pass-1 so 720p/1080p crops and H-flip TTA perform zero redundant HtoD uploads.
+#[allow(clippy::too_many_arguments)]
+pub fn refine_small_crates_bgr_with_upload(
+    engine: &mut InferenceEngine,
+    frame_bgr: &BgrImage,
+    hq_frame_bgr: Option<&BgrImage>,
+    uploaded_base: Option<&UploadedBgrFrame>,
+    pass1: &Detections,
+    locked_boxes: &[[i32; 4]],
+    dom_hints: &BTreeMap<(i32, i32), String>,
+    opts: RefineOptions,
+) -> Result<Detections> {
     if opts.disable_refine || pass1.is_empty() || frame_bgr.data.is_empty() {
         return Ok(pass1.clone());
     }
@@ -404,6 +429,12 @@ pub fn refine_small_crates_bgr(
     if selected.is_empty() && dropped_p1.is_empty() {
         return Ok(pass1.clone());
     }
+
+    let mut owned_src_upload: Option<UploadedBgrFrame> = if !use_hq {
+        uploaded_base.copied()
+    } else {
+        None
+    };
 
     let mut replaced_crates = BTreeSet::new();
     let mut p2_added = Vec::new();
@@ -442,10 +473,20 @@ pub fn refine_small_crates_bgr(
         };
         let rescue_conf = 0.22f32.max(crop_conf - 0.14);
 
-        let (active_img, ax1, ay1, aw, ah) = if let Some(ref enh) = enh_crop_opt {
-            (enh, 0i32, 0i32, enh.width as i32, enh.height as i32)
+        let (active_img, active_upload, ax1, ay1, aw, ah) = if let Some(ref enh) = enh_crop_opt {
+            (enh, None, 0i32, 0i32, enh.width as i32, enh.height as i32)
         } else {
-            (src_img, sx1 as i32, sy1 as i32, src_cw as i32, src_ch as i32)
+            if owned_src_upload.is_none() {
+                owned_src_upload = Some(engine.begin_bgr_frame(src_img)?);
+            }
+            (
+                src_img,
+                owned_src_upload,
+                sx1 as i32,
+                sy1 as i32,
+                src_cw as i32,
+                src_ch as i32,
+            )
         };
 
         let may_tta = opts.enable_tta
@@ -454,8 +495,9 @@ pub fn refine_small_crates_bgr(
             && !matches!(dom_hint.as_deref(), Some("red_1000") | Some("blue_200"));
 
         let (raw, tta_flip_opt) = if may_tta && engine.has_batched_tta() {
-            let (orig, flip) = engine.predict_bgr_crop_tta_pair_raw(
+            let (orig, flip) = engine.predict_bgr_crop_tta_pair_with_upload(
                 active_img,
+                active_upload.as_ref(),
                 ax1,
                 ay1,
                 aw,
@@ -464,7 +506,15 @@ pub fn refine_small_crates_bgr(
             )?;
             (orig, Some(flip))
         } else {
-            let orig = engine.predict_bgr_crop_raw(active_img, ax1, ay1, aw, ah, rescue_conf)?;
+            let orig = engine.predict_bgr_crop_with_upload(
+                active_img,
+                active_upload.as_ref(),
+                ax1,
+                ay1,
+                aw,
+                ah,
+                rescue_conf,
+            )?;
             (orig, None)
         };
         let hi = filter_high_conf(&raw, crop_conf);
@@ -483,8 +533,9 @@ pub fn refine_small_crates_bgr(
             let flip = if let Some(precomputed) = tta_flip_opt {
                 precomputed
             } else {
-                engine.predict_bgr_crop_flipped_raw(
+                engine.predict_bgr_crop_flipped_with_upload(
                     active_img,
+                    active_upload.as_ref(),
                     ax1,
                     ay1,
                     aw,

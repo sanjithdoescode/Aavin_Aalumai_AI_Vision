@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use aavin_core::{BgrImage, evaluate_crate_fields, py_round};
 use aavin_infer::{
     EngineConfig, InferenceEngine, Nv12ColorSpec, Nv12ReadbackOptions, RefineOptions,
-    refine_small_crates_bgr, refine_small_crates_nv12,
+    refine_small_crates_bgr_with_upload, refine_small_crates_nv12,
 };
 use aavin_track::{
     ConveyorMotionDetector, CrateAccuracyRegulator, Detections, SegmentedCrate,
@@ -146,12 +146,13 @@ pub fn step_tracking_for_frame(
     enable_compensation: bool,
     dt_inv: f64,
 ) -> (Vec<SegmentedCrate>, Option<usize>, String, f64, f64) {
-    step_tracking_for_frame_with_axis(
+    step_tracking_for_frame_core(
         dets,
         work_w,
         work_h,
         host_bgr_opt,
         gray_160_opt,
+        None,
         reg,
         motion,
         "auto",
@@ -168,6 +169,69 @@ pub fn step_tracking_for_frame_with_axis(
     work_h: usize,
     host_bgr_opt: Option<&BgrImage>,
     gray_160_opt: Option<Vec<u8>>,
+    reg: &mut CrateAccuracyRegulator,
+    motion: &mut ConveyorMotionDetector,
+    axis_hint: &str,
+    roi_margin: f64,
+    enable_compensation: bool,
+    dt_inv: f64,
+) -> (Vec<SegmentedCrate>, Option<usize>, String, f64, f64) {
+    step_tracking_for_frame_core(
+        dets,
+        work_w,
+        work_h,
+        host_bgr_opt,
+        gray_160_opt,
+        None,
+        reg,
+        motion,
+        axis_hint,
+        roi_margin,
+        enable_compensation,
+        dt_inv,
+    )
+}
+
+/// Borrow a caller-owned reusable 160x120 grayscale slice for optical-flow updates
+/// without per-frame heap allocation.
+#[allow(clippy::too_many_arguments)]
+pub fn step_tracking_for_frame_with_gray_slice(
+    dets: &Detections,
+    work_w: usize,
+    work_h: usize,
+    host_bgr_opt: Option<&BgrImage>,
+    gray_160_slice: Option<&[u8]>,
+    reg: &mut CrateAccuracyRegulator,
+    motion: &mut ConveyorMotionDetector,
+    axis_hint: &str,
+    roi_margin: f64,
+    enable_compensation: bool,
+    dt_inv: f64,
+) -> (Vec<SegmentedCrate>, Option<usize>, String, f64, f64) {
+    step_tracking_for_frame_core(
+        dets,
+        work_w,
+        work_h,
+        host_bgr_opt,
+        None,
+        gray_160_slice,
+        reg,
+        motion,
+        axis_hint,
+        roi_margin,
+        enable_compensation,
+        dt_inv,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn step_tracking_for_frame_core(
+    dets: &Detections,
+    work_w: usize,
+    work_h: usize,
+    host_bgr_opt: Option<&BgrImage>,
+    gray_160_opt: Option<Vec<u8>>,
+    gray_160_slice: Option<&[u8]>,
     reg: &mut CrateAccuracyRegulator,
     motion: &mut ConveyorMotionDetector,
     axis_hint: &str,
@@ -206,7 +270,9 @@ pub fn step_tracking_for_frame_with_axis(
         roi_margin,
         enable_compensation,
     );
-    if let Some(g) = gray_160_opt {
+    if let Some(g_slice) = gray_160_slice {
+        let _ = motion.update_gray_160x120_slice(g_slice, work_w, work_h, &disps, Some(dt_inv), Some(&vecs));
+    } else if let Some(g) = gray_160_opt {
         let _ = motion.update_gray_160x120(g, work_w, work_h, &disps, Some(dt_inv), Some(&vecs));
     } else if let Some(bgr) = host_bgr_opt {
         let _ = motion.update(bgr, &disps, Some(dt_inv), Some(&vecs));
@@ -760,6 +826,7 @@ fn run_pipeline_loop(
     let mut frozen_pending: Vec<FrozenExit> = Vec::new();
     let mut bgr_pool = BgrBufferPool::new(BGR_BUFFER_POOL_CAP);
     let mut last_stream_frame: Option<Arc<BgrImage>> = None;
+    let mut motion_gray_scratch: Vec<u8> = Vec::with_capacity(aavin_infer::MOTION_GRAY_LEN);
     loop {
         if state.is_quiesce_requested() && !frozen_pending.is_empty() {
             let _ = flush_frozen_queue_inner(&state, &mut reg, &mut frozen_pending, true);
@@ -1122,7 +1189,7 @@ fn run_pipeline_loop(
         let mut dt_p2: Option<f64> = None;
         let mut dt_ov: Option<f64> = None;
         let mut host_bgr_opt: Option<BgrImage> = None;
-        let mut gray_160_opt: Option<Vec<u8>> = None;
+        let mut has_gray_160 = false;
         let mut dets = Detections::empty();
         let mut valid = initial_frame_validity(state.cfg.no_infer);
         let refine_motion_axis = aavin_infer::resolve_refine_motion_axis(
@@ -1166,9 +1233,9 @@ fn run_pipeline_loop(
                                 Ok(p1) => {
                                     valid = true;
                                     dt_p1 = t_p1.elapsed().as_secs_f64() * 1000.0;
-                                    match eng.take_nv12_motion_gray_160x120() {
-                                        Ok(Some(g)) => gray_160_opt = Some(g),
-                                        Ok(None) => {
+                                    match eng.take_nv12_motion_gray_into(&mut motion_gray_scratch) {
+                                        Ok(true) => has_gray_160 = true,
+                                        Ok(false) => {
                                             record_gst_diagnostic(
                                                 "NV12 motion extraction missing after Pass-1",
                                             );
@@ -1322,16 +1389,17 @@ fn run_pipeline_loop(
                 let dims = (frame.width, frame.height);
                 if let Some(eng) = engine.as_mut() {
                     let t_p1 = Instant::now();
-                    match eng.predict_bgr(&frame, conf_thresh) {
-                        Ok(p1) => {
+                    match eng.predict_bgr_scoped(&frame, conf_thresh) {
+                        Ok((p1, uploaded_base)) => {
                             valid = true;
                             dt_p1 = t_p1.elapsed().as_secs_f64() * 1000.0;
                             let (locked, hints) = reg.get_locked_and_dom_hints();
                             let t_p2 = Instant::now();
-                            match refine_small_crates_bgr(
+                            match refine_small_crates_bgr_with_upload(
                                 eng,
                                 &frame,
                                 hq_frame.as_ref(),
+                                Some(&uploaded_base),
                                 &p1,
                                 &locked,
                                 &hints,
@@ -1458,12 +1526,16 @@ fn run_pipeline_loop(
         } else {
             "auto"
         };
-        let (crates, active_idx, axis, gate_x, gate_y) = step_tracking_for_frame_with_axis(
+        let (crates, active_idx, axis, gate_x, gate_y) = step_tracking_for_frame_with_gray_slice(
             &dets,
             work_w,
             work_h,
             host_bgr_opt.as_ref(),
-            gray_160_opt,
+            if has_gray_160 {
+                Some(motion_gray_scratch.as_slice())
+            } else {
+                None
+            },
             &mut reg,
             &mut motion,
             axis_hint,

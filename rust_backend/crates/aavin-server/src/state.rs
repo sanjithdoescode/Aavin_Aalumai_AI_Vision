@@ -1,7 +1,8 @@
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::io::Write;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use aavin_core::{
@@ -12,6 +13,7 @@ use aavin_store::{
     AsyncSnapshotWriter, DataDirLock, InspectionOutbox, OUTBOX_CAPACITY, OUTBOX_WARN_THRESHOLD,
     OutboxFrame, PendingOutboxEntry, ProductionDB, SnapshotBatchItem, SnapshotEncoder,
     SnapshotPayload, append_crate_to_shift_log, classify_shift_now, reconcile_db_to_shift_logs,
+    reconcile_db_to_shift_logs_scoped,
 };
 use aavin_video::{JpegStreamHub, check_gstreamer_capabilities, get_gst_diagnostics, mask_rtsp_url};
 use anyhow::Result;
@@ -71,6 +73,18 @@ pub fn generate_unique_crate_id(now_dt: chrono::DateTime<Local>, track_id: Optio
 }
 pub const RECENT_CRATES_CAP: usize = 50;
 pub const RECENT_ALERTS_CAP: usize = 40;
+const ALERT_QUEUE_CAPACITY: usize = 256;
+pub(crate) const MAX_CONCURRENT_CSV_EXPORTS: usize = 4;
+
+enum AlertCmd {
+    Write {
+        shift_id: i64,
+        created_at: String,
+        alert: AlertRecord,
+    },
+    Flush(Sender<()>),
+    Shutdown,
+}
 /// Bounded in-memory staging channel capacity between `VisionPipeline` and `InspectionWriter`.
 ///
 /// Crash-window trade-off: Exits accepted into this channel are compressed and persisted to
@@ -424,7 +438,13 @@ pub struct AppState {
     committed_marks_seq: AtomicU64,
     csv_reconcile_dirty_gen: AtomicU64,
     csv_reconcile_reconciled_gen: AtomicU64,
+    dirty_reconcile_shifts: Mutex<BTreeSet<i64>>,
+    dirty_reconcile_full: AtomicBool,
     csv_reconcile_lock: Mutex<()>,
+    pub(crate) export_semaphore: Arc<tokio::sync::Semaphore>,
+    alert_tx: Mutex<Option<Sender<AlertCmd>>>,
+    alert_dropped: AtomicU64,
+    alert_writer_handle: Mutex<Option<JoinHandle<()>>>,
     pub shutdown_admission_failed: AtomicBool,
     quiesce_state: Mutex<QuiesceState>,
     quiesce_cv: Condvar,
@@ -564,6 +584,51 @@ impl AppState {
 
         let (worker_cmd_tx, worker_cmd_rx) = bounded::<WorkerCmd>(64);
 
+        let db_for_alerts = db.clone();
+        let (alert_tx, alert_rx) = bounded::<AlertCmd>(ALERT_QUEUE_CAPACITY);
+        let alert_writer_handle = std::thread::Builder::new()
+            .name("AavinAlertWriter".into())
+            .spawn(move || {
+                while let Ok(cmd) = alert_rx.recv() {
+                    match cmd {
+                        AlertCmd::Write {
+                            shift_id,
+                            created_at,
+                            alert,
+                        } => {
+                            if let Err(e) = db_for_alerts.insert_alert_at(shift_id, &created_at, &alert) {
+                                eprintln!("[DB Alert Note]: {e}");
+                            }
+                        }
+                        AlertCmd::Flush(ack) => {
+                            let _ = ack.send(());
+                        }
+                        AlertCmd::Shutdown => {
+                            while let Ok(rest) = alert_rx.try_recv() {
+                                match rest {
+                                    AlertCmd::Write {
+                                        shift_id,
+                                        created_at,
+                                        alert,
+                                    } => {
+                                        if let Err(e) =
+                                            db_for_alerts.insert_alert_at(shift_id, &created_at, &alert)
+                                        {
+                                            eprintln!("[DB Alert Note]: {e}");
+                                        }
+                                    }
+                                    AlertCmd::Flush(ack) => {
+                                        let _ = ack.send(());
+                                    }
+                                    AlertCmd::Shutdown => {}
+                                }
+                            }
+                            break;
+                        }
+                    }
+                }
+            })?;
+
         Ok(Arc::new(Self {
             outbox: InspectionOutbox::open(&cfg.data_dir)?,
             _data_lock: data_lock,
@@ -591,7 +656,13 @@ impl AppState {
             committed_marks_seq: AtomicU64::new(0),
             csv_reconcile_dirty_gen: AtomicU64::new(u64::from(startup_csv_reconcile_failed)),
             csv_reconcile_reconciled_gen: AtomicU64::new(0),
+            dirty_reconcile_shifts: Mutex::new(BTreeSet::new()),
+            dirty_reconcile_full: AtomicBool::new(startup_csv_reconcile_failed),
             csv_reconcile_lock: Mutex::new(()),
+            export_semaphore: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_CSV_EXPORTS)),
+            alert_tx: Mutex::new(Some(alert_tx)),
+            alert_dropped: AtomicU64::new(0),
+            alert_writer_handle: Mutex::new(Some(alert_writer_handle)),
             shutdown_admission_failed: AtomicBool::new(false),
             quiesce_state: Mutex::new(QuiesceState {
                 requested: false,
@@ -731,12 +802,48 @@ impl AppState {
     }
 
     pub fn mark_csv_reconcile_needed(&self) {
+        self.dirty_reconcile_full.store(true, Ordering::Release);
+        self.csv_reconcile_dirty_gen.fetch_add(1, Ordering::AcqRel);
+    }
+
+    pub fn mark_csv_reconcile_shift(&self, shift_id: i64) {
+        self.dirty_reconcile_shifts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(shift_id);
         self.csv_reconcile_dirty_gen.fetch_add(1, Ordering::AcqRel);
     }
 
     pub fn reconcile_shift_logs_if_needed(&self) -> Result<usize> {
         self.reconcile_shift_logs_if_needed_with(|| {
-            reconcile_db_to_shift_logs(&self.cfg.logs_dir, &self.db, None)
+            let full = self.dirty_reconcile_full.swap(false, Ordering::AcqRel);
+            let shifts: Vec<i64> = {
+                let mut set = self
+                    .dirty_reconcile_shifts
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                let v: Vec<i64> = set.iter().copied().collect();
+                set.clear();
+                v
+            };
+            let res = if !full && !shifts.is_empty() {
+                reconcile_db_to_shift_logs_scoped(&self.cfg.logs_dir, &self.db, Some(&shifts))
+            } else {
+                reconcile_db_to_shift_logs(&self.cfg.logs_dir, &self.db, None)
+            };
+            if res.is_err() {
+                if full {
+                    self.dirty_reconcile_full.store(true, Ordering::Release);
+                }
+                if !shifts.is_empty() {
+                    let mut set = self
+                        .dirty_reconcile_shifts
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    set.extend(shifts);
+                }
+            }
+            res
         })
     }
 
@@ -911,7 +1018,14 @@ impl AppState {
 
     pub fn add_alert(&self, message: String, level: &str, crate_id: Option<&str>) {
         let safe_message = mask_rtsp_url(&message);
-        let alert = Self::make_alert(safe_message, level, crate_id);
+        let now_dt = Local::now();
+        let created_at = now_dt.format("%Y-%m-%d %H:%M:%S").to_string();
+        let alert = AlertRecord {
+            timestamp: now_dt.format("%H:%M:%S").to_string(),
+            message: safe_message,
+            level: level.to_string(),
+            crate_id: Some(crate_id.unwrap_or("N/A").to_string()),
+        };
         let shift_id = {
             let mut rt = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
             if rt.alerts.len() >= RECENT_ALERTS_CAP {
@@ -920,11 +1034,60 @@ impl AppState {
             rt.alerts.push_front(alert.clone());
             rt.shift_id
         };
-        if let Err(e) = self.db.insert_alert(shift_id, &alert) {
-            eprintln!("[DB Alert Note]: {e}");
+        let enqueued = {
+            let guard = self.alert_tx.lock().unwrap_or_else(|e| e.into_inner());
+            match guard.as_ref() {
+                Some(tx) => tx.try_send(AlertCmd::Write {
+                    shift_id,
+                    created_at,
+                    alert: alert.clone(),
+                }),
+                None => Err(crossbeam_channel::TrySendError::Disconnected(AlertCmd::Shutdown)),
+            }
+        };
+        if let Err(crossbeam_channel::TrySendError::Full(_)) = enqueued {
+            let dropped = self.alert_dropped.fetch_add(1, Ordering::Relaxed) + 1;
+            if dropped == 1 || dropped.is_multiple_of(50) {
+                eprintln!("[DB Alert Note]: operational alert writer queue full (dropped={dropped})");
+            }
         }
         if let Ok(json) = serde_json::to_string(&alert) {
             let _ = self.sse_tx.send(SseEvent::Alert(json));
+        }
+    }
+
+    pub fn alert_dropped_count(&self) -> u64 {
+        self.alert_dropped.load(Ordering::Relaxed)
+    }
+
+    pub fn flush_alerts(&self, timeout: Duration) -> bool {
+        let tx_opt = self
+            .alert_tx
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let Some(tx) = tx_opt else {
+            return true;
+        };
+        let (ack_tx, ack_rx) = bounded(1);
+        if tx.send_timeout(AlertCmd::Flush(ack_tx), timeout).is_err() {
+            return false;
+        }
+        ack_rx.recv_timeout(timeout).is_ok()
+    }
+
+    pub fn shutdown_alert_writer(&self, timeout: Duration) {
+        let tx_opt = self.alert_tx.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(tx) = tx_opt {
+            let _ = tx.send_timeout(AlertCmd::Shutdown, timeout);
+        }
+        if let Some(handle) = self
+            .alert_writer_handle
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            let _ = handle.join();
         }
     }
 
@@ -2459,7 +2622,7 @@ impl AppState {
         let csv_append_ok = match append_crate_to_shift_log(&self.cfg.logs_dir, now_dt.naive_local(), &rec) {
             Ok(_) => true,
             Err(e) => {
-                self.mark_csv_reconcile_needed();
+                self.mark_csv_reconcile_shift(shift_id);
                 let mut rt = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
                 rt.audit_errors += 1;
                 eprintln!("[Shift CSV Log Note]: {e}");
@@ -2834,6 +2997,7 @@ impl Drop for AppState {
             let mut encoder = SnapshotEncoder::new().ok();
             let _ = self.flush_staging_impl(&mut encoder, false);
         }
+        self.shutdown_alert_writer(Duration::from_millis(250));
     }
 }
 

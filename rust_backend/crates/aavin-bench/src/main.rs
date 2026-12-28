@@ -6,8 +6,9 @@ use std::time::Instant;
 
 use aavin_core::{BgrImage, evaluate_crate_fields};
 use aavin_infer::{
-    EngineConfig, InferenceEngine, Nv12ColorSpec, Nv12ReadbackOptions, RefineOptions,
-    refine_small_crates_bgr, refine_small_crates_nv12, resolve_refine_motion_axis,
+    EngineConfig, InferenceEngine, MOTION_GRAY_LEN, Nv12ColorSpec, Nv12ReadbackOptions,
+    RefineOptions, refine_small_crates_bgr, refine_small_crates_bgr_with_upload,
+    refine_small_crates_nv12, resolve_refine_motion_axis,
 };
 use aavin_track::{
     ConveyorMotionDetector, CrateAccuracyRegulator, Detections,
@@ -396,7 +397,7 @@ fn crate_pkt_counts(classes: &[i32]) -> (usize, usize) {
     (crates, classes.len() - crates)
 }
 
-fn step_pipeline(
+fn step_pipeline_with_gray_slice(
     reg: &mut CrateAccuracyRegulator,
     motion: &mut ConveyorMotionDetector,
     dets: &Detections,
@@ -404,10 +405,10 @@ fn step_pipeline(
     img_h: usize,
     fps: f64,
     raw_frame: Option<&BgrImage>,
-    gray_160: Option<Vec<u8>>,
+    gray_160: Option<&[u8]>,
 ) -> (Outcome, Vec<LoggedCrateOracle>) {
-    let (crates, active_idx, _, _, _) = aavin_server::step_tracking_for_frame(
-        dets, img_w, img_h, raw_frame, gray_160, reg, motion, 0.20, false, 1.0 / fps,
+    let (crates, active_idx, _, _, _) = aavin_server::step_tracking_for_frame_with_gray_slice(
+        dets, img_w, img_h, raw_frame, gray_160, reg, motion, "auto", 0.20, false, 1.0 / fps,
     );
     let crates_in_view = crates.len();
     let outcome = if let Some(active) = active_idx.map(|idx| &crates[idx]) {
@@ -465,6 +466,28 @@ fn step_pipeline(
         });
     }
     (outcome, logged)
+}
+
+fn step_pipeline(
+    reg: &mut CrateAccuracyRegulator,
+    motion: &mut ConveyorMotionDetector,
+    dets: &Detections,
+    img_w: usize,
+    img_h: usize,
+    fps: f64,
+    raw_frame: Option<&BgrImage>,
+    gray_160: Option<Vec<u8>>,
+) -> (Outcome, Vec<LoggedCrateOracle>) {
+    step_pipeline_with_gray_slice(
+        reg,
+        motion,
+        dets,
+        img_w,
+        img_h,
+        fps,
+        raw_frame,
+        gray_160.as_deref(),
+    )
 }
 
 fn validate_clip(clip: &ClipOracle) -> Result<()> {
@@ -576,6 +599,8 @@ fn run_oracle_clip(
     let mut t_p2 = Vec::new();
     let mut t_track = Vec::new();
     let mut t_tot = Vec::new();
+    engine.reset_bgr_upload_stats();
+    engine.reset_stream_sync_count();
     let t_wall = Instant::now();
 
     for (i, frame_raw) in raw_frames.iter().enumerate() {
@@ -584,15 +609,16 @@ fn run_oracle_clip(
         let fo = &clip.frames[i];
 
         let t0 = Instant::now();
-        let p1 = engine.predict_bgr(&norm, 0.40)?;
+        let (p1, uploaded_base) = engine.predict_bgr_scoped(&norm, 0.40)?;
         let dt_p1 = t0.elapsed().as_secs_f64() * 1000.0;
 
         let (locked, hints) = reg.get_locked_and_dom_hints();
         let t1 = Instant::now();
-        let p2 = refine_small_crates_bgr(
+        let p2 = refine_small_crates_bgr_with_upload(
             engine,
             &norm,
             hq,
+            Some(&uploaded_base),
             &p1,
             &locked,
             &hints,
@@ -661,6 +687,12 @@ fn run_oracle_clip(
         percentile(&mut t_tot, 0.50), percentile(&mut t_tot, 0.95), percentile(&mut t_tot, 0.99),
         1000.0 / percentile(&mut t_tot, 0.50).max(0.01),
     );
+    let (bgr_calls, bgr_bytes) = engine.bgr_upload_stats();
+    println!(
+        "      transfers: bgr_uploads={bgr_calls} ({:.2} MiB) | stream_syncs={}",
+        bgr_bytes as f64 / (1024.0 * 1024.0),
+        engine.stream_sync_count(),
+    );
     anyhow::ensure!(logged_rt == clip.logged_crates, "{name}: GPU crate log mismatch");
     let strict_ok = outcome_dom_match == n
         && dropped == 0
@@ -727,6 +759,7 @@ fn run_nvdec_5mp_bench(
     let mut logged = Vec::new();
     let mut warmed = false;
     let mut t_wall = Instant::now();
+    let mut motion_gray_scratch: Vec<u8> = Vec::with_capacity(MOTION_GRAY_LEN);
 
     while frame_idx < clip.frames_count {
         let Some(sample) = appsink.try_pull_sample(gst::ClockTime::from_seconds(3)) else {
@@ -743,7 +776,7 @@ fn run_nvdec_5mp_bench(
                     y_p, ys, uv_p, uvs, w, h, 1280, 720, color, 0.40,
                     Nv12ReadbackOptions { readback_motion_gray: true, readback_work_bgr: false },
                 )?;
-                let _ = engine.take_nv12_motion_gray_160x120()?;
+                let _ = engine.take_nv12_motion_gray_into(&mut motion_gray_scratch)?;
                 let _ = refine_small_crates_nv12(
                     engine, y_p, ys, uv_p, uvs, w as usize, h as usize, 1280, 720, color,
                     &p1_w, &[], &BTreeMap::new(),
@@ -761,12 +794,13 @@ fn run_nvdec_5mp_bench(
                 engine.finish_nv12_frame()?;
             }
             warmed = true;
+            engine.reset_stream_sync_count();
             t_wall = Instant::now();
         }
         let fo = &clip.frames[frame_idx];
 
         let t0 = Instant::now();
-        let (p1, p2, gray_160, bgr, dt_p1, dt_p2, did_crop) = {
+        let (p1, p2, has_gray, bgr, dt_p1, dt_p2, did_crop) = {
             let mapped = MappedCudaNv12::map(&sample, &info, color)?;
             let (y_p, ys, uv_p, uvs) = (mapped.y_ptr, mapped.y_stride, mapped.uv_ptr, mapped.uv_stride);
             let (w, h) = (mapped.width, mapped.height);
@@ -787,9 +821,8 @@ fn run_nvdec_5mp_bench(
                 },
             )?;
             let dt_p1 = t0.elapsed().as_secs_f64() * 1000.0;
-            let gray_160 = engine
-                .take_nv12_motion_gray_160x120()?
-                .context("missing piggybacked NV12 motion gray")?;
+            let has_gray = engine.take_nv12_motion_gray_into(&mut motion_gray_scratch)?;
+            anyhow::ensure!(has_gray, "missing piggybacked NV12 motion gray");
             if !p1.is_empty() {
                 engine.enqueue_nv12_work_bgr_readback(
                     y_p, ys, uv_p, uvs, w, h, 1280, 720, color,
@@ -831,11 +864,20 @@ fn run_nvdec_5mp_bench(
                 }
             };
             engine.finish_nv12_frame()?;
-            (p1, p2, gray_160, bgr, dt_p1, dt_p2, did_crop)
+            (p1, p2, has_gray, bgr, dt_p1, dt_p2, did_crop)
         };
 
         let t2 = Instant::now();
-        let (out, events) = step_pipeline(&mut reg, &mut mot, &p2, 1280, 720, clip.fps, bgr.as_ref(), Some(gray_160));
+        let (out, events) = step_pipeline_with_gray_slice(
+            &mut reg,
+            &mut mot,
+            &p2,
+            1280,
+            720,
+            clip.fps,
+            bgr.as_ref(),
+            if has_gray { Some(motion_gray_scratch.as_slice()) } else { None },
+        );
         if out.dominant_id == fo.outcome.dominant_id { dom_match += 1; }
         if outcomes_match_verified(&out, &fo.outcome) { verified_match += 1; }
         exact += usize::from(out == fo.outcome);

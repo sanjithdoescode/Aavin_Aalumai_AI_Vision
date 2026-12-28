@@ -556,7 +556,11 @@ fn good_features_to_track_into(
         }
     }
 
-    scratch.candidates.sort_by(|a, b| b.0.total_cmp(&a.0));
+    scratch.candidates.sort_unstable_by(|a, b| {
+        b.0.total_cmp(&a.0)
+            .then_with(|| a.2.cmp(&b.2))
+            .then_with(|| a.1.cmp(&b.1))
+    });
     let min_dist_sq = min_distance * min_distance;
     if kept.capacity() < max_corners {
         kept.reserve(max_corners - kept.capacity());
@@ -1283,7 +1287,7 @@ fn median_f64(vals: &mut [f64]) -> f64 {
     if vals.is_empty() {
         return 0.0;
     }
-    vals.sort_by(|a, b| a.total_cmp(b));
+    vals.sort_unstable_by(|a, b| a.total_cmp(b));
     let n = vals.len();
     if n % 2 == 1 {
         vals[n / 2]
@@ -1563,6 +1567,33 @@ impl ConveyorMotionDetector {
             crate_vectors,
         );
         self.prev_gray = Some(roi_curr);
+        state
+    }
+
+    /// Borrow a 160x120 grayscale buffer and update the internal previous-frame
+    /// buffer in place with zero per-frame heap allocations in steady state.
+    pub fn update_gray_160x120_slice(
+        &mut self,
+        roi_curr: &[u8],
+        orig_w: usize,
+        orig_h: usize,
+        crate_displacements: &[f64],
+        dt: Option<f64>,
+        crate_vectors: Option<&[(f64, f64)]>,
+    ) -> ConveyorState {
+        let state = self.update_gray_160x120_core(
+            roi_curr,
+            orig_w,
+            orig_h,
+            crate_displacements,
+            dt,
+            crate_vectors,
+        );
+        let prev = self
+            .prev_gray
+            .get_or_insert_with(|| Vec::with_capacity(roi_curr.len()));
+        prev.clear();
+        prev.extend_from_slice(roi_curr);
         state
     }
 

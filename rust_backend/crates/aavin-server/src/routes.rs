@@ -21,7 +21,7 @@ use bytes::Bytes;
 use chrono::Local;
 use futures_util::stream;
 use serde::Deserialize;
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::broadcast::error::RecvError;
 use tower_http::cors::{AllowOrigin, CorsLayer};
 
@@ -1834,6 +1834,15 @@ async fn logs_export(
     State(state): State<Arc<AppState>>,
     Query(q): Query<LogFolderQuery>,
 ) -> Response {
+    let permit = match tokio::time::timeout(
+        Duration::from_millis(250),
+        Arc::clone(&state.export_semaphore).acquire_owned(),
+    )
+    .await
+    {
+        Ok(Ok(p)) => p,
+        _ => return export_busy_response(),
+    };
     let logs_dir = state.cfg.logs_dir.clone();
     let month = q.month.clone();
     let week = q.week.clone();
@@ -1851,69 +1860,159 @@ async fn logs_export(
         )
             .into_response();
     };
-    let Ok(content) = tokio::fs::read(&csv_path).await else {
-        return (
+    let filename = format!("aavin_audit_{}_{}.csv", q.day, q.shift);
+    match stream_csv_file_response(&csv_path, &filename, permit).await {
+        Ok(resp) => resp,
+        Err(()) => (
             StatusCode::NOT_FOUND,
             "No audit logs available for this shift folder.",
         )
-            .into_response();
-    };
-    let filename = format!("aavin_audit_{}_{}.csv", q.day, q.shift);
-    csv_download_response(content, &filename)
+            .into_response(),
+    }
 }
 
 async fn export_csv(State(state): State<Arc<AppState>>) -> Response {
+    let permit = match tokio::time::timeout(
+        Duration::from_millis(250),
+        Arc::clone(&state.export_semaphore).acquire_owned(),
+    )
+    .await
+    {
+        Ok(Ok(p)) => p,
+        _ => return export_busy_response(),
+    };
     let shift_id = state
         .runtime
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .shift_id;
     let db = state.db.clone();
-    let built = tokio::task::spawn_blocking(move || -> anyhow::Result<Option<Vec<u8>>> {
-        let rows = db.iter_shift_crates_for_csv_export(Some(shift_id))?;
-        if rows.is_empty() {
-            return Ok(None);
-        }
-        let mut wtr = csv::Writer::from_writer(Vec::new());
-        wtr.write_record([
-            "Timestamp",
-            "Crate_ID",
-            "Verdict",
-            "Total_Packets",
-            "Liters",
-            "Value_Rs",
-            "Breakdown",
-        ])?;
-        for r in rows {
-            wtr.write_record([
-                r.created_at,
-                r.crate_id,
-                r.verdict,
-                r.verified_packets.to_string(),
-                r.total_liters.to_string(),
-                r.total_value_rs.to_string(),
-                r.breakdown_json,
-            ])?;
-        }
-        Ok(Some(wtr.into_inner()?))
-    })
-    .await
-    .ok()
-    .and_then(|r| r.ok())
-    .flatten();
+    let max_id = tokio::task::spawn_blocking(move || db.max_crate_rowid(Some(shift_id)))
+        .await
+        .ok()
+        .and_then(|r| r.ok())
+        .flatten();
 
     let filename = format!("aavin_audit_{}.csv", Local::now().format("%Y%m%d"));
-    if let Some(bytes) = built {
-        return csv_download_response(bytes, &filename);
-    }
-    let flat_csv = state.cfg.logs_dir.join("audit_log.csv");
-    if let Ok(bytes) = tokio::fs::read(&flat_csv).await {
-        return csv_download_response(bytes, &filename);
-    }
-    (StatusCode::NOT_FOUND, "No audit logs available yet.").into_response()
+    let Some(max_id) = max_id else {
+        let flat_csv = state.cfg.logs_dir.join("audit_log.csv");
+        return match stream_csv_file_response(&flat_csv, &filename, permit).await {
+            Ok(resp) => resp,
+            Err(()) => (StatusCode::NOT_FOUND, "No audit logs available yet.").into_response(),
+        };
+    };
+
+    let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(4);
+    let stream_db = state.db.clone();
+    tokio::spawn(async move {
+        let _permit = permit;
+        let mut header_wtr = csv::Writer::from_writer(Vec::with_capacity(128));
+        if header_wtr
+            .write_record([
+                "Timestamp",
+                "Crate_ID",
+                "Verdict",
+                "Total_Packets",
+                "Liters",
+                "Value_Rs",
+                "Breakdown",
+            ])
+            .is_err()
+        {
+            return;
+        }
+        let Ok(hdr_bytes) = header_wtr.into_inner() else {
+            return;
+        };
+        if tx.send(Ok(Bytes::from(hdr_bytes))).await.is_err() {
+            return;
+        }
+
+        let mut after_id = 0i64;
+        while after_id < max_id && !tx.is_closed() {
+            let db_page = stream_db.clone();
+            let page_res = tokio::task::spawn_blocking(move || {
+                let page = db_page.fetch_crates_export_page(Some(shift_id), after_id, max_id, 256)?;
+                if page.is_empty() {
+                    return Ok::<(i64, Option<Vec<u8>>), anyhow::Error>((max_id, None));
+                }
+                let next_after = page.last().map(|(id, _)| *id).unwrap_or(max_id);
+                let mut wtr = csv::Writer::from_writer(Vec::with_capacity(page.len() * 192));
+                for (_, r) in page {
+                    wtr.write_record([
+                        r.created_at,
+                        r.crate_id,
+                        r.verdict,
+                        r.verified_packets.to_string(),
+                        r.total_liters.to_string(),
+                        r.total_value_rs.to_string(),
+                        r.breakdown_json,
+                    ])?;
+                }
+                Ok((next_after, Some(wtr.into_inner()?)))
+            })
+            .await;
+
+            match page_res {
+                Ok(Ok((next_after, Some(chunk)))) => {
+                    after_id = next_after;
+                    if tx.send(Ok(Bytes::from(chunk))).await.is_err() {
+                        break;
+                    }
+                }
+                Ok(Ok((_, None))) => break,
+                Ok(Err(e)) => {
+                    let _ = tx.send(Err(std::io::Error::other(e.to_string()))).await;
+                    break;
+                }
+                Err(e) => {
+                    let _ = tx.send(Err(std::io::Error::other(e.to_string()))).await;
+                    break;
+                }
+            }
+        }
+    });
+
+    let body_stream = stream::unfold(rx, |mut rx| async move {
+        rx.recv().await.map(|item| (item, rx))
+    });
+    csv_stream_response(Body::from_stream(body_stream), &filename)
 }
 
-fn csv_download_response(body: Vec<u8>, filename: &str) -> Response {
+fn export_busy_response() -> Response {
+    let mut headers = HeaderMap::new();
+    headers.insert(header::RETRY_AFTER, HeaderValue::from_static("1"));
+    (
+        StatusCode::SERVICE_UNAVAILABLE,
+        headers,
+        "Concurrent CSV export capacity reached; retry shortly.",
+    )
+        .into_response()
+}
+
+async fn stream_csv_file_response(
+    path: &Path,
+    filename: &str,
+    permit: tokio::sync::OwnedSemaphorePermit,
+) -> Result<Response, ()> {
+    let file = tokio::fs::File::open(path).await.map_err(|_| ())?;
+    let body_stream = stream::unfold(
+        (file, vec![0u8; 64 * 1024], permit),
+        |(mut file, mut buf, permit)| async move {
+            match file.read(&mut buf).await {
+                Ok(0) => None,
+                Ok(n) => {
+                    let chunk = Bytes::copy_from_slice(&buf[..n]);
+                    Some((Ok::<Bytes, std::io::Error>(chunk), (file, buf, permit)))
+                }
+                Err(e) => Some((Err(e), (file, buf, permit))),
+            }
+        },
+    );
+    Ok(csv_stream_response(Body::from_stream(body_stream), filename))
+}
+
+fn csv_stream_response(body: Body, filename: &str) -> Response {
     let mut headers = HeaderMap::new();
     headers.insert(
         header::CONTENT_TYPE,
