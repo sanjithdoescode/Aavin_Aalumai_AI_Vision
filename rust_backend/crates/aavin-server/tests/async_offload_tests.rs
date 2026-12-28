@@ -451,7 +451,7 @@ async fn single_threaded_runtime_stays_responsive_under_blocking_sqlite_and_nvml
             interval.tick().await;
             let payload = tick_state.build_stats_payload();
             if let Ok(json) = serde_json::to_string(&payload) {
-                let _ = tick_state.sse_tx.send(SseEvent::Tick(json));
+                let _ = tick_state.sse_tx.send(SseEvent::tick(json));
                 sse_ticks_bg.fetch_add(1, Ordering::Relaxed);
             }
         }

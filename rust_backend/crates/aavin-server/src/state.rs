@@ -98,10 +98,24 @@ pub const PERSISTENCE_DRAIN_BATCH_SIZE: usize = 16;
 
 #[derive(Debug, Clone)]
 pub enum SseEvent {
-    Tick(String),
-    Crate(String),
-    Alert(String),
+    Tick(Arc<str>),
+    Crate(Arc<str>),
+    Alert(Arc<str>),
     Reset,
+}
+
+impl SseEvent {
+    pub fn tick(json: impl Into<Arc<str>>) -> Self {
+        Self::Tick(json.into())
+    }
+
+    pub fn crate_event(json: impl Into<Arc<str>>) -> Self {
+        Self::Crate(json.into())
+    }
+
+    pub fn alert(json: impl Into<Arc<str>>) -> Self {
+        Self::Alert(json.into())
+    }
 }
 
 #[derive(Debug)]
@@ -1052,7 +1066,7 @@ impl AppState {
             }
         }
         if let Ok(json) = serde_json::to_string(&alert) {
-            let _ = self.sse_tx.send(SseEvent::Alert(json));
+            let _ = self.sse_tx.send(SseEvent::alert(json));
         }
     }
 
@@ -1144,12 +1158,12 @@ impl AppState {
                     .map_err(|e| ResetShiftError::Busy(format!("Waiting for staging flush: {e}")))?;
             }
             if self.outbox.depth() > 0 {
-                let drained = self
-                    .drain_batch_direct(PERSISTENCE_DRAIN_BATCH_SIZE, Some(encoder))
+                let (drained, quarantined) = self
+                    .drain_batch_progress_direct(PERSISTENCE_DRAIN_BATCH_SIZE, Some(encoder))
                     .map_err(|e| {
                         ResetShiftError::Busy(format!("Waiting for pending inspections: {e}"))
                     })?;
-                if drained == 0 && self.outbox.depth() > 0 {
+                if drained == 0 && quarantined == 0 && self.outbox.depth() > 0 {
                     break;
                 }
             } else if self.staging_depth() > 0 {
@@ -2076,8 +2090,8 @@ impl AppState {
                 }
                 Err(e) => {
                     if self.outbox.depth() >= OUTBOX_CAPACITY {
-                        match self.drain_batch_direct(PERSISTENCE_DRAIN_BATCH_SIZE, Some(encoder)) {
-                            Ok(n) if n > 0 => continue,
+                        match self.drain_batch_progress_direct(PERSISTENCE_DRAIN_BATCH_SIZE, Some(encoder)) {
+                            Ok((c, q)) if c > 0 || q > 0 => continue,
                             Ok(_) => {}
                             Err(drain_err) => {
                                 last_err = Some(drain_err);
@@ -2261,21 +2275,34 @@ impl AppState {
                 }
             }
         }
+        self.drain_batch_with_progress(max_batch).map(|(c, _)| c)
+    }
+
+    pub fn drain_batch_with_progress(&self, max_batch: usize) -> Result<(usize, usize)> {
         let _drain = self
             .drain_owner_lock
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let mut encoder = SnapshotEncoder::new().ok();
-        self.drain_batch_direct(max_batch, Some(&mut encoder))
+        self.drain_batch_progress_direct(max_batch, Some(&mut encoder))
     }
 
     fn drain_batch_direct(
         &self,
         max_batch: usize,
-        mut encoder: Option<&mut Option<SnapshotEncoder>>,
+        encoder: Option<&mut Option<SnapshotEncoder>>,
     ) -> Result<usize> {
+        self.drain_batch_progress_direct(max_batch, encoder)
+            .map(|(committed, _)| committed)
+    }
+
+    fn drain_batch_progress_direct(
+        &self,
+        max_batch: usize,
+        mut encoder: Option<&mut Option<SnapshotEncoder>>,
+    ) -> Result<(usize, usize)> {
         if max_batch == 0 {
-            return Ok(0);
+            return Ok((0, 0));
         }
         let mut deferred_flush_err: Option<anyhow::Error> = None;
         if self.staging_depth() > 0 {
@@ -2294,14 +2321,22 @@ impl AppState {
             }
         }
 
-        let (committed_count, should_reconcile, batch_err) = {
+        let (committed_count, quarantined_count, should_reconcile, batch_err) = {
             let _persist = self.persist_lock.lock().unwrap_or_else(|e| e.into_inner());
-            let items = self.outbox.next_valid_entries_or_quarantine(max_batch)?;
+            let fetch = self.outbox.next_valid_entries_budgeted(
+                max_batch,
+                aavin_store::DEFAULT_OUTBOX_BATCH_MAX_BYTES,
+                aavin_store::MAX_CORRUPT_QUARANTINE_PER_BATCH,
+            )?;
+            let quarantined_count = fetch.quarantined_count;
+            let items = fetch.entries;
             if items.is_empty() {
-                if let Some(e) = deferred_flush_err {
+                if quarantined_count > 0 {
+                    self.update_journal_flags_after_ack();
+                } else if let Some(e) = deferred_flush_err {
                     return Err(e);
                 }
-                return Ok(0);
+                return Ok((0, quarantined_count));
             }
 
             let all_ids: Vec<String> = items
@@ -2400,7 +2435,7 @@ impl AppState {
                 self.update_journal_flags_after_ack();
             }
 
-            (committed_ids.len(), any_csv_ok, first_err.or(shift_err))
+            (committed_ids.len(), quarantined_count, any_csv_ok, first_err.or(shift_err))
         };
 
         if should_reconcile
@@ -2413,11 +2448,12 @@ impl AppState {
             return Err(e);
         }
         if committed_count == 0
+            && quarantined_count == 0
             && let Some(e) = deferred_flush_err
         {
             return Err(e);
         }
-        Ok(committed_count)
+        Ok((committed_count, quarantined_count))
     }
 
     fn handle_worker_cmd(&self, cmd: WorkerCmd, encoder: &mut Option<SnapshotEncoder>) {
@@ -2631,12 +2667,12 @@ impl AppState {
         };
 
         if let Ok(json) = serde_json::to_string(&rec) {
-            let _ = self.sse_tx.send(SseEvent::Crate(json));
+            let _ = self.sse_tx.send(SseEvent::crate_event(json));
         }
         if let Some(ref al) = alert
             && let Ok(json) = serde_json::to_string(al)
         {
-            let _ = self.sse_tx.send(SseEvent::Alert(json));
+            let _ = self.sse_tx.send(SseEvent::alert(json));
         }
 
         Ok((Some(rec), csv_append_ok))
@@ -2758,8 +2794,7 @@ impl AppState {
         let gpu = self.gpu.cached_sample();
         let subs = self.jpeg_hub.subscriber_count();
         let enc_fps = py_round(self.jpeg_hub.encode_fps(), 1);
-        let (p50_ms, p95_ms) = self.timings.inference_p50_p95();
-        let stages = self.timings.snapshot();
+        let ((p50_ms, p95_ms), stages) = self.timings.snapshot_with_inference();
         let pipe_err = self
             .pipeline_error
             .lock()

@@ -722,6 +722,18 @@ impl InferenceEngine {
         self.bgr_upload_bytes = 0;
     }
 
+    /// Invalidate any active scoped BGR frame handle (used on kernel/session fault recovery).
+    pub fn invalidate_bgr_upload(&mut self) {
+        self.active_bgr_upload = None;
+    }
+
+    /// Return current `(device_bgr_stage_bytes, pinned_host_upload_bytes)` staging capacities.
+    pub fn bgr_staging_capacities(&self) -> (usize, usize) {
+        let dev = self.dev_bgr_stage.as_ref().map_or(0, |b| b.len());
+        let host = self.host_bgr_upload.as_ref().map_or(0, |b| b.len());
+        (dev, host)
+    }
+
     /// Cumulative number of `stream.synchronize()` calls issued by this engine.
     pub fn stream_sync_count(&self) -> u64 {
         self.readback.stream_sync_count
@@ -879,6 +891,9 @@ impl InferenceEngine {
             .pass1_io
             .run(&mut self.pass1_session, &self.run_opts, &self.stream);
         self.readback.on_stream_synchronized(res.is_ok());
+        if res.is_err() {
+            self.active_bgr_upload = None;
+        }
         res
     }
 
@@ -893,6 +908,9 @@ impl InferenceEngine {
             .context("batched pass2 io not loaded")?
             .run(session, &self.run_opts, &self.stream);
         self.readback.on_stream_synchronized(res.is_ok());
+        if res.is_err() {
+            self.active_bgr_upload = None;
+        }
         res
     }
 
@@ -1064,7 +1082,9 @@ impl InferenceEngine {
             return Err(err);
         }
         self.run_pass1_bound()?;
-        self.decode_pass1_crop(conf_thresh)
+        self.decode_pass1_crop(conf_thresh).inspect_err(|_| {
+            self.active_bgr_upload = None;
+        })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1184,7 +1204,9 @@ impl InferenceEngine {
                 return Err(err);
             }
             self.run_pass2_b2_bound()?;
-            return self.decode_pass2_b2_pair(conf_thresh);
+            return self.decode_pass2_b2_pair(conf_thresh).inspect_err(|_| {
+                self.active_bgr_upload = None;
+            });
         }
 
         let orig = self.run_bgr_crop_from_ptr(
@@ -1268,7 +1290,10 @@ impl InferenceEngine {
             frame.width as f32,
             frame.height as f32,
             query_thresh,
-        )?;
+        )
+        .inspect_err(|_| {
+            self.active_bgr_upload = None;
+        })?;
         Ok((postprocess_with_thresholds(raw, frame.width, frame.height, conf_thresh), handle))
     }
 
@@ -1805,7 +1830,9 @@ impl InferenceEngine {
             return Err(err);
         }
         self.run_pass1_bound()?;
-        self.decode_pass1_crop(conf_thresh)
+        self.decode_pass1_crop(conf_thresh).inspect_err(|_| {
+            self.active_bgr_upload = None;
+        })
     }
 
     /// Run Pass-2 H-flip crop prediction directly from NV12 CUDA memory after crop resizing.
@@ -1846,7 +1873,9 @@ impl InferenceEngine {
             return Err(err);
         }
         self.run_pass1_bound()?;
-        self.decode_pass1_crop(conf_thresh)
+        self.decode_pass1_crop(conf_thresh).inspect_err(|_| {
+            self.active_bgr_upload = None;
+        })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1887,7 +1916,9 @@ impl InferenceEngine {
                 return Err(err);
             }
             self.run_pass2_b2_bound()?;
-            return self.decode_pass2_b2_pair(conf_thresh);
+            return self.decode_pass2_b2_pair(conf_thresh).inspect_err(|_| {
+                self.active_bgr_upload = None;
+            });
         }
         let orig = self.predict_nv12_crop_raw(
             y_ptr, y_stride, uv_ptr, uv_stride, src_w, src_h, crop_x1, crop_y1, crop_w, crop_h,

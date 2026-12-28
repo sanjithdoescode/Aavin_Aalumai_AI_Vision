@@ -10,6 +10,22 @@ pub fn try_linear_sum_assignment(
     cols: usize,
     costs: &[f64],
 ) -> Result<Vec<(usize, usize)>, &'static str> {
+    let mut ws = HungarianWorkspace::default();
+    let mut pairs = Vec::new();
+    try_linear_sum_assignment_with_scratch(rows, cols, costs, &mut ws, &mut pairs)?;
+    Ok(pairs)
+}
+
+/// Rectangular linear sum assignment (`scipy.optimize.linear_sum_assignment` parity)
+/// reusing `ws` and `pairs` to avoid per-frame scratch allocations.
+pub fn try_linear_sum_assignment_with_scratch(
+    rows: usize,
+    cols: usize,
+    costs: &[f64],
+    ws: &mut HungarianWorkspace,
+    pairs: &mut Vec<(usize, usize)>,
+) -> Result<(), &'static str> {
+    pairs.clear();
     let expected = rows
         .checked_mul(cols)
         .ok_or("assignment matrix dimensions overflow")?;
@@ -17,7 +33,7 @@ pub fn try_linear_sum_assignment(
         return Err("assignment cost matrix length mismatch");
     }
     if rows == 0 || cols == 0 {
-        return Ok(Vec::new());
+        return Ok(());
     }
     if costs.iter().any(|c| !c.is_finite()) {
         return Err("assignment cost matrix contains non-finite cost");
@@ -26,11 +42,26 @@ pub fn try_linear_sum_assignment(
     let transposed = rows > cols;
     let (n, m) = if transposed { (cols, rows) } else { (rows, cols) };
 
-    // 1-indexed Kuhn-Munkres with n <= m
-    let mut u = vec![0.0f64; n + 1];
-    let mut v = vec![0.0f64; m + 1];
-    let mut p = vec![0usize; m + 1];
-    let mut way = vec![0usize; m + 1];
+    // 1-indexed Kuhn-Munkres with n <= m reusing workspace buffers.
+    ws.u.clear();
+    ws.u.resize(n + 1, 0.0);
+    ws.v.clear();
+    ws.v.resize(m + 1, 0.0);
+    ws.p.clear();
+    ws.p.resize(m + 1, 0);
+    ws.way.clear();
+    ws.way.resize(m + 1, 0);
+    ws.minv.clear();
+    ws.minv.resize(m + 1, f64::INFINITY);
+    ws.used.clear();
+    ws.used.resize(m + 1, false);
+
+    let u = &mut ws.u;
+    let v = &mut ws.v;
+    let p = &mut ws.p;
+    let way = &mut ws.way;
+    let minv = &mut ws.minv;
+    let used = &mut ws.used;
 
     let cost_at = |r1: usize, c1: usize| -> f64 {
         let (rr, cc) = if transposed { (c1 - 1, r1 - 1) } else { (r1 - 1, c1 - 1) };
@@ -40,8 +71,8 @@ pub fn try_linear_sum_assignment(
     for i in 1..=n {
         p[0] = i;
         let mut j0 = 0usize;
-        let mut minv = vec![f64::INFINITY; m + 1];
-        let mut used = vec![false; m + 1];
+        minv.fill(f64::INFINITY);
+        used.fill(false);
 
         loop {
             used[j0] = true;
@@ -92,7 +123,6 @@ pub fn try_linear_sum_assignment(
         }
     }
 
-    let mut pairs = Vec::with_capacity(n);
     for j in 1..=m {
         if p[j] != 0 {
             let (r, c) = if transposed { (j - 1, p[j] - 1) } else { (p[j] - 1, j - 1) };
@@ -100,7 +130,17 @@ pub fn try_linear_sum_assignment(
         }
     }
     pairs.sort_unstable_by_key(|&(r, _)| r);
-    Ok(pairs)
+    Ok(())
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct HungarianWorkspace {
+    u: Vec<f64>,
+    v: Vec<f64>,
+    p: Vec<usize>,
+    way: Vec<usize>,
+    minv: Vec<f64>,
+    used: Vec<bool>,
 }
 
 /// Safe wrapper returning `(row_ind, col_ind)` pairs sorted by row index, or empty `Vec`

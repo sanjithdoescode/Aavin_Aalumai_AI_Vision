@@ -533,13 +533,13 @@ async fn sse_stream(
                     msg = rx.recv() => {
                         match msg {
                             Ok(SseEvent::Tick(data)) => {
-                                return Some((Ok(Event::default().event("tick").data(data)), (rx, shutdown_rx, None)));
+                                return Some((Ok(Event::default().event("tick").data(&*data)), (rx, shutdown_rx, None)));
                             }
                             Ok(SseEvent::Crate(data)) => {
-                                return Some((Ok(Event::default().event("crate").data(data)), (rx, shutdown_rx, None)));
+                                return Some((Ok(Event::default().event("crate").data(&*data)), (rx, shutdown_rx, None)));
                             }
                             Ok(SseEvent::Alert(data)) => {
-                                return Some((Ok(Event::default().event("alert").data(data)), (rx, shutdown_rx, None)));
+                                return Some((Ok(Event::default().event("alert").data(&*data)), (rx, shutdown_rx, None)));
                             }
                             Ok(SseEvent::Reset) => {
                                 return Some((Ok(Event::default().event("reset").data("{}")), (rx, shutdown_rx, None)));

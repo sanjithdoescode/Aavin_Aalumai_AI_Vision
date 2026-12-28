@@ -195,3 +195,70 @@ fn perf04_scoped_bgr_upload_reuses_pass1_transfer_and_fences_dimension_change() 
         "mismatched frame extent must trigger a fresh upload instead of aliasing prior frame"
     );
 }
+
+#[test]
+fn perf05_bgr_upload_fault_fences_stale_handle_and_recovers_cleanly() {
+    use std::path::Path;
+    use aavin_core::BgrImage;
+    use aavin_infer::{EngineConfig, InferenceEngine};
+
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .ancestors()
+        .nth(3)
+        .expect("project root");
+    let cfg = EngineConfig::resolve_for_root(root, Some(false));
+    if !cfg.ort_lib_path.is_file() || !cfg.onnx_path.is_file() {
+        eprintln!(
+            "skipping live perf05 GPU staging/fault check (ORT/ONNX absent at {} / {})",
+            cfg.ort_lib_path.display(),
+            cfg.onnx_path.display()
+        );
+        return;
+    }
+
+    let mut engine = InferenceEngine::new(&cfg).expect("init GPU engine");
+    let img_720 = BgrImage::from_raw(1280, 720, vec![80u8; 1280 * 720 * 3]).unwrap();
+
+    // Warm up 5 frames and verify host/device staging capacities plateau without growth over 120 frames.
+    let (_p0, handle_before) = engine.predict_bgr_scoped(&img_720, 0.40).unwrap();
+    let plateau_caps = engine.bgr_staging_capacities();
+    assert!(plateau_caps.0 >= 1280 * 720 * 3);
+    assert!(plateau_caps.1 >= 1280 * 720 * 3);
+
+    for _ in 0..120 {
+        let _ = engine.predict_bgr_scoped(&img_720, 0.40).unwrap();
+        assert_eq!(
+            engine.bgr_staging_capacities(),
+            plateau_caps,
+            "pinned host + device staging capacities must remain constant across 120 steady frames"
+        );
+    }
+
+    // Trigger a kernel launch fault on an invalid crop while holding a prior scoped handle,
+    // confirming active upload generation is fenced and subsequent valid inference recovers cleanly.
+    let (_ok_p1, scoped_handle) = engine.predict_bgr_scoped(&img_720, 0.40).unwrap();
+    let err = engine.predict_bgr_crop_with_upload(
+        &img_720,
+        Some(&scoped_handle),
+        0,
+        0,
+        0,
+        0,
+        0.40,
+    );
+    assert!(err.is_err(), "zero-sized crop must return Err cleanly");
+
+    engine.reset_bgr_upload_stats();
+    let _ = engine
+        .predict_bgr_crop_with_upload(&img_720, Some(&scoped_handle), 100, 100, 400, 400, 0.40)
+        .unwrap();
+    assert_eq!(
+        engine.bgr_upload_stats(),
+        (1, (1280 * 720 * 3) as u64),
+        "faulted scoped upload must be invalidated so stale handle forces a fresh upload rather than aliasing"
+    );
+    assert_ne!(
+        handle_before, scoped_handle,
+        "monotonically advancing upload handles must distinguish frame generations"
+    );
+}

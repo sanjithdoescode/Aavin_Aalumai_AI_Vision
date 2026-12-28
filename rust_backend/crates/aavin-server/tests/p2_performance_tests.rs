@@ -2,9 +2,12 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use aavin_core::{BoothState, CrateRecord, ShiftTotalsUpdate};
-use aavin_server::{AppState, PipelineCmd, ServerConfig, build_router};
-use aavin_store::ProductionDB;
+use aavin_core::{BgrImage, BoothState, CrateRecord, ShiftTotalsUpdate};
+use aavin_server::{AppState, PipelineCmd, ServerConfig, SseEvent, build_router};
+use aavin_store::{
+    DEFAULT_OUTBOX_BATCH_MAX_BYTES, InspectionOutbox, MAX_CORRUPT_QUARANTINE_PER_BATCH,
+    OutboxFrame, PendingOutboxEntry, ProductionDB, SnapshotEncoder,
+};
 use aavin_video::{DEFAULT_JPEG_QUALITY, MjpegEncoder};
 use chrono::{DateTime, Local, NaiveDate, TimeZone};
 use crossbeam_channel::bounded;
@@ -555,5 +558,381 @@ async fn perf02_operational_alerts_do_not_stall_on_held_sqlite_lock_and_drain_cl
     let _ = shutdown_tx.send(());
     let _ = srv.await;
     drop(encoder);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn perf07_outbox_byte_budget_corrupt_prefix_cap_and_item15_idempotent_snapshot_reuse() {
+    // 1. Outbox aggregate byte budget + single oversized legacy entry progress
+    let budget_dir = temp_dir("perf07_budget");
+    let outbox = InspectionOutbox::open(&budget_dir).unwrap();
+    let hd_bgr = BgrImage::new(1280, 720, 42);
+    let entries_720: Vec<PendingOutboxEntry> = (1..=6)
+        .map(|i| PendingOutboxEntry {
+            shift_id: 1,
+            observed: Local::now(),
+            record: sample_crate(format!("CR-BUDGET-{i:04}"), 24),
+            frame: Some(OutboxFrame::RawBgr(hd_bgr.clone())),
+        })
+        .collect();
+    assert_eq!(outbox.push_entries_batch(&entries_720).unwrap(), 6);
+
+    // 3 * 2,764,800 = 8,294,400 (+ overhead) <= 8,388,608 (8 MiB); 4th would reach 11.06 MB > 8 MiB.
+    let f1 = outbox
+        .next_valid_entries_budgeted(
+            16,
+            DEFAULT_OUTBOX_BATCH_MAX_BYTES,
+            MAX_CORRUPT_QUARANTINE_PER_BATCH,
+        )
+        .unwrap();
+    assert_eq!(f1.entries.len(), 3);
+    let ids1: Vec<String> = f1.entries.iter().map(|e| e.record.crate_id.clone()).collect();
+    assert_eq!(outbox.acknowledge_batch(&ids1).unwrap(), 3);
+
+    let f2 = outbox
+        .next_valid_entries_budgeted(
+            16,
+            DEFAULT_OUTBOX_BATCH_MAX_BYTES,
+            MAX_CORRUPT_QUARANTINE_PER_BATCH,
+        )
+        .unwrap();
+    assert_eq!(f2.entries.len(), 3);
+    let ids2: Vec<String> = f2.entries.iter().map(|e| e.record.crate_id.clone()).collect();
+    assert_eq!(outbox.acknowledge_batch(&ids2).unwrap(), 3);
+    assert_eq!(outbox.depth(), 0);
+
+    // Single 5MP (13.35 MiB > 8 MiB) entry must still drain without stalling on budget.
+    let big_5mp = BgrImage::new(2880, 1620, 77);
+    let big_entry = PendingOutboxEntry {
+        shift_id: 1,
+        observed: Local::now(),
+        record: sample_crate("CR-BIG-5MP".to_string(), 24),
+        frame: Some(OutboxFrame::RawBgr(big_5mp)),
+    };
+    outbox.push_entries_batch(&[big_entry]).unwrap();
+    let f_big = outbox
+        .next_valid_entries_budgeted(
+            16,
+            DEFAULT_OUTBOX_BATCH_MAX_BYTES,
+            MAX_CORRUPT_QUARANTINE_PER_BATCH,
+        )
+        .unwrap();
+    assert_eq!(f_big.entries.len(), 1);
+    assert_eq!(f_big.entries[0].record.crate_id, "CR-BIG-5MP");
+    drop(outbox);
+    let _ = std::fs::remove_dir_all(&budget_dir);
+
+    // 2. 100-corrupt-prefix bounded quarantine cap (<= MAX_CORRUPT_QUARANTINE_PER_BATCH = 32 per batch)
+    let corrupt_root = temp_dir("perf07_corrupt100");
+    let corrupt_data = corrupt_root.join("data");
+    std::fs::create_dir_all(&corrupt_data).unwrap();
+    let corrupt_dist = setup_fake_dist(&corrupt_root);
+    let mut cfg_c = ServerConfig::for_test(corrupt_data.clone(), corrupt_dist);
+    cfg_c.no_infer = true;
+    let enc_c = MjpegEncoder::start(DEFAULT_JPEG_QUALITY).unwrap();
+    let (cmd_tx_c, _cmd_rx_c) = bounded::<PipelineCmd>(8);
+    let state_c = AppState::init(cfg_c, enc_c.hub(), cmd_tx_c).unwrap();
+    let shift_c = state_c.runtime.lock().unwrap().shift_id;
+
+    {
+        let mut conn = Connection::open(corrupt_data.join("pending_inspections.db")).unwrap();
+        let tx = conn.transaction().unwrap();
+        for i in 1..=100 {
+            tx.execute(
+                "INSERT INTO pending(crate_id, shift_id, observed, record, width, height, bgr)
+                 VALUES (?, ?, ?, '{bad-corrupt-json', 0, 0, NULL)",
+                params![
+                    format!("CR-CORRUPT-{i:04}"),
+                    shift_c,
+                    Local::now().to_rfc3339(),
+                ],
+            )
+            .unwrap();
+        }
+        tx.commit().unwrap();
+    }
+    let mut tail_snap_enc = SnapshotEncoder::new().unwrap();
+    let tail_img = BgrImage::new(160, 90, 96);
+    let (tail_snap_jpeg, tail_thumb_jpeg) = tail_snap_enc.encode(&tail_img).unwrap();
+    let tail_valid: Vec<PendingOutboxEntry> = (1..=4)
+        .map(|i| PendingOutboxEntry {
+            shift_id: shift_c,
+            observed: Local::now(),
+            record: sample_crate(format!("CR-TAIL-{i:04}"), 24),
+            frame: Some(OutboxFrame::CompressedJpeg {
+                width: tail_img.width,
+                height: tail_img.height,
+                snap_jpeg: tail_snap_jpeg.clone(),
+                thumb_jpeg: tail_thumb_jpeg.clone(),
+            }),
+        })
+        .collect();
+    assert_eq!(state_c.outbox.push_entries_batch(&tail_valid).unwrap(), 4);
+
+    let (c1, q1) = state_c.drain_batch_with_progress(16).unwrap();
+    assert_eq!((c1, q1), (0, MAX_CORRUPT_QUARANTINE_PER_BATCH));
+    let (c2, q2) = state_c.drain_batch_with_progress(16).unwrap();
+    assert_eq!((c2, q2), (0, MAX_CORRUPT_QUARANTINE_PER_BATCH));
+    let (c3, q3) = state_c.drain_batch_with_progress(16).unwrap();
+    assert_eq!((c3, q3), (0, MAX_CORRUPT_QUARANTINE_PER_BATCH));
+    let (c4, q4) = state_c.drain_batch_with_progress(16).unwrap();
+    assert_eq!((c4, q4), (4, 4));
+    assert_eq!(state_c.outbox.depth(), 0);
+    assert_eq!(state_c.outbox.quarantined_count(), 100);
+    assert_eq!(state_c.db.count_all_crates().unwrap(), 4);
+
+    drop(enc_c);
+    drop(state_c);
+    let _ = std::fs::remove_dir_all(&corrupt_root);
+
+    // 3. Item-15 error in a 16-item batch + idempotent verified snapshot reuse without extra dir_sync
+    let item15_root = temp_dir("perf07_item15");
+    let item15_data = item15_root.join("data");
+    std::fs::create_dir_all(&item15_data).unwrap();
+    let item15_dist = setup_fake_dist(&item15_root);
+    let mut cfg_i = ServerConfig::for_test(item15_data.clone(), item15_dist);
+    cfg_i.no_infer = true;
+    let enc_i = MjpegEncoder::start(DEFAULT_JPEG_QUALITY).unwrap();
+    let (cmd_tx_i, _cmd_rx_i) = bounded::<PipelineCmd>(8);
+    let state_i = AppState::init(cfg_i.clone(), enc_i.hub(), cmd_tx_i).unwrap();
+    let shift_i = state_i.runtime.lock().unwrap().shift_id;
+
+    let mut snap_enc = SnapshotEncoder::new().unwrap();
+    let img_small = BgrImage::new(160, 90, 96);
+    let (snap_jpeg, thumb_jpeg) = snap_enc.encode(&img_small).unwrap();
+    let batch16: Vec<PendingOutboxEntry> = (1..=16)
+        .map(|i| PendingOutboxEntry {
+            shift_id: shift_i,
+            observed: Local::now(),
+            record: sample_crate(format!("CR-ITEM15-{i:04}"), 24),
+            frame: Some(OutboxFrame::CompressedJpeg {
+                width: img_small.width,
+                height: img_small.height,
+                snap_jpeg: snap_jpeg.clone(),
+                thumb_jpeg: thumb_jpeg.clone(),
+            }),
+        })
+        .collect();
+    assert_eq!(state_i.outbox.push_entries_batch(&batch16).unwrap(), 16);
+
+    {
+        let conn = Connection::open(&cfg_i.db_path).unwrap();
+        conn.execute_batch(
+            "CREATE TRIGGER trg_fail_item15
+             BEFORE INSERT ON crates
+             WHEN NEW.crate_id = 'CR-ITEM15-0016'
+             BEGIN
+                 SELECT RAISE(ABORT, 'injected item-15 error');
+             END;",
+        )
+        .unwrap();
+    }
+
+    assert!(state_i.drain_batch(16).is_err());
+    assert_eq!(state_i.db.count_all_crates().unwrap(), 15);
+    assert_eq!(state_i.outbox.depth(), 1);
+    assert_eq!(state_i.snapshot_writer.dir_sync_count(), 1);
+    assert_eq!(state_i.snapshot_writer.reused_pairs_count(), 0);
+    assert!(cfg_i.snapshot_dir.join("crate_CR-ITEM15-0016.jpg").is_file());
+    assert!(cfg_i.snapshot_dir.join("thumb_CR-ITEM15-0016.jpg").is_file());
+
+    {
+        let conn = Connection::open(&cfg_i.db_path).unwrap();
+        conn.execute_batch("DROP TRIGGER trg_fail_item15;").unwrap();
+    }
+    assert_eq!(state_i.drain_batch(16).unwrap(), 1);
+    assert_eq!(state_i.db.count_all_crates().unwrap(), 16);
+    assert_eq!(state_i.outbox.depth(), 0);
+    assert_eq!(
+        state_i.snapshot_writer.reused_pairs_count(),
+        1,
+        "retry of item 15 must idempotently reuse already-verified JPEGs on disk"
+    );
+    assert_eq!(
+        state_i.snapshot_writer.dir_sync_count(),
+        1,
+        "idempotent retry of already-synced snapshots must issue 0 extra directory sync_all calls"
+    );
+
+    drop(enc_i);
+    drop(state_i);
+    let _ = std::fs::remove_dir_all(&item15_root);
+}
+
+#[tokio::test]
+async fn perf08_sse_fanout_scales_across_0_1_8_32_clients_and_slow_reader_does_not_stall_stats() {
+    let root = temp_dir("perf08");
+    let data_dir = root.join("data");
+    std::fs::create_dir_all(&data_dir).unwrap();
+    let dist = setup_fake_dist(&root);
+
+    let mut cfg = ServerConfig::for_test(data_dir.clone(), dist);
+    cfg.no_infer = true;
+    let encoder = MjpegEncoder::start(DEFAULT_JPEG_QUALITY).unwrap();
+    let (cmd_tx, _cmd_rx) = bounded::<PipelineCmd>(8);
+    let state = AppState::init(cfg, encoder.hub(), cmd_tx).unwrap();
+    let token = state.api_token().to_string();
+
+    for i in 0..50 {
+        state
+            .timings
+            .record_with_queue(0.2, 1.0, 5.0 + (i % 5) as f64, Some(2.0), 0.6, Some(0.2), 9.0);
+    }
+
+    let app = build_router(state.clone());
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+    let srv = tokio::spawn(async move {
+        let _ = axum::serve(listener, app)
+            .with_graceful_shutdown(async move {
+                let _ = shutdown_rx.await;
+            })
+            .await;
+    });
+
+    // 0-client check: healthz returns coherent single-snapshot timings and /api/stats responds rapidly.
+    let (hh, hb) = http_get_auth(port, "/healthz", &token).await;
+    assert!(hh.starts_with("HTTP/1.1 200 OK"), "{hh}");
+    let health: serde_json::Value = serde_json::from_slice(&hb).unwrap();
+    assert_eq!(
+        health["inference_p50_ms"].as_f64(),
+        health["stage_timings_ms"]["inference"]["p50"].as_f64(),
+        "/healthz inference_p50_ms and stage_timings_ms.inference.p50 must match coherently"
+    );
+
+    // Connect 32 healthy SSE clients and 1 stalled slow SSE client.
+    let sock_slow = TcpSocket::new_v4().unwrap();
+    sock_slow.set_recv_buffer_size(4096).unwrap();
+    let mut slow_client = sock_slow
+        .connect(std::net::SocketAddr::from(([127, 0, 0, 1], port)))
+        .await
+        .unwrap();
+    slow_client
+        .write_all(b"GET /api/v1/stream HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        .await
+        .unwrap();
+    let mut init_buf = [0u8; 512];
+    let n_init = tokio::time::timeout(Duration::from_secs(2), slow_client.read(&mut init_buf))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(String::from_utf8_lossy(&init_buf[..n_init]).contains("text/event-stream"));
+
+    let mut healthy_clients = Vec::new();
+    for _ in 0..32 {
+        let mut s = tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .unwrap();
+        s.write_all(b"GET /api/v1/stream HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .await
+            .unwrap();
+        let mut tmp = [0u8; 1024];
+        let _ = tokio::time::timeout(Duration::from_secs(2), s.read(&mut tmp))
+            .await
+            .unwrap()
+            .unwrap();
+        healthy_clients.push(s);
+    }
+
+    // Spawn readers on all 32 healthy clients while intentionally leaving slow_client unread.
+    let reader_tasks: Vec<_> = healthy_clients
+        .into_iter()
+        .map(|mut s| {
+            tokio::spawn(async move {
+                let mut total_bytes = 0usize;
+                let mut buf = [0u8; 2048];
+                while total_bytes < 512 {
+                    match tokio::time::timeout(Duration::from_secs(3), s.read(&mut buf)).await {
+                        Ok(Ok(0)) | Err(_) => break,
+                        Ok(Ok(n)) => total_bytes += n,
+                        Ok(Err(_)) => break,
+                    }
+                }
+                total_bytes
+            })
+        })
+        .collect();
+
+    // Broadcast 12 ticks (sharing one Arc<str> per tick across all 33 subscribers).
+    let t_fanout = Instant::now();
+    for _ in 0..12 {
+        let json = serde_json::to_string(&state.build_stats_payload()).unwrap();
+        let _ = state.sse_tx.send(SseEvent::tick(json));
+    }
+    let send_ms = t_fanout.elapsed().as_secs_f64() * 1000.0;
+    assert!(
+        send_ms < 50.0,
+        "broadcasting 12 ticks across 33 subscribers stalled for {send_ms:.2} ms"
+    );
+
+    // /api/stats must remain crisp even while slow_client sits stalled on SSE.
+    let t_stats = Instant::now();
+    let (sh, _) = http_get_auth(port, "/api/stats", &token).await;
+    assert!(sh.starts_with("HTTP/1.1 200 OK"), "{sh}");
+    assert!(t_stats.elapsed() < Duration::from_millis(50));
+
+    for task in reader_tasks {
+        let bytes = task.await.unwrap();
+        assert!(bytes >= 512, "expected healthy SSE client to receive broadcasted ticks, got {bytes}");
+    }
+
+    drop(slow_client);
+    let _ = shutdown_tx.send(());
+    let _ = srv.await;
+    drop(encoder);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+#[ignore]
+async fn bench_perf08_sse_fanout_and_telemetry() {
+    let root = temp_dir("perf08_bench");
+    let data_dir = root.join("data");
+    std::fs::create_dir_all(&data_dir).unwrap();
+    let dist = setup_fake_dist(&root);
+
+    let mut cfg = ServerConfig::for_test(data_dir.clone(), dist);
+    cfg.no_infer = true;
+    let encoder = MjpegEncoder::start(DEFAULT_JPEG_QUALITY).unwrap();
+    let (cmd_tx, _cmd_rx) = bounded::<PipelineCmd>(8);
+    let state = AppState::init(cfg, encoder.hub(), cmd_tx).unwrap();
+    for i in 0..240 {
+        state
+            .timings
+            .record_with_queue(0.2, 1.0, 5.0 + (i % 10) as f64, Some(2.0), 0.6, Some(0.2), 9.0);
+    }
+
+    let t_snap = Instant::now();
+    for _ in 0..200 {
+        let _ = state.timings.snapshot_with_inference();
+    }
+    println!(
+        "PERF08 coherent snapshot_with_inference (240x8 samples): {:.2} us/call",
+        t_snap.elapsed().as_secs_f64() * 1e6 / 200.0
+    );
+
+    for &subs in &[0usize, 1, 8, 32] {
+        let rxs: Vec<_> = (0..subs).map(|_| state.sse_tx.subscribe()).collect();
+        let json = serde_json::to_string(&state.build_stats_payload()).unwrap();
+        let evt = SseEvent::tick(json);
+        let t0 = Instant::now();
+        for _ in 0..1000 {
+            if state.sse_tx.receiver_count() > 0 {
+                let _ = state.sse_tx.send(evt.clone());
+            }
+            for rx in &rxs {
+                let _ = rx.len();
+            }
+        }
+        println!(
+            "PERF08 sse_fanout subs={subs}: {:.2} us/tick",
+            t0.elapsed().as_secs_f64() * 1e6 / 1000.0
+        );
+        drop(rxs);
+    }
+
+    drop(encoder);
+    drop(state);
     let _ = std::fs::remove_dir_all(&root);
 }

@@ -407,8 +407,22 @@ fn step_pipeline_with_gray_slice(
     raw_frame: Option<&BgrImage>,
     gray_160: Option<&[u8]>,
 ) -> (Outcome, Vec<LoggedCrateOracle>) {
-    let (crates, active_idx, _, _, _) = aavin_server::step_tracking_for_frame_with_gray_slice(
-        dets, img_w, img_h, raw_frame, gray_160, reg, motion, "auto", 0.20, false, 1.0 / fps,
+    let mut seg_ws = aavin_track::SegmentationWorkspace::default();
+    let mut pred_buf = Vec::with_capacity(16);
+    let (crates, active_idx, _, _, _) = aavin_server::step_tracking_for_frame_with_workspace(
+        dets,
+        img_w,
+        img_h,
+        raw_frame,
+        gray_160,
+        reg,
+        motion,
+        "auto",
+        0.20,
+        false,
+        1.0 / fps,
+        &mut seg_ws,
+        &mut pred_buf,
     );
     let crates_in_view = crates.len();
     let outcome = if let Some(active) = active_idx.map(|idx| &crates[idx]) {

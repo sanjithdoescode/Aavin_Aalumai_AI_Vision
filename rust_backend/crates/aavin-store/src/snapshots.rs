@@ -108,6 +108,7 @@ pub struct AsyncSnapshotWriter {
     tx: Mutex<Option<Sender<SnapshotBatchJob>>>,
     failures: Arc<AtomicUsize>,
     dir_syncs: Arc<AtomicUsize>,
+    reused_pairs: Arc<AtomicUsize>,
     shutdown: Arc<AtomicBool>,
     writer_done: Arc<(Mutex<bool>, std::sync::Condvar)>,
     pruner_done: Arc<(Mutex<bool>, std::sync::Condvar)>,
@@ -390,16 +391,43 @@ pub fn write_snapshot_batch_for_test(
     if let Some(c) = comp_thumb.as_mut() {
         let _ = c.set_quality(80);
     }
-    write_snapshot_batch_with_fault(items, comp_snap.as_mut(), comp_thumb.as_mut(), dir_syncs, fault)
+    write_snapshot_batch_with_fault(
+        items,
+        comp_snap.as_mut(),
+        comp_thumb.as_mut(),
+        dir_syncs,
+        None,
+        fault,
+    )
 }
 
-fn write_snapshot_batch(
-    items: &[SnapshotBatchItem],
-    comp_snap: Option<&mut turbojpeg::Compressor>,
-    comp_thumb: Option<&mut turbojpeg::Compressor>,
-    dir_syncs: &AtomicUsize,
-) -> anyhow::Result<Vec<(u64, u64)>> {
-    write_snapshot_batch_with_fault(items, comp_snap, comp_thumb, dir_syncs, None)
+fn is_verified_jpeg_file(path: &Path) -> Option<u64> {
+    use std::io::{Read, Seek, SeekFrom};
+    let meta = fs::symlink_metadata(path).ok()?;
+    if !meta.file_type().is_file() {
+        return None;
+    }
+    let len = meta.len();
+    if len < 4 {
+        return None;
+    }
+    let mut f = fs::File::open(path).ok()?;
+    let mut head = [0u8; 2];
+    f.read_exact(&mut head).ok()?;
+    let mut tail = [0u8; 2];
+    f.seek(SeekFrom::End(-2)).ok()?;
+    f.read_exact(&mut tail).ok()?;
+    if head == [0xFF, 0xD8] && tail == [0xFF, 0xD9] {
+        Some(len)
+    } else {
+        None
+    }
+}
+
+fn verified_existing_snapshot_pair(snap_path: &Path, thumb_path: &Path) -> Option<(u64, u64)> {
+    let s = is_verified_jpeg_file(snap_path)?;
+    let t = is_verified_jpeg_file(thumb_path)?;
+    Some((s, t))
 }
 
 fn write_snapshot_batch_with_fault(
@@ -407,19 +435,26 @@ fn write_snapshot_batch_with_fault(
     comp_snap: Option<&mut turbojpeg::Compressor>,
     comp_thumb: Option<&mut turbojpeg::Compressor>,
     dir_syncs: &AtomicUsize,
+    reused_pairs: Option<&AtomicUsize>,
     fault: Option<SnapshotPublishFault>,
 ) -> anyhow::Result<Vec<(u64, u64)>> {
     let mut comp_snap = comp_snap;
     let mut comp_thumb = comp_thumb;
-    struct PreparedPair<'a> {
-        snap_path: &'a Path,
-        thumb_path: &'a Path,
-        snap_partial: PathBuf,
-        thumb_partial: PathBuf,
-        snap_existed: bool,
-        thumb_existed: bool,
-        snap_size: u64,
-        thumb_size: u64,
+    enum PreparedOrReused<'a> {
+        Reused {
+            snap_size: u64,
+            thumb_size: u64,
+        },
+        Staged {
+            snap_path: &'a Path,
+            thumb_path: &'a Path,
+            snap_partial: PathBuf,
+            thumb_partial: PathBuf,
+            snap_existed: bool,
+            thumb_existed: bool,
+            snap_size: u64,
+            thumb_size: u64,
+        },
     }
 
     let mut partials = StagedPartialsGuard::new();
@@ -427,6 +462,19 @@ fn write_snapshot_batch_with_fault(
     let mut dirs_to_sync: BTreeSet<&Path> = BTreeSet::new();
 
     for item in items {
+        if fault.is_none()
+            && let Some((snap_size, thumb_size)) =
+                verified_existing_snapshot_pair(&item.snap_path, &item.thumb_path)
+        {
+            if let Some(counter) = reused_pairs {
+                counter.fetch_add(1, Ordering::Relaxed);
+            }
+            prepared.push(PreparedOrReused::Reused {
+                snap_size,
+                thumb_size,
+            });
+            continue;
+        }
         let snap_existed = item.snap_path.exists();
         let thumb_existed = item.thumb_path.exists();
         let (snap_partial, thumb_partial, snap_size, thumb_size) = match &item.payload {
@@ -463,7 +511,7 @@ fn write_snapshot_batch_with_fault(
         if let Some(dir) = item.thumb_path.parent() {
             dirs_to_sync.insert(dir);
         }
-        prepared.push(PreparedPair {
+        prepared.push(PreparedOrReused::Staged {
             snap_path: &item.snap_path,
             thumb_path: &item.thumb_path,
             snap_partial,
@@ -476,27 +524,46 @@ fn write_snapshot_batch_with_fault(
     }
 
     let mut sizes = Vec::with_capacity(prepared.len());
-    for pair in &prepared {
-        if fault == Some(SnapshotPublishFault::FailBeforeFirstRename) {
-            anyhow::bail!("injected fault before first rename");
-        }
-        fs::rename(&pair.snap_partial, pair.snap_path)?;
-        if fault == Some(SnapshotPublishFault::FailBeforeSecondRename) {
-            if !pair.snap_existed {
-                let _ = fs::remove_file(pair.snap_path);
+    for entry in &prepared {
+        match entry {
+            PreparedOrReused::Reused {
+                snap_size,
+                thumb_size,
+            } => {
+                sizes.push((*snap_size, *thumb_size));
             }
-            anyhow::bail!("injected fault before second rename");
-        }
-        if let Err(e) = fs::rename(&pair.thumb_partial, pair.thumb_path) {
-            if !pair.snap_existed {
-                let _ = fs::remove_file(pair.snap_path);
+            PreparedOrReused::Staged {
+                snap_path,
+                thumb_path,
+                snap_partial,
+                thumb_partial,
+                snap_existed,
+                thumb_existed,
+                snap_size,
+                thumb_size,
+            } => {
+                if fault == Some(SnapshotPublishFault::FailBeforeFirstRename) {
+                    anyhow::bail!("injected fault before first rename");
+                }
+                fs::rename(snap_partial, snap_path)?;
+                if fault == Some(SnapshotPublishFault::FailBeforeSecondRename) {
+                    if !*snap_existed {
+                        let _ = fs::remove_file(snap_path);
+                    }
+                    anyhow::bail!("injected fault before second rename");
+                }
+                if let Err(e) = fs::rename(thumb_partial, thumb_path) {
+                    if !*snap_existed {
+                        let _ = fs::remove_file(snap_path);
+                    }
+                    if !*thumb_existed {
+                        let _ = fs::remove_file(thumb_path);
+                    }
+                    return Err(e.into());
+                }
+                sizes.push((*snap_size, *thumb_size));
             }
-            if !pair.thumb_existed {
-                let _ = fs::remove_file(pair.thumb_path);
-            }
-            return Err(e.into());
         }
-        sizes.push((pair.snap_size, pair.thumb_size));
     }
 
     if fault == Some(SnapshotPublishFault::FailBeforeDirSync) {
@@ -581,6 +648,8 @@ impl AsyncSnapshotWriter {
         let failures_worker = Arc::clone(&failures);
         let dir_syncs = Arc::new(AtomicUsize::new(0));
         let dir_syncs_worker = Arc::clone(&dir_syncs);
+        let reused_pairs = Arc::new(AtomicUsize::new(0));
+        let reused_pairs_worker = Arc::clone(&reused_pairs);
         let dirty = Arc::new(AtomicBool::new(false));
         let writer_dirty = Arc::clone(&dirty);
         let shutdown = Arc::new(AtomicBool::new(false));
@@ -656,11 +725,13 @@ impl AsyncSnapshotWriter {
                             .map(|b| b >= 500 * 1024 * 1024)
                             .unwrap_or(true);
                         let write_outcome = if has_space {
-                            write_snapshot_batch(
+                            write_snapshot_batch_with_fault(
                                 &job.items,
                                 Some(&mut comp_snap),
                                 Some(&mut comp_thumb),
                                 &dir_syncs_worker,
+                                Some(&reused_pairs_worker),
+                                None,
                             )
                         } else {
                             Err(anyhow::anyhow!("snapshot disk reserve reached"))
@@ -733,6 +804,7 @@ impl AsyncSnapshotWriter {
             tx: Mutex::new(Some(tx)),
             failures,
             dir_syncs,
+            reused_pairs,
             shutdown,
             writer_done,
             pruner_done,
@@ -755,6 +827,10 @@ impl AsyncSnapshotWriter {
 
     pub fn dir_sync_count(&self) -> usize {
         self.dir_syncs.load(Ordering::Relaxed)
+    }
+
+    pub fn reused_pairs_count(&self) -> usize {
+        self.reused_pairs.load(Ordering::Relaxed)
     }
 
     /// Stop accepting new snapshot jobs, flush already queued items, and join both

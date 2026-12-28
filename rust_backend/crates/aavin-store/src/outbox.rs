@@ -111,12 +111,43 @@ pub enum OutboxFrame {
     },
 }
 
+/// Maximum aggregate payload byte budget loaded in one `InspectionOutbox` drain batch.
+pub const DEFAULT_OUTBOX_BATCH_MAX_BYTES: usize = 8 * 1024 * 1024;
+/// Maximum malformed pending rows scanned/quarantined in a single bounded drain batch call.
+pub const MAX_CORRUPT_QUARANTINE_PER_BATCH: usize = 32;
+
+/// Bounded FIFO batch fetch result returning both valid entries and quarantined corrupt count.
+#[derive(Debug)]
+pub struct OutboxBatchFetch {
+    pub entries: Vec<PendingOutboxEntry>,
+    pub quarantined_count: usize,
+}
+
 #[derive(Debug, Clone)]
 pub struct PendingOutboxEntry {
     pub shift_id: i64,
     pub observed: DateTime<Local>,
     pub record: CrateRecord,
     pub frame: Option<OutboxFrame>,
+}
+
+impl PendingOutboxEntry {
+    /// Approximate memory/I/O payload byte weight used for bounded batch budgeting.
+    pub fn payload_bytes(&self) -> usize {
+        let frame_bytes = match &self.frame {
+            Some(OutboxFrame::RawBgr(img)) => img.data.len(),
+            Some(OutboxFrame::CompressedJpeg {
+                snap_jpeg,
+                thumb_jpeg,
+                ..
+            }) => snap_jpeg.len().saturating_add(thumb_jpeg.len()),
+            None => 0,
+        };
+        frame_bytes
+            .saturating_add(self.record.crate_id.len())
+            .saturating_add(self.record.verdict.len())
+            .saturating_add(256)
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -625,16 +656,41 @@ impl InspectionOutbox {
         &self,
         limit: usize,
     ) -> Result<Vec<PendingOutboxEntry>> {
+        Ok(self
+            .next_valid_entries_budgeted(
+                limit,
+                DEFAULT_OUTBOX_BATCH_MAX_BYTES,
+                MAX_CORRUPT_QUARANTINE_PER_BATCH,
+            )?
+            .entries)
+    }
+
+    /// Fetch up to `limit` valid pending entries subject to an aggregate payload `max_bytes`
+    /// budget (always allowing at least 1 valid entry so large legacy rows still drain) and
+    /// capping quarantined malformed rows at `max_corrupt` per call so long corrupt prefixes
+    /// cannot cause unbounded memory/lock spikes.
+    pub fn next_valid_entries_budgeted(
+        &self,
+        limit: usize,
+        max_bytes: usize,
+        max_corrupt: usize,
+    ) -> Result<OutboxBatchFetch> {
         if limit == 0 {
-            return Ok(Vec::new());
+            return Ok(OutboxBatchFetch {
+                entries: Vec::new(),
+                quarantined_count: 0,
+            });
         }
         let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let mut valid = Vec::with_capacity(limit);
+        let mut used_bytes = 0usize;
         let mut to_quarantine: Vec<MalformedPendingRow> = Vec::new();
         let mut last_id: Option<i64> = None;
+        let byte_budget = max_bytes.max(1);
+        let corrupt_cap = max_corrupt.max(1);
 
-        while valid.len() < limit {
-            let remaining = (limit - valid.len()) as i64;
+        'scan: while valid.len() < limit && to_quarantine.len() < corrupt_cap {
+            let remaining = (limit - valid.len()).max(1) as i64;
             let mut fetched = 0usize;
             {
                 let mut stmt = if last_id.is_some() {
@@ -652,13 +708,28 @@ impl InspectionOutbox {
                     let row_id: i64 = row.get("id")?;
                     last_id = Some(row_id);
                     match Self::decode_pending_entry_row(row) {
-                        Ok(entry) => valid.push(entry),
+                        Ok(entry) => {
+                            let entry_bytes = entry.payload_bytes();
+                            if !valid.is_empty()
+                                && used_bytes.saturating_add(entry_bytes) > byte_budget
+                            {
+                                break 'scan;
+                            }
+                            used_bytes = used_bytes.saturating_add(entry_bytes);
+                            valid.push(entry);
+                            if valid.len() >= limit {
+                                break 'scan;
+                            }
+                        }
                         Err(reason) => {
                             to_quarantine.push(Self::capture_raw_pending_row(
                                 row,
                                 row_id,
                                 &reason.to_string(),
                             ));
+                            if to_quarantine.len() >= corrupt_cap {
+                                break 'scan;
+                            }
                         }
                     }
                 }
@@ -668,6 +739,7 @@ impl InspectionOutbox {
             }
         }
 
+        let quarantined_count = to_quarantine.len();
         if !to_quarantine.is_empty() {
             let tx = conn.transaction()?;
             let mut inserted = 0usize;
@@ -719,7 +791,10 @@ impl InspectionOutbox {
             }
         }
 
-        Ok(valid)
+        Ok(OutboxBatchFetch {
+            entries: valid,
+            quarantined_count,
+        })
     }
 
     pub fn list_quarantined(&self) -> Result<Vec<QuarantinedInspection>> {

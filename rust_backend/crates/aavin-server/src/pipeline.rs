@@ -10,8 +10,8 @@ use aavin_infer::{
     refine_small_crates_bgr_with_upload, refine_small_crates_nv12,
 };
 use aavin_track::{
-    ConveyorMotionDetector, CrateAccuracyRegulator, Detections, SegmentedCrate,
-    segment_crates_and_packets,
+    ConveyorMotionDetector, CrateAccuracyRegulator, Detections, SegmentationWorkspace,
+    SegmentedCrate, segment_crates_and_packets_with_workspace,
 };
 use aavin_video::{
     CrateOverlayItem, DEFAULT_HUD_HEIGHT, FramePayload, GstRTSPReader, HudOverlayInput,
@@ -208,7 +208,9 @@ pub fn step_tracking_for_frame_with_gray_slice(
     enable_compensation: bool,
     dt_inv: f64,
 ) -> (Vec<SegmentedCrate>, Option<usize>, String, f64, f64) {
-    step_tracking_for_frame_core(
+    let mut seg_ws = SegmentationWorkspace::default();
+    let mut pred_buf = Vec::new();
+    step_tracking_for_frame_core_with_ws(
         dets,
         work_w,
         work_h,
@@ -221,6 +223,43 @@ pub fn step_tracking_for_frame_with_gray_slice(
         roi_margin,
         enable_compensation,
         dt_inv,
+        &mut seg_ws,
+        &mut pred_buf,
+    )
+}
+
+/// Zero-alloc variant reusing caller-owned segmentation & predicted-center scratch buffers.
+#[allow(clippy::too_many_arguments)]
+pub fn step_tracking_for_frame_with_workspace(
+    dets: &Detections,
+    work_w: usize,
+    work_h: usize,
+    host_bgr_opt: Option<&BgrImage>,
+    gray_160_slice: Option<&[u8]>,
+    reg: &mut CrateAccuracyRegulator,
+    motion: &mut ConveyorMotionDetector,
+    axis_hint: &str,
+    roi_margin: f64,
+    enable_compensation: bool,
+    dt_inv: f64,
+    seg_ws: &mut SegmentationWorkspace,
+    pred_buf: &mut Vec<(i64, (f64, f64))>,
+) -> (Vec<SegmentedCrate>, Option<usize>, String, f64, f64) {
+    step_tracking_for_frame_core_with_ws(
+        dets,
+        work_w,
+        work_h,
+        host_bgr_opt,
+        None,
+        gray_160_slice,
+        reg,
+        motion,
+        axis_hint,
+        roi_margin,
+        enable_compensation,
+        dt_inv,
+        seg_ws,
+        pred_buf,
     )
 }
 
@@ -239,9 +278,46 @@ fn step_tracking_for_frame_core(
     enable_compensation: bool,
     dt_inv: f64,
 ) -> (Vec<SegmentedCrate>, Option<usize>, String, f64, f64) {
+    let mut seg_ws = SegmentationWorkspace::default();
+    let mut pred_buf = Vec::new();
+    step_tracking_for_frame_core_with_ws(
+        dets,
+        work_w,
+        work_h,
+        host_bgr_opt,
+        gray_160_opt,
+        gray_160_slice,
+        reg,
+        motion,
+        axis_hint,
+        roi_margin,
+        enable_compensation,
+        dt_inv,
+        &mut seg_ws,
+        &mut pred_buf,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn step_tracking_for_frame_core_with_ws(
+    dets: &Detections,
+    work_w: usize,
+    work_h: usize,
+    host_bgr_opt: Option<&BgrImage>,
+    gray_160_opt: Option<Vec<u8>>,
+    gray_160_slice: Option<&[u8]>,
+    reg: &mut CrateAccuracyRegulator,
+    motion: &mut ConveyorMotionDetector,
+    axis_hint: &str,
+    roi_margin: f64,
+    enable_compensation: bool,
+    dt_inv: f64,
+    seg_ws: &mut SegmentationWorkspace,
+    pred_buf: &mut Vec<(i64, (f64, f64))>,
+) -> (Vec<SegmentedCrate>, Option<usize>, String, f64, f64) {
     let hud_h = (DEFAULT_HUD_HEIGHT as i32).min((work_h as i32 / 4).max(1));
     let (ref_w, ref_h) = reg.get_reference_crate_size();
-    let pred = reg.get_predicted_crate_centers();
+    reg.fill_predicted_crate_centers(pred_buf);
     let split_axis_hint = if axis_hint == "horizontal" || axis_hint == "vertical" {
         axis_hint
     } else if reg.motion_axis == "horizontal" || reg.motion_axis == "vertical" {
@@ -249,7 +325,7 @@ fn step_tracking_for_frame_core(
     } else {
         "auto"
     };
-    let mut crates = segment_crates_and_packets(
+    let mut crates = segment_crates_and_packets_with_workspace(
         &dets.boxes,
         &dets.scores,
         &dets.classes,
@@ -260,7 +336,8 @@ fn step_tracking_for_frame_core(
         ref_w,
         ref_h,
         host_bgr_opt,
-        Some(&pred),
+        Some(pred_buf.as_slice()),
+        seg_ws,
     );
     let (disps, vecs) = reg.update_and_regulate(
         &mut crates,
@@ -827,6 +904,8 @@ fn run_pipeline_loop(
     let mut bgr_pool = BgrBufferPool::new(BGR_BUFFER_POOL_CAP);
     let mut last_stream_frame: Option<Arc<BgrImage>> = None;
     let mut motion_gray_scratch: Vec<u8> = Vec::with_capacity(aavin_infer::MOTION_GRAY_LEN);
+    let mut seg_ws = SegmentationWorkspace::default();
+    let mut pred_centers_scratch: Vec<(i64, (f64, f64))> = Vec::with_capacity(16);
     loop {
         if state.is_quiesce_requested() && !frozen_pending.is_empty() {
             let _ = flush_frozen_queue_inner(&state, &mut reg, &mut frozen_pending, true);
@@ -1526,7 +1605,7 @@ fn run_pipeline_loop(
         } else {
             "auto"
         };
-        let (crates, active_idx, axis, gate_x, gate_y) = step_tracking_for_frame_with_gray_slice(
+        let (crates, active_idx, axis, gate_x, gate_y) = step_tracking_for_frame_with_workspace(
             &dets,
             work_w,
             work_h,
@@ -1542,6 +1621,8 @@ fn run_pipeline_loop(
             roi_margin,
             error_correction && !strict_mode,
             dt_inv,
+            &mut seg_ws,
+            &mut pred_centers_scratch,
         );
         let crates_in_view = crates.len();
 
@@ -2356,5 +2437,76 @@ mod tests {
             !super::initial_frame_validity(false),
             "non-no_infer mode must NEVER treat missing engine as valid frame"
         );
+    }
+
+    #[test]
+    fn perf05_bgr_pool_120_frame_stress_with_faults_and_slow_consumers_plateaus_capacity() {
+        let mut pool = BgrBufferPool::new(BGR_BUFFER_POOL_CAP);
+        const HD_BYTES: usize = 1280 * 720 * 3;
+        const FHD_BYTES: usize = 1920 * 1080 * 3;
+        const QVGA_BYTES: usize = 320 * 240 * 3;
+
+        // Warm 4 buffers so pool stabilizes at capacity cap.
+        let mut seed_arcs = Vec::new();
+        for _ in 0..BGR_BUFFER_POOL_CAP {
+            let mut b = pool.checkout(HD_BYTES);
+            b.resize(HD_BYTES, 0x20);
+            seed_arcs.push(Arc::new(BgrImage {
+                width: 1280,
+                height: 720,
+                data: b,
+            }));
+        }
+        for a in seed_arcs {
+            pool.recycle_arc(a);
+        }
+        assert_eq!(pool.len(), BGR_BUFFER_POOL_CAP);
+
+        let mut steady_ptrs = std::collections::HashSet::new();
+        let mut live_slow_clones = std::collections::HashSet::new();
+        for i in 0..120usize {
+            let mut buf = pool.checkout(HD_BYTES);
+            let ptr = buf.as_ptr() as usize;
+            buf.resize(HD_BYTES, (i & 0xFF) as u8);
+            let arc = Arc::new(BgrImage {
+                width: 1280,
+                height: 720,
+                data: buf,
+            });
+            if i % 19 == 0 {
+                // Simulate downstream slow subscriber holding an Arc across one frame,
+                // causing pool to serve a 5th buffer while live, then recycling it cleanly.
+                let slow_clone = Arc::clone(&arc);
+                pool.recycle_arc(arc);
+                let backup = pool.checkout(HD_BYTES);
+                live_slow_clones.insert(ptr);
+                pool.recycle_vec(backup);
+                pool.recycle_arc(slow_clone);
+            } else {
+                steady_ptrs.insert(ptr);
+                pool.recycle_arc(arc);
+            }
+            assert!(pool.len() <= BGR_BUFFER_POOL_CAP);
+        }
+        assert!(
+            steady_ptrs.len() <= BGR_BUFFER_POOL_CAP,
+            "120 steady-state frames must stabilize within pooled buffers (saw {} unique pointers)",
+            steady_ptrs.len()
+        );
+        assert!(
+            !live_slow_clones.is_empty(),
+            "slow-consumer branch must exercise non-blocking Arc ownership"
+        );
+
+        // Transient resolution jump (1080p) and shrink (QVGA) remain bounded cleanly.
+        let mut big = pool.checkout(FHD_BYTES);
+        assert!(big.capacity() >= FHD_BYTES);
+        big.resize(FHD_BYTES, 0x77);
+        pool.recycle_vec(big);
+        let small = pool.checkout(QVGA_BYTES);
+        assert!(small.capacity() >= QVGA_BYTES);
+        assert!(small.capacity() <= QVGA_BYTES * 2);
+        pool.recycle_vec(small);
+        assert!(pool.len() <= BGR_BUFFER_POOL_CAP);
     }
 }
