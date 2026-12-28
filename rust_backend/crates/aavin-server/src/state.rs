@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::io::Write;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
@@ -16,7 +16,7 @@ use aavin_store::{
 use aavin_video::{JpegStreamHub, check_gstreamer_capabilities, get_gst_diagnostics, mask_rtsp_url};
 use anyhow::Result;
 use chrono::Local;
-use crossbeam_channel::{Receiver, Sender, TrySendError, bounded, select};
+use crossbeam_channel::{Receiver, Sender, bounded, select};
 use tokio::sync::{broadcast, watch};
 
 use crate::auth::OperatorAuth;
@@ -116,6 +116,81 @@ pub enum ManualTriggerError {
     DbError(anyhow::Error),
 }
 
+#[derive(Debug)]
+pub enum ResetShiftError {
+    Busy(String),
+    Internal(anyhow::Error),
+}
+
+impl std::fmt::Display for ResetShiftError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Busy(msg) => write!(f, "{msg}"),
+            Self::Internal(err) => write!(f, "{err}"),
+        }
+    }
+}
+
+impl std::error::Error for ResetShiftError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Busy(_) => None,
+            Self::Internal(err) => Some(err.as_ref()),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ManualSlotOutcome {
+    Pending,
+    Committed,
+    Failed,
+    StaleEpoch,
+}
+
+#[derive(Debug)]
+pub struct ManualInFlightSlot {
+    outcome: Mutex<ManualSlotOutcome>,
+    cv: Condvar,
+}
+
+impl ManualInFlightSlot {
+    fn new() -> Self {
+        Self {
+            outcome: Mutex::new(ManualSlotOutcome::Pending),
+            cv: Condvar::new(),
+        }
+    }
+
+    pub fn current(&self) -> ManualSlotOutcome {
+        *self.outcome.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn resolve(&self, next: ManualSlotOutcome) {
+        let mut g = self.outcome.lock().unwrap_or_else(|e| e.into_inner());
+        if *g == ManualSlotOutcome::Pending {
+            *g = next;
+        }
+        self.cv.notify_all();
+    }
+
+    fn wake_for_shutdown(&self) {
+        self.cv.notify_all();
+    }
+
+    pub fn wait_resolved(&self, shutting_down: &AtomicBool) -> ManualSlotOutcome {
+        let mut g = self.outcome.lock().unwrap_or_else(|e| e.into_inner());
+        while *g == ManualSlotOutcome::Pending && !shutting_down.load(Ordering::Acquire) {
+            let (next, _) = self
+                .cv
+                .wait_timeout(g, Duration::from_millis(50))
+                .unwrap_or_else(|e| e.into_inner());
+            g = next;
+        }
+        *g
+    }
+}
+
 pub struct RuntimeState {
     pub shift_id: i64,
     pub shift_start: String,
@@ -158,6 +233,7 @@ pub struct RuntimeState {
     pub source_logging_eligible: bool,
     pub logged_tracks: HashSet<(u64, i64)>,
     pub logged_tracks_order: VecDeque<(u64, i64)>,
+    pub inflight_manual: HashMap<(u64, u64, i64), Arc<ManualInFlightSlot>>,
 }
 
 #[derive(Debug, Clone)]
@@ -165,6 +241,7 @@ pub enum AdmissionOutcome {
     Admitted(Box<CrateRecord>),
     StaleEpoch,
     DuplicateTrack,
+    PendingManual(Arc<ManualInFlightSlot>),
 }
 
 #[derive(Debug, Clone)]
@@ -185,9 +262,34 @@ struct StagedExit {
     frame: Option<Arc<BgrImage>>,
 }
 
+enum StagingItem {
+    Raw(StagedExit),
+    Compressed(PendingOutboxEntry),
+}
+
+struct StagingQueue {
+    items: VecDeque<StagingItem>,
+    inflight_count: usize,
+}
+
+enum WorkerCmd {
+    Wake,
+    FlushStaging {
+        reply: Sender<Result<usize>>,
+    },
+    DrainBatch {
+        max_batch: usize,
+        reply: Sender<Result<usize>>,
+    },
+    DrainAll {
+        reply: Sender<std::result::Result<(), ResetShiftError>>,
+    },
+}
+
 struct QuiesceState {
     requested: bool,
-    paused: bool,
+    generation: u64,
+    paused_generation: Option<u64>,
 }
 
 struct QuiesceGuard<'a>(&'a AppState);
@@ -196,7 +298,101 @@ impl Drop for QuiesceGuard<'_> {
     fn drop(&mut self) {
         let mut qs = self.0.quiesce_state.lock().unwrap_or_else(|e| e.into_inner());
         qs.requested = false;
+        qs.paused_generation = None;
         self.0.quiesce_cv.notify_all();
+    }
+}
+
+struct ResetTransitionGuard<'a>(&'a AppState);
+
+impl Drop for ResetTransitionGuard<'_> {
+    fn drop(&mut self) {
+        self.0.reset_in_progress.store(false, Ordering::Release);
+    }
+}
+
+struct WorkerActiveGuard<'a>(&'a AppState);
+
+impl Drop for WorkerActiveGuard<'_> {
+    fn drop(&mut self) {
+        self.0.worker_active.store(false, Ordering::Release);
+    }
+}
+
+struct ReplayReserveGuard<'a>(&'a AppState, bool);
+
+impl Drop for ReplayReserveGuard<'_> {
+    fn drop(&mut self) {
+        if self.1 {
+            let _cap = self.0.capacity_lock.lock().unwrap_or_else(|e| e.into_inner());
+            let prev = self.0.replay_reserved.load(Ordering::Acquire);
+            self.0
+                .replay_reserved
+                .store(prev.saturating_sub(1), Ordering::Release);
+        }
+    }
+}
+
+struct ManualReservationGuard<'a> {
+    state: &'a AppState,
+    key: (u64, u64, i64),
+    slot: Arc<ManualInFlightSlot>,
+    prev_inspection_ready: bool,
+    resolved: bool,
+}
+
+impl ManualReservationGuard<'_> {
+    fn commit(mut self) {
+        self.resolved = true;
+        self.slot.resolve(ManualSlotOutcome::Committed);
+        let _admit = self.state.admission.lock().unwrap_or_else(|e| e.into_inner());
+        let mut rt = self.state.runtime.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(cur) = rt.inflight_manual.get(&self.key)
+            && Arc::ptr_eq(cur, &self.slot)
+        {
+            rt.inflight_manual.remove(&self.key);
+        }
+        if self.state.shift_epoch.load(Ordering::Acquire) == self.key.0 {
+            AppState::record_logged_track(&mut rt, self.key.1, self.key.2);
+            self.state.committed_marks_seq.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+
+    fn stale(mut self) {
+        self.resolved = true;
+        self.slot.resolve(ManualSlotOutcome::StaleEpoch);
+        let _admit = self.state.admission.lock().unwrap_or_else(|e| e.into_inner());
+        let mut rt = self.state.runtime.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(cur) = rt.inflight_manual.get(&self.key)
+            && Arc::ptr_eq(cur, &self.slot)
+        {
+            rt.inflight_manual.remove(&self.key);
+        }
+    }
+}
+
+impl Drop for ManualReservationGuard<'_> {
+    fn drop(&mut self) {
+        if self.resolved {
+            return;
+        }
+        self.slot.resolve(ManualSlotOutcome::Failed);
+        let _admit = self.state.admission.lock().unwrap_or_else(|e| e.into_inner());
+        let mut rt = self.state.runtime.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(cur) = rt.inflight_manual.get(&self.key)
+            && Arc::ptr_eq(cur, &self.slot)
+        {
+            rt.inflight_manual.remove(&self.key);
+        }
+        if rt.source_session_id == self.key.1
+            && rt.active_track_id == Some(self.key.2)
+            && !rt.active_track_logged
+            && !rt.current_frame.is_stalled
+        {
+            rt.current_frame.inspection_ready = self.prev_inspection_ready
+                && (rt.source_logging_eligible
+                    || self.state.effective_allow_replay_persistence());
+        }
     }
 }
 
@@ -208,19 +404,24 @@ pub struct AppState {
     // Admission serializes in-memory eligibility checks, logged_tracks reservation,
     // and shift_epoch updates. It is ALWAYS released before any disk, SQLite, or CSV I/O.
     admission: Mutex<()>,
+    capacity_lock: Mutex<()>,
     reset_lock: Mutex<()>,
-    staging_tx: Sender<StagedExit>,
-    staging_rx: Receiver<StagedExit>,
-    worker_wake_tx: Sender<()>,
-    worker_wake_rx: Receiver<()>,
+    reset_in_progress: AtomicBool,
+    drain_owner_lock: Mutex<()>,
+    worker_active: AtomicBool,
+    wake_queued: AtomicBool,
+    staging: Mutex<StagingQueue>,
+    worker_cmd_tx: Sender<WorkerCmd>,
+    worker_cmd_rx: Receiver<WorkerCmd>,
     staging_pending: AtomicUsize,
+    replay_reserved: AtomicUsize,
     staging_backpressure_events: AtomicU64,
     staging_retries: AtomicU64,
-    staging_flush_lock: Mutex<()>,
-    staging_retry: Mutex<VecDeque<PendingOutboxEntry>>,
     pub journal_blocked: AtomicBool,
     journal_warn_sent: AtomicBool,
     worker_failed: AtomicBool,
+    shutdown_flush_error: Mutex<Option<String>>,
+    committed_marks_seq: AtomicU64,
     csv_reconcile_dirty_gen: AtomicU64,
     csv_reconcile_reconciled_gen: AtomicU64,
     csv_reconcile_lock: Mutex<()>,
@@ -355,35 +556,44 @@ impl AppState {
             source_logging_eligible: source_is_production_eligible(&cfg.initial_camera_source),
             logged_tracks: HashSet::new(),
             logged_tracks_order: VecDeque::with_capacity(2048),
+            inflight_manual: HashMap::new(),
         };
 
-        let (staging_tx, staging_rx) = bounded::<StagedExit>(STAGING_CAPACITY);
-        let (worker_wake_tx, worker_wake_rx) = bounded::<()>(1);
+        let (worker_cmd_tx, worker_cmd_rx) = bounded::<WorkerCmd>(64);
 
         Ok(Arc::new(Self {
             outbox: InspectionOutbox::open(&cfg.data_dir)?,
             _data_lock: data_lock,
             admission: Mutex::new(()),
+            capacity_lock: Mutex::new(()),
             reset_lock: Mutex::new(()),
-            staging_tx,
-            staging_rx,
-            worker_wake_tx,
-            worker_wake_rx,
+            reset_in_progress: AtomicBool::new(false),
+            drain_owner_lock: Mutex::new(()),
+            worker_active: AtomicBool::new(false),
+            wake_queued: AtomicBool::new(false),
+            staging: Mutex::new(StagingQueue {
+                items: VecDeque::new(),
+                inflight_count: 0,
+            }),
+            worker_cmd_tx,
+            worker_cmd_rx,
             staging_pending: AtomicUsize::new(0),
+            replay_reserved: AtomicUsize::new(0),
             staging_backpressure_events: AtomicU64::new(0),
             staging_retries: AtomicU64::new(0),
-            staging_flush_lock: Mutex::new(()),
-            staging_retry: Mutex::new(VecDeque::new()),
             journal_blocked: AtomicBool::new(false),
             journal_warn_sent: AtomicBool::new(false),
             worker_failed: AtomicBool::new(false),
+            shutdown_flush_error: Mutex::new(None),
+            committed_marks_seq: AtomicU64::new(0),
             csv_reconcile_dirty_gen: AtomicU64::new(u64::from(startup_csv_reconcile_failed)),
             csv_reconcile_reconciled_gen: AtomicU64::new(0),
             csv_reconcile_lock: Mutex::new(()),
             shutdown_admission_failed: AtomicBool::new(false),
             quiesce_state: Mutex::new(QuiesceState {
                 requested: false,
-                paused: false,
+                generation: 0,
+                paused_generation: None,
             }),
             quiesce_cv: Condvar::new(),
             cfg,
@@ -473,7 +683,14 @@ impl AppState {
         {
             let mut qs = self.quiesce_state.lock().unwrap_or_else(|e| e.into_inner());
             qs.requested = false;
+            qs.paused_generation = None;
             self.quiesce_cv.notify_all();
+        }
+        {
+            let rt = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
+            for slot in rt.inflight_manual.values() {
+                slot.wake_for_shutdown();
+            }
         }
         self.wake_persistence_worker();
         let _ = self.shutdown_tx.send(true);
@@ -494,7 +711,73 @@ impl AppState {
     }
 
     pub fn wake_persistence_worker(&self) {
-        let _ = self.worker_wake_tx.try_send(());
+        if !self.wake_queued.swap(true, Ordering::AcqRel)
+            && self.worker_cmd_tx.try_send(WorkerCmd::Wake).is_err()
+        {
+            self.wake_queued.store(false, Ordering::Release);
+        }
+    }
+
+    pub fn is_quiesce_requested(&self) -> bool {
+        self.quiesce_state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .requested
+    }
+
+    pub fn notify_pipeline_exited(&self) {
+        let mut qs = self.quiesce_state.lock().unwrap_or_else(|e| e.into_inner());
+        qs.paused_generation = None;
+        self.quiesce_cv.notify_all();
+    }
+
+    /// Reconcile committed `(session_id, track_id)` marks onto the pipeline tracker
+    /// even if `PipelineCmd::MarkTrackLogged` was dropped due to a full command queue.
+    pub fn committed_marks_seq(&self) -> u64 {
+        self.committed_marks_seq.load(Ordering::Acquire)
+    }
+
+    pub fn logged_tracks_for_session(&self, session_id: u64) -> Vec<i64> {
+        let rt = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
+        rt.logged_tracks
+            .iter()
+            .filter_map(|&(sid, tid)| (sid == session_id).then_some(tid))
+            .collect()
+    }
+
+    /// Coordinate replay capacity against in-memory staging and reservations under `self.admission`
+    /// without holding `self.admission` across SQLite work.
+    pub fn replay_quarantined_entry(&self, crate_id: &str, repaired_json: &str) -> Result<()> {
+        let reserve_guard = {
+            let _admit = self.admission.lock().unwrap_or_else(|e| e.into_inner());
+            let _cap = self.capacity_lock.lock().unwrap_or_else(|e| e.into_inner());
+            let used = self
+                .outbox
+                .depth()
+                .saturating_add(self.staging_pending.load(Ordering::Acquire))
+                .saturating_add(self.replay_reserved.load(Ordering::Acquire));
+            anyhow::ensure!(used < OUTBOX_CAPACITY, "inspection journal full");
+            self.replay_reserved.fetch_add(1, Ordering::AcqRel);
+            ReplayReserveGuard(self, true)
+        };
+        let mut released = false;
+        let res = self
+            .outbox
+            .replay_quarantined_with(crate_id, repaired_json, |apply_depth| {
+                let _cap = self.capacity_lock.lock().unwrap_or_else(|e| e.into_inner());
+                apply_depth();
+                let prev = self.replay_reserved.load(Ordering::Acquire);
+                self.replay_reserved
+                    .store(prev.saturating_sub(1), Ordering::Release);
+                released = true;
+            });
+        if released {
+            std::mem::forget(reserve_guard);
+        }
+        if res.is_ok() {
+            self.wake_persistence_worker();
+        }
+        res
     }
 
     /// Called by VisionPipeline at frame boundaries to pause cleanly during shift rotation.
@@ -503,12 +786,18 @@ impl AppState {
         if !qs.requested {
             return;
         }
-        qs.paused = true;
+        let req_gen = qs.generation;
+        qs.paused_generation = Some(req_gen);
         self.quiesce_cv.notify_all();
-        while qs.requested && !self.shutting_down.load(Ordering::Acquire) {
+        while qs.requested
+            && qs.generation == req_gen
+            && !self.shutting_down.load(Ordering::Acquire)
+        {
             qs = self.quiesce_cv.wait(qs).unwrap_or_else(|e| e.into_inner());
         }
-        qs.paused = false;
+        if qs.paused_generation == Some(req_gen) {
+            qs.paused_generation = None;
+        }
         self.quiesce_cv.notify_all();
     }
 
@@ -539,20 +828,86 @@ impl AppState {
         }
     }
 
-    pub fn reset_shift(&self) -> Result<()> {
-        let _reset_guard = self.reset_lock.lock().unwrap_or_else(|e| e.into_inner());
-        let pipeline_live = self.pipeline_started.load(Ordering::Acquire)
+    fn is_pipeline_live(&self) -> bool {
+        self.pipeline_started.load(Ordering::Acquire)
             && !self.pipeline_exited.load(Ordering::Acquire)
-            && !self.shutting_down.load(Ordering::Acquire);
+            && !self.shutting_down.load(Ordering::Acquire)
+    }
+
+    fn drain_all_for_reset(&self) -> std::result::Result<(), ResetShiftError> {
+        if self.worker_active.load(Ordering::Acquire) {
+            let (tx, rx) = bounded(1);
+            if self.worker_cmd_tx.send(WorkerCmd::DrainAll { reply: tx }).is_ok() {
+                match rx.recv_timeout(Duration::from_secs(5)) {
+                    Ok(res) => return res,
+                    Err(crossbeam_channel::RecvTimeoutError::Timeout) => {
+                        return Err(ResetShiftError::Busy(
+                            "Timed out draining pending inspections for shift reset".to_string(),
+                        ));
+                    }
+                    Err(crossbeam_channel::RecvTimeoutError::Disconnected) => {}
+                }
+            }
+        }
+        let _drain = self
+            .drain_owner_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut encoder = SnapshotEncoder::new().ok();
+        self.drain_all_direct(&mut encoder)
+    }
+
+    fn drain_all_direct(
+        &self,
+        encoder: &mut Option<SnapshotEncoder>,
+    ) -> std::result::Result<(), ResetShiftError> {
+        let db_unhealthy = self.journal_blocked.load(Ordering::Acquire)
+            || self.worker_failed.load(Ordering::Acquire)
+            || self
+                .runtime
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .consecutive_db_failures
+                > 0;
+        if db_unhealthy {
+            return Err(ResetShiftError::Busy(
+                "Persistence storage is unhealthy; drain pending inspections before shift reset"
+                    .to_string(),
+            ));
+        }
+        while self.staging_depth() > 0 || self.outbox.depth() > 0 {
+            if self.staging_depth() > 0 && self.outbox.depth() < OUTBOX_CAPACITY {
+                self.flush_staging_impl(encoder, false)
+                    .map_err(|e| ResetShiftError::Busy(format!("Waiting for staging flush: {e}")))?;
+            }
+            if self.outbox.depth() > 0 {
+                let drained = self
+                    .drain_batch_direct(PERSISTENCE_DRAIN_BATCH_SIZE, Some(encoder))
+                    .map_err(|e| {
+                        ResetShiftError::Busy(format!("Waiting for pending inspections: {e}"))
+                    })?;
+                if drained == 0 && self.outbox.depth() > 0 {
+                    break;
+                }
+            } else if self.staging_depth() > 0 {
+                self.flush_staging_impl(encoder, true)
+                    .map_err(|e| ResetShiftError::Busy(format!("Waiting for staging flush: {e}")))?;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn reset_shift(&self) -> std::result::Result<(), ResetShiftError> {
+        let _reset_guard = self.reset_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let pipeline_live = self.is_pipeline_live();
         let _quiesce_guard = if pipeline_live {
             let mut qs = self.quiesce_state.lock().unwrap_or_else(|e| e.into_inner());
+            qs.generation = qs.generation.saturating_add(1);
+            let target_gen = qs.generation;
             qs.requested = true;
+            qs.paused_generation = None;
             let deadline = Instant::now() + Duration::from_secs(2);
-            while !qs.paused
-                && self.pipeline_started.load(Ordering::Acquire)
-                && !self.pipeline_exited.load(Ordering::Acquire)
-                && !self.shutting_down.load(Ordering::Acquire)
-            {
+            while qs.paused_generation != Some(target_gen) && self.is_pipeline_live() {
                 let rem = deadline.saturating_duration_since(Instant::now());
                 if rem.is_zero() {
                     break;
@@ -566,31 +921,28 @@ impl AppState {
                     break;
                 }
             }
+            let acked = qs.paused_generation == Some(target_gen);
             drop(qs);
-            Some(QuiesceGuard(self))
+            let guard = QuiesceGuard(self);
+            if !acked {
+                return Err(ResetShiftError::Busy(
+                    "Vision pipeline did not pause in time; retry shift reset".to_string(),
+                ));
+            }
+            Some(guard)
         } else {
             None
         };
 
-        // If healthy in-flight exits were just staged right before quiesce, flush staging
-        // and drain them cleanly into the old shift WITHOUT holding self.admission.
-        if (self.staging_depth() > 0 || self.outbox.depth() > 0) && pipeline_live {
-            let db_unhealthy = self.journal_blocked.load(Ordering::Acquire)
-                || self.worker_failed.load(Ordering::Acquire)
-                || self
-                    .runtime
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .consecutive_db_failures
-                    > 0;
-            if !db_unhealthy {
-                let _ = self.flush_staging_to_outbox()?;
-                while self.outbox.depth() > 0 {
-                    if !self.drain_one()? {
-                        break;
-                    }
-                }
-            }
+        let _transition_guard = {
+            let _admit = self.admission.lock().unwrap_or_else(|e| e.into_inner());
+            self.reset_in_progress.store(true, Ordering::Release);
+            ResetTransitionGuard(self)
+        };
+
+        // Drain staging + outbox OUTSIDE self.admission while pipeline is paused.
+        if pipeline_live && (self.staging_depth() > 0 || self.outbox.depth() > 0) {
+            self.drain_all_for_reset()?;
         }
 
         // Hold persist_lock across start_new_shift, but acquire self.admission ONLY for
@@ -598,18 +950,30 @@ impl AppState {
         {
             let _persist_guard = self.persist_lock.lock().unwrap_or_else(|e| e.into_inner());
             let (def_cv, def_v) = ProductionDB::default_crate_and_variant_maps();
-            anyhow::ensure!(
-                self.staging_depth() == 0
-                    && self.outbox.depth() == 0
-                    && self.outbox.quarantined_count() == 0
-                    && !self.journal_blocked.load(Ordering::Acquire),
-                "waiting for pending inspections before shift reset"
-            );
-            let next = self.db.start_new_shift(&def_cv, &def_v)?;
+            if self.staging_depth() != 0
+                || self.outbox.depth() != 0
+                || self.outbox.quarantined_count() != 0
+                || self.outbox.unresolved_count() != 0
+                || self.journal_blocked.load(Ordering::Acquire)
+                || self.worker_failed.load(Ordering::Acquire)
+            {
+                return Err(ResetShiftError::Busy(
+                    "waiting for pending or unresolved inspections before shift reset".to_string(),
+                ));
+            }
+            let next = self
+                .db
+                .start_new_shift(&def_cv, &def_v)
+                .map_err(ResetShiftError::Internal)?;
             {
                 let _admit = self.admission.lock().unwrap_or_else(|e| e.into_inner());
                 let mut rt = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
-                self.shift_epoch.fetch_add(1, Ordering::AcqRel);
+                let new_epoch = self.shift_epoch.fetch_add(1, Ordering::AcqRel) + 1;
+                for ((epoch, _, _), slot) in rt.inflight_manual.drain() {
+                    if epoch < new_epoch {
+                        slot.resolve(ManualSlotOutcome::StaleEpoch);
+                    }
+                }
                 rt.current_frame = FrameStatus::default();
                 rt.annotated_frame = None;
                 rt.captured_at = None;
@@ -638,6 +1002,8 @@ impl AppState {
         self.timings.reset();
         let _ = self.cmd_tx.try_send(PipelineCmd::ResetShift);
         let _ = self.sse_tx.send(SseEvent::Reset);
+        drop(_transition_guard);
+        drop(_quiesce_guard);
         self.add_alert("Shift statistics have been reset.".to_string(), "info", None);
         Ok(())
     }
@@ -659,22 +1025,8 @@ impl AppState {
         }
     }
 
-    fn unreserve_logged_track(&self, key: (u64, i64)) {
-        let _admit = self.admission.lock().unwrap_or_else(|e| e.into_inner());
-        let mut rt = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
-        if rt.logged_tracks.remove(&key)
-            && let Some(pos) = rt.logged_tracks_order.iter().position(|k| *k == key)
-        {
-            rt.logged_tracks_order.remove(pos);
-        }
-        if rt.source_session_id == key.0 && rt.active_track_id == Some(key.1) {
-            rt.active_track_logged = false;
-            rt.current_frame.active_is_logged = false;
-        }
-    }
-
     pub fn trigger_manual_inspection(&self) -> std::result::Result<CrateRecord, ManualTriggerError> {
-        // Phase 1: Brief admission lock for in-memory eligibility checks and logged_tracks reservation.
+        // Phase 1: Brief admission lock for in-memory eligibility checks and in-flight reservation.
         let (
             expected_epoch,
             snap,
@@ -692,8 +1044,14 @@ impl AppState {
             verdict,
             verdict_level,
             breakdown,
+            reservation,
         ) = {
             let _admit = self.admission.lock().unwrap_or_else(|e| e.into_inner());
+            if self.reset_in_progress.load(Ordering::Acquire) {
+                return Err(ManualTriggerError::StaleFrame(
+                    "Shift rotation in progress; retry inspection".to_string(),
+                ));
+            }
             let allow_replay = self.effective_allow_replay_persistence();
             let mut rt = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
             if !rt.source_logging_eligible && !allow_replay {
@@ -702,9 +1060,11 @@ impl AppState {
                         .to_string(),
                 ));
             }
+            let epoch = self.shift_epoch.load(Ordering::Acquire);
             if let Some(tid) = rt.active_track_id
                 && (rt.active_track_logged
-                    || rt.logged_tracks.contains(&(rt.source_session_id, tid)))
+                    || rt.logged_tracks.contains(&(rt.source_session_id, tid))
+                    || rt.inflight_manual.contains_key(&(epoch, rt.source_session_id, tid)))
             {
                 return Err(ManualTriggerError::AlreadyLogged);
             }
@@ -730,19 +1090,25 @@ impl AppState {
                     "Waiting for a stable crate in the inspection gate".into(),
                 ));
             }
-            let tid = rt.active_track_id;
+            let tid = rt.active_track_id.expect("checked active_track_id");
             let sid = rt.source_session_id;
-            let epoch = self.shift_epoch.load(Ordering::Acquire);
-            // Reserve the track under self.admission before releasing the lock so concurrent
-            // auto-exits or duplicate manual clicks cannot double-count this crate.
-            if let Some(t) = tid {
-                Self::record_logged_track(&mut rt, sid, t);
-            }
+            let key = (epoch, sid, tid);
+            let slot = Arc::new(ManualInFlightSlot::new());
+            let prev_inspection_ready = rt.current_frame.inspection_ready;
+            rt.inflight_manual.insert(key, Arc::clone(&slot));
+            rt.current_frame.inspection_ready = false;
+            let guard = ManualReservationGuard {
+                state: self,
+                key,
+                slot,
+                prev_inspection_ready,
+                resolved: false,
+            };
             (
                 epoch,
                 // Move the frame out instead of cloning 2.76 MB while holding self.admission.
                 rt.annotated_frame.take(),
-                tid,
+                Some(tid),
                 sid,
                 rt.current_frame.dominant_id.clone(),
                 rt.current_frame.dominant_name.clone(),
@@ -756,6 +1122,7 @@ impl AppState {
                 rt.current_frame.verdict.clone(),
                 rt.current_frame.verdict_level.clone(),
                 rt.current_frame.breakdown.clone(),
+                guard,
             )
         };
         // self.admission is now RELEASED before any snapshot sync_all, SQLite commit, or CSV append.
@@ -778,22 +1145,28 @@ impl AppState {
             verdict_level,
             breakdown,
             snap,
+            Some(&reservation.slot),
         );
         let rec = match outcome {
-            Ok(AdmissionOutcome::Admitted(rec)) => *rec,
-            Ok(AdmissionOutcome::DuplicateTrack) => return Err(ManualTriggerError::AlreadyLogged),
+            Ok(AdmissionOutcome::Admitted(rec)) => {
+                reservation.commit();
+                *rec
+            }
+            Ok(AdmissionOutcome::DuplicateTrack) => {
+                reservation.commit();
+                return Err(ManualTriggerError::AlreadyLogged);
+            }
+            Ok(AdmissionOutcome::PendingManual(_)) => {
+                unreachable!("persist_direct_reserved never returns PendingManual")
+            }
             Ok(AdmissionOutcome::StaleEpoch) => {
-                if let Some(key) = track_key {
-                    self.unreserve_logged_track(key);
-                }
+                reservation.stale();
                 return Err(ManualTriggerError::StaleFrame(
                     "Shift rotated during manual inspection".to_string(),
                 ));
             }
             Err(e) => {
-                if let Some(key) = track_key {
-                    self.unreserve_logged_track(key);
-                }
+                drop(reservation);
                 return Err(ManualTriggerError::DbError(e));
             }
         };
@@ -867,10 +1240,14 @@ impl AppState {
         snapshot_frame: Option<BgrImage>,
     ) -> Result<Option<CrateRecord>> {
         // Phase 1: Brief admission lock for in-memory eligibility & track reservation.
-        {
+        let reservation = {
             let _admit = self.admission.lock().unwrap_or_else(|e| e.into_inner());
+            if self.reset_in_progress.load(Ordering::Acquire) {
+                anyhow::bail!("shift rotation in progress");
+            }
+            let cur_epoch = self.shift_epoch.load(Ordering::Acquire);
             if let Some(exp) = expected_shift_epoch
-                && self.shift_epoch.load(Ordering::Acquire) != exp
+                && cur_epoch != exp
             {
                 return Ok(None);
             }
@@ -880,14 +1257,27 @@ impl AppState {
                 anyhow::bail!("Refusing persistence from non-production replay/simulation source");
             }
             if let Some(key) = track_session_key {
-                if rt.logged_tracks.contains(&key) {
+                let res_key = (cur_epoch, key.0, key.1);
+                if rt.logged_tracks.contains(&key) || rt.inflight_manual.contains_key(&res_key) {
                     return Ok(None);
                 }
-                Self::record_logged_track(&mut rt, key.0, key.1);
+                let slot = Arc::new(ManualInFlightSlot::new());
+                let prev_inspection_ready = rt.current_frame.inspection_ready;
+                rt.inflight_manual.insert(res_key, Arc::clone(&slot));
+                Some(ManualReservationGuard {
+                    state: self,
+                    key: res_key,
+                    slot,
+                    prev_inspection_ready,
+                    resolved: false,
+                })
+            } else {
+                None
             }
-        }
+        };
         // self.admission is released before snapshot/SQLite/CSV I/O.
 
+        let slot_ref = reservation.as_ref().map(|g| &g.slot);
         let res = self.persist_direct_reserved(
             expected_shift_epoch,
             track_id,
@@ -905,22 +1295,77 @@ impl AppState {
             verdict_level,
             breakdown,
             snapshot_frame.map(Arc::new),
+            slot_ref.map(|v| &**v),
         );
         match res {
-            Ok(AdmissionOutcome::Admitted(rec)) => Ok(Some(*rec)),
+            Ok(AdmissionOutcome::Admitted(rec)) => {
+                if let Some(g) = reservation {
+                    g.commit();
+                }
+                Ok(Some(*rec))
+            }
             Ok(AdmissionOutcome::StaleEpoch) => {
-                if let Some(key) = track_session_key {
-                    self.unreserve_logged_track(key);
+                if let Some(g) = reservation {
+                    g.stale();
                 }
                 Ok(None)
             }
-            Ok(AdmissionOutcome::DuplicateTrack) => Ok(None),
-            Err(e) => {
-                if let Some(key) = track_session_key {
-                    self.unreserve_logged_track(key);
+            Ok(AdmissionOutcome::DuplicateTrack) => {
+                if let Some(g) = reservation {
+                    g.commit();
                 }
+                Ok(None)
+            }
+            Ok(AdmissionOutcome::PendingManual(_)) => {
+                unreachable!("persist_direct_reserved never returns PendingManual")
+            }
+            Err(e) => {
+                drop(reservation);
                 Err(e)
             }
+        }
+    }
+
+    fn build_crate_record_from_frozen(frozen: &FrozenExit, with_evidence: bool) -> CrateRecord {
+        let ev = aavin_core::evaluate_crate_fields(
+            &frozen.exit.variant_counts,
+            Some(&frozen.exit.dominant_id),
+            frozen.exit.verified_packets,
+            frozen.exit.expected_packets,
+            frozen.exit.is_compensated,
+            &frozen.exit.regulation_note,
+            false,
+        );
+        let snap_filename = format!("crate_{}.jpg", frozen.crate_id);
+        let thumb_filename = format!("thumb_{}.jpg", frozen.crate_id);
+        CrateRecord {
+            crate_id: frozen.crate_id.clone(),
+            timestamp: frozen.observed.format("%H:%M:%S").to_string(),
+            dominant_name: ev.dominant_name,
+            dominant_id: ev.dominant_id,
+            raw_optical_packets: frozen.exit.raw_optical_packets,
+            verified_packets: ev.verified_packets,
+            total_packets: ev.verified_packets,
+            is_compensated: ev.is_compensated,
+            overlap_note: ev.overlap_note,
+            expected_packets: ev.expected_packets,
+            total_liters: py_round(ev.total_liters, 2),
+            total_value_rs: py_round(ev.total_value_rs, 2),
+            verdict: ev.verdict,
+            verdict_level: ev.verdict_level,
+            breakdown: frozen.exit.variant_counts.clone(),
+            snapshot_url: if with_evidence {
+                format!("/snapshots/{snap_filename}")
+            } else {
+                String::new()
+            },
+            thumbnail_url: if with_evidence {
+                format!("/snapshots/{thumb_filename}")
+            } else {
+                String::new()
+            },
+            db_row_id: None,
+            id_ambiguous: None,
         }
     }
 
@@ -952,20 +1397,15 @@ impl AppState {
         }
     }
 
-    /// Stage an exited crate onto the bounded in-memory channel for off-thread JPEG
+    /// Stage an exited crate onto the bounded in-memory staging queue for off-thread JPEG
     /// compression and `InspectionOutbox` persistence. Performs zero SQLite calls,
     /// zero `sync_all` calls, and zero JPEG compression on the calling vision thread.
     pub(crate) fn stage_frozen_exit(&self, frozen: &FrozenExit) -> Result<AdmissionOutcome> {
-        let ev = aavin_core::evaluate_crate_fields(
-            &frozen.exit.variant_counts,
-            Some(&frozen.exit.dominant_id),
-            frozen.exit.verified_packets,
-            frozen.exit.expected_packets,
-            frozen.exit.is_compensated,
-            &frozen.exit.regulation_note,
-            false,
-        );
+        let rec = Self::build_crate_record_from_frozen(frozen, frozen.fallback_frame.is_some());
         let _admit = self.admission.lock().unwrap_or_else(|e| e.into_inner());
+        if self.reset_in_progress.load(Ordering::Acquire) {
+            anyhow::bail!("shift rotation in progress");
+        }
         if self.shift_epoch.load(Ordering::Acquire) != frozen.shift_epoch {
             return Ok(AdmissionOutcome::StaleEpoch);
         }
@@ -979,45 +1419,14 @@ impl AppState {
             if rt.logged_tracks.contains(&track_session_key) {
                 return Ok(AdmissionOutcome::DuplicateTrack);
             }
+            if let Some(slot) = rt.inflight_manual.get(&(
+                frozen.shift_epoch,
+                frozen.session_id,
+                frozen.exit.track_id,
+            )) {
+                return Ok(AdmissionOutcome::PendingManual(Arc::clone(slot)));
+            }
         }
-
-        let outbox_depth = self.outbox.depth();
-        let staged_depth = self.staging_pending.load(Ordering::Acquire);
-        if outbox_depth.saturating_add(staged_depth) >= OUTBOX_CAPACITY {
-            self.journal_blocked.store(true, Ordering::Release);
-            self.staging_backpressure_events.fetch_add(1, Ordering::Relaxed);
-            anyhow::bail!("inspection journal full");
-        }
-
-        let snap_filename = format!("crate_{}.jpg", frozen.crate_id);
-        let thumb_filename = format!("thumb_{}.jpg", frozen.crate_id);
-        let rec = CrateRecord {
-            crate_id: frozen.crate_id.clone(),
-            timestamp: frozen.observed.format("%H:%M:%S").to_string(),
-            dominant_name: ev.dominant_name,
-            dominant_id: ev.dominant_id,
-            raw_optical_packets: frozen.exit.raw_optical_packets,
-            verified_packets: ev.verified_packets,
-            total_packets: ev.verified_packets,
-            is_compensated: ev.is_compensated,
-            overlap_note: ev.overlap_note,
-            expected_packets: ev.expected_packets,
-            total_liters: py_round(ev.total_liters, 2),
-            total_value_rs: py_round(ev.total_value_rs, 2),
-            verdict: ev.verdict,
-            verdict_level: ev.verdict_level,
-            breakdown: frozen.exit.variant_counts.clone(),
-            snapshot_url: frozen
-                .fallback_frame
-                .as_ref()
-                .map_or_else(String::new, |_| format!("/snapshots/{snap_filename}")),
-            thumbnail_url: frozen
-                .fallback_frame
-                .as_ref()
-                .map_or_else(String::new, |_| format!("/snapshots/{thumb_filename}")),
-            db_row_id: None,
-            id_ambiguous: None,
-        };
 
         let staged = StagedExit {
             shift_id: frozen.shift_id,
@@ -1027,87 +1436,63 @@ impl AppState {
             frame: frozen.fallback_frame.clone(),
         };
 
-        // Increment staging_pending BEFORE try_send? No: only on Ok so count stays exact;
-        // self.admission serializes producers and the worker decrements only after outbox.push_entry.
-        match self.staging_tx.try_send(staged) {
-            Ok(()) => {
-                self.staging_pending.fetch_add(1, Ordering::AcqRel);
-                let mut rt = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
-                Self::record_logged_track(&mut rt, track_session_key.0, track_session_key.1);
-                Ok(AdmissionOutcome::Admitted(Box::new(rec)))
-            }
-            Err(TrySendError::Full(_)) => {
+        {
+            let _cap = self.capacity_lock.lock().unwrap_or_else(|e| e.into_inner());
+            let mut sq = self.staging.lock().unwrap_or_else(|e| e.into_inner());
+            let staged_total = sq.items.len().saturating_add(sq.inflight_count);
+            let reserved = self.replay_reserved.load(Ordering::Acquire);
+            if self
+                .outbox
+                .depth()
+                .saturating_add(staged_total)
+                .saturating_add(reserved)
+                >= OUTBOX_CAPACITY
+            {
                 self.journal_blocked.store(true, Ordering::Release);
                 self.staging_backpressure_events.fetch_add(1, Ordering::Relaxed);
-                anyhow::bail!("staging channel full")
+                anyhow::bail!("inspection journal full");
             }
-            Err(TrySendError::Disconnected(_)) => {
+            if staged_total >= STAGING_CAPACITY {
                 self.journal_blocked.store(true, Ordering::Release);
                 self.staging_backpressure_events.fetch_add(1, Ordering::Relaxed);
-                anyhow::bail!("staging channel disconnected")
+                anyhow::bail!("staging channel full");
             }
+            sq.items.push_back(StagingItem::Raw(staged));
+            self.staging_pending
+                .store(sq.items.len().saturating_add(sq.inflight_count), Ordering::Release);
         }
+
+        {
+            let mut rt = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
+            Self::record_logged_track(&mut rt, track_session_key.0, track_session_key.1);
+            self.committed_marks_seq.fetch_add(1, Ordering::AcqRel);
+        }
+        self.wake_persistence_worker();
+        Ok(AdmissionOutcome::Admitted(Box::new(rec)))
     }
 
-    pub(crate) fn stage_exit(
+    fn write_unresolved_record(
         &self,
-        epoch: u64,
-        session: u64,
-        ex: aavin_track::ExitRecord,
-        fallback: Option<&BgrImage>,
-    ) -> Result<AdmissionOutcome> {
-        let frozen = self.freeze_exit(epoch, session, ex, fallback, None);
-        self.stage_frozen_exit(&frozen)
-    }
-
-    pub fn record_unresolved_shutdown_exit(&self, frozen: &FrozenExit, reason: &str) {
+        crate_id: &str,
+        shift_id: i64,
+        observed: chrono::DateTime<Local>,
+        rec: &CrateRecord,
+        reason: &str,
+    ) {
         self.shutdown_admission_failed.store(true, Ordering::Release);
         self.journal_blocked.store(true, Ordering::Release);
-        let ev = aavin_core::evaluate_crate_fields(
-            &frozen.exit.variant_counts,
-            Some(&frozen.exit.dominant_id),
-            frozen.exit.verified_packets,
-            frozen.exit.expected_packets,
-            frozen.exit.is_compensated,
-            &frozen.exit.regulation_note,
-            false,
-        );
-        let rec = CrateRecord {
-            crate_id: frozen.crate_id.clone(),
-            timestamp: frozen.observed.format("%H:%M:%S").to_string(),
-            dominant_name: ev.dominant_name,
-            dominant_id: ev.dominant_id,
-            raw_optical_packets: frozen.exit.raw_optical_packets,
-            verified_packets: ev.verified_packets,
-            total_packets: ev.verified_packets,
-            is_compensated: ev.is_compensated,
-            overlap_note: ev.overlap_note,
-            expected_packets: ev.expected_packets,
-            total_liters: py_round(ev.total_liters, 2),
-            total_value_rs: py_round(ev.total_value_rs, 2),
-            verdict: ev.verdict,
-            verdict_level: ev.verdict_level,
-            breakdown: frozen.exit.variant_counts.clone(),
-            snapshot_url: String::new(),
-            thumbnail_url: String::new(),
-            db_row_id: None,
-            id_ambiguous: None,
-        };
-        if let Err(e) = self.outbox.record_unresolved_exit(
-            &frozen.crate_id,
-            frozen.shift_id,
-            frozen.observed,
-            &rec,
-            reason,
-        ) {
-            eprintln!("[CRITICAL] Failed writing unresolved_exits DB table for {}: {e:#}", frozen.crate_id);
+        if let Err(e) = self
+            .outbox
+            .record_unresolved_exit(crate_id, shift_id, observed, rec, reason)
+        {
+            eprintln!("[CRITICAL] Failed writing unresolved_exits DB table for {crate_id}: {e:#}");
         }
         let jsonl = self.cfg.data_dir.join("unresolved_exits.jsonl");
         if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&jsonl)
             && let Ok(line) = serde_json::to_string(&serde_json::json!({
-                "crate_id": frozen.crate_id,
-                "shift_id": frozen.shift_id,
-                "observed": frozen.observed.to_rfc3339(),
+                "crate_id": crate_id,
+                "shift_id": shift_id,
+                "observed": observed.to_rfc3339(),
                 "reason": reason,
                 "record": rec,
             }))
@@ -1115,10 +1500,15 @@ impl AppState {
             let _ = writeln!(f, "{line}");
         }
         self.add_alert(
-            format!("Unresolved exit {} at shutdown ({reason})", frozen.crate_id),
+            format!("Unresolved exit {crate_id} at shutdown ({reason})"),
             "defect",
-            Some(&frozen.crate_id),
+            Some(crate_id),
         );
+    }
+
+    pub fn record_unresolved_shutdown_exit(&self, frozen: &FrozenExit, reason: &str) {
+        let rec = Self::build_crate_record_from_frozen(frozen, false);
+        self.write_unresolved_record(&frozen.crate_id, frozen.shift_id, frozen.observed, &rec, reason);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1140,12 +1530,16 @@ impl AppState {
         verdict_level: String,
         breakdown: BTreeMap<String, i64>,
         snapshot_frame: Option<Arc<BgrImage>>,
+        manual_slot: Option<&ManualInFlightSlot>,
     ) -> Result<AdmissionOutcome> {
         let (result, should_reconcile) = {
             let _persist_guard = self.persist_lock.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(exp) = expected_shift_epoch
                 && self.shift_epoch.load(Ordering::Acquire) != exp
             {
+                if let Some(slot) = manual_slot {
+                    slot.resolve(ManualSlotOutcome::StaleEpoch);
+                }
                 return Ok(AdmissionOutcome::StaleEpoch);
             }
 
@@ -1179,7 +1573,12 @@ impl AppState {
                 id_ambiguous: None,
             };
 
-            self.write_evidence(&crate_id, snapshot_frame)?;
+            if let Err(e) = self.write_evidence(&crate_id, snapshot_frame) {
+                if let Some(slot) = manual_slot {
+                    slot.resolve(ManualSlotOutcome::Failed);
+                }
+                return Err(e);
+            }
             let result = self.commit_record(rec, now_dt, track_session_key);
             // A manual retry gets a new ID. Do not retain unreferenced photos if
             // the transaction failed. Automatic retries keep the same journal ID.
@@ -1191,8 +1590,24 @@ impl AppState {
                 }
             }
             match result {
-                Ok((rec_opt, csv_ok)) => (Ok(rec_opt), csv_ok),
-                Err(e) => (Err(e), false),
+                Ok((Some(r), csv_ok)) => {
+                    if let Some(slot) = manual_slot {
+                        slot.resolve(ManualSlotOutcome::Committed);
+                    }
+                    (Ok(Some(r)), csv_ok)
+                }
+                Ok((None, csv_ok)) => {
+                    if let Some(slot) = manual_slot {
+                        slot.resolve(ManualSlotOutcome::Committed);
+                    }
+                    (Ok(None), csv_ok)
+                }
+                Err(e) => {
+                    if let Some(slot) = manual_slot {
+                        slot.resolve(ManualSlotOutcome::Failed);
+                    }
+                    (Err(e), false)
+                }
             }
         };
         if should_reconcile
@@ -1220,132 +1635,321 @@ impl AppState {
     /// Compress staged frames off the vision thread and flush all queued in-memory
     /// staged exits into `InspectionOutbox` (`pending_inspections.db`).
     pub fn flush_staging_to_outbox(&self) -> Result<usize> {
+        if self.worker_active.load(Ordering::Acquire) {
+            let (tx, rx) = bounded(1);
+            if self
+                .worker_cmd_tx
+                .send(WorkerCmd::FlushStaging { reply: tx })
+                .is_ok()
+            {
+                match rx.recv() {
+                    Ok(res) => return res,
+                    Err(_) => {}
+                }
+            }
+        }
+        let _drain = self
+            .drain_owner_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let mut encoder = SnapshotEncoder::new().ok();
-        self.flush_staging_to_outbox_with_encoder(&mut encoder)
+        self.flush_staging_impl(&mut encoder, true)
     }
 
-    fn compress_staged_exit(
+    fn compress_staged_exit_recoverable(
         staged: StagedExit,
         encoder: &mut Option<SnapshotEncoder>,
-    ) -> Result<PendingOutboxEntry> {
-        let frame = match staged.frame {
-            None => None,
-            Some(bgr) => {
-                if encoder.is_none() {
-                    *encoder = SnapshotEncoder::new().ok();
-                }
-                let enc = encoder
-                    .as_mut()
-                    .ok_or_else(|| anyhow::anyhow!("JPEG compressor unavailable"))?;
-                let (snap_jpeg, thumb_jpeg) = enc.encode(&bgr)?;
-                Some(OutboxFrame::CompressedJpeg {
+    ) -> std::result::Result<PendingOutboxEntry, (StagedExit, anyhow::Error)> {
+        let Some(ref bgr) = staged.frame else {
+            return Ok(PendingOutboxEntry {
+                shift_id: staged.shift_id,
+                observed: staged.observed,
+                record: staged.record,
+                frame: None,
+            });
+        };
+        if encoder.is_none() {
+            *encoder = SnapshotEncoder::new().ok();
+        }
+        let Some(enc) = encoder.as_mut() else {
+            return Err((staged, anyhow::anyhow!("JPEG compressor unavailable")));
+        };
+        match enc.encode(bgr) {
+            Ok((snap_jpeg, thumb_jpeg)) => Ok(PendingOutboxEntry {
+                shift_id: staged.shift_id,
+                observed: staged.observed,
+                record: staged.record,
+                frame: Some(OutboxFrame::CompressedJpeg {
                     width: bgr.width,
                     height: bgr.height,
                     snap_jpeg,
                     thumb_jpeg,
-                })
-            }
-        };
-        Ok(PendingOutboxEntry {
-            shift_id: staged.shift_id,
-            observed: staged.observed,
-            record: staged.record,
-            frame,
-        })
-    }
-
-    fn prepend_staging_retry(&self, entries: Vec<PendingOutboxEntry>) {
-        if entries.is_empty() {
-            return;
-        }
-        let mut retry = self
-            .staging_retry
-            .lock()
-            .unwrap_or_else(|l| l.into_inner());
-        for entry in entries.into_iter().rev() {
-            retry.push_front(entry);
+                }),
+            }),
+            Err(e) => Err((staged, e)),
         }
     }
 
-    fn flush_staging_to_outbox_with_encoder(
+    fn restore_staging_front(
+        &self,
+        front_compressed: Vec<PendingOutboxEntry>,
+        tail_items: VecDeque<StagingItem>,
+        inflight_release: usize,
+    ) {
+        let _cap = self.capacity_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut sq = self.staging.lock().unwrap_or_else(|e| e.into_inner());
+        for item in tail_items.into_iter().rev() {
+            sq.items.push_front(item);
+        }
+        for entry in front_compressed.into_iter().rev() {
+            sq.items.push_front(StagingItem::Compressed(entry));
+        }
+        sq.inflight_count = sq.inflight_count.saturating_sub(inflight_release);
+        self.staging_pending
+            .store(sq.items.len().saturating_add(sq.inflight_count), Ordering::Release);
+    }
+
+    fn flush_staging_impl(
         &self,
         encoder: &mut Option<SnapshotEncoder>,
+        fail_if_outbox_full: bool,
     ) -> Result<usize> {
-        self.flush_staged_batch_starting_with(None, encoder)
-    }
-
-    fn flush_staged_batch_starting_with(
-        &self,
-        first_staged: Option<StagedExit>,
-        encoder: &mut Option<SnapshotEncoder>,
-    ) -> Result<usize> {
-        let _flush_guard = self
-            .staging_flush_lock
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-
-        let mut batch: Vec<PendingOutboxEntry> = {
-            let mut retry = self
-                .staging_retry
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            retry.drain(..).collect()
+        let mut taken: VecDeque<StagingItem> = {
+            let _cap = self.capacity_lock.lock().unwrap_or_else(|e| e.into_inner());
+            let mut sq = self.staging.lock().unwrap_or_else(|e| e.into_inner());
+            if sq.items.is_empty() {
+                return Ok(0);
+            }
+            let drained: VecDeque<StagingItem> = sq.items.drain(..).collect();
+            sq.inflight_count = sq.inflight_count.saturating_add(drained.len());
+            self.staging_pending
+                .store(sq.items.len().saturating_add(sq.inflight_count), Ordering::Release);
+            drained
         };
-
-        if let Some(staged) = first_staged {
-            match Self::compress_staged_exit(staged, encoder) {
-                Ok(entry) => batch.push(entry),
-                Err(e) => {
-                    self.prepend_staging_retry(batch);
-                    return Err(e);
-                }
+        let total_taken = taken.len();
+        let available = OUTBOX_CAPACITY.saturating_sub(self.outbox.depth());
+        if available == 0 {
+            self.restore_staging_front(Vec::new(), taken, total_taken);
+            self.journal_blocked.store(true, Ordering::Release);
+            self.staging_retries.fetch_add(1, Ordering::Relaxed);
+            if fail_if_outbox_full {
+                anyhow::bail!("inspection journal full");
             }
-        }
-
-        while let Ok(staged) = self.staging_rx.try_recv() {
-            match Self::compress_staged_exit(staged, encoder) {
-                Ok(entry) => batch.push(entry),
-                Err(e) => {
-                    self.prepend_staging_retry(batch);
-                    return Err(e);
-                }
-            }
-        }
-
-        if batch.is_empty() {
             return Ok(0);
         }
 
-        let available = OUTBOX_CAPACITY.saturating_sub(self.outbox.depth());
-        if available == 0 {
-            self.prepend_staging_retry(batch);
-            self.journal_blocked.store(true, Ordering::Release);
-            self.staging_retries.fetch_add(1, Ordering::Relaxed);
-            anyhow::bail!("inspection journal full");
-        }
-        if batch.len() > available {
-            let overflow = batch.split_off(available);
-            self.prepend_staging_retry(overflow);
+        let mut to_push: Vec<PendingOutboxEntry> = Vec::with_capacity(available.min(total_taken));
+        let mut compress_err: Option<anyhow::Error> = None;
+
+        while to_push.len() < available {
+            let Some(item) = taken.pop_front() else {
+                break;
+            };
+            match item {
+                StagingItem::Compressed(entry) => to_push.push(entry),
+                StagingItem::Raw(staged) => match Self::compress_staged_exit_recoverable(staged, encoder) {
+                    Ok(entry) => to_push.push(entry),
+                    Err((raw_back, e)) => {
+                        taken.push_front(StagingItem::Raw(raw_back));
+                        compress_err = Some(e);
+                        break;
+                    }
+                },
+            }
         }
 
-        match self.outbox.push_entries_batch(&batch) {
-            Ok(pushed) => {
-                self.staging_pending.fetch_sub(pushed, Ordering::AcqRel);
-                self.on_outbox_push_success();
-                Ok(pushed)
+        let mut pushed_total = 0usize;
+        if !to_push.is_empty() {
+            let push_len = to_push.len();
+            let rem_len = taken.len();
+            let mut remaining = taken;
+            let mut accounting_done = false;
+            let mut rem_holder = Some(&mut remaining);
+            let push_res = self.outbox.push_entries_batch_with(&to_push, |apply_depth| {
+                let _cap = self.capacity_lock.lock().unwrap_or_else(|e| e.into_inner());
+                apply_depth();
+                let mut sq = self.staging.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(rem) = rem_holder.take() {
+                    for item in rem.drain(..).rev() {
+                        sq.items.push_front(item);
+                    }
+                }
+                sq.inflight_count = sq.inflight_count.saturating_sub(push_len + rem_len);
+                self.staging_pending
+                    .store(sq.items.len().saturating_add(sq.inflight_count), Ordering::Release);
+                accounting_done = true;
+            });
+            match push_res {
+                Ok(pushed) => {
+                    pushed_total = pushed;
+                    self.on_outbox_push_success();
+                }
+                Err(e) => {
+                    if !accounting_done {
+                        self.restore_staging_front(to_push, remaining, total_taken);
+                    }
+                    self.journal_blocked.store(true, Ordering::Release);
+                    self.staging_retries.fetch_add(1, Ordering::Relaxed);
+                    return Err(e);
+                }
             }
-            Err(e) => {
-                self.prepend_staging_retry(batch);
-                self.journal_blocked.store(true, Ordering::Release);
-                self.staging_retries.fetch_add(1, Ordering::Relaxed);
-                Err(e)
+        } else {
+            self.restore_staging_front(Vec::new(), taken, total_taken);
+        }
+
+        if let Some(e) = compress_err {
+            self.worker_failed.store(true, Ordering::Release);
+            return Err(e);
+        }
+        Ok(pushed_total)
+    }
+
+    fn flush_staging_for_shutdown(&self, encoder: &mut Option<SnapshotEncoder>) -> Result<()> {
+        let mut last_err: Option<anyhow::Error> = None;
+        while self.staging_depth() > 0 {
+            match self.flush_staging_impl(encoder, true) {
+                Ok(_) => {
+                    last_err = None;
+                }
+                Err(e) => {
+                    if self.outbox.depth() >= OUTBOX_CAPACITY {
+                        match self.drain_batch_direct(PERSISTENCE_DRAIN_BATCH_SIZE, Some(encoder)) {
+                            Ok(n) if n > 0 => continue,
+                            Ok(_) => {}
+                            Err(drain_err) => {
+                                last_err = Some(drain_err);
+                                break;
+                            }
+                        }
+                    }
+                    // On compression error (not journal-full), preserve recoverable RawBgr fallback
+                    // in pending_inspections.db if the outbox has capacity and dimensions are valid.
+                    if self.outbox.depth() < OUTBOX_CAPACITY {
+                        let maybe_front = {
+                            let _cap = self.capacity_lock.lock().unwrap_or_else(|e| e.into_inner());
+                            let mut sq = self.staging.lock().unwrap_or_else(|e| e.into_inner());
+                            if let Some(front) = sq.items.pop_front() {
+                                sq.inflight_count = sq.inflight_count.saturating_add(1);
+                                Some(front)
+                            } else {
+                                None
+                            }
+                        };
+                        if let Some(front) = maybe_front {
+                            let fallback_entry = match front {
+                                StagingItem::Compressed(entry) => Ok(entry),
+                                StagingItem::Raw(staged) => {
+                                    let frame = match staged.frame {
+                                        None => None,
+                                        Some(arc_img) => {
+                                            let img = (*arc_img).clone();
+                                            let valid = img.width > 0
+                                                && img.height > 0
+                                                && img
+                                                    .width
+                                                    .checked_mul(img.height)
+                                                    .and_then(|v| v.checked_mul(3))
+                                                    == Some(img.data.len());
+                                            if valid {
+                                                Some(OutboxFrame::RawBgr(img))
+                                            } else {
+                                                None
+                                            }
+                                        }
+                                    };
+                                    Ok::<PendingOutboxEntry, anyhow::Error>(PendingOutboxEntry {
+                                        shift_id: staged.shift_id,
+                                        observed: staged.observed,
+                                        record: staged.record,
+                                        frame,
+                                    })
+                                }
+                            };
+                            if let Ok(entry) = fallback_entry {
+                                let single = [entry];
+                                let res = self.outbox.push_entries_batch_with(&single, |apply_depth| {
+                                    let _cap =
+                                        self.capacity_lock.lock().unwrap_or_else(|e| e.into_inner());
+                                    apply_depth();
+                                    let mut sq =
+                                        self.staging.lock().unwrap_or_else(|e| e.into_inner());
+                                    sq.inflight_count = sq.inflight_count.saturating_sub(1);
+                                    self.staging_pending.store(
+                                        sq.items.len().saturating_add(sq.inflight_count),
+                                        Ordering::Release,
+                                    );
+                                });
+                                match res {
+                                    Ok(_) => {
+                                        self.on_outbox_push_success();
+                                        continue;
+                                    }
+                                    Err(push_err) => {
+                                        self.restore_staging_front(single.into(), VecDeque::new(), 1);
+                                        last_err = Some(push_err);
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    last_err = Some(e);
+                    break;
+                }
             }
         }
+
+        if let Some(err) = last_err {
+            let remaining: Vec<StagingItem> = {
+                let _cap = self.capacity_lock.lock().unwrap_or_else(|e| e.into_inner());
+                let mut sq = self.staging.lock().unwrap_or_else(|e| e.into_inner());
+                let rem: Vec<StagingItem> = sq.items.drain(..).collect();
+                sq.inflight_count = 0;
+                self.staging_pending.store(0, Ordering::Release);
+                rem
+            };
+            let msg = format!("{err:#}");
+            for item in remaining {
+                let (shift_id, observed, mut rec) = match item {
+                    StagingItem::Raw(s) => (s.shift_id, s.observed, s.record),
+                    StagingItem::Compressed(c) => (c.shift_id, c.observed, c.record),
+                };
+                rec.snapshot_url.clear();
+                rec.thumbnail_url.clear();
+                self.write_unresolved_record(&rec.crate_id, shift_id, observed, &rec, &msg);
+            }
+            *self
+                .shutdown_flush_error
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = Some(msg);
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    pub fn final_shutdown_flush(&self) -> Result<()> {
+        if let Some(err) = self
+            .shutdown_flush_error
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+        {
+            anyhow::bail!("Shutdown persistence drain failed: {err}");
+        }
+        if self.staging_depth() > 0 {
+            let _drain = self
+                .drain_owner_lock
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let mut encoder = SnapshotEncoder::new().ok();
+            self.flush_staging_for_shutdown(&mut encoder)?;
+        }
+        Ok(())
     }
 
     fn on_outbox_push_success(&self) {
         let depth = self.outbox.depth();
-        if depth < OUTBOX_CAPACITY && self.staging_tx.len() < STAGING_CAPACITY {
+        if depth < OUTBOX_CAPACITY && self.staging_depth() < STAGING_CAPACITY {
             self.journal_blocked.store(false, Ordering::Release);
         }
         if depth >= OUTBOX_WARN_THRESHOLD {
@@ -1363,20 +1967,12 @@ impl AppState {
         }
     }
 
-    fn has_staging_retry(&self) -> bool {
-        !self
-            .staging_retry
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .is_empty()
-    }
-
     fn update_journal_flags_after_ack(&self) {
         let depth = self.outbox.depth();
         if depth < OUTBOX_WARN_THRESHOLD {
             self.journal_warn_sent.store(false, Ordering::Release);
         }
-        if depth < OUTBOX_CAPACITY && self.staging_tx.len() < STAGING_CAPACITY {
+        if depth < OUTBOX_CAPACITY && self.staging_depth() < STAGING_CAPACITY {
             self.journal_blocked.store(false, Ordering::Release);
         }
     }
@@ -1386,22 +1982,52 @@ impl AppState {
     }
 
     pub fn drain_batch(&self, max_batch: usize) -> Result<usize> {
-        self.drain_batch_with_encoder(max_batch, None)
+        if self.worker_active.load(Ordering::Acquire) {
+            let (tx, rx) = bounded(1);
+            if self
+                .worker_cmd_tx
+                .send(WorkerCmd::DrainBatch {
+                    max_batch,
+                    reply: tx,
+                })
+                .is_ok()
+            {
+                match rx.recv() {
+                    Ok(res) => return res,
+                    Err(_) => {}
+                }
+            }
+        }
+        let _drain = self
+            .drain_owner_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut encoder = SnapshotEncoder::new().ok();
+        self.drain_batch_direct(max_batch, Some(&mut encoder))
     }
 
-    fn drain_batch_with_encoder(
+    fn drain_batch_direct(
         &self,
         max_batch: usize,
-        encoder: Option<&mut Option<SnapshotEncoder>>,
+        mut encoder: Option<&mut Option<SnapshotEncoder>>,
     ) -> Result<usize> {
         if max_batch == 0 {
             return Ok(0);
         }
+        let mut deferred_flush_err: Option<anyhow::Error> = None;
         if self.staging_depth() > 0 {
-            if let Some(enc) = encoder {
-                self.flush_staging_to_outbox_with_encoder(enc)?;
+            let outbox_empty = self.outbox.depth() == 0;
+            let flush_res = if let Some(enc) = encoder.as_deref_mut() {
+                self.flush_staging_impl(enc, outbox_empty)
             } else {
-                self.flush_staging_to_outbox()?;
+                let mut local_enc = SnapshotEncoder::new().ok();
+                self.flush_staging_impl(&mut local_enc, outbox_empty)
+            };
+            if let Err(e) = flush_res {
+                if outbox_empty {
+                    return Err(e);
+                }
+                deferred_flush_err = Some(e);
             }
         }
 
@@ -1409,6 +2035,9 @@ impl AppState {
             let _persist = self.persist_lock.lock().unwrap_or_else(|e| e.into_inner());
             let items = self.outbox.next_valid_entries_or_quarantine(max_batch)?;
             if items.is_empty() {
+                if let Some(e) = deferred_flush_err {
+                    return Err(e);
+                }
                 return Ok(0);
             }
 
@@ -1511,44 +2140,86 @@ impl AppState {
         if let Some(e) = batch_err {
             return Err(e);
         }
+        if committed_count == 0
+            && let Some(e) = deferred_flush_err
+        {
+            return Err(e);
+        }
         Ok(committed_count)
     }
 
+    fn handle_worker_cmd(&self, cmd: WorkerCmd, encoder: &mut Option<SnapshotEncoder>) {
+        match cmd {
+            WorkerCmd::Wake => {
+                self.wake_queued.store(false, Ordering::Release);
+            }
+            WorkerCmd::FlushStaging { reply } => {
+                let _ = reply.send(self.flush_staging_impl(encoder, true));
+            }
+            WorkerCmd::DrainBatch { max_batch, reply } => {
+                let _ = reply.send(self.drain_batch_direct(max_batch, Some(encoder)));
+            }
+            WorkerCmd::DrainAll { reply } => {
+                let _ = reply.send(self.drain_all_direct(encoder));
+            }
+        }
+    }
+
     pub fn run_persistence_worker(&self) {
+        let _drain_guard = self
+            .drain_owner_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        self.worker_active.store(true, Ordering::Release);
+        let _worker_active_guard = WorkerActiveGuard(self);
+
         let mut encoder = SnapshotEncoder::new().ok();
         let mut backoff_ms = 50u64;
         while !self.shutting_down.load(Ordering::Acquire) {
-            if let Err(e) = self.flush_staging_to_outbox_with_encoder(&mut encoder) {
-                self.worker_failed.store(true, Ordering::Release);
-                eprintln!("Staging flush to outbox failed, retrying in {backoff_ms}ms: {e:#}");
-                select! {
-                    recv(self.worker_wake_rx) -> _ => {}
-                    default(Duration::from_millis(backoff_ms)) => {}
+            while let Ok(cmd) = self.worker_cmd_rx.try_recv() {
+                self.handle_worker_cmd(cmd, &mut encoder);
+            }
+            if self.shutting_down.load(Ordering::Acquire) {
+                break;
+            }
+
+            let mut flush_err: Option<anyhow::Error> = None;
+            if self.staging_depth() > 0 && self.outbox.depth() < OUTBOX_CAPACITY {
+                if let Err(e) = self.flush_staging_impl(&mut encoder, false) {
+                    self.worker_failed.store(true, Ordering::Release);
+                    eprintln!("Staging flush to outbox failed, retrying in {backoff_ms}ms: {e:#}");
+                    flush_err = Some(e);
                 }
-                backoff_ms = (backoff_ms * 2).min(1000);
-                continue;
             }
 
             if self.outbox.depth() > 0 {
-                match self.drain_batch_with_encoder(PERSISTENCE_DRAIN_BATCH_SIZE, Some(&mut encoder))
-                {
+                match self.drain_batch_direct(PERSISTENCE_DRAIN_BATCH_SIZE, Some(&mut encoder)) {
                     Ok(_) => {
-                        self.worker_failed.store(false, Ordering::Release);
-                        backoff_ms = 50;
+                        if flush_err.is_none() {
+                            self.worker_failed.store(false, Ordering::Release);
+                            backoff_ms = 50;
+                        } else {
+                            select! {
+                                recv(self.worker_cmd_rx) -> msg => {
+                                    if let Ok(cmd) = msg {
+                                        self.handle_worker_cmd(cmd, &mut encoder);
+                                    }
+                                }
+                                default(Duration::from_millis(backoff_ms)) => {}
+                            }
+                            backoff_ms = (backoff_ms * 2).min(1000);
+                        }
                     }
                     Err(e) => {
                         self.worker_failed.store(true, Ordering::Release);
                         self.staging_retries.fetch_add(1, Ordering::Relaxed);
                         eprintln!("Pending inspection retained, retrying in {backoff_ms}ms: {e:#}");
-                        // During ProductionDB backoff, still wake immediately on newly staged exits
-                        // so they compress and flush into pending_inspections.db promptly.
                         select! {
-                            recv(self.staging_rx) -> msg => {
-                                if let Ok(staged) = msg {
-                                    let _ = self.flush_staged_batch_starting_with(Some(staged), &mut encoder);
+                            recv(self.worker_cmd_rx) -> msg => {
+                                if let Ok(cmd) = msg {
+                                    self.handle_worker_cmd(cmd, &mut encoder);
                                 }
                             }
-                            recv(self.worker_wake_rx) -> _ => {}
                             default(Duration::from_millis(backoff_ms)) => {}
                         }
                         backoff_ms = (backoff_ms * 2).min(1000);
@@ -1557,29 +2228,31 @@ impl AppState {
                 continue;
             }
 
-            // Idle: wake immediately on channel delivery or explicit wake (shutdown / quarantine replay).
-            if self.has_staging_retry() {
+            if flush_err.is_some() || self.staging_depth() > 0 {
                 select! {
-                    recv(self.worker_wake_rx) -> _ => {}
-                    default(Duration::from_millis(backoff_ms)) => {}
-                }
-            } else {
-                select! {
-                    recv(self.staging_rx) -> msg => {
-                        if let Ok(staged) = msg
-                            && let Err(e) = self.flush_staged_batch_starting_with(Some(staged), &mut encoder)
-                        {
-                            self.worker_failed.store(true, Ordering::Release);
-                            eprintln!("Staging flush to outbox failed: {e:#}");
+                    recv(self.worker_cmd_rx) -> msg => {
+                        if let Ok(cmd) = msg {
+                            self.handle_worker_cmd(cmd, &mut encoder);
                         }
                     }
-                    recv(self.worker_wake_rx) -> _ => {}
+                    default(Duration::from_millis(backoff_ms)) => {}
                 }
+                backoff_ms = (backoff_ms * 2).min(1000);
+                continue;
+            }
+
+            if let Ok(cmd) = self.worker_cmd_rx.recv() {
+                self.handle_worker_cmd(cmd, &mut encoder);
             }
         }
-        // Graceful shutdown: drain all remaining in-memory staged exits into pending_inspections.db.
-        if let Err(e) = self.flush_staging_to_outbox_with_encoder(&mut encoder) {
-            eprintln!("[InspectionWriter Shutdown Flush Warning]: {e:#}");
+
+        while let Ok(cmd) = self.worker_cmd_rx.try_recv() {
+            self.handle_worker_cmd(cmd, &mut encoder);
+        }
+        // Graceful shutdown: drain all remaining in-memory staged exits into pending_inspections.db
+        // or surface failure and write explicit unresolved_exits fallback records.
+        if let Err(e) = self.flush_staging_for_shutdown(&mut encoder) {
+            eprintln!("[InspectionWriter Shutdown Flush Error]: {e:#}");
         }
     }
 
@@ -2012,7 +2685,8 @@ pub fn spawn_gpu_poller(state: Arc<AppState>, period: Duration) -> tokio::task::
 impl Drop for AppState {
     fn drop(&mut self) {
         if self.staging_depth() > 0 {
-            let _ = self.flush_staging_to_outbox();
+            let mut encoder = SnapshotEncoder::new().ok();
+            let _ = self.flush_staging_impl(&mut encoder, false);
         }
     }
 }

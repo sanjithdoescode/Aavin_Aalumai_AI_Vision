@@ -115,18 +115,12 @@ async fn main() -> Result<()> {
         Duration::from_secs(3),
         tokio::task::spawn_blocking(move || {
             let result = pipeline.join();
-            // Flush any exits staged right before VisionPipeline stopped into pending_inspections.db
-            // before joining InspectionWriter so graceful shutdown leaves zero unpersisted exits.
-            if let Err(e) = shutdown_state.flush_staging_to_outbox() {
-                eprintln!("[Shutdown Staging Flush Warning]: {e:#}");
-            }
+            // Wake persistence worker so it runs its shutdown drain after VisionPipeline stops.
             shutdown_state.wake_persistence_worker();
             persistence
                 .join()
                 .map_err(|_| anyhow::anyhow!("inspection writer panicked"))?;
-            if let Err(e) = shutdown_state.flush_staging_to_outbox() {
-                eprintln!("[Shutdown Final Staging Flush Warning]: {e:#}");
-            }
+            shutdown_state.final_shutdown_flush()?;
             result
         }),
     )

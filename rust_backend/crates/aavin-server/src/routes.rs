@@ -27,7 +27,7 @@ use tower_http::cors::{AllowOrigin, CorsLayer};
 
 use crate::auth::OperatorAuth;
 use crate::config::MAX_UPLOAD_BYTES;
-use crate::state::{AppState, ManualTriggerError, PipelineCmd, SseEvent};
+use crate::state::{AppState, ManualTriggerError, PipelineCmd, ResetShiftError, SseEvent};
 
 static UPLOAD_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -1013,7 +1013,15 @@ async fn reset_shift(State(state): State<Arc<AppState>>, headers: HeaderMap) -> 
             })),
         )
             .into_response(),
-        Err(e) => (
+        Err(ResetShiftError::Busy(msg)) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            axum::Json(serde_json::json!({
+                "success": false,
+                "message": format!("Shift reset deferred: {msg}"),
+            })),
+        )
+            .into_response(),
+        Err(ResetShiftError::Internal(e)) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             axum::Json(serde_json::json!({
                 "success": false,
@@ -1240,10 +1248,7 @@ async fn resolve_quarantined_outbox(
                 .into_response();
         };
         let Ok((crate_id, res)) = tokio::task::spawn_blocking(move || {
-            let res = state.outbox.replay_quarantined(&crate_id, &record_json);
-            if res.is_ok() {
-                state.wake_persistence_worker();
-            }
+            let res = state.replay_quarantined_entry(&crate_id, &record_json);
             (crate_id, res)
         })
         .await
@@ -1254,11 +1259,19 @@ async fn resolve_quarantined_outbox(
             Ok(()) => {
                 axum::Json(serde_json::json!({"success": true, "action": "replayed", "crate_id": crate_id})).into_response()
             }
-            Err(e) => (
-                StatusCode::BAD_REQUEST,
-                axum::Json(serde_json::json!({"success": false, "message": e.to_string()})),
-            )
-                .into_response(),
+            Err(e) => {
+                let msg = e.to_string();
+                let status = if msg.contains("inspection journal full") {
+                    StatusCode::SERVICE_UNAVAILABLE
+                } else {
+                    StatusCode::BAD_REQUEST
+                };
+                (
+                    status,
+                    axum::Json(serde_json::json!({"success": false, "message": msg})),
+                )
+                    .into_response()
+            }
         };
     }
     if action == "acknowledge_unresolved" {

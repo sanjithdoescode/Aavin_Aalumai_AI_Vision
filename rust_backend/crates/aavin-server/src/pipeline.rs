@@ -21,7 +21,7 @@ use aavin_video::{
 };
 use crossbeam_channel::Receiver;
 
-use crate::state::{AdmissionOutcome, AppState, FrozenExit, PipelineCmd};
+use crate::state::{AdmissionOutcome, AppState, FrozenExit, ManualSlotOutcome, PipelineCmd};
 
 const DEFAULT_WORK_W: usize = 1280;
 const DEFAULT_WORK_H: usize = 720;
@@ -297,19 +297,12 @@ pub fn flush_auto_log_exits_with_dir(
     session_id: u64,
     belt_direction: &str,
 ) -> anyhow::Result<()> {
-    let exits = reg.collect_exited_crates(img_w, img_h, belt_direction, 6);
-    for ex in exits {
-        let tid = ex.track_id;
-        match state.stage_exit(shift_epoch, session_id, ex, fallback_frame)? {
-            AdmissionOutcome::Admitted(_) | AdmissionOutcome::DuplicateTrack => {
-                reg.mark_logged(Some(tid));
-            }
-            AdmissionOutcome::StaleEpoch => {
-                // Keep track unlogged cleanly when an old-epoch exit is refused.
-            }
-        }
-    }
-    Ok(())
+    let mut frozen_queue: Vec<FrozenExit> = reg
+        .collect_exited_crates(img_w, img_h, belt_direction, 6)
+        .into_iter()
+        .map(|ex| state.freeze_exit(shift_epoch, session_id, ex, fallback_frame, None))
+        .collect();
+    flush_frozen_queue_inner(state, reg, &mut frozen_queue, true)
 }
 
 /// Freeze qualified exits once per detection, perform bounded retries under shutdown,
@@ -330,24 +323,59 @@ pub fn flush_exits_with_shutdown_policy(
         .into_iter()
         .map(|ex| state.freeze_exit(shift_epoch, session_id, ex, fallback_frame, None))
         .collect();
-    flush_frozen_queue(state, reg, &mut frozen_queue)
+    flush_frozen_queue_inner(state, reg, &mut frozen_queue, true)
 }
 
-fn flush_frozen_queue(
+fn flush_frozen_queue_inner(
     state: &AppState,
     reg: &mut CrateAccuracyRegulator,
     frozen_queue: &mut Vec<FrozenExit>,
+    wait_on_pending_manual: bool,
 ) -> anyhow::Result<()> {
-    while !frozen_queue.is_empty() {
-        let frozen = &frozen_queue[0];
-        match state.stage_frozen_exit(frozen) {
+    let mut idx = 0usize;
+    while idx < frozen_queue.len() {
+        let tid = frozen_queue[idx].exit.track_id;
+        match state.stage_frozen_exit(&frozen_queue[idx]) {
             Ok(AdmissionOutcome::Admitted(_)) | Ok(AdmissionOutcome::DuplicateTrack) => {
-                let tid = frozen.exit.track_id;
-                frozen_queue.remove(0);
+                frozen_queue.remove(idx);
                 reg.mark_logged(Some(tid));
             }
             Ok(AdmissionOutcome::StaleEpoch) => {
-                frozen_queue.remove(0);
+                frozen_queue.remove(idx);
+            }
+            Ok(AdmissionOutcome::PendingManual(slot)) => {
+                if !wait_on_pending_manual {
+                    if slot.current() == ManualSlotOutcome::Committed {
+                        frozen_queue.remove(idx);
+                        reg.mark_logged(Some(tid));
+                    } else if slot.current() == ManualSlotOutcome::Pending {
+                        idx += 1;
+                    }
+                    continue;
+                }
+                match slot.wait_resolved(&state.shutting_down) {
+                    ManualSlotOutcome::Committed => {
+                        frozen_queue.remove(idx);
+                        reg.mark_logged(Some(tid));
+                    }
+                    ManualSlotOutcome::Failed | ManualSlotOutcome::StaleEpoch => {
+                        // Loop immediately on the same `idx`: stage_frozen_exit will now
+                        // either admit the automatic exit or reject StaleEpoch cleanly.
+                    }
+                    ManualSlotOutcome::Pending => {
+                        // Only possible if shutting_down became true while manual is still pending.
+                        if state.shutting_down.load(Ordering::Acquire) {
+                            let rem: Vec<FrozenExit> = frozen_queue.drain(idx..).collect();
+                            for item in rem {
+                                state.record_unresolved_shutdown_exit(
+                                    &item,
+                                    "shutdown occurred while competing manual inspection was pending",
+                                );
+                            }
+                            anyhow::bail!("Shutdown occurred while competing manual inspection was pending");
+                        }
+                    }
+                }
             }
             Err(err) => {
                 if state.shutting_down.load(Ordering::Acquire) {
@@ -355,18 +383,28 @@ fn flush_frozen_queue(
                     for _ in 0..5 {
                         let _ = state.flush_staging_to_outbox();
                         let _ = state.drain_one();
-                        match state.stage_frozen_exit(&frozen_queue[0]) {
+                        match state.stage_frozen_exit(&frozen_queue[idx]) {
                             Ok(AdmissionOutcome::Admitted(_)) | Ok(AdmissionOutcome::DuplicateTrack) => {
-                                let tid = frozen_queue[0].exit.track_id;
-                                frozen_queue.remove(0);
+                                frozen_queue.remove(idx);
                                 reg.mark_logged(Some(tid));
                                 last_err.clear();
                                 break;
                             }
                             Ok(AdmissionOutcome::StaleEpoch) => {
-                                frozen_queue.remove(0);
+                                frozen_queue.remove(idx);
                                 last_err.clear();
                                 break;
+                            }
+                            Ok(AdmissionOutcome::PendingManual(slot)) => {
+                                if slot.wait_resolved(&state.shutting_down)
+                                    == ManualSlotOutcome::Committed
+                                {
+                                    frozen_queue.remove(idx);
+                                    reg.mark_logged(Some(tid));
+                                    last_err.clear();
+                                    break;
+                                }
+                                last_err = "competing manual inspection still pending".to_string();
                             }
                             Err(retry_err) => {
                                 last_err = retry_err.to_string();
@@ -375,7 +413,7 @@ fn flush_frozen_queue(
                         }
                     }
                     if !last_err.is_empty() {
-                        for rem in frozen_queue.drain(..) {
+                        for rem in frozen_queue.drain(idx..) {
                             state.record_unresolved_shutdown_exit(&rem, &last_err);
                         }
                         anyhow::bail!(
@@ -408,6 +446,7 @@ impl Drop for PipelineExitGuard {
                 *err = Some("VisionPipeline loop terminated unexpectedly".to_string());
             }
         }
+        self.state.notify_pipeline_exited();
     }
 }
 
@@ -692,11 +731,22 @@ fn run_pipeline_loop(
 
     let mut tracker_epoch = state.shift_epoch.load(Ordering::Acquire);
     let mut tracker_unlock_epoch = state.unlock_tolerance_epoch.load(Ordering::Acquire);
+    let mut tracker_marks_seq = state.committed_marks_seq();
     let mut frozen_pending: Vec<FrozenExit> = Vec::new();
     let mut bgr_pool = BgrBufferPool::new(BGR_BUFFER_POOL_CAP);
     let mut last_stream_frame: Option<Arc<BgrImage>> = None;
     loop {
+        if state.is_quiesce_requested() && !frozen_pending.is_empty() {
+            let _ = flush_frozen_queue_inner(&state, &mut reg, &mut frozen_pending, true);
+        }
         state.pipeline_quiesce_checkpoint();
+        let cur_marks_seq = state.committed_marks_seq();
+        if cur_marks_seq != tracker_marks_seq {
+            for tid in state.logged_tracks_for_session(source_session_id) {
+                reg.mark_logged(Some(tid));
+            }
+            tracker_marks_seq = cur_marks_seq;
+        }
         // Handle pending control commands promptly
         let mut shutdown = false;
         while let Ok(cmd) = cmd_rx.try_recv() {
@@ -1519,7 +1569,8 @@ fn run_pipeline_loop(
                     ));
                 }
             }
-            while let Err(e) = flush_frozen_queue(&state, &mut reg, &mut frozen_pending) {
+            while let Err(e) = flush_frozen_queue_inner(&state, &mut reg, &mut frozen_pending, false)
+            {
                 if state.shutting_down.load(Ordering::Acquire) {
                     eprintln!("Shutdown exited with unresolved inspections: {e:#}");
                     break;
@@ -1732,6 +1783,11 @@ fn run_pipeline_loop(
         frame_counter += 1;
     }
 
+    if !frozen_pending.is_empty()
+        && let Err(e) = flush_frozen_queue_inner(&state, &mut reg, &mut frozen_pending, true)
+    {
+        eprintln!("Shutdown exited with unresolved pipeline inspections: {e:#}");
+    }
     active.stop();
     encoder.stop();
 }

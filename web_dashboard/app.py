@@ -6124,10 +6124,20 @@ def trigger_crate():
 def reset_shift():
     """Reset shift production counts."""
     with camera_stream.switch_lock:
-        if outbox.depth or camera_stream.pending_retry is not None:
-            return jsonify({"success": False, "message": "Waiting for pending inspections"}), 503
+        if (
+            outbox.depth
+            or outbox.quarantined_count() > 0
+            or outbox.unresolved_count() > 0
+            or camera_stream.pending_retry is not None
+            or bool(getattr(camera_stream, "_frozen_pending_exits", None))
+            or bool(getattr(snapshot_writer, "failed", False))
+        ):
+            return jsonify({"success": False, "message": "Waiting for pending or unresolved inspections"}), 503
         try:
             state.reset_shift()
+        except sqlite3.OperationalError as e:
+            print(f"[DB Reset Shift Busy]: {e}")
+            return jsonify({"success": False, "message": "Database busy; retry shift reset"}), 503
         except sqlite3.Error as e:
             print(f"[DB Reset Shift Error]: {e}")
             return jsonify({"success": False, "message": "Could not reset shift in database"}), 503

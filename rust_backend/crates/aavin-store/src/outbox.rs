@@ -260,6 +260,20 @@ impl InspectionOutbox {
     /// Persist a batch of pending inspection entries inside a single SQLite transaction,
     /// enforcing `OUTBOX_CAPACITY` (128) and updating `depth` in O(1) after commit.
     pub fn push_entries_batch(&self, items: &[PendingOutboxEntry]) -> Result<usize> {
+        self.push_entries_batch_with(items, |apply_depth| apply_depth())
+    }
+
+    /// Persist a batch of pending inspection entries and execute `apply_accounting`
+    /// with the commit callback so callers can atomically transfer staging reservations
+    /// alongside `outbox.depth` under an external accounting lock.
+    pub fn push_entries_batch_with<F>(
+        &self,
+        items: &[PendingOutboxEntry],
+        apply_accounting: F,
+    ) -> Result<usize>
+    where
+        F: FnOnce(&mut dyn FnMut()),
+    {
         if items.is_empty() {
             return Ok(0);
         }
@@ -293,7 +307,10 @@ impl InspectionOutbox {
             }
         }
         tx.commit()?;
-        self.depth.fetch_add(inserted, Ordering::AcqRel);
+        let mut apply_depth = || {
+            self.depth.fetch_add(inserted, Ordering::AcqRel);
+        };
+        apply_accounting(&mut apply_depth);
         Ok(inserted)
     }
 
@@ -571,6 +588,21 @@ impl InspectionOutbox {
     }
 
     pub fn replay_quarantined(&self, crate_id: &str, repaired_json: &str) -> Result<()> {
+        self.replay_quarantined_with(crate_id, repaired_json, |apply_depth| apply_depth())
+    }
+
+    /// Replay a quarantined inspection entry back into `pending`, invoking
+    /// `apply_accounting` after SQLite commit so callers can update capacity
+    /// reservations atomically with `outbox.depth`.
+    pub fn replay_quarantined_with<F>(
+        &self,
+        crate_id: &str,
+        repaired_json: &str,
+        apply_accounting: F,
+    ) -> Result<()>
+    where
+        F: FnOnce(&mut dyn FnMut()),
+    {
         let parsed: CrateRecord = serde_json::from_str(repaired_json)?;
         ensure!(
             parsed.crate_id == crate_id
@@ -632,7 +664,10 @@ impl InspectionOutbox {
             params![Local::now().to_rfc3339(), row.0],
         )?;
         tx.commit()?;
-        self.depth.fetch_add(inserted, Ordering::AcqRel);
+        let mut apply_depth = || {
+            self.depth.fetch_add(inserted, Ordering::AcqRel);
+        };
+        apply_accounting(&mut apply_depth);
         if updated > 0 {
             Self::saturating_sub_locked(&self.quarantined_count, updated);
         }
