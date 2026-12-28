@@ -317,9 +317,10 @@ async fn spa_fallback(State(state): State<Arc<AppState>>, uri: Uri) -> Response 
 async fn video_feed(State(state): State<Arc<AppState>>) -> Response {
     let sub = state.jpeg_hub.subscribe();
     let shutdown_rx = state.shutdown_tx.subscribe();
+    let idle_timeout = state.cfg.mjpeg_idle_timeout;
     let stream = stream::unfold(
-        (sub, shutdown_rx),
-        |(mut sub, mut shutdown_rx)| async move {
+        (sub, shutdown_rx, idle_timeout),
+        |(mut sub, mut shutdown_rx, idle_timeout)| async move {
             loop {
                 if *shutdown_rx.borrow() {
                     return None;
@@ -331,11 +332,14 @@ async fn video_feed(State(state): State<Arc<AppState>>) -> Response {
                             return None;
                         }
                     }
+                    _ = tokio::time::sleep(idle_timeout) => {
+                        return None;
+                    }
                     frame = sub.recv() => {
                         let frame = frame?;
                         return Some((
                             Ok::<Bytes, Infallible>(frame.multipart_chunk),
-                            (sub, shutdown_rx),
+                            (sub, shutdown_rx, idle_timeout),
                         ));
                     }
                 }
@@ -1329,10 +1333,20 @@ async fn resolve_quarantined_outbox(
 
 async fn logs_hierarchy(State(state): State<Arc<AppState>>) -> Response {
     let tree = tokio::task::spawn_blocking(move || {
-        if let Err(e) = state.reconcile_shift_logs_if_needed() {
-            eprintln!("[Logs Hierarchy CSV Reconcile Note]: {e}");
+        let reconcile_err = state.reconcile_shift_logs_if_needed().err().map(|e| e.to_string());
+        let mut tree = build_logs_hierarchy(&state.cfg.logs_dir, Local::now().naive_local());
+        if let Some(err) = reconcile_err {
+            eprintln!("[Logs Hierarchy CSV Reconcile Note]: {err}");
+            tree.degraded = true;
+            tree.partial = true;
+            tree.error_count += 1;
+            tree.reconcile_error = Some(err.clone());
+            tree.errors.push(format!("Shift CSV reconcile failed: {err}"));
         }
-        build_logs_hierarchy(&state.cfg.logs_dir, Local::now().naive_local())
+        if tree.degraded || tree.partial {
+            state.mark_csv_reconcile_needed();
+        }
+        tree
     })
     .await
     .expect("logs hierarchy task");

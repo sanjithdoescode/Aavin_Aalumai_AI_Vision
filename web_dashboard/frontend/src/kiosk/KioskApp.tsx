@@ -291,9 +291,23 @@ const KioskFooterMetrics = memo(function KioskFooterMetrics({
   );
 });
 
+function selectKioskCameraTelemetry(stats: ProductionStats | null) {
+  const frame = stats?.current_frame;
+  return {
+    stalled: Boolean(frame?.is_stalled || frame?.pipeline_status === 'STALE' || isFrameAgeStale(frame)),
+    pipelineStatus: frame?.pipeline_status,
+  };
+}
+
 export function KioskApp({ reloadPage }: { reloadPage?: () => void } = {}) {
   const { statsStore, live, connected, streamError, receivedTick, reconnectCount } = useSSE({ monitor: true });
-  const { unavailable: cameraUnavailable, imageProps } = useCameraFeed(reconnectCount);
+  const cameraTelemetry = useStatsSelector(statsStore, selectKioskCameraTelemetry);
+  const { unavailable: cameraRawUnavailable, stale: cameraStale, imageProps } = useCameraFeed(reconnectCount, {
+    live,
+    stalled: cameraTelemetry.stalled,
+    pipelineStatus: cameraTelemetry.pipelineStatus,
+  });
+  const cameraUnavailable = cameraRawUnavailable || cameraStale;
   useKioskAutoReload({ live, connected, streamError, reconnectCount, reloadPage });
   const [fullscreen, setFullscreen] = useState(false);
 

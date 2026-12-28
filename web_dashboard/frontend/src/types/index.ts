@@ -88,6 +88,11 @@ export interface MonthFolderNode extends FolderMetrics {
 export interface LogsHierarchy {
   current_shift: ShiftInfo;
   months: MonthFolderNode[];
+  partial?: boolean;
+  degraded?: boolean;
+  error_count?: number;
+  errors?: string[];
+  reconcile_error?: string | null;
 }
 
 export interface ProductionStats {

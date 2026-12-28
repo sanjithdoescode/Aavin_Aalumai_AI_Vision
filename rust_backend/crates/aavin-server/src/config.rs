@@ -68,6 +68,7 @@ pub struct ServerConfig {
     pub belt_direction: String,
     pub infer_init_max_retries: u32,
     pub infer_init_retry_delay: std::time::Duration,
+    pub mjpeg_idle_timeout: std::time::Duration,
     #[doc(hidden)]
     pub test_switch_open_delay: std::time::Duration,
 }
@@ -264,6 +265,14 @@ impl ServerConfig {
             (None, None)
         };
 
+        let mjpeg_idle_timeout = std::time::Duration::from_millis(
+            env::var("AAVIN_MJPEG_IDLE_TIMEOUT_MS")
+                .ok()
+                .and_then(|s| s.parse::<u64>().ok())
+                .filter(|&ms| ms > 0)
+                .unwrap_or(15_000),
+        );
+
         let db_path = data_dir.join("aavin_production.db");
         let snapshot_dir = data_dir.join("snapshots");
         let upload_dir = data_dir.join("uploads");
@@ -303,6 +312,7 @@ impl ServerConfig {
             belt_direction,
             infer_init_max_retries: 3,
             infer_init_retry_delay: std::time::Duration::from_secs(5),
+            mjpeg_idle_timeout,
             test_switch_open_delay: std::time::Duration::ZERO,
         }
     }
@@ -350,6 +360,7 @@ impl ServerConfig {
             belt_direction: "auto".to_string(),
             infer_init_max_retries: 3,
             infer_init_retry_delay: std::time::Duration::from_secs(5),
+            mjpeg_idle_timeout: std::time::Duration::from_secs(15),
             test_switch_open_delay: std::time::Duration::ZERO,
         }
     }

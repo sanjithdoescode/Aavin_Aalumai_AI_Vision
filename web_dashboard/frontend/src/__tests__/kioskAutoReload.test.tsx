@@ -485,4 +485,239 @@ describe('kiosk resilience and auto-reload', () => {
     });
     expect(reloadPage).toHaveBeenCalledTimes(1);
   });
+
+  it('BUG-19: detects deployment completed before first probe via DOM build_id/asset baseline', async () => {
+    const reloadPage = vi.fn();
+    const meta = document.createElement('meta');
+    meta.setAttribute('name', 'aavin-build-id');
+    meta.setAttribute('content', 'build-v1');
+    document.head.appendChild(meta);
+
+    try {
+      vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url.includes('/livez')) {
+          return new Response(
+            JSON.stringify({ status: 'alive', live: true, boot_id: 'boot-same' }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        if (url === '/monitor') {
+          return new Response(
+            `<!doctype html><html><head><meta name="aavin-build-id" content="build-v2" /></head><body><div id="root"></div><script type="module" src="/assets/monitor-v2.js"></script></body></html>`,
+            { status: 200, headers: { 'Content-Type': 'text/html' } },
+          );
+        }
+        if (url.includes('/assets/monitor-v2.js')) {
+          return new Response('// v2', { status: 200, headers: { 'Content-Type': 'application/javascript' } });
+        }
+        return new Response('', { status: 200 });
+      }));
+
+      renderHook(() =>
+        useKioskAutoReload({
+          live: true,
+          connected: true,
+          streamError: false,
+          reconnectCount: 0,
+          probeIntervalDisconnectedMs: 3000,
+          checkIntervalConnectedMs: 30000,
+          reloadPage,
+        }),
+      );
+
+      await act(async () => {
+        for (let i = 0; i < 10; i++) await Promise.resolve();
+      });
+      expect(reloadPage).toHaveBeenCalledTimes(1);
+    } finally {
+      meta.remove();
+    }
+  });
+
+  it('BUG-19: blocks reload on missing modulepreload/CSS or HTML returned for JS', async () => {
+    const reloadPage = vi.fn();
+    let scenario: 'v1' | 'missing_css' | 'missing_preload' | 'html_for_js' | 'ready' = 'v1';
+
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes('/livez')) {
+        return new Response(
+          JSON.stringify({ status: 'alive', live: true, boot_id: 'boot-same' }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      if (url === '/monitor') {
+        const html = scenario === 'v1'
+          ? VALID_MONITOR_HTML_V1
+          : `<!doctype html><html><head><link rel="modulepreload" href="/assets/vendor-v2.js" /><link rel="stylesheet" href="/assets/style-v2.css" /></head><body><div id="root"></div><script type="module" src="/assets/monitor-v2.js"></script></body></html>`;
+        return new Response(html, { status: 200, headers: { 'Content-Type': 'text/html' } });
+      }
+      if (url.includes('/assets/style-v2.css')) {
+        return scenario === 'missing_css'
+          ? new Response('missing', { status: 404 })
+          : new Response('body{}', { status: 200, headers: { 'Content-Type': 'text/css' } });
+      }
+      if (url.includes('/assets/vendor-v2.js')) {
+        return scenario === 'missing_preload'
+          ? new Response('missing', { status: 404 })
+          : new Response('// vendor', { status: 200, headers: { 'Content-Type': 'application/javascript' } });
+      }
+      if (url.includes('/assets/monitor-v2.js')) {
+        return scenario === 'html_for_js'
+          ? new Response('<!doctype html><html>SPA fallback</html>', { status: 200, headers: { 'Content-Type': 'text/html' } })
+          : new Response('// v2', { status: 200, headers: { 'Content-Type': 'application/javascript' } });
+      }
+      return new Response('', { status: 200 });
+    }));
+
+    renderHook(() =>
+      useKioskAutoReload({
+        live: true,
+        connected: true,
+        streamError: false,
+        reconnectCount: 0,
+        probeIntervalDisconnectedMs: 3000,
+        checkIntervalConnectedMs: 30000,
+        reloadPage,
+      }),
+    );
+
+    await act(async () => {
+      for (let i = 0; i < 8; i++) await Promise.resolve();
+    });
+
+    for (const bad of ['missing_css', 'missing_preload', 'html_for_js'] as const) {
+      scenario = bad;
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(30000);
+        for (let i = 0; i < 8; i++) await Promise.resolve();
+      });
+      expect(reloadPage).not.toHaveBeenCalled();
+    }
+
+    scenario = 'ready';
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(30000);
+      for (let i = 0; i < 8; i++) await Promise.resolve();
+    });
+    expect(reloadPage).toHaveBeenCalledTimes(1);
+  });
+
+  it('BUG-19: aborts queued follow-up probe on unmount and handles flapping/reload-once', async () => {
+    const reloadPage = vi.fn();
+    let releaseFirstProbe!: (r: Response) => void;
+    const queuedSignals: AbortSignal[] = [];
+    let callCount = 0;
+
+    vi.stubGlobal('fetch', vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.includes('/livez')) {
+        callCount += 1;
+        if (callCount === 1) {
+          return new Promise<Response>((resolve) => {
+            releaseFirstProbe = resolve;
+          });
+        }
+        if (init?.signal) queuedSignals.push(init.signal);
+        // Hold the queued follow-up request pending while component unmounts
+        return new Promise<Response>(() => {});
+      }
+      return Promise.resolve(new Response(VALID_MONITOR_HTML_V2, { status: 200, headers: { 'Content-Type': 'text/html' } }));
+    }));
+
+    const { unmount } = renderHook(() =>
+      useKioskAutoReload({
+        live: true,
+        connected: true,
+        streamError: false,
+        reconnectCount: 0,
+        reloadPage,
+      }),
+    );
+
+    // Queue a follow-up check via online trigger while first probe is still in-flight
+    await act(async () => {
+      window.dispatchEvent(new Event('online'));
+      releaseFirstProbe(
+        new Response(JSON.stringify({ status: 'alive', live: true, boot_id: 'boot-1' }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        }),
+      );
+      await Promise.resolve();
+    });
+
+    // Unmount immediately while queued follow-up is running -> must abort its AbortSignal
+    unmount();
+    await act(async () => {
+      for (let i = 0; i < 8; i++) await Promise.resolve();
+    });
+    expect(queuedSignals.length).toBeGreaterThanOrEqual(1);
+    expect(queuedSignals.every((s) => s.aborted)).toBe(true);
+    expect(reloadPage).not.toHaveBeenCalled();
+
+    // Separate test: flapping boot_id (boot-1 -> boot-2 (monitor 502) -> boot-1) never reloads,
+    // and valid ready boot-2 reloads strictly once across subsequent intervals.
+    const reloadOnce = vi.fn();
+    let bootSeq = ['boot-1', 'boot-2', 'boot-1', 'boot-2', 'boot-2'];
+    let idx = 0;
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes('/livez')) {
+        const boot = bootSeq[Math.min(idx, bootSeq.length - 1)];
+        idx += 1;
+        return new Response(JSON.stringify({ status: 'alive', live: true, boot_id: boot }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      if (url === '/monitor') {
+        if (idx === 2) {
+          return new Response('<html>502</html>', { status: 502 });
+        }
+        return new Response(VALID_MONITOR_HTML_V1, { status: 200, headers: { 'Content-Type': 'text/html' } });
+      }
+      return new Response('', { status: 200 });
+    }));
+
+    renderHook(() =>
+      useKioskAutoReload({
+        live: true,
+        connected: true,
+        streamError: false,
+        reconnectCount: 0,
+        probeIntervalDisconnectedMs: 3000,
+        checkIntervalConnectedMs: 30000,
+        reloadPage: reloadOnce,
+      }),
+    );
+
+    await act(async () => {
+      for (let i = 0; i < 8; i++) await Promise.resolve();
+    });
+    expect(reloadOnce).not.toHaveBeenCalled();
+
+    // Second check sees boot-2 with 502 monitor -> no reload
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(30000);
+      for (let i = 0; i < 8; i++) await Promise.resolve();
+    });
+    expect(reloadOnce).not.toHaveBeenCalled();
+
+    // Third check flaps back to boot-1 -> no reload
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(30000);
+      for (let i = 0; i < 8; i++) await Promise.resolve();
+    });
+    expect(reloadOnce).not.toHaveBeenCalled();
+
+    // Fourth check sees ready boot-2 -> reloads strictly once even if another interval fires
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(30000);
+      await vi.advanceTimersByTimeAsync(30000);
+      for (let i = 0; i < 8; i++) await Promise.resolve();
+    });
+    expect(reloadOnce).toHaveBeenCalledTimes(1);
+  });
 });

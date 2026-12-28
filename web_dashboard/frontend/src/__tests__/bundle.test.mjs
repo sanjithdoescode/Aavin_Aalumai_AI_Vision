@@ -71,4 +71,16 @@ describe('production dist bundle checks', () => {
 
     expect(totalBytes).toBeLessThanOrEqual(INITIAL_JS_BUDGET_BYTES);
   });
+
+  it('BUG-19: proxies /livez and /readyz in vite.config.ts and stamps build id into HTML', () => {
+    const viteConfigPath = path.resolve(distDir, '../vite.config.ts');
+    const viteSrc = fs.readFileSync(viteConfigPath, 'utf8');
+    expect(viteSrc).toContain("'/livez'");
+    expect(viteSrc).toContain("'/readyz'");
+
+    for (const htmlName of ['index.html', 'monitor.html']) {
+      const html = fs.readFileSync(path.join(distDir, htmlName), 'utf8');
+      expect(html).toMatch(/<meta\s+name="aavin-build-id"\s+content="[^"]+"/i);
+    }
+  });
 });

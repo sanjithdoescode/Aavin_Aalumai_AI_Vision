@@ -160,6 +160,16 @@ pub struct MonthFolderNode {
 pub struct LogsHierarchy {
     pub current_shift: ShiftInfo,
     pub months: Vec<MonthFolderNode>,
+    #[serde(default)]
+    pub partial: bool,
+    #[serde(default)]
+    pub degraded: bool,
+    #[serde(default)]
+    pub error_count: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub errors: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reconcile_error: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -23,6 +23,13 @@ function defaultReloadPage() {
   window.location.reload();
 }
 
+type AssetKind = 'script' | 'style';
+
+interface MonitorAssetRef {
+  kind: AssetKind;
+  src: string;
+}
+
 function isValidMonitorHtml(res: Response, body: string): boolean {
   if (!res.ok) return false;
   const contentType = (res.headers.get('content-type') ?? '').toLowerCase();
@@ -30,26 +37,101 @@ function isValidMonitorHtml(res: Response, body: string): boolean {
   return body.includes('id="root"') && /<script\b/i.test(body);
 }
 
-function extractMonitorScriptSrcs(html: string): string[] {
-  const srcs: string[] = [];
-  for (const match of html.matchAll(/<script\b[^>]*\bsrc="([^"]+)"/gi)) {
-    const src = match[1];
-    if (src && src.startsWith('/')) srcs.push(src);
-  }
-  return srcs;
+function extractBuildId(html: string): string | null {
+  const m = html.match(/<meta\b[^>]*\bname=["']aavin-build-id["'][^>]*\bcontent=["']([^"']+)["']/i)
+    ?? html.match(/<meta\b[^>]*\bcontent=["']([^"']+)["'][^>]*\bname=["']aavin-build-id["']/i);
+  return m?.[1]?.trim() || null;
 }
 
-async function verifyEntryScriptsReady(html: string, signal: AbortSignal): Promise<boolean> {
-  const srcs = extractMonitorScriptSrcs(html);
-  for (const src of srcs) {
+function extractMonitorAssets(html: string): MonitorAssetRef[] {
+  const assets: MonitorAssetRef[] = [];
+  const seen = new Set<string>();
+  for (const match of html.matchAll(/<script\b[^>]*\bsrc="([^"]+)"/gi)) {
+    const src = match[1];
+    if (src && src.startsWith('/') && !seen.has(`script:${src}`)) {
+      seen.add(`script:${src}`);
+      assets.push({ kind: 'script', src });
+    }
+  }
+  for (const match of html.matchAll(/<link\b[^>]*\brel="([^"]+)"[^>]*\bhref="([^"]+)"/gi)) {
+    const rel = (match[1] ?? '').toLowerCase();
+    const href = match[2];
+    if (!href || !href.startsWith('/')) continue;
+    if (rel.split(/\s+/).includes('modulepreload') && !seen.has(`script:${href}`)) {
+      seen.add(`script:${href}`);
+      assets.push({ kind: 'script', src: href });
+    } else if (rel.split(/\s+/).includes('stylesheet') && !seen.has(`style:${href}`)) {
+      seen.add(`style:${href}`);
+      assets.push({ kind: 'style', src: href });
+    }
+  }
+  for (const match of html.matchAll(/<link\b[^>]*\bhref="([^"]+)"[^>]*\brel="([^"]+)"/gi)) {
+    const href = match[1];
+    const rel = (match[2] ?? '').toLowerCase();
+    if (!href || !href.startsWith('/')) continue;
+    if (rel.split(/\s+/).includes('modulepreload') && !seen.has(`script:${href}`)) {
+      seen.add(`script:${href}`);
+      assets.push({ kind: 'script', src: href });
+    } else if (rel.split(/\s+/).includes('stylesheet') && !seen.has(`style:${href}`)) {
+      seen.add(`style:${href}`);
+      assets.push({ kind: 'style', src: href });
+    }
+  }
+  return assets;
+}
+
+function hasValidAssetMime(kind: AssetKind, contentTypeRaw: string | null): boolean {
+  const ct = (contentTypeRaw ?? '').toLowerCase();
+  if (!ct) return true;
+  if (ct.includes('html') || ct.includes('xhtml') || ct.includes('json') || ct.includes('xml')) {
+    return false;
+  }
+  if (kind === 'script') {
+    return ct.includes('javascript') || ct.includes('ecmascript') || ct.includes('text/plain');
+  }
+  return ct.includes('css') || ct.includes('text/plain');
+}
+
+async function verifyMonitorAssetsReady(html: string, signal: AbortSignal): Promise<boolean> {
+  const assets = extractMonitorAssets(html);
+  for (const asset of assets) {
     try {
-      const res = await fetch(src, { method: 'HEAD', cache: 'no-store', signal });
+      const res = await fetch(asset.src, { method: 'HEAD', cache: 'no-store', signal });
       if (!res.ok) return false;
+      if (!hasValidAssetMime(asset.kind, res.headers.get('content-type'))) return false;
     } catch {
       return false;
     }
   }
   return true;
+}
+
+function computeHtmlSignature(html: string): string {
+  const buildId = extractBuildId(html);
+  const assets = extractMonitorAssets(html).map((a) => `${a.kind}:${a.src}`).join(',');
+  return buildId ? `id:${buildId}|${assets}` : `raw:${html.trim()}`;
+}
+
+function readInitialDomBaseline(): { buildId: string | null; assetsSig: string | null } {
+  if (typeof document === 'undefined') return { buildId: null, assetsSig: null };
+  const buildId = document.querySelector('meta[name="aavin-build-id"]')?.getAttribute('content')?.trim() || null;
+  const assetRefs: string[] = [];
+  document.querySelectorAll('script[src^="/assets/"]').forEach((el) => {
+    const src = el.getAttribute('src');
+    if (src) assetRefs.push(`script:${src}`);
+  });
+  document.querySelectorAll('link[rel="modulepreload"][href^="/assets/"]').forEach((el) => {
+    const href = el.getAttribute('href');
+    if (href) assetRefs.push(`script:${href}`);
+  });
+  document.querySelectorAll('link[rel="stylesheet"][href^="/assets/"]').forEach((el) => {
+    const href = el.getAttribute('href');
+    if (href) assetRefs.push(`style:${href}`);
+  });
+  return {
+    buildId,
+    assetsSig: assetRefs.length > 0 ? assetRefs.join(',') : null,
+  };
 }
 
 async function fetchValidMonitorHtml(signal: AbortSignal): Promise<string | null> {
@@ -78,6 +160,9 @@ export function useKioskAutoReload({
 }: UseKioskAutoReloadOptions): void {
   const baselineBootIdRef = useRef<string | null | undefined>(undefined);
   const baselineHtmlRef = useRef<string | null>(null);
+  const domBaselineRef = useRef(readInitialDomBaseline());
+  const failedAssetAttemptsRef = useRef<Map<string, number>>(new Map());
+  const mountControllerRef = useRef<AbortController | null>(null);
   const checkingRef = useRef(false);
   const queuedRef = useRef(false);
   const reloadingRef = useRef(false);
@@ -96,8 +181,13 @@ export function useKioskAutoReload({
     checkingRef.current = true;
 
     const probeController = new AbortController();
-    const onParentAbort = () => probeController.abort();
-    signal.addEventListener('abort', onParentAbort, { once: true });
+    const mountSig = mountControllerRef.current?.signal;
+    const onAbort = () => probeController.abort();
+    signal.addEventListener('abort', onAbort, { once: true });
+    mountSig?.addEventListener('abort', onAbort, { once: true });
+    if (signal.aborted || mountSig?.aborted) {
+      probeController.abort();
+    }
     const timeoutId = window.setTimeout(() => probeController.abort(), PROBE_TIMEOUT_MS);
 
     try {
@@ -107,7 +197,7 @@ export function useKioskAutoReload({
       } catch {
         return;
       }
-      if (!livezRes.ok || probeController.signal.aborted) return;
+      if (!livezRes.ok || probeController.signal.aborted || unmountedRef.current) return;
 
       let livezData: LivezPayload;
       try {
@@ -115,7 +205,7 @@ export function useKioskAutoReload({
       } catch {
         return;
       }
-      if (livezData?.live !== true || probeController.signal.aborted) return;
+      if (livezData?.live !== true || probeController.signal.aborted || unmountedRef.current) return;
 
       const nextBootId =
         typeof livezData.boot_id === 'string' && livezData.boot_id.length > 0
@@ -130,29 +220,54 @@ export function useKioskAutoReload({
       }
 
       const html = await fetchValidMonitorHtml(probeController.signal);
-      if (html === null || probeController.signal.aborted) return;
+      if (html === null || probeController.signal.aborted || unmountedRef.current) return;
 
+      const domBaseline = domBaselineRef.current;
+      const htmlSig = computeHtmlSignature(html);
       if (baselineHtmlRef.current === null) {
-        baselineHtmlRef.current = html;
+        const nextBuildId = extractBuildId(html);
+        const nextAssetsSig = extractMonitorAssets(html)
+          .filter((a) => a.src.startsWith('/assets/'))
+          .map((a) => `${a.kind}:${a.src}`)
+          .join(',');
+        if (domBaseline.buildId && nextBuildId && nextBuildId !== domBaseline.buildId) {
+          baselineHtmlRef.current = `dom:${domBaseline.buildId}`;
+          shouldReload = true;
+        } else if (domBaseline.assetsSig && nextAssetsSig && nextAssetsSig !== domBaseline.assetsSig) {
+          baselineHtmlRef.current = `dom:${domBaseline.assetsSig}`;
+          shouldReload = true;
+        } else {
+          baselineHtmlRef.current = html;
+        }
       } else if (html !== baselineHtmlRef.current) {
         shouldReload = true;
       }
 
       if (!shouldReload) return;
 
-      const assetsReady = await verifyEntryScriptsReady(html, probeController.signal);
-      if (!assetsReady || probeController.signal.aborted || reloadingRef.current) return;
+      const failedCount = failedAssetAttemptsRef.current.get(htmlSig) ?? 0;
+      if (failedCount >= 12) return;
+
+      const assetsReady = await verifyMonitorAssetsReady(html, probeController.signal);
+      if (!assetsReady) {
+        failedAssetAttemptsRef.current.set(htmlSig, failedCount + 1);
+        return;
+      }
+      if (probeController.signal.aborted || unmountedRef.current || reloadingRef.current) return;
 
       reloadingRef.current = true;
       reloadPageRef.current();
     } finally {
       window.clearTimeout(timeoutId);
-      signal.removeEventListener('abort', onParentAbort);
+      signal.removeEventListener('abort', onAbort);
+      mountSig?.removeEventListener('abort', onAbort);
       checkingRef.current = false;
       if (queuedRef.current && !reloadingRef.current && !unmountedRef.current) {
         queuedRef.current = false;
-        const followUp = new AbortController();
-        void checkForUpdatesRef.current(followUp.signal, false);
+        const mountSig = mountControllerRef.current?.signal;
+        if (mountSig && !mountSig.aborted) {
+          void checkForUpdatesRef.current(mountSig, false);
+        }
       }
     }
   };
@@ -160,6 +275,7 @@ export function useKioskAutoReload({
   useEffect(() => {
     unmountedRef.current = false;
     const controller = new AbortController();
+    mountControllerRef.current = controller;
     void checkForUpdatesRef.current(controller.signal);
 
     const onTrigger = () => {
@@ -174,6 +290,9 @@ export function useKioskAutoReload({
       window.removeEventListener('online', onTrigger);
       document.removeEventListener('visibilitychange', onTrigger);
       controller.abort();
+      if (mountControllerRef.current === controller) {
+        mountControllerRef.current = null;
+      }
     };
   }, []);
 

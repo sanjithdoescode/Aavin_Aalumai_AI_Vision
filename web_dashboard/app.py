@@ -67,6 +67,9 @@ import threading
 import time
 from typing import Any, Dict, List, Optional, Tuple
 
+SERVER_BOOT_ID = secrets.token_hex(16)
+MAX_SSE_CLIENTS = max(4, int(os.environ.get("AAVIN_MAX_SSE_CLIENTS", str(max(6, (os.cpu_count() or 6))))))
+
 import cv2
 cv2.setNumThreads(int(_optimal_threads))
 
@@ -5789,10 +5792,26 @@ def serve_snapshot(filename):
     return resp
 
 
+@app.route("/livez")
+def livez():
+    """Process liveness probe with immutable per-boot identifier and no-store caching."""
+    live = not _SHUTDOWN_EVENT.is_set()
+    resp = jsonify({
+        "status": "alive" if live else "stopping",
+        "live": live,
+        "boot_id": SERVER_BOOT_ID,
+    })
+    resp.status_code = 200 if live else 503
+    resp.headers["Cache-Control"] = "no-store"
+    return resp
+
+
+@app.route("/readyz")
 @app.route("/healthz")
 @app.route("/api/v1/health")
 def healthz():
     """Production health check endpoint exposing decode mode, FPS, latency percentiles, and persistence."""
+    live = not _SHUTDOWN_EVENT.is_set()
     vram_mb = get_gpu_vram_mb()
     status_summary = dict(state.current_frame_status)
     pipeline_status = status_summary.get("pipeline_status", "STANDBY")
@@ -5810,7 +5829,7 @@ def healthz():
         and quarantined_cnt == 0
         and unresolved_cnt == 0
     )
-    healthy = (pipeline_status in ("LIVE", "SIM", "REPLAY") and inference_ready and persistence_ok
+    healthy = (live and pipeline_status in ("LIVE", "SIM", "REPLAY") and inference_ready and persistence_ok
                and age_ms is not None and age_ms <= 5000 and not status_summary.get("is_stalled"))
     p50_ms, p95_ms = ai_engine.get_latency_percentiles()
     rtsp_reconnects = 0
@@ -5818,8 +5837,11 @@ def healthz():
     if reader is not None and hasattr(reader, "reconnect_count"):
         rtsp_reconnects = int(reader.reconnect_count)
 
-    return jsonify({
+    resp = jsonify({
         "status": "ok" if healthy else "degraded",
+        "ready": healthy,
+        "live": live,
+        "boot_id": SERVER_BOOT_ID,
         "pipeline_status": pipeline_status,
         "decode_mode": status_summary.get("decode_mode", "UNKNOWN"),
         "capture_fps": status_summary.get("capture_fps", 0.0),
@@ -5867,7 +5889,10 @@ def healthz():
         "inference_ready": inference_ready,
         "active_source": camera_stream.active_source_label,
         "app_version": APP_VERSION,
-    }), (200 if healthy else 503)
+    })
+    resp.status_code = 200 if healthy else 503
+    resp.headers["Cache-Control"] = "no-store"
+    return resp
 
 
 @app.route("/api/auth/status")
@@ -5965,19 +5990,45 @@ def get_diagnostics():
 @app.route("/api/v1/stream")
 def sse_stream():
     """Server-Sent Events real-time telemetry stream (4 Hz tick + change events)."""
-    q = sse_broker.subscribe()
+    with sse_broker.lock:
+        active_clients = len(sse_broker.clients)
+    if active_clients >= MAX_SSE_CLIENTS:
+        resp = jsonify({
+            "success": False,
+            "message": "Too many concurrent SSE streams open",
+        })
+        resp.status_code = 503
+        resp.headers["Retry-After"] = "5"
+        return resp
+
+    q_ref: List[Optional[queue.Queue]] = [None]
+
+    def _cleanup_client() -> None:
+        q = q_ref[0]
+        if q is not None:
+            q_ref[0] = None
+            sse_broker.unsubscribe(q)
 
     def stream_gen():
-        if _SHUTDOWN_EVENT.is_set():
-            return
-        initial_data = build_stats_payload()
-        yield f"event: tick\ndata: {json.dumps(initial_data)}\n\n"
-        last_heartbeat = time.time()
+        q = None
         try:
+            if _SHUTDOWN_EVENT.is_set():
+                return
+            q = sse_broker.subscribe()
+            q_ref[0] = q
+            try:
+                initial_data = build_stats_payload()
+                yield f"event: tick\ndata: {json.dumps(initial_data)}\n\n"
+            except GeneratorExit:
+                raise
+            except Exception as exc:
+                print(f"[SSE] Initial stream payload error: {exc}")
+                return
+            last_heartbeat = time.time()
             while not _SHUTDOWN_EVENT.is_set():
                 try:
                     msg = q.get(timeout=1.0)
-                    if msg is None:
+                    if msg is None or _SHUTDOWN_EVENT.is_set():
                         break
                     yield msg
                 except queue.Empty:
@@ -5989,9 +6040,9 @@ def sse_stream():
         except GeneratorExit:
             pass
         finally:
-            sse_broker.unsubscribe(q)
+            _cleanup_client()
 
-    return Response(
+    resp = Response(
         stream_gen(),
         mimetype="text/event-stream",
         headers={
@@ -6000,6 +6051,8 @@ def sse_stream():
             "Connection": "keep-alive",
         },
     )
+    resp.call_on_close(_cleanup_client)
+    return resp
 
 
 # -----------------------------------------------------------------------------
@@ -6186,7 +6239,27 @@ def get_recent_crates():
 @app.route("/api/logs/hierarchy")
 def get_logs_hierarchy():
     """Return Month -> Week -> Day -> Shift folder hierarchy and summary counts."""
-    return jsonify(build_logs_hierarchy(LOGS_DIR))
+    reconcile_err: Optional[str] = None
+    try:
+        active_crates = 0
+        with state.lock:
+            active_crates = int(state.total_crates or 0)
+        if active_crates > 0:
+            active_csv = Path(LOGS_DIR) / classify_shift().rel_dir / "audit_log.csv"
+            if not active_csv.is_file():
+                sync_db_crates_to_folders(LOGS_DIR, db)
+    except Exception as e:
+        reconcile_err = str(e)
+    tree = build_logs_hierarchy(LOGS_DIR)
+    if reconcile_err:
+        tree["degraded"] = True
+        tree["partial"] = True
+        tree["error_count"] = int(tree.get("error_count", 0)) + 1
+        tree["reconcile_error"] = reconcile_err
+        errors = list(tree.get("errors", []))
+        errors.append(f"Shift CSV reconcile failed: {reconcile_err}")
+        tree["errors"] = errors
+    return jsonify(tree)
 
 
 @app.route("/api/logs/records")
