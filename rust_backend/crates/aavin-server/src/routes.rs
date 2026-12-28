@@ -247,7 +247,7 @@ async fn serve_file_with_cache(path: PathBuf, cache_control: &'static str) -> Re
 async fn serve_index(State(state): State<Arc<AppState>>) -> Response {
     let p = state.cfg.frontend_dist.join("index.html");
     if is_file_async(&p).await {
-        serve_file_with_cache(p, "no-cache").await
+        serve_file_with_cache(p, "no-cache, no-store, must-revalidate").await
     } else {
         (StatusCode::NOT_FOUND, "frontend dist index.html not found").into_response()
     }
@@ -256,7 +256,7 @@ async fn serve_index(State(state): State<Arc<AppState>>) -> Response {
 async fn serve_monitor(State(state): State<Arc<AppState>>) -> Response {
     let p = state.cfg.frontend_dist.join("monitor.html");
     if is_file_async(&p).await {
-        serve_file_with_cache(p, "no-cache").await
+        serve_file_with_cache(p, "no-cache, no-store, must-revalidate").await
     } else {
         (StatusCode::NOT_FOUND, "frontend dist monitor.html not found").into_response()
     }
@@ -300,7 +300,7 @@ async fn spa_fallback(State(state): State<Arc<AppState>>, uri: Uri) -> Response 
         && let Some(p) = safe_join(&state.cfg.frontend_dist, rel).await
     {
         let cache = if p.extension().and_then(|e| e.to_str()) == Some("html") {
-            "no-cache"
+            "no-cache, no-store, must-revalidate"
         } else {
             "public, max-age=3600"
         };
@@ -308,7 +308,7 @@ async fn spa_fallback(State(state): State<Arc<AppState>>, uri: Uri) -> Response 
     }
     let idx = state.cfg.frontend_dist.join("index.html");
     if is_file_async(&idx).await {
-        serve_file_with_cache(idx, "no-cache").await
+        serve_file_with_cache(idx, "no-cache, no-store, must-revalidate").await
     } else {
         StatusCode::NOT_FOUND.into_response()
     }
@@ -430,7 +430,18 @@ async fn livez(State(state): State<Arc<AppState>>) -> Response {
     } else {
         StatusCode::SERVICE_UNAVAILABLE
     };
-    (code, axum::Json(serde_json::json!({ "status": if live { "alive" } else { "stopping" }, "live": live }))).into_response()
+    let mut headers = HeaderMap::new();
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    (
+        code,
+        headers,
+        axum::Json(serde_json::json!({
+            "status": if live { "alive" } else { "stopping" },
+            "live": live,
+            "boot_id": crate::state::server_boot_id(),
+        })),
+    )
+        .into_response()
 }
 
 async fn healthz(State(state): State<Arc<AppState>>) -> Response {

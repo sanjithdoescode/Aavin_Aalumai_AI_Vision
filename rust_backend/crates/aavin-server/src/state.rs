@@ -25,24 +25,38 @@ use crate::telemetry::{GpuTelemetry, StageTimings};
 
 static CRATE_ID_SEQ: AtomicU64 = AtomicU64::new(1);
 static INSTANCE_TAG: OnceLock<String> = OnceLock::new();
+static BOOT_ID: OnceLock<String> = OnceLock::new();
+
+fn sample_entropy_u128() -> u128 {
+    use std::io::Read;
+    let mut lo = (std::process::id() as u64).rotate_left(13);
+    let mut hi = (std::process::id() as u64).rotate_left(29);
+    if let Ok(d) = SystemTime::now().duration_since(UNIX_EPOCH) {
+        let nanos = d.as_nanos();
+        lo ^= (nanos as u64).rotate_left(17);
+        hi ^= ((nanos >> 64) as u64).wrapping_add(nanos as u64);
+    }
+    let mut buf = [0u8; 16];
+    if let Ok(mut f) = std::fs::File::open("/dev/urandom")
+        && f.read_exact(&mut buf).is_ok()
+    {
+        lo ^= u64::from_le_bytes(buf[..8].try_into().unwrap());
+        hi ^= u64::from_le_bytes(buf[8..].try_into().unwrap());
+    }
+    ((hi as u128) << 64) | (lo as u128)
+}
 
 fn process_instance_tag() -> &'static str {
     INSTANCE_TAG
-        .get_or_init(|| {
-            use std::io::Read;
-            let mut entropy = std::process::id() as u64;
-            if let Ok(d) = SystemTime::now().duration_since(UNIX_EPOCH) {
-                entropy ^= (d.as_nanos() as u64).rotate_left(17);
-            }
-            let mut buf = [0u8; 4];
-            if let Ok(mut f) = std::fs::File::open("/dev/urandom")
-                && f.read_exact(&mut buf).is_ok()
-            {
-                let rand_u32 = u32::from_le_bytes(buf) as u64;
-                entropy ^= rand_u32.rotate_left(7);
-            }
-            format!("{:04x}", (entropy & 0xFFFF))
-        })
+        .get_or_init(|| format!("{:04x}", (sample_entropy_u128() & 0xFFFF) as u16))
+        .as_str()
+}
+
+/// Stable per-process identifier exposed on `/livez` so unmanned kiosk clients
+/// can distinguish server restarts from transient stream reconnects.
+pub fn server_boot_id() -> &'static str {
+    BOOT_ID
+        .get_or_init(|| format!("{:032x}", sample_entropy_u128()))
         .as_str()
 }
 

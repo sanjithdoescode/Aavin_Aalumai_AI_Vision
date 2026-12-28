@@ -4,6 +4,10 @@ import { alertKey } from '../lib/format';
 import type { ProductionStats, CrateRecord, AlertItem, FrameStatus } from '../types';
 
 const LIVE_TIMEOUT_MS = 3500;
+const SSE_RECONNECT_MS = 2500;
+const EVENT_SOURCE_CLOSED = typeof EventSource !== 'undefined' && typeof EventSource.CLOSED === 'number'
+  ? EventSource.CLOSED
+  : 2;
 
 function mergeRecent<T>(newer: T[], older: T[], id: (item: T) => string, limit: number) {
   const items = new Map<string, T>();
@@ -304,16 +308,19 @@ export function useSSE({ monitor = false }: { monitor?: boolean; showTelemetry?:
   const [receivedTick, setReceivedTick] = useState(false);
   const [connected, setConnected] = useState(false);
   const [tickExpired, setTickExpired] = useState(false);
+  const [reconnectCount, setReconnectCount] = useState(0);
   const [errors, setErrors] = useState<Partial<Record<'stats' | 'crates' | 'alerts', boolean>>>({});
   const refresh = useRef<(part?: 'crates') => void | Promise<void>>(() => {});
 
   useEffect(() => {
-    const es = new EventSource('/api/v1/stream');
     const controller = new AbortController();
+    let disposed = false;
+    let es: EventSource | null = null;
     let shift = 0;
     let refreshOnOpen = false;
     let tickVersion = 0;
     let tickTimer: number | undefined;
+    let reconnectTimer: number | undefined;
     let isConnected = false;
     let hasReceivedTick = false;
     let hasStreamError = false;
@@ -384,63 +391,97 @@ export function useSSE({ monitor = false }: { monitor?: boolean; showTelemetry?:
       hydrate();
     };
 
-    function listen<T>(name: string, consume: (data: T) => void) {
-      es.addEventListener(name, (e: MessageEvent<string>) => {
-        try {
-          consume(JSON.parse(e.data) as T);
-        } catch {
-          console.warn(`Invalid ${name} event received`);
-        }
-      });
-    }
+    const connect = () => {
+      if (disposed) return;
+      if (reconnectTimer !== undefined) {
+        window.clearTimeout(reconnectTimer);
+        reconnectTimer = undefined;
+      }
+      const currentEs = new EventSource('/api/v1/stream');
+      es = currentEs;
 
-    es.onopen = () => {
-      updateConnected(true);
-      if (refreshOnOpen) hydrate();
-      refreshOnOpen = true;
-    };
-    es.onerror = () => {
-      refreshOnOpen = true;
-      updateConnected(false);
-      updateReceivedTick(false);
-      updateStreamError(true);
-    };
-    listen<ProductionStats>('tick', (data) => {
-      tickVersion++;
-      statsStore.set(data);
-      updateReceivedTick(true);
-      updateStreamError(false);
-      updateTickExpired(false);
-      window.clearTimeout(tickTimer);
-      tickTimer = window.setTimeout(() => updateTickExpired(true), LIVE_TIMEOUT_MS);
-    });
-    if (!monitor) {
-      listen<CrateRecord>('crate', (crate) => {
-        crateEvents = mergeRecent([crate], crateEvents, crateId, 100);
-        setCrates((prev) => mergeRecent([crate], prev, crateId, 100));
+      function listen<T>(name: string, consume: (data: T) => void) {
+        currentEs.addEventListener(name, (e: MessageEvent<string>) => {
+          if (disposed || es !== currentEs) return;
+          try {
+            consume(JSON.parse(e.data) as T);
+          } catch {
+            console.warn(`Invalid ${name} event received`);
+          }
+        });
+      }
+
+      currentEs.onopen = () => {
+        if (disposed || es !== currentEs) return;
+        updateConnected(true);
+        if (refreshOnOpen) {
+          setReconnectCount((count) => count + 1);
+          hydrate();
+        }
+        refreshOnOpen = true;
+      };
+      currentEs.onerror = () => {
+        if (disposed || es !== currentEs) return;
+        refreshOnOpen = true;
+        updateConnected(false);
+        updateReceivedTick(false);
+        updateStreamError(true);
+        // EventSource closes permanently on HTTP 502/503 (e.g., nginx during service restart);
+        // schedule a fresh EventSource so recovery never stalls.
+        if (currentEs.readyState === EVENT_SOURCE_CLOSED) {
+          currentEs.close();
+          es = null;
+          if (reconnectTimer === undefined) {
+            reconnectTimer = window.setTimeout(() => {
+              reconnectTimer = undefined;
+              connect();
+            }, SSE_RECONNECT_MS);
+          }
+        }
+      };
+      listen<ProductionStats>('tick', (data) => {
+        tickVersion++;
+        statsStore.set(data);
+        updateReceivedTick(true);
+        updateStreamError(false);
+        updateTickExpired(false);
+        window.clearTimeout(tickTimer);
+        tickTimer = window.setTimeout(() => updateTickExpired(true), LIVE_TIMEOUT_MS);
       });
-      listen<AlertItem>('alert', (alert) => {
-        alertEvents = mergeRecent([alert], alertEvents, alertKey, 50);
-        setAlerts((prev) => mergeRecent([alert], prev, alertKey, 50));
+      if (!monitor) {
+        listen<CrateRecord>('crate', (crate) => {
+          crateEvents = mergeRecent([crate], crateEvents, crateId, 100);
+          setCrates((prev) => mergeRecent([crate], prev, crateId, 100));
+        });
+        listen<AlertItem>('alert', (alert) => {
+          alertEvents = mergeRecent([alert], alertEvents, alertKey, 50);
+          setAlerts((prev) => mergeRecent([alert], prev, alertKey, 50));
+        });
+      }
+      currentEs.addEventListener('reset', () => {
+        if (disposed || es !== currentEs) return;
+        shift++;
+        updateReceivedTick(false);
+        updateTickExpired(false);
+        window.clearTimeout(tickTimer);
+        statsStore.set(null);
+        setCrates([]);
+        setCratesLoaded(false);
+        setAlerts([]);
+        hydrate();
       });
-    }
-    es.addEventListener('reset', () => {
-      shift++;
-      updateReceivedTick(false);
-      updateTickExpired(false);
-      window.clearTimeout(tickTimer);
-      statsStore.set(null);
-      setCrates([]);
-      setCratesLoaded(false);
-      setAlerts([]);
-      hydrate();
-    });
+    };
+
+    connect();
     hydrate();
 
     return () => {
+      disposed = true;
       refresh.current = () => {};
       window.clearTimeout(tickTimer);
-      es.close();
+      if (reconnectTimer !== undefined) window.clearTimeout(reconnectTimer);
+      es?.close();
+      es = null;
       controller.abort();
     };
   }, [monitor, statsStore]);
@@ -453,8 +494,10 @@ export function useSSE({ monitor = false }: { monitor?: boolean; showTelemetry?:
     alerts,
     errors,
     live,
+    connected,
     streamError,
     receivedTick,
+    reconnectCount,
     refreshCrates: useCallback(() => refresh.current('crates'), []),
     retry: useCallback(() => refresh.current(), []),
   };

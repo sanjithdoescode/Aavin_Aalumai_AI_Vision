@@ -207,6 +207,12 @@ describe('statsStore and dashboard memoization', () => {
   });
 
   it('causes zero re-renders of App, Navbar, KpiStrip, QualityControl, and AnimatedCounter across 10 consecutive ticks with identical shift totals', async () => {
+    // Preload lazy NotificationStack and motion features so async import resolution cannot land inside the 10-tick window on slow CI runners.
+    await Promise.all([
+      import('@/components/motion/notification-stack'),
+      import('@/components/motion/motion-provider').then((mod) => mod.loadMotionFeatures()),
+    ]);
+
     // 1. Test App + Navbar with 10 consecutive SSE tick events
     let appCommits = 0;
     let measuringApp = false;
@@ -218,7 +224,7 @@ describe('statsStore and dashboard memoization', () => {
         </Profiler>,
       );
     });
-    await act(async () => { await new Promise((r) => setTimeout(r, 30)); });
+    await act(async () => { await new Promise((r) => setTimeout(r, 80)); });
 
     const es = MockEventSource.instances[0];
     await act(async () => {

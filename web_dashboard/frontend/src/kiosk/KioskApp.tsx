@@ -15,6 +15,7 @@ import {
   type StatsStore,
 } from '../hooks/useSSE';
 import { useCameraFeed } from '../hooks/useCameraFeed';
+import { useKioskAutoReload } from '../hooks/useKioskAutoReload';
 import type { ProductionStats } from '../types';
 
 const verdictStyles = {
@@ -290,9 +291,10 @@ const KioskFooterMetrics = memo(function KioskFooterMetrics({
   );
 });
 
-export function KioskApp() {
-  const { statsStore, live, streamError, receivedTick } = useSSE({ monitor: true });
-  const { unavailable: cameraUnavailable, imageProps } = useCameraFeed();
+export function KioskApp({ reloadPage }: { reloadPage?: () => void } = {}) {
+  const { statsStore, live, connected, streamError, receivedTick, reconnectCount } = useSSE({ monitor: true });
+  const { unavailable: cameraUnavailable, imageProps } = useCameraFeed(reconnectCount);
+  useKioskAutoReload({ live, connected, streamError, reconnectCount, reloadPage });
   const [fullscreen, setFullscreen] = useState(false);
 
   useEffect(() => {
