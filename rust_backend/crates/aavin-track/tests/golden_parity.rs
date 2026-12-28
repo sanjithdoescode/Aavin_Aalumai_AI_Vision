@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use aavin_core::{BgrImage, evaluate_crate_fields};
@@ -305,7 +305,7 @@ fn golden_kalman_split_consensus_and_sequences() {
                 cy_norm: o.cy_norm,
                 conf_sum: o.conf_sum,
             })
-            .collect::<VecDeque<_>>();
+            .collect();
         let got = reg.compute_pass_consensus(&tr, "blue_500", c.error_correction);
         assert_eq!(got.dominant_id, c.expected.dominant_id, "consensus {} dom", c.name);
         assert_eq!(got.stabilized_pkts, c.expected.stabilized_pkts, "consensus {} stab", c.name);

@@ -1,4 +1,7 @@
 use std::collections::{BTreeMap, VecDeque};
+use std::iter::FromIterator;
+use std::ops::{Deref, DerefMut};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -110,16 +113,110 @@ impl MotionAxis {
     }
 }
 
-type ObsSyncSig = (i64, u64, u64, u64);
+static NEXT_OBS_BUFFER_ID: AtomicU64 = AtomicU64::new(1);
 
 #[inline]
-fn obs_sync_sig(obs: &RoiObservation) -> ObsSyncSig {
-    (
-        obs.raw_count,
-        obs.conf_sum.to_bits(),
-        obs.cx_norm.to_bits(),
-        obs.cy_norm.to_bits(),
-    )
+fn next_obs_buffer_id() -> u64 {
+    NEXT_OBS_BUFFER_ID.fetch_add(1, Ordering::Relaxed)
+}
+
+/// `VecDeque<RoiObservation>` wrapper that tracks every external or internal mutable access
+/// in O(1) via `(buffer_id, edit_gen)` so `RoiConsensusAccumulator` never serves stale results
+/// after same-length in-place edits, interior swaps, or variant-map updates.
+#[derive(Debug)]
+pub struct RoiObservationRing {
+    inner: VecDeque<RoiObservation>,
+    buffer_id: u64,
+    edit_gen: u64,
+}
+
+impl RoiObservationRing {
+    pub fn with_capacity(capacity: usize) -> Self {
+        Self {
+            inner: VecDeque::with_capacity(capacity),
+            buffer_id: next_obs_buffer_id(),
+            edit_gen: 0,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn sync_stamp(&self) -> (u64, u64) {
+        (self.buffer_id, self.edit_gen)
+    }
+}
+
+impl Default for RoiObservationRing {
+    fn default() -> Self {
+        Self {
+            inner: VecDeque::new(),
+            buffer_id: next_obs_buffer_id(),
+            edit_gen: 0,
+        }
+    }
+}
+
+impl Clone for RoiObservationRing {
+    fn clone(&self) -> Self {
+        // Assign a fresh `buffer_id` so mutations to one clone cannot collide with another.
+        Self {
+            inner: self.inner.clone(),
+            buffer_id: next_obs_buffer_id(),
+            edit_gen: 0,
+        }
+    }
+}
+
+impl Deref for RoiObservationRing {
+    type Target = VecDeque<RoiObservation>;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.inner
+    }
+}
+
+impl DerefMut for RoiObservationRing {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.edit_gen = self.edit_gen.wrapping_add(1);
+        &mut self.inner
+    }
+}
+
+impl From<VecDeque<RoiObservation>> for RoiObservationRing {
+    fn from(inner: VecDeque<RoiObservation>) -> Self {
+        Self {
+            inner,
+            buffer_id: next_obs_buffer_id(),
+            edit_gen: 0,
+        }
+    }
+}
+
+impl FromIterator<RoiObservation> for RoiObservationRing {
+    fn from_iter<T: IntoIterator<Item = RoiObservation>>(iter: T) -> Self {
+        Self::from(VecDeque::from_iter(iter))
+    }
+}
+
+impl<'a> IntoIterator for &'a RoiObservationRing {
+    type Item = &'a RoiObservation;
+    type IntoIter = std::collections::vec_deque::Iter<'a, RoiObservation>;
+
+    #[inline]
+    fn into_iter(self) -> Self::IntoIter {
+        self.inner.iter()
+    }
+}
+
+impl<'a> IntoIterator for &'a mut RoiObservationRing {
+    type Item = &'a mut RoiObservation;
+    type IntoIter = std::collections::vec_deque::IterMut<'a, RoiObservation>;
+
+    #[inline]
+    fn into_iter(self) -> Self::IntoIter {
+        self.deref_mut().iter_mut()
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -426,9 +523,7 @@ struct RoiConsensusAccumulator {
     next_seq: u64,
     evictions_since_resync: u32,
     synced_axis: MotionAxis,
-    synced_len: usize,
-    synced_front_sig: Option<ObsSyncSig>,
-    synced_back_sig: Option<ObsSyncSig>,
+    synced_stamp: (u64, u64),
 }
 
 impl RoiConsensusAccumulator {
@@ -440,40 +535,32 @@ impl RoiConsensusAccumulator {
             next_seq: 0,
             evictions_since_resync: 0,
             synced_axis: MotionAxis::Auto,
-            synced_len: 0,
-            synced_front_sig: None,
-            synced_back_sig: None,
+            synced_stamp: (0, 0),
         }
     }
 
-    fn clear(&mut self, axis: MotionAxis) {
+    fn clear(&mut self, axis: MotionAxis, ring: &RoiObservationRing) {
         self.all.clear();
         self.core.clear();
         self.extra_variants.clear();
         self.next_seq = 0;
         self.evictions_since_resync = 0;
         self.synced_axis = axis;
-        self.synced_len = 0;
-        self.synced_front_sig = None;
-        self.synced_back_sig = None;
+        self.synced_stamp = ring.sync_stamp();
     }
 
     #[inline]
-    fn is_synced(&self, obs: &VecDeque<RoiObservation>, axis: MotionAxis) -> bool {
-        self.synced_axis == axis
-            && self.synced_len == obs.len()
-            && self.synced_front_sig == obs.front().map(obs_sync_sig)
-            && self.synced_back_sig == obs.back().map(obs_sync_sig)
+    fn is_synced(&self, obs: &RoiObservationRing, axis: MotionAxis) -> bool {
+        self.synced_axis == axis && self.synced_stamp == obs.sync_stamp()
     }
 
-    fn update_sync_meta(&mut self, obs: &VecDeque<RoiObservation>, axis: MotionAxis) {
+    #[inline]
+    fn update_sync_meta(&mut self, obs: &RoiObservationRing, axis: MotionAxis) {
         self.synced_axis = axis;
-        self.synced_len = obs.len();
-        self.synced_front_sig = obs.front().map(obs_sync_sig);
-        self.synced_back_sig = obs.back().map(obs_sync_sig);
+        self.synced_stamp = obs.sync_stamp();
     }
 
-    fn from_observations(obs_deque: &VecDeque<RoiObservation>, axis: MotionAxis) -> Self {
+    fn from_observations(obs_deque: &RoiObservationRing, axis: MotionAxis) -> Self {
         let mut acc = Self::new();
         for (i, obs) in obs_deque.iter().enumerate() {
             let seq = i as u64;
@@ -489,7 +576,7 @@ impl RoiConsensusAccumulator {
 
     fn push_observation(
         &mut self,
-        obs_deque: &mut VecDeque<RoiObservation>,
+        obs_deque: &mut RoiObservationRing,
         new_obs: RoiObservation,
         axis: MotionAxis,
     ) {
@@ -498,7 +585,7 @@ impl RoiConsensusAccumulator {
         }
 
         if obs_deque.len() >= ROI_RING_CAPACITY
-            && let Some(evicted) = obs_deque.pop_front()
+            && let Some(evicted) = obs_deque.inner.pop_front()
         {
             let evicted_seq = self.next_seq.saturating_sub(ROI_RING_CAPACITY as u64);
             let base_seq = evicted_seq + 1;
@@ -508,7 +595,7 @@ impl RoiConsensusAccumulator {
             {
                 self.all.recompute_bucket_best_obs(
                     evicted.raw_count,
-                    obs_deque,
+                    &obs_deque.inner,
                     base_seq,
                     None,
                     &mut self.extra_variants,
@@ -522,7 +609,7 @@ impl RoiConsensusAccumulator {
             {
                 self.core.recompute_bucket_best_obs(
                     evicted.raw_count,
-                    obs_deque,
+                    &obs_deque.inner,
                     base_seq,
                     Some(axis),
                     &mut self.extra_variants,
@@ -539,7 +626,7 @@ impl RoiConsensusAccumulator {
             self.core
                 .add_observation(&new_obs, seq, &mut self.extra_variants);
         }
-        obs_deque.push_back(new_obs);
+        obs_deque.inner.push_back(new_obs);
 
         if self.evictions_since_resync >= FLOAT_RESYNC_INTERVAL {
             self.resync_float_sums(obs_deque, axis);
@@ -631,7 +718,7 @@ pub struct CrateTrackRecord {
     pub variant_history: VecDeque<BTreeMap<String, f64>>,
     pub roi_history: VecDeque<i64>,
     pub roi_variant_history: VecDeque<BTreeMap<String, f64>>,
-    pub roi_observations: VecDeque<RoiObservation>,
+    pub roi_observations: RoiObservationRing,
     pub entry_center: Option<(f64, f64)>,
     pub frames_seen: i64,
     pub frames_in_roi: i64,
@@ -672,7 +759,7 @@ impl CrateTrackRecord {
             variant_history: VecDeque::with_capacity(15),
             roi_history: VecDeque::with_capacity(300),
             roi_variant_history: VecDeque::new(),
-            roi_observations: VecDeque::with_capacity(300),
+            roi_observations: RoiObservationRing::with_capacity(300),
             entry_center: Some(center),
             frames_seen: 1,
             frames_in_roi: 0,
@@ -2063,7 +2150,7 @@ impl CrateAccuracyRegulator {
                         tr.roi_history.clear();
                         tr.roi_variant_history.clear();
                         tr.roi_observations.clear();
-                        tr.consensus_acc.clear(current_axis);
+                        tr.consensus_acc.clear(current_axis, &tr.roi_observations);
                         tr.locked_result = None;
                         tr.pass_confirm_frames = 0;
                         tr.best_snapshot_frame = None;
@@ -2302,7 +2389,8 @@ impl CrateAccuracyRegulator {
                         tr.roi_history.clear();
                         tr.roi_variant_history.clear();
                         tr.roi_observations.clear();
-                        tr.consensus_acc.clear(MotionAxis::from_str(&self.motion_axis));
+                        tr.consensus_acc
+                            .clear(MotionAxis::from_str(&self.motion_axis), &tr.roi_observations);
                         tr.locked_result = None;
                         tr.pass_confirm_frames = 0;
                         tr.best_snapshot_frame = None;
