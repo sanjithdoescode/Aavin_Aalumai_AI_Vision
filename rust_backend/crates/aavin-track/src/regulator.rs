@@ -636,9 +636,11 @@ pub struct CrateTrackRecord {
     pub frames_seen: i64,
     pub frames_in_roi: i64,
     pub consecutive_roi_frames: i64,
+    pub max_consecutive_roi_frames: i64,
     pub frames_since_seen: i64,
     pub in_roi: bool,
     pub entered_center_gate: bool,
+    pub is_stable_locked: bool,
     pub is_edge_clipped: bool,
     pub is_logged: bool,
     pub is_passed_locked: bool,
@@ -675,9 +677,11 @@ impl CrateTrackRecord {
             frames_seen: 1,
             frames_in_roi: 0,
             consecutive_roi_frames: 0,
+            max_consecutive_roi_frames: 0,
             frames_since_seen: 0,
             in_roi: false,
             entered_center_gate: false,
+            is_stable_locked: false,
             is_edge_clipped: false,
             is_logged: false,
             is_passed_locked: false,
@@ -731,7 +735,9 @@ pub struct LoggedOccupancy {
     pub last_seen_step: u64,
     pub last_seen_at: Instant,
     pub entered_center_gate: bool,
+    pub is_stable_locked: bool,
     pub is_passed_locked: bool,
+    pub max_consecutive_roi_frames: i64,
     pub locked_result: Option<LockedResult>,
     pub was_stall: bool,
 }
@@ -842,7 +848,9 @@ impl CrateAccuracyRegulator {
             last_seen_step,
             last_seen_at,
             entered_center_gate: tr.entered_center_gate,
+            is_stable_locked: tr.is_stable_locked,
             is_passed_locked: tr.is_passed_locked,
+            max_consecutive_roi_frames: tr.max_consecutive_roi_frames,
             locked_result: tr.locked_result.clone(),
             was_stall,
         }
@@ -946,6 +954,7 @@ impl CrateAccuracyRegulator {
             }
             if tr.is_passed_locked && tr.compensation_type == "TOLERANCE_PASS" {
                 tr.is_passed_locked = false;
+                tr.is_stable_locked = false;
                 tr.pass_confirm_frames = 0;
                 tr.locked_result = None;
             }
@@ -1366,7 +1375,9 @@ impl CrateAccuracyRegulator {
     pub fn is_track_qualified_for_exit(&self, track: &CrateTrackRecord, min_clean_frames: i64) -> bool {
         !track.is_logged
             && (track.entered_center_gate || track.is_passed_locked)
-            && (track.frames_in_roi >= min_clean_frames || track.is_passed_locked)
+            && (track.is_passed_locked
+                || (track.is_stable_locked
+                    && track.max_consecutive_roi_frames >= min_clean_frames))
             && track.locked_result.is_some()
     }
 
@@ -1559,13 +1570,53 @@ impl CrateAccuracyRegulator {
             return (in_band && !is_clipped && min_span_ok, is_clipped);
         }
 
-        let is_full_frame = is_explicit_box && bw >= 0.72 * fw && bh >= 0.72 * fh;
-        let in_band = cx >= 0.15 * fw && cx <= 0.85 * fw && cy >= 0.15 * fh && cy <= 0.85 * fh;
+        let is_full_frame = Self::is_full_frame_bbox(bbox, img_w, img_h, is_explicit_box);
         if is_full_frame {
+            let in_band = cx >= 0.15 * fw && cx <= 0.85 * fw && cy >= 0.15 * fh && cy <= 0.85 * fh;
             return (in_band, false);
         }
         let is_clipped = clipped_x || clipped_y;
-        (in_band && !is_clipped, is_clipped)
+        let in_band = cx >= roi_margin * fw
+            && cx <= (1.0 - roi_margin) * fw
+            && cy >= roi_margin * fh
+            && cy <= (1.0 - roi_margin) * fh;
+        let min_span_ok = is_explicit_box || (bw >= 0.25 * fw && bh >= 0.25 * fh);
+        (in_band && !is_clipped && min_span_ok, is_clipped)
+    }
+
+    fn is_full_frame_bbox(
+        bbox: [i32; 4],
+        img_w: usize,
+        img_h: usize,
+        is_explicit_box: bool,
+    ) -> bool {
+        if !is_explicit_box || img_w == 0 || img_h == 0 {
+            return false;
+        }
+        let bw = (bbox[2] - bbox[0]).max(1) as f64;
+        let bh = (bbox[3] - bbox[1]).max(1) as f64;
+        bw >= 0.72 * img_w as f64 && bh >= 0.72 * img_h as f64
+    }
+
+    fn is_in_physical_center_band(
+        &self,
+        cx: f64,
+        cy: f64,
+        bbox: [i32; 4],
+        is_explicit_box: bool,
+        img_w: usize,
+        img_h: usize,
+    ) -> bool {
+        let fw = img_w as f64;
+        let fh = img_h as f64;
+        if self.motion_axis == "horizontal" {
+            cx >= 0.26 * fw && cx <= 0.68 * fw
+        } else if self.motion_axis == "vertical" {
+            cy >= 0.26 * fh && cy <= 0.68 * fh
+        } else {
+            Self::is_full_frame_bbox(bbox, img_w, img_h, is_explicit_box)
+                || (cx >= 0.26 * fw && cx <= 0.68 * fw && cy >= 0.26 * fh && cy <= 0.68 * fh)
+        }
     }
 
     fn is_center_crate_rejected_only_by_ref(
@@ -1796,7 +1847,9 @@ impl CrateAccuracyRegulator {
                 {
                     new_tr.is_logged = true;
                     new_tr.entered_center_gate = occ.entered_center_gate;
+                    new_tr.is_stable_locked = occ.is_stable_locked;
                     new_tr.is_passed_locked = occ.is_passed_locked;
+                    new_tr.max_consecutive_roi_frames = occ.max_consecutive_roi_frames;
                     new_tr.locked_result = occ.locked_result;
                     new_tr.entry_center = Some(occ.entry_center);
                     new_tr.velocity = occ.velocity;
@@ -1822,6 +1875,15 @@ impl CrateAccuracyRegulator {
                 cr.variant_counts.iter().map(|(k, &v)| (k.clone(), v as f64)).collect()
             };
 
+            let in_center_band_for_crate = self.is_in_physical_center_band(
+                cx,
+                cy,
+                roi_box,
+                cr.is_explicit_box,
+                img_w,
+                img_h,
+            );
+
             // Pre-compute consensus if needed (borrow checker separation)
             {
                 let current_axis = MotionAxis::from_str(&self.motion_axis);
@@ -1834,6 +1896,8 @@ impl CrateAccuracyRegulator {
                 if in_roi {
                     tr.frames_in_roi += 1;
                     tr.consecutive_roi_frames += 1;
+                    tr.max_consecutive_roi_frames =
+                        tr.max_consecutive_roi_frames.max(tr.consecutive_roi_frames);
                     if !(tr.is_passed_locked && tr.locked_result.is_some()) {
                         push_bounded(&mut tr.variant_history, weighted_variants.clone(), 15);
                         push_bounded(&mut tr.roi_history, raw_pkt_count, ROI_RING_CAPACITY);
@@ -1887,14 +1951,7 @@ impl CrateAccuracyRegulator {
                     }
                     self.roi_span_reject_streak = 0;
                     // Only geometry may establish center-gate entry.
-                    let in_center_band = if self.motion_axis == "horizontal" {
-                        cx >= 0.26 * img_w as f64 && cx <= 0.68 * img_w as f64
-                    } else if self.motion_axis == "vertical" {
-                        cy >= 0.26 * img_h as f64 && cy <= 0.68 * img_h as f64
-                    } else {
-                        true
-                    };
-                    if in_center_band && tr.consecutive_roi_frames >= 3 {
+                    if in_center_band_for_crate && tr.consecutive_roi_frames >= 3 {
                         tr.entered_center_gate = true;
                     }
                 } else {
@@ -1902,6 +1959,8 @@ impl CrateAccuracyRegulator {
                     tr.consecutive_roi_frames = 0;
                     if !tr.entered_center_gate && !tr.is_passed_locked {
                         tr.frames_in_roi = 0;
+                        tr.max_consecutive_roi_frames = 0;
+                        tr.is_stable_locked = false;
                         tr.roi_history.clear();
                         tr.roi_variant_history.clear();
                         tr.roi_observations.clear();
@@ -2004,7 +2063,7 @@ impl CrateAccuracyRegulator {
                 }
 
                 let lock_ready = tr.entered_center_gate
-                    && (tr.consecutive_roi_frames >= 6 || tr.frames_in_roi >= 6);
+                    && (tr.consecutive_roi_frames >= 6 || tr.is_stable_locked);
                 let pass_lock_ready = in_roi
                     && tr.entered_center_gate
                     && consensus.dominant_id != "empty_crate"
@@ -2031,6 +2090,9 @@ impl CrateAccuracyRegulator {
                             regulation_confidence: tr.regulation_confidence,
                             variant_counts: consensus.variant_counts.clone(),
                         });
+                    }
+                    if lock_ready {
+                        tr.is_stable_locked = true;
                     }
                     if pass_lock_ready {
                         tr.is_passed_locked = true;
@@ -2113,17 +2175,10 @@ impl CrateAccuracyRegulator {
             cr.is_passed_locked = tr.is_passed_locked;
             cr.velocity = tr.velocity;
 
-            if self.motion_axis == "horizontal" {
-                let in_band = cx >= 0.26 * img_w as f64 && cx <= 0.68 * img_w as f64;
-                let exiting_with_lock = !tr.in_roi && tr.entered_center_gate && tr.locked_result.is_some();
-                cr.in_center_gate = (in_band && tr.in_roi && tr.consecutive_roi_frames >= 3) || exiting_with_lock;
-            } else if self.motion_axis == "vertical" {
-                let in_band = cy >= 0.26 * img_h as f64 && cy <= 0.68 * img_h as f64;
-                let exiting_with_lock = !tr.in_roi && tr.entered_center_gate && tr.locked_result.is_some();
-                cr.in_center_gate = (in_band && tr.in_roi && tr.consecutive_roi_frames >= 3) || exiting_with_lock;
-            } else {
-                cr.in_center_gate = tr.in_roi && tr.consecutive_roi_frames >= 3;
-            }
+            let exiting_with_lock = !tr.in_roi && tr.entered_center_gate && tr.locked_result.is_some();
+            cr.in_center_gate =
+                (in_center_band_for_crate && tr.in_roi && tr.consecutive_roi_frames >= 3)
+                    || exiting_with_lock;
         }
 
         // Age unmatched tracks and prune disappeared tracks
@@ -2139,6 +2194,8 @@ impl CrateAccuracyRegulator {
                     tr.consecutive_roi_frames = 0;
                     if !tr.entered_center_gate && !tr.is_passed_locked {
                         tr.frames_in_roi = 0;
+                        tr.max_consecutive_roi_frames = 0;
+                        tr.is_stable_locked = false;
                         tr.roi_history.clear();
                         tr.roi_variant_history.clear();
                         tr.roi_observations.clear();

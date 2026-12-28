@@ -175,8 +175,18 @@ fn is_candidate_in_roi(
             in_band && !clipped_y
         }
         MotionAxis::Auto => {
-            let in_band = cx >= 0.15 * fw && cx <= 0.85 * fw && cy >= 0.15 * fh && cy <= 0.85 * fh;
-            in_band && !(clipped_x || clipped_y)
+            let bw = (cb[2] - cb[0]).max(1.0) as f64;
+            let bh = (cb[3] - cb[1]).max(1.0) as f64;
+            let is_full_frame = bw >= 0.72 * fw && bh >= 0.72 * fh;
+            if is_full_frame {
+                cx >= 0.15 * fw && cx <= 0.85 * fw && cy >= 0.15 * fh && cy <= 0.85 * fh
+            } else {
+                let in_band = cx >= roi_margin * fw
+                    && cx <= (1.0 - roi_margin) * fw
+                    && cy >= roi_margin * fh
+                    && cy <= (1.0 - roi_margin) * fh;
+                in_band && !(clipped_x || clipped_y)
+            }
         }
     }
 }

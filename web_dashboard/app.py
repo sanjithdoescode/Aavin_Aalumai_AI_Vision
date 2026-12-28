@@ -1668,9 +1668,11 @@ class CrateTrackRecord:
     frames_seen: int = 0
     frames_in_roi: int = 0
     consecutive_roi_frames: int = 0
+    max_consecutive_roi_frames: int = 0
     frames_since_seen: int = 0
     in_roi: bool = False
     entered_center_gate: bool = False
+    is_stable_locked: bool = False
     is_edge_clipped: bool = False
     is_logged: bool = False
     is_passed_locked: bool = False
@@ -1752,7 +1754,9 @@ class CrateAccuracyRegulator:
             "last_seen_step": int(last_seen_step),
             "last_seen_at": float(last_seen_at),
             "entered_center_gate": bool(tr.entered_center_gate),
+            "is_stable_locked": bool(tr.is_stable_locked),
             "is_passed_locked": bool(tr.is_passed_locked),
+            "max_consecutive_roi_frames": int(tr.max_consecutive_roi_frames),
             "locked_result": dict(lr) if lr else None,
             "was_stall": bool(was_stall),
         }
@@ -1811,6 +1815,7 @@ class CrateAccuracyRegulator:
                 continue
             if tr.is_passed_locked and tr.compensation_type == "TOLERANCE_PASS":
                 tr.is_passed_locked = False
+                tr.is_stable_locked = False
                 tr.pass_confirm_frames = 0
                 tr.locked_result = None
 
@@ -1996,7 +2001,10 @@ class CrateAccuracyRegulator:
         return (
             not track.is_logged
             and (track.entered_center_gate or track.is_passed_locked)
-            and (track.frames_in_roi >= min_clean_frames or track.is_passed_locked)
+            and (
+                track.is_passed_locked
+                or (track.is_stable_locked and track.max_consecutive_roi_frames >= min_clean_frames)
+            )
             and track.locked_result is not None
         )
 
@@ -2157,14 +2165,43 @@ class CrateAccuracyRegulator:
             return (in_band and not is_clipped and min_span_ok), is_clipped
 
         # Axis unknown / static photo: allow full-frame centered photos only when explicit box
-        is_full_frame = is_explicit_box and (bw >= 0.72 * img_w) and (bh >= 0.72 * img_h)
+        is_full_frame = self._is_full_frame_bbox(bbox, img_w, img_h, is_explicit_box=is_explicit_box)
         if is_full_frame:
             in_band = (0.15 * img_w <= cx <= 0.85 * img_w) and (0.15 * img_h <= cy <= 0.85 * img_h)
             return in_band, False
 
         is_clipped = clipped_x or clipped_y
-        in_band = (0.15 * img_w <= cx <= 0.85 * img_w) and (0.15 * img_h <= cy <= 0.85 * img_h)
-        return (in_band and not is_clipped), is_clipped
+        in_band = (
+            roi_margin * img_w <= cx <= (1.0 - roi_margin) * img_w
+            and roi_margin * img_h <= cy <= (1.0 - roi_margin) * img_h
+        )
+        min_span_ok = is_explicit_box or (bw >= 0.25 * img_w and bh >= 0.25 * img_h)
+        return (in_band and not is_clipped and min_span_ok), is_clipped
+
+    @staticmethod
+    def _is_full_frame_bbox(bbox: List[int], img_w: int, img_h: int, is_explicit_box: bool = True) -> bool:
+        if not is_explicit_box or img_w <= 0 or img_h <= 0:
+            return False
+        bw = max(1, bbox[2] - bbox[0])
+        bh = max(1, bbox[3] - bbox[1])
+        return bw >= 0.72 * img_w and bh >= 0.72 * img_h
+
+    def _is_in_physical_center_band(
+        self,
+        cx: float,
+        cy: float,
+        bbox: List[int],
+        is_explicit_box: bool,
+        img_w: int,
+        img_h: int,
+    ) -> bool:
+        if self.motion_axis == "horizontal":
+            return 0.26 * img_w <= cx <= 0.68 * img_w
+        if self.motion_axis == "vertical":
+            return 0.26 * img_h <= cy <= 0.68 * img_h
+        return self._is_full_frame_bbox(bbox, img_w, img_h, is_explicit_box=is_explicit_box) or (
+            0.26 * img_w <= cx <= 0.68 * img_w and 0.26 * img_h <= cy <= 0.68 * img_h
+        )
 
     def _is_center_crate_rejected_only_by_ref(
         self,
@@ -2372,7 +2409,9 @@ class CrateAccuracyRegulator:
                     self.logged_occupancy = deque(occ_list, maxlen=32)
                     track.is_logged = True
                     track.entered_center_gate = bool(occ["entered_center_gate"])
+                    track.is_stable_locked = bool(occ.get("is_stable_locked", False))
                     track.is_passed_locked = bool(occ["is_passed_locked"])
+                    track.max_consecutive_roi_frames = int(occ.get("max_consecutive_roi_frames", 0))
                     track.locked_result = occ["locked_result"]
                     track.entry_center = tuple(occ["entry_center"])
                     track.velocity = tuple(occ["velocity"])
@@ -2380,12 +2419,16 @@ class CrateAccuracyRegulator:
                 matched_track_ids.add(tid)
 
             roi_box = crate.get("raw_bbox", c_box)
+            is_explicit = bool(crate.get("is_explicit_box", True))
             in_roi, is_clipped = self._is_crate_in_roi(
                 roi_box,
                 img_w,
                 img_h,
-                is_explicit_box=bool(crate.get("is_explicit_box", True)),
+                is_explicit_box=is_explicit,
                 roi_margin=roi_margin,
+            )
+            in_center_band_for_crate = self._is_in_physical_center_band(
+                cx, cy, roi_box, is_explicit, img_w, img_h
             )
             track.in_roi = in_roi
             track.is_edge_clipped = is_clipped
@@ -2402,6 +2445,9 @@ class CrateAccuracyRegulator:
             if in_roi:
                 track.frames_in_roi += 1
                 track.consecutive_roi_frames += 1
+                track.max_consecutive_roi_frames = max(
+                    track.max_consecutive_roi_frames, track.consecutive_roi_frames
+                )
                 if not (track.is_passed_locked and track.locked_result is not None):
                     track.roi_history.append(raw_pkt_count)
                     track.roi_variant_history.append(weighted_variants)
@@ -2444,19 +2490,15 @@ class CrateAccuracyRegulator:
                         self.ref_crate_h = float(np.median(self._ref_h_samples))
                 self._roi_span_reject_streak = 0
                 # Only geometry may establish center-gate entry.
-                if self.motion_axis == "horizontal":
-                    in_center_band = (0.26 * img_w <= cx <= 0.68 * img_w)
-                elif self.motion_axis == "vertical":
-                    in_center_band = (0.26 * img_h <= cy <= 0.68 * img_h)
-                else:
-                    in_center_band = True
-                if in_center_band and track.consecutive_roi_frames >= 3:
+                if in_center_band_for_crate and track.consecutive_roi_frames >= 3:
                     track.entered_center_gate = True
             else:
                 track.consecutive_roi_frames = 0
                 # If crate flickered at entry edge before ever reaching center gate, clear partial ROI history
                 if not track.entered_center_gate and not track.is_passed_locked:
                     track.frames_in_roi = 0
+                    track.max_consecutive_roi_frames = 0
+                    track.is_stable_locked = False
                     track.roi_history.clear()
                     track.roi_variant_history.clear()
                     track.roi_observations.clear()
@@ -2533,7 +2575,9 @@ class CrateAccuracyRegulator:
                 elif in_roi:
                     track.pass_confirm_frames = max(0, track.pass_confirm_frames - 1)
 
-                lock_ready = track.entered_center_gate and (track.consecutive_roi_frames >= 6 or track.frames_in_roi >= 6)
+                lock_ready = track.entered_center_gate and (
+                    track.consecutive_roi_frames >= 6 or track.is_stable_locked
+                )
                 pass_lock_ready = (
                     in_roi
                     and track.entered_center_gate
@@ -2557,6 +2601,8 @@ class CrateAccuracyRegulator:
                         "regulation_confidence": track.regulation_confidence,
                         "variant_counts": dict(consensus["variant_counts"]),
                     }
+                    if lock_ready:
+                        track.is_stable_locked = True
                     if pass_lock_ready:
                         track.is_passed_locked = True
 
@@ -2630,16 +2676,11 @@ class CrateAccuracyRegulator:
             crate["velocity"] = track.velocity
 
             # Center-gate readiness: on moving belts wait until well centered with consecutive clean ROI frames
-            if self.motion_axis == "horizontal":
-                in_band = (0.26 * img_w <= cx <= 0.68 * img_w)
-                exiting_with_lock = (not track.in_roi) and track.entered_center_gate and (track.locked_result is not None)
-                crate["in_center_gate"] = bool((in_band and track.in_roi and track.consecutive_roi_frames >= 3) or exiting_with_lock)
-            elif self.motion_axis == "vertical":
-                in_band = (0.26 * img_h <= cy <= 0.68 * img_h)
-                exiting_with_lock = (not track.in_roi) and track.entered_center_gate and (track.locked_result is not None)
-                crate["in_center_gate"] = bool((in_band and track.in_roi and track.consecutive_roi_frames >= 3) or exiting_with_lock)
-            else:
-                crate["in_center_gate"] = bool(track.in_roi and track.consecutive_roi_frames >= 3)
+            exiting_with_lock = (not track.in_roi) and track.entered_center_gate and (track.locked_result is not None)
+            crate["in_center_gate"] = bool(
+                (in_center_band_for_crate and track.in_roi and track.consecutive_roi_frames >= 3)
+                or exiting_with_lock
+            )
 
         # Age unmatched tracks and prune disappeared tracks (promoting qualified exits before deletion)
         for tid in list(self.tracks.keys()):
@@ -2650,6 +2691,8 @@ class CrateAccuracyRegulator:
                 tr.consecutive_roi_frames = 0
                 if not tr.entered_center_gate and not tr.is_passed_locked:
                     tr.frames_in_roi = 0
+                    tr.max_consecutive_roi_frames = 0
+                    tr.is_stable_locked = False
                     tr.roi_history.clear()
                     tr.roi_variant_history.clear()
                     tr.roi_observations.clear()
