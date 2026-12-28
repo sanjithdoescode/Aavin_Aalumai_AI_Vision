@@ -156,6 +156,11 @@ async fn full_react_api_contract_sse_mjpeg_and_unix_socket() {
 
     let (h, _) = http_get(port, "/monitor").await;
     assert!(h.starts_with("HTTP/1.1 200 OK"), "{h}");
+    assert!(
+        h.to_ascii_lowercase()
+            .contains("cache-control: no-cache, no-store, must-revalidate"),
+        "{h}"
+    );
 
     let (h, _) = http_get(port, "/quality").await;
     assert!(h.starts_with("HTTP/1.1 200 OK"), "{h}");
@@ -178,7 +183,20 @@ async fn full_react_api_contract_sse_mjpeg_and_unix_socket() {
         );
     }
 
-    // 2. /healthz, /api/v1/diagnostics (requires auth), /api/stats, /api/cameras
+    // 2. /livez, /healthz, /api/v1/diagnostics (requires auth), /api/stats, /api/cameras
+    let (lh1, lb1) = http_get(port, "/livez").await;
+    assert!(lh1.starts_with("HTTP/1.1 200 OK"), "{lh1}");
+    assert!(lh1.to_ascii_lowercase().contains("cache-control: no-store"), "{lh1}");
+    let live1: serde_json::Value = serde_json::from_slice(&lb1).unwrap();
+    assert_eq!(live1["live"], true);
+    let boot_id_1 = live1["boot_id"].as_str().expect("livez boot_id string");
+    assert!(boot_id_1.len() >= 16, "expected >=16-char boot_id, got {boot_id_1}");
+
+    let (lh2, lb2) = http_get(port, "/livez").await;
+    assert!(lh2.starts_with("HTTP/1.1 200 OK"), "{lh2}");
+    let live2: serde_json::Value = serde_json::from_slice(&lb2).unwrap();
+    assert_eq!(live2["boot_id"].as_str(), Some(boot_id_1));
+
     let token = state.api_token().to_string();
     let (h, b) = http_get(port, "/healthz").await;
     assert!(h.starts_with("HTTP/1.1 200 OK"), "{h}");
