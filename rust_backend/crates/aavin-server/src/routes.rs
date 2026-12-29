@@ -109,6 +109,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             "/api/outbox/quarantine/{crate_id}/resolve",
             post(resolve_quarantined_outbox),
         )
+        .route(
+            "/api/outbox/unresolved/{crate_id}/resolve",
+            post(resolve_unresolved_outbox),
+        )
         .route("/api/logs/hierarchy", get(logs_hierarchy))
         .route("/api/logs/records", get(logs_records))
         .route("/api/logs/export", get(logs_export))
@@ -1894,6 +1898,87 @@ async fn resolve_quarantined_outbox(
         .into_response()
 }
 
+async fn resolve_unresolved_outbox(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath(crate_id): AxumPath<String>,
+    body: axum::Json<ResolveQuarantineBody>,
+) -> Response {
+    if let Err(resp) = require_operator_write_auth(&state, &headers) {
+        return resp;
+    }
+    let action = body.action.trim().to_ascii_lowercase();
+    if action == "replay" {
+        let repaired_json = body.0.record_json;
+        let Ok((crate_id, res)) = tokio::task::spawn_blocking(move || {
+            let res = state.replay_unresolved_entry(&crate_id, repaired_json.as_deref());
+            (crate_id, res)
+        })
+        .await
+        else {
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        };
+        return match res {
+            Ok(()) => axum::Json(
+                serde_json::json!({"success": true, "action": "replayed", "crate_id": crate_id}),
+            )
+            .into_response(),
+            Err(e) => {
+                let msg = e.to_string();
+                let status = if msg.contains("inspection journal full") {
+                    StatusCode::SERVICE_UNAVAILABLE
+                } else {
+                    StatusCode::BAD_REQUEST
+                };
+                (
+                    status,
+                    axum::Json(serde_json::json!({"success": false, "message": msg})),
+                )
+                    .into_response()
+            }
+        };
+    }
+    if action == "acknowledge_unresolved" {
+        let note = body
+            .0
+            .note
+            .unwrap_or_else(|| "operator acknowledged unresolved exit".to_string());
+        let Ok((crate_id, res)) = tokio::task::spawn_blocking(move || {
+            let res = state.outbox.acknowledge_unresolved_exit(&crate_id, &note);
+            if res.is_ok() {
+                state.add_alert(
+                    format!("Operator acknowledged unresolved exit {crate_id}"),
+                    "warn",
+                    Some(&crate_id),
+                );
+            }
+            (crate_id, res)
+        })
+        .await
+        else {
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        };
+        return match res {
+            Ok(()) => axum::Json(serde_json::json!({
+                "success": true,
+                "action": "acknowledged_unresolved",
+                "crate_id": crate_id
+            }))
+            .into_response(),
+            Err(e) => (
+                StatusCode::NOT_FOUND,
+                axum::Json(serde_json::json!({"success": false, "message": e.to_string()})),
+            )
+                .into_response(),
+        };
+    }
+    (
+        StatusCode::BAD_REQUEST,
+        axum::Json(serde_json::json!({"success": false, "message": "Invalid resolution action"})),
+    )
+        .into_response()
+}
+
 async fn logs_hierarchy(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
     if let Err(resp) = require_operator_auth(&state, &headers) {
         return resp;
@@ -2044,19 +2129,22 @@ async fn export_csv(State(state): State<Arc<AppState>>, headers: HeaderMap) -> R
         .unwrap_or_else(|e| e.into_inner())
         .shift_id;
     let db = state.db.clone();
-    let max_id = tokio::task::spawn_blocking(move || db.max_crate_rowid(Some(shift_id)))
-        .await
-        .ok()
-        .and_then(|r| r.ok())
-        .flatten();
+    let max_id =
+        match tokio::task::spawn_blocking(move || db.max_crate_rowid(Some(shift_id))).await {
+            Ok(Ok(max_id)) => max_id,
+            Ok(Err(_)) | Err(_) => {
+                return (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "Audit database unavailable for CSV export.",
+                )
+                    .into_response();
+            }
+        };
 
     let filename = format!("aavin_audit_{}.csv", Local::now().format("%Y%m%d"));
     let Some(max_id) = max_id else {
-        let flat_csv = state.cfg.logs_dir.join("audit_log.csv");
-        return match stream_csv_file_response(&flat_csv, &filename, permit).await {
-            Ok(resp) => resp,
-            Err(()) => (StatusCode::NOT_FOUND, "No audit logs available yet.").into_response(),
-        };
+        drop(permit);
+        return (StatusCode::NOT_FOUND, "No audit logs available yet.").into_response();
     };
 
     let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(4);

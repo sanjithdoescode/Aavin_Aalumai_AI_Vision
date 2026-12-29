@@ -10,10 +10,11 @@ use aavin_core::{
     ProductionStats, ShiftTotalsUpdate, default_booth_state, default_variant_counts, py_round,
 };
 use aavin_store::{
-    AsyncSnapshotWriter, DataDirLock, InspectionOutbox, OUTBOX_CAPACITY, OUTBOX_WARN_THRESHOLD,
-    OutboxFrame, PendingOutboxEntry, ProductionDB, SnapshotBatchItem, SnapshotEncoder,
-    SnapshotPayload, append_crate_to_shift_log, classify_shift_now, reconcile_db_to_shift_logs,
-    reconcile_db_to_shift_logs_scoped,
+    AsyncSnapshotWriter, DEFAULT_SHUTDOWN_SQL_SAFETY_MARGIN, DataDirLock, InspectionOutbox,
+    OUTBOX_CAPACITY, OUTBOX_WARN_THRESHOLD, OutboxFrame, PendingOutboxEntry, ProductionDB,
+    ShutdownControl, SnapshotBatchItem, SnapshotEncoder, SnapshotPayload, UnresolvedFallbackEntry,
+    append_crate_to_shift_log, classify_shift_now, reconcile_db_to_shift_logs,
+    reconcile_db_to_shift_logs_scoped, sync_dir_best_effort,
 };
 use aavin_video::{JpegStreamHub, check_gstreamer_capabilities, get_gst_diagnostics, mask_rtsp_url};
 use anyhow::Result;
@@ -295,6 +296,19 @@ enum StagingItem {
     Compressed(PendingOutboxEntry),
 }
 
+enum StagingFlushErr {
+    Compress(anyhow::Error),
+    Outbox(anyhow::Error),
+}
+
+impl StagingFlushErr {
+    fn into_anyhow(self) -> anyhow::Error {
+        match self {
+            Self::Compress(e) | Self::Outbox(e) => e,
+        }
+    }
+}
+
 struct StagingQueue {
     items: VecDeque<StagingItem>,
     inflight_count: usize,
@@ -459,7 +473,9 @@ pub struct AppState {
     alert_tx: Mutex<Option<Sender<AlertCmd>>>,
     alert_dropped: AtomicU64,
     alert_writer_handle: Mutex<Option<JoinHandle<()>>>,
+    alert_done: Arc<(Mutex<bool>, Condvar)>,
     pub shutdown_admission_failed: AtomicBool,
+    shutdown_ctrl: Arc<ShutdownControl>,
     quiesce_state: Mutex<QuiesceState>,
     quiesce_cv: Condvar,
     pub auth: OperatorAuth,
@@ -506,7 +522,26 @@ impl AppState {
         std::fs::create_dir_all(&cfg.logs_dir)?;
 
         let data_lock = DataDirLock::acquire(&cfg.data_dir)?;
-        let db = ProductionDB::open(&cfg.db_path)?;
+        let shutdown_ctrl = ShutdownControl::new();
+        let db = ProductionDB::open_with_shutdown(&cfg.db_path, Arc::clone(&shutdown_ctrl))?;
+        let outbox =
+            InspectionOutbox::open_with_shutdown(&cfg.data_dir, Arc::clone(&shutdown_ctrl))?;
+        let fallback_reconcile = outbox.reconcile_unresolved_jsonl(
+            &cfg.data_dir.join("unresolved_exits.jsonl"),
+            |ids| {
+                let found = db.get_crates_by_ids(ids)?;
+                Ok(found.into_keys().collect())
+            },
+        )?;
+        if fallback_reconcile.imported > 0 || fallback_reconcile.corrupt > 0 {
+            eprintln!(
+                "[Startup Fallback Reconcile]: imported={} already_present={} corrupt={} unresolved_total={}",
+                fallback_reconcile.imported,
+                fallback_reconcile.already_present,
+                fallback_reconcile.corrupt,
+                outbox.unresolved_count()
+            );
+        }
         let mut startup_csv_reconcile_failed = false;
         if let Err(e) = reconcile_db_to_shift_logs(&cfg.logs_dir, &db, None) {
             startup_csv_reconcile_failed = true;
@@ -517,7 +552,17 @@ impl AppState {
         let shift = db.get_or_create_active_shift(&def_cv, &def_v)?;
         let booth = db.get_or_init_booth(&default_booth_state())?;
         let recent_crates_vec = db.get_recent_crates(shift.shift_id, RECENT_CRATES_CAP)?;
-        let recent_alerts_vec = db.get_recent_alerts(shift.shift_id, RECENT_ALERTS_CAP)?;
+        let mut recent_alerts_vec = db.get_recent_alerts(shift.shift_id, RECENT_ALERTS_CAP)?;
+        if fallback_reconcile.imported > 0 || fallback_reconcile.corrupt > 0 {
+            let msg = format!(
+                "Recovered {} unresolved shutdown fallback exit(s) on startup — review required",
+                fallback_reconcile.imported
+            );
+            recent_alerts_vec.insert(0, Self::make_alert(msg, "defect", None));
+            if recent_alerts_vec.len() > RECENT_ALERTS_CAP {
+                recent_alerts_vec.truncate(RECENT_ALERTS_CAP);
+            }
+        }
         let saved_ec = db.get_setting("error_correction_enabled")?;
         let saved_strict = db.get_setting("strict_counting")?;
         let saved_roi = db.get_setting("roi_margin")?;
@@ -606,10 +651,22 @@ impl AppState {
         let (worker_cmd_tx, worker_cmd_rx) = bounded::<WorkerCmd>(64);
 
         let db_for_alerts = db.clone();
+        let alert_ctrl = Arc::clone(&shutdown_ctrl);
+        let alert_done = Arc::new((Mutex::new(false), Condvar::new()));
+        let alert_done_worker = Arc::clone(&alert_done);
         let (alert_tx, alert_rx) = bounded::<AlertCmd>(ALERT_QUEUE_CAPACITY);
         let alert_writer_handle = std::thread::Builder::new()
             .name("AavinAlertWriter".into())
             .spawn(move || {
+                struct SignalDone(Arc<(Mutex<bool>, Condvar)>);
+                impl Drop for SignalDone {
+                    fn drop(&mut self) {
+                        let mut g = self.0.0.lock().unwrap_or_else(|e| e.into_inner());
+                        *g = true;
+                        self.0.1.notify_all();
+                    }
+                }
+                let _done_signal = SignalDone(alert_done_worker);
                 while let Ok(cmd) = alert_rx.recv() {
                     match cmd {
                         AlertCmd::Write {
@@ -632,10 +689,19 @@ impl AppState {
                                         created_at,
                                         alert,
                                     } => {
+                                        if alert_ctrl
+                                            .remaining_sql_budget(DEFAULT_SHUTDOWN_SQL_SAFETY_MARGIN)
+                                            .is_zero()
+                                        {
+                                            break;
+                                        }
                                         if let Err(e) =
                                             db_for_alerts.insert_alert_at(shift_id, &created_at, &alert)
                                         {
                                             eprintln!("[DB Alert Note]: {e}");
+                                            if alert_ctrl.is_shutting_down() {
+                                                break;
+                                            }
                                         }
                                     }
                                     AlertCmd::Flush(ack) => {
@@ -651,8 +717,9 @@ impl AppState {
             })?;
 
         Ok(Arc::new(Self {
-            outbox: InspectionOutbox::open(&cfg.data_dir)?,
+            outbox,
             _data_lock: data_lock,
+            shutdown_ctrl,
             admission: Mutex::new(()),
             capacity_lock: Mutex::new(()),
             reset_lock: Mutex::new(()),
@@ -684,6 +751,7 @@ impl AppState {
             alert_tx: Mutex::new(Some(alert_tx)),
             alert_dropped: AtomicU64::new(0),
             alert_writer_handle: Mutex::new(Some(alert_writer_handle)),
+            alert_done,
             shutdown_admission_failed: AtomicBool::new(false),
             quiesce_state: Mutex::new(QuiesceState {
                 requested: false,
@@ -898,8 +966,22 @@ impl AppState {
         eligible || self.effective_allow_replay_persistence()
     }
 
+    /// Anchor the monotonic stop deadline so SQLite busy handlers and shutdown
+    /// persistence flushes never overrun the systemd stop budget.
+    pub fn set_shutdown_deadline(&self, deadline: Instant) {
+        self.shutdown_ctrl.set_deadline(deadline);
+        self.shutting_down.store(true, Ordering::Release);
+    }
+
+    pub fn remaining_sql_shutdown_budget(&self) -> Duration {
+        self.shutdown_ctrl
+            .remaining_sql_budget(DEFAULT_SHUTDOWN_SQL_SAFETY_MARGIN)
+    }
+
     /// Signal SSE/MJPEG streams and pipeline workers to terminate promptly.
     pub fn request_shutdown(&self) {
+        self.shutdown_ctrl
+            .mark_shutting_down(crate::shutdown::DEFAULT_STOP_BUDGET);
         self.shutting_down.store(true, Ordering::Release);
         {
             let mut qs = self.quiesce_state.lock().unwrap_or_else(|e| e.into_inner());
@@ -964,6 +1046,39 @@ impl AppState {
             .iter()
             .filter_map(|&(sid, tid)| (sid == session_id).then_some(tid))
             .collect()
+    }
+
+    pub fn replay_unresolved_entry(&self, crate_id: &str, repaired_json: Option<&str>) -> Result<()> {
+        let reserve_guard = {
+            let _admit = self.admission.lock().unwrap_or_else(|e| e.into_inner());
+            let _cap = self.capacity_lock.lock().unwrap_or_else(|e| e.into_inner());
+            let used = self
+                .outbox
+                .depth()
+                .saturating_add(self.staging_pending.load(Ordering::Acquire))
+                .saturating_add(self.replay_reserved.load(Ordering::Acquire));
+            anyhow::ensure!(used < OUTBOX_CAPACITY, "inspection journal full");
+            self.replay_reserved.fetch_add(1, Ordering::AcqRel);
+            ReplayReserveGuard(self, true)
+        };
+        let mut released = false;
+        let res = self
+            .outbox
+            .replay_unresolved_exit_with(crate_id, repaired_json, |apply_depth| {
+                let _cap = self.capacity_lock.lock().unwrap_or_else(|e| e.into_inner());
+                apply_depth();
+                let prev = self.replay_reserved.load(Ordering::Acquire);
+                self.replay_reserved
+                    .store(prev.saturating_sub(1), Ordering::Release);
+                released = true;
+            });
+        if released {
+            std::mem::forget(reserve_guard);
+        }
+        if res.is_ok() {
+            self.wake_persistence_worker();
+        }
+        res
     }
 
     /// Coordinate replay capacity against in-memory staging and reservations under `self.admission`
@@ -1094,13 +1209,36 @@ impl AppState {
     pub fn shutdown_alert_writer(&self, timeout: Duration) {
         let tx_opt = self.alert_tx.lock().unwrap_or_else(|e| e.into_inner()).take();
         if let Some(tx) = tx_opt {
-            let _ = tx.send_timeout(AlertCmd::Shutdown, timeout);
+            let _ = tx.send_timeout(AlertCmd::Shutdown, timeout.min(Duration::from_millis(100)));
         }
-        if let Some(handle) = self
-            .alert_writer_handle
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take()
+        let deadline = Instant::now() + timeout;
+        let done = {
+            let mut guard = self.alert_done.0.lock().unwrap_or_else(|e| e.into_inner());
+            while !*guard {
+                let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                    break;
+                };
+                if rem.is_zero() {
+                    break;
+                }
+                let (next_g, wait_res) = self
+                    .alert_done
+                    .1
+                    .wait_timeout(guard, rem)
+                    .unwrap_or_else(|e| e.into_inner());
+                guard = next_g;
+                if wait_res.timed_out() {
+                    break;
+                }
+            }
+            *guard
+        };
+        if done
+            && let Some(handle) = self
+                .alert_writer_handle
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take()
         {
             let _ = handle.join();
         }
@@ -1749,6 +1887,76 @@ impl AppState {
         Ok(AdmissionOutcome::Admitted(Box::new(rec)))
     }
 
+    fn write_unresolved_records_batch(
+        &self,
+        entries: &[UnresolvedFallbackEntry],
+    ) -> Result<()> {
+        if entries.is_empty() {
+            return Ok(());
+        }
+        self.shutdown_admission_failed.store(true, Ordering::Release);
+        self.journal_blocked.store(true, Ordering::Release);
+
+        // Step 1: Write & fsync the independent emergency JSONL journal FIRST so
+        // accepted exits reach durable storage immediately even when SQLite is locked.
+        let jsonl = self.cfg.data_dir.join("unresolved_exits.jsonl");
+        let jsonl_res: Result<()> = (|| {
+            if let Ok(meta) = std::fs::symlink_metadata(&jsonl)
+                && meta.file_type().is_symlink()
+            {
+                anyhow::bail!("refusing symlink fallback file {}", jsonl.display());
+            }
+            let file = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&jsonl)?;
+            let mut writer = std::io::BufWriter::new(&file);
+            for entry in entries {
+                let line = serde_json::to_string(&serde_json::json!({
+                    "crate_id": entry.crate_id,
+                    "shift_id": entry.shift_id,
+                    "observed": entry.observed.to_rfc3339(),
+                    "reason": entry.reason,
+                    "record": entry.record,
+                }))?;
+                writeln!(writer, "{line}")?;
+            }
+            writer.flush()?;
+            file.sync_all()?;
+            sync_dir_best_effort(&self.cfg.data_dir)?;
+            Ok(())
+        })();
+        if let Err(ref e) = jsonl_res {
+            eprintln!("[CRITICAL] Failed writing/syncing unresolved_exits.jsonl: {e:#}");
+        }
+
+        // Step 2: Best-effort batch insert into SQLite unresolved_exits only when SQL budget
+        // allows (bounded by shutdown_ctrl's busy_handler to <= 250ms).
+        let sql_budget = self.remaining_sql_shutdown_budget();
+        let db_res = if !self.shutdown_ctrl.is_shutting_down() || sql_budget >= Duration::from_millis(25) {
+            self.outbox.record_unresolved_exits_batch(entries).map(|_| ())
+        } else {
+            Err(anyhow::anyhow!(
+                "skipped unresolved_exits SQLite write near stop deadline; preserved in unresolved_exits.jsonl"
+            ))
+        };
+        if let Err(ref e) = db_res {
+            eprintln!("[CRITICAL] Failed writing unresolved_exits DB table: {e:#}");
+        }
+
+        for entry in entries {
+            self.add_alert(
+                format!("Unresolved exit {} stored for manual review", entry.crate_id),
+                "defect",
+                Some(&entry.crate_id),
+            );
+        }
+
+        jsonl_res?;
+        let _ = db_res;
+        Ok(())
+    }
+
     fn write_unresolved_record(
         &self,
         crate_id: &str,
@@ -1757,31 +1965,40 @@ impl AppState {
         rec: &CrateRecord,
         reason: &str,
     ) {
-        self.shutdown_admission_failed.store(true, Ordering::Release);
-        self.journal_blocked.store(true, Ordering::Release);
-        if let Err(e) = self
-            .outbox
-            .record_unresolved_exit(crate_id, shift_id, observed, rec, reason)
-        {
-            eprintln!("[CRITICAL] Failed writing unresolved_exits DB table for {crate_id}: {e:#}");
+        let entry = UnresolvedFallbackEntry {
+            crate_id: crate_id.to_string(),
+            shift_id,
+            observed,
+            reason: reason.to_string(),
+            record: rec.clone(),
+        };
+        if let Err(e) = self.write_unresolved_records_batch(&[entry]) {
+            let mut err_slot = self
+                .shutdown_flush_error
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if err_slot.is_none() {
+                *err_slot = Some(format!("Emergency unresolved fallback write failed: {e:#}"));
+            }
         }
-        let jsonl = self.cfg.data_dir.join("unresolved_exits.jsonl");
-        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&jsonl)
-            && let Ok(line) = serde_json::to_string(&serde_json::json!({
-                "crate_id": crate_id,
-                "shift_id": shift_id,
-                "observed": observed.to_rfc3339(),
-                "reason": reason,
-                "record": rec,
-            }))
-        {
-            let _ = writeln!(f, "{line}");
-        }
-        self.add_alert(
-            format!("Unresolved exit {crate_id} stored for manual review"),
-            "defect",
-            Some(crate_id),
-        );
+    }
+
+    pub fn record_unresolved_shutdown_exits_batch(
+        &self,
+        items: &[FrozenExit],
+        reason: &str,
+    ) -> Result<()> {
+        let entries: Vec<UnresolvedFallbackEntry> = items
+            .iter()
+            .map(|frozen| UnresolvedFallbackEntry {
+                crate_id: frozen.crate_id.clone(),
+                shift_id: frozen.shift_id,
+                observed: frozen.observed,
+                reason: reason.to_string(),
+                record: Self::build_crate_record_from_frozen(frozen, false),
+            })
+            .collect();
+        self.write_unresolved_records_batch(&entries)
     }
 
     pub fn record_unresolved_shutdown_exit(&self, frozen: &FrozenExit, reason: &str) {
@@ -1915,13 +2132,22 @@ impl AppState {
     pub fn flush_staging_to_outbox(&self) -> Result<usize> {
         if self.worker_active.load(Ordering::Acquire) {
             let (tx, rx) = bounded(1);
+            let wait_cap = if self.shutting_down.load(Ordering::Acquire) {
+                self.remaining_sql_shutdown_budget()
+                    .clamp(Duration::from_millis(25), Duration::from_millis(300))
+            } else {
+                Duration::from_secs(10)
+            };
             if self
                 .worker_cmd_tx
-                .send(WorkerCmd::FlushStaging { reply: tx })
+                .send_timeout(WorkerCmd::FlushStaging { reply: tx }, wait_cap)
                 .is_ok()
-                && let Ok(res) = rx.recv()
+                && let Ok(res) = rx.recv_timeout(wait_cap)
             {
                 return res;
+            }
+            if self.shutting_down.load(Ordering::Acquire) {
+                anyhow::bail!("persistence worker draining under shutdown");
             }
         }
         let _drain = self
@@ -1990,6 +2216,15 @@ impl AppState {
         encoder: &mut Option<SnapshotEncoder>,
         fail_if_outbox_full: bool,
     ) -> Result<usize> {
+        self.flush_staging_impl_detailed(encoder, fail_if_outbox_full)
+            .map_err(|e| e.into_anyhow())
+    }
+
+    fn flush_staging_impl_detailed(
+        &self,
+        encoder: &mut Option<SnapshotEncoder>,
+        fail_if_outbox_full: bool,
+    ) -> std::result::Result<usize, StagingFlushErr> {
         let mut taken: VecDeque<StagingItem> = {
             let _cap = self.capacity_lock.lock().unwrap_or_else(|e| e.into_inner());
             let mut sq = self.staging.lock().unwrap_or_else(|e| e.into_inner());
@@ -2009,7 +2244,9 @@ impl AppState {
             self.journal_blocked.store(true, Ordering::Release);
             self.staging_retries.fetch_add(1, Ordering::Relaxed);
             if fail_if_outbox_full {
-                anyhow::bail!("inspection journal full");
+                return Err(StagingFlushErr::Outbox(anyhow::anyhow!(
+                    "inspection journal full"
+                )));
             }
             return Ok(0);
         }
@@ -2067,7 +2304,7 @@ impl AppState {
                     }
                     self.journal_blocked.store(true, Ordering::Release);
                     self.staging_retries.fetch_add(1, Ordering::Relaxed);
-                    return Err(e);
+                    return Err(StagingFlushErr::Outbox(e));
                 }
             }
         } else {
@@ -2076,7 +2313,7 @@ impl AppState {
 
         if let Some(e) = compress_err {
             self.worker_failed.store(true, Ordering::Release);
-            return Err(e);
+            return Err(StagingFlushErr::Compress(e));
         }
         Ok(pushed_total)
     }
@@ -2084,12 +2321,23 @@ impl AppState {
     fn flush_staging_for_shutdown(&self, encoder: &mut Option<SnapshotEncoder>) -> Result<()> {
         let mut last_err: Option<anyhow::Error> = None;
         while self.staging_depth() > 0 {
-            match self.flush_staging_impl(encoder, true) {
+            if self.shutdown_ctrl.is_shutting_down()
+                && self.remaining_sql_shutdown_budget().is_zero()
+            {
+                last_err = Some(anyhow::anyhow!(
+                    "shutdown SQL budget exhausted before staging could reach pending_inspections.db"
+                ));
+                break;
+            }
+            match self.flush_staging_impl_detailed(encoder, true) {
                 Ok(_) => {
                     last_err = None;
                 }
-                Err(e) => {
-                    if self.outbox.depth() >= OUTBOX_CAPACITY {
+                Err(StagingFlushErr::Outbox(e)) => {
+                    if self.outbox.depth() >= OUTBOX_CAPACITY
+                        && (!self.shutdown_ctrl.is_shutting_down()
+                            || self.remaining_sql_shutdown_budget() >= Duration::from_millis(25))
+                    {
                         match self.drain_batch_progress_direct(PERSISTENCE_DRAIN_BATCH_SIZE, Some(encoder)) {
                             Ok((c, q)) if c > 0 || q > 0 => continue,
                             Ok(_) => {}
@@ -2099,9 +2347,16 @@ impl AppState {
                             }
                         }
                     }
+                    last_err = Some(e);
+                    break;
+                }
+                Err(StagingFlushErr::Compress(e)) => {
                     // On compression error (not journal-full), preserve recoverable RawBgr fallback
-                    // in pending_inspections.db if the outbox has capacity and dimensions are valid.
-                    if self.outbox.depth() < OUTBOX_CAPACITY {
+                    // in pending_inspections.db if the outbox has capacity and SQL budget allows.
+                    if self.outbox.depth() < OUTBOX_CAPACITY
+                        && (!self.shutdown_ctrl.is_shutting_down()
+                            || self.remaining_sql_shutdown_budget() >= Duration::from_millis(25))
+                    {
                         let maybe_front = {
                             let _cap = self.capacity_lock.lock().unwrap_or_else(|e| e.into_inner());
                             let mut sq = self.staging.lock().unwrap_or_else(|e| e.into_inner());
@@ -2186,19 +2441,33 @@ impl AppState {
                 rem
             };
             let msg = format!("{err:#}");
-            for item in remaining {
-                let (shift_id, observed, mut rec) = match item {
-                    StagingItem::Raw(s) => (s.shift_id, s.observed, s.record),
-                    StagingItem::Compressed(c) => (c.shift_id, c.observed, c.record),
-                };
-                rec.snapshot_url.clear();
-                rec.thumbnail_url.clear();
-                self.write_unresolved_record(&rec.crate_id, shift_id, observed, &rec, &msg);
-            }
+            let fallback_entries: Vec<UnresolvedFallbackEntry> = remaining
+                .into_iter()
+                .map(|item| {
+                    let (shift_id, observed, mut rec) = match item {
+                        StagingItem::Raw(s) => (s.shift_id, s.observed, s.record),
+                        StagingItem::Compressed(c) => (c.shift_id, c.observed, c.record),
+                    };
+                    rec.snapshot_url.clear();
+                    rec.thumbnail_url.clear();
+                    UnresolvedFallbackEntry {
+                        crate_id: rec.crate_id.clone(),
+                        shift_id,
+                        observed,
+                        reason: msg.clone(),
+                        record: rec,
+                    }
+                })
+                .collect();
+            let final_msg = if let Err(fb_err) = self.write_unresolved_records_batch(&fallback_entries) {
+                format!("{msg}; emergency fallback write also failed: {fb_err:#}")
+            } else {
+                msg
+            };
             *self
                 .shutdown_flush_error
                 .lock()
-                .unwrap_or_else(|e| e.into_inner()) = Some(msg);
+                .unwrap_or_else(|e| e.into_inner()) = Some(final_msg);
             return Err(err);
         }
         Ok(())
@@ -2261,16 +2530,28 @@ impl AppState {
     pub fn drain_batch(&self, max_batch: usize) -> Result<usize> {
         if self.worker_active.load(Ordering::Acquire) {
             let (tx, rx) = bounded(1);
+            let wait_cap = if self.shutting_down.load(Ordering::Acquire) {
+                self.remaining_sql_shutdown_budget()
+                    .clamp(Duration::from_millis(25), Duration::from_millis(300))
+            } else {
+                Duration::from_secs(10)
+            };
             if self
                 .worker_cmd_tx
-                .send(WorkerCmd::DrainBatch {
-                    max_batch,
-                    reply: tx,
-                })
+                .send_timeout(
+                    WorkerCmd::DrainBatch {
+                        max_batch,
+                        reply: tx,
+                    },
+                    wait_cap,
+                )
                 .is_ok()
-                && let Ok(res) = rx.recv()
+                && let Ok(res) = rx.recv_timeout(wait_cap)
             {
                 return res;
+            }
+            if self.shutting_down.load(Ordering::Acquire) {
+                anyhow::bail!("persistence worker draining under shutdown");
             }
         }
         self.drain_batch_with_progress(max_batch).map(|(c, _)| c)
@@ -2554,10 +2835,23 @@ impl AppState {
         }
 
         while let Ok(cmd) = self.worker_cmd_rx.try_recv() {
-            self.handle_worker_cmd(cmd, &mut encoder);
+            match cmd {
+                WorkerCmd::Wake => {
+                    self.wake_queued.store(false, Ordering::Release);
+                }
+                WorkerCmd::FlushStaging { reply } => {
+                    let _ = reply.send(Err(anyhow::anyhow!("shutting down")));
+                }
+                WorkerCmd::DrainBatch { reply, .. } => {
+                    let _ = reply.send(Err(anyhow::anyhow!("shutting down")));
+                }
+                WorkerCmd::DrainAll { reply } => {
+                    let _ = reply.send(Err(ResetShiftError::Busy("Server shutting down".to_string())));
+                }
+            }
         }
         // Graceful shutdown: drain all remaining in-memory staged exits into pending_inspections.db
-        // or surface failure and write explicit unresolved_exits fallback records.
+        // or surface failure and write explicit sync'd unresolved_exits.jsonl + SQLite fallback records.
         if let Err(e) = self.flush_staging_for_shutdown(&mut encoder) {
             eprintln!("[InspectionWriter Shutdown Flush Error]: {e:#}");
         }

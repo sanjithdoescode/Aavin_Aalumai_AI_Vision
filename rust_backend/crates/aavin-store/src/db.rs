@@ -1,7 +1,6 @@
 use std::collections::BTreeMap;
 use std::ops::{Deref, DerefMut};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -14,7 +13,8 @@ use chrono::Local;
 use crossbeam_channel::{Receiver, Sender, bounded};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params, params_from_iter};
 
-const DEFAULT_BUSY_TIMEOUT_MS: u64 = 5000;
+use crate::{DEFAULT_SHUTDOWN_SQL_SAFETY_MARGIN, ShutdownControl, install_shutdown_busy_handler};
+
 const READER_POOL_SIZE: usize = 4;
 
 #[derive(Debug, Clone)]
@@ -53,14 +53,11 @@ pub struct CsvCrateRow {
 
 struct PooledReader {
     conn: Connection,
-    busy_timeout_ms: u64,
 }
 
 struct ReaderPool {
     tx: Sender<PooledReader>,
     rx: Receiver<PooledReader>,
-    busy_timeout_ms: AtomicU64,
-    size: usize,
 }
 
 struct ReaderGuard<'a> {
@@ -91,74 +88,36 @@ impl Drop for ReaderGuard<'_> {
 }
 
 impl ReaderPool {
-    fn open(db_path: &Path, size: usize, busy_timeout_ms: u64) -> Result<Self> {
+    fn open(db_path: &Path, size: usize, shutdown_ctrl: &Arc<ShutdownControl>) -> Result<Self> {
         let size = size.max(1);
         let (tx, rx) = bounded(size);
         for _ in 0..size {
-            let conn = Connection::open_with_flags(
+            let mut conn = Connection::open_with_flags(
                 db_path,
                 OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
             )
             .with_context(|| format!("open read-only SQLite DB {}", db_path.display()))?;
             conn.pragma_update(None, "query_only", "ON")?;
-            conn.pragma_update(None, "busy_timeout", busy_timeout_ms)?;
-            tx.send(PooledReader {
-                conn,
-                busy_timeout_ms,
-            })
-            .map_err(|_| anyhow::anyhow!("reader pool channel closed during initialization"))?;
+            install_shutdown_busy_handler(
+                &mut conn,
+                Arc::clone(shutdown_ctrl),
+                DEFAULT_SHUTDOWN_SQL_SAFETY_MARGIN,
+            )?;
+            tx.send(PooledReader { conn })
+                .map_err(|_| anyhow::anyhow!("reader pool channel closed during initialization"))?;
         }
-        Ok(Self {
-            tx,
-            rx,
-            busy_timeout_ms: AtomicU64::new(busy_timeout_ms),
-            size,
-        })
+        Ok(Self { tx, rx })
     }
 
     fn acquire(&self) -> Result<ReaderGuard<'_>> {
-        let mut reader = self
+        let reader = self
             .rx
             .recv()
             .map_err(|_| anyhow::anyhow!("reader pool closed"))?;
-        let target_ms = self.busy_timeout_ms.load(Ordering::Acquire);
-        if reader.busy_timeout_ms != target_ms {
-            if let Err(err) = reader.conn.pragma_update(None, "busy_timeout", target_ms) {
-                let _ = self.tx.send(reader);
-                return Err(err.into());
-            }
-            reader.busy_timeout_ms = target_ms;
-        }
         Ok(ReaderGuard {
             pool: self,
             reader: Some(reader),
         })
-    }
-
-    fn set_busy_timeout_ms(&self, ms: u64) -> Result<()> {
-        self.busy_timeout_ms.store(ms, Ordering::Release);
-        let mut drained = Vec::with_capacity(self.size);
-        for _ in 0..self.size {
-            match self.rx.try_recv() {
-                Ok(reader) => drained.push(reader),
-                Err(_) => break,
-            }
-        }
-        let mut first_err: Option<anyhow::Error> = None;
-        for mut reader in drained {
-            if let Err(err) = reader.conn.pragma_update(None, "busy_timeout", ms) {
-                if first_err.is_none() {
-                    first_err = Some(err.into());
-                }
-            } else {
-                reader.busy_timeout_ms = ms;
-            }
-            let _ = self.tx.send(reader);
-        }
-        if let Some(err) = first_err {
-            return Err(err);
-        }
-        Ok(())
     }
 }
 
@@ -168,6 +127,7 @@ pub struct ProductionDB {
     writer: Arc<Mutex<Connection>>,
     readers: Arc<ReaderPool>,
     last_write_ms: Arc<Mutex<f64>>,
+    shutdown_ctrl: Arc<ShutdownControl>,
 }
 
 #[derive(Debug, Clone)]
@@ -180,27 +140,39 @@ pub struct DbCrateCandidate {
 
 impl ProductionDB {
     pub fn open(db_path: impl AsRef<Path>) -> Result<Self> {
+        Self::open_with_shutdown(db_path, ShutdownControl::new())
+    }
+
+    pub fn open_with_shutdown(
+        db_path: impl AsRef<Path>,
+        shutdown_ctrl: Arc<ShutdownControl>,
+    ) -> Result<Self> {
         let db_path = db_path.as_ref().to_path_buf();
         if let Some(parent) = db_path.parent() {
             std::fs::create_dir_all(parent)
                 .with_context(|| format!("create DB dir {}", parent.display()))?;
         }
-        let writer = Connection::open(&db_path)
+        let mut writer = Connection::open(&db_path)
             .with_context(|| format!("open SQLite DB {}", db_path.display()))?;
         // The worker may delete its journal entry immediately after commit.
         // Flush the production WAL before acknowledging the separate outbox.
         writer.execute_batch(
             "PRAGMA journal_mode=WAL;
-             PRAGMA synchronous=FULL;
-             PRAGMA busy_timeout=5000;",
+             PRAGMA synchronous=FULL;",
+        )?;
+        install_shutdown_busy_handler(
+            &mut writer,
+            Arc::clone(&shutdown_ctrl),
+            DEFAULT_SHUTDOWN_SQL_SAFETY_MARGIN,
         )?;
         Self::init_schema_on(&writer)?;
-        let readers = ReaderPool::open(&db_path, READER_POOL_SIZE, DEFAULT_BUSY_TIMEOUT_MS)?;
+        let readers = ReaderPool::open(&db_path, READER_POOL_SIZE, &shutdown_ctrl)?;
         let db = Self {
             db_path,
             writer: Arc::new(Mutex::new(writer)),
             readers: Arc::new(readers),
             last_write_ms: Arc::new(Mutex::new(0.0)),
+            shutdown_ctrl,
         };
         Ok(db)
     }
@@ -209,12 +181,12 @@ impl ProductionDB {
         &self.db_path
     }
 
+    pub fn shutdown_control(&self) -> &Arc<ShutdownControl> {
+        &self.shutdown_ctrl
+    }
+
     pub fn set_busy_timeout_ms(&self, ms: u64) -> Result<()> {
-        {
-            let writer = self.writer.lock().unwrap_or_else(|e| e.into_inner());
-            writer.pragma_update(None, "busy_timeout", ms)?;
-        }
-        self.readers.set_busy_timeout_ms(ms)?;
+        self.shutdown_ctrl.set_default_busy_timeout_ms(ms);
         Ok(())
     }
 
@@ -905,6 +877,7 @@ impl ProductionDB {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
 
     #[test]
     fn writer_and_reader_pool_pragmas_and_busy_timeout_propagation() {
@@ -924,15 +897,15 @@ mod tests {
             let synchronous: i64 = writer
                 .pragma_query_value(None, "synchronous", |r| r.get(0))
                 .unwrap();
-            let timeout: i64 = writer
-                .pragma_query_value(None, "busy_timeout", |r| r.get(0))
-                .unwrap();
             assert_eq!(journal_mode.to_ascii_lowercase(), "wal");
             assert_eq!(synchronous, 2, "PRAGMA synchronous must remain FULL (2)");
-            assert_eq!(timeout, 5000);
+            assert_eq!(
+                db.shutdown_control().remaining_sql_budget(Duration::ZERO),
+                Duration::from_millis(5000)
+            );
         }
 
-        // Hold one reader checked out while updating busy_timeout to verify lazy sync on re-acquire.
+        // Hold one reader checked out while updating busy timeout via ShutdownControl.
         let held_reader = db.readers.acquire().unwrap();
         let query_only: i64 = held_reader
             .pragma_query_value(None, "query_only", |r| r.get(0))
@@ -951,26 +924,58 @@ mod tests {
         db.set_busy_timeout_ms(42).unwrap();
         drop(held_reader);
 
-        // Writer must reflect updated timeout.
+        assert_eq!(
+            db.shutdown_control().remaining_sql_budget(Duration::ZERO),
+            Duration::from_millis(42)
+        );
+
+        // Verify live contention honors the propagated 42ms busy handler bound on the writer.
+        let locker = Connection::open(dir.join("prod.db")).unwrap();
+        locker.execute_batch("BEGIN IMMEDIATE;").unwrap();
+        let t0 = std::time::Instant::now();
         {
             let writer = db.writer.lock().unwrap();
-            let timeout: i64 = writer
-                .pragma_query_value(None, "busy_timeout", |r| r.get(0))
-                .unwrap();
-            assert_eq!(timeout, 42);
+            let err = writer.execute(
+                "INSERT INTO app_settings (key, value, updated_at) VALUES ('k', 'v', 'now')",
+                [],
+            );
+            assert!(err.is_err(), "writer must fail promptly while locked");
         }
+        let elapsed = t0.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(500),
+            "busy_handler waited too long after set_busy_timeout_ms(42): {:?}",
+            elapsed
+        );
 
-        // Every pooled reader (including the one previously checked out) must reflect 42ms.
+        // Also verify shutdown deadline short-circuits even a restored 5000ms default wait.
+        db.set_busy_timeout_ms(5000).unwrap();
+        db.shutdown_control()
+            .set_deadline(std::time::Instant::now() + Duration::from_millis(100));
+        let t1 = std::time::Instant::now();
+        {
+            let writer = db.writer.lock().unwrap();
+            let err = writer.execute(
+                "INSERT INTO app_settings (key, value, updated_at) VALUES ('k2', 'v2', 'now')",
+                [],
+            );
+            assert!(err.is_err(), "writer must fail immediately past shutdown safety margin");
+        }
+        assert!(
+            t1.elapsed() < Duration::from_millis(150),
+            "shutdown deadline did not bound SQLite busy wait: {:?}",
+            t1.elapsed()
+        );
+        let _ = locker.execute_batch("ROLLBACK;");
+        drop(locker);
+
+        // Every pooled reader (including the one previously checked out) must preserve query_only=1.
         let mut guards = Vec::new();
         for _ in 0..READER_POOL_SIZE {
             let g = db.readers.acquire().unwrap();
-            let timeout: i64 = g
-                .pragma_query_value(None, "busy_timeout", |r| r.get(0))
-                .unwrap();
             let qonly: i64 = g
                 .pragma_query_value(None, "query_only", |r| r.get(0))
                 .unwrap();
-            assert_eq!(timeout, 42);
             assert_eq!(qonly, 1);
             guards.push(g);
         }

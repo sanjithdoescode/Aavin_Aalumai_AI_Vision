@@ -350,6 +350,10 @@ export function AuditLog({ crates, unavailable, loaded }: { crates: CrateRecord[
         setExportError('No audit records are available to export.');
         return;
       }
+      if (response.status === 503) {
+        setExportError('Audit database is temporarily unavailable. Try again.');
+        return;
+      }
       if (!response.ok || !response.headers.get('content-type')?.includes('text/csv')) {
         throw new Error('CSV download failed.');
       }

@@ -523,12 +523,10 @@ fn flush_frozen_queue_inner(
                         // Only possible if shutting_down became true while manual is still pending.
                         if state.shutting_down.load(Ordering::Acquire) {
                             let rem: Vec<FrozenExit> = frozen_queue.drain(idx..).collect();
-                            for item in rem {
-                                state.record_unresolved_shutdown_exit(
-                                    &item,
-                                    "shutdown occurred while competing manual inspection was pending",
-                                );
-                            }
+                            let _ = state.record_unresolved_shutdown_exits_batch(
+                                &rem,
+                                "shutdown occurred while competing manual inspection was pending",
+                            );
                             anyhow::bail!("Shutdown occurred while competing manual inspection was pending");
                         }
                     }
@@ -537,7 +535,11 @@ fn flush_frozen_queue_inner(
             Err(err) => {
                 if state.shutting_down.load(Ordering::Acquire) {
                     let mut last_err = err.to_string();
-                    for _ in 0..5 {
+                    let mut attempts = 0usize;
+                    while attempts < 2
+                        && state.remaining_sql_shutdown_budget() >= Duration::from_millis(250)
+                    {
+                        attempts += 1;
                         let _ = state.flush_staging_to_outbox();
                         let _ = state.drain_one();
                         match state.stage_frozen_exit(&frozen_queue[idx]) {
@@ -565,13 +567,16 @@ fn flush_frozen_queue_inner(
                             }
                             Err(retry_err) => {
                                 last_err = retry_err.to_string();
-                                thread::sleep(Duration::from_millis(100));
+                                if state.remaining_sql_shutdown_budget() >= Duration::from_millis(400) {
+                                    thread::sleep(Duration::from_millis(50));
+                                }
                             }
                         }
                     }
                     if !last_err.is_empty() {
-                        for rem in frozen_queue.drain(idx..) {
-                            state.record_unresolved_shutdown_exit(&rem, &last_err);
+                        let rem: Vec<FrozenExit> = frozen_queue.drain(idx..).collect();
+                        if let Err(fb_err) = state.record_unresolved_shutdown_exits_batch(&rem, &last_err) {
+                            last_err = format!("{last_err}; emergency fallback write also failed: {fb_err:#}");
                         }
                         anyhow::bail!(
                             "Journal admission failed across bounded shutdown retries: {last_err}"
