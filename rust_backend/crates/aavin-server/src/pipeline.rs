@@ -1961,6 +1961,7 @@ fn run_pipeline_loop(
         }
 
         frame_counter += 1;
+        state.processed_frames.fetch_add(1, Ordering::Relaxed);
     }
 
     if !frozen_pending.is_empty()

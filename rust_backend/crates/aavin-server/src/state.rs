@@ -476,6 +476,7 @@ pub struct AppState {
     pub unlock_tolerance_epoch: AtomicU64,
     pub settings_revision: AtomicU64,
     pub next_source_generation: AtomicU64,
+    pub processed_frames: AtomicU64,
     switch_submit_lock: Mutex<()>,
     switch_tokens: Mutex<HashMap<u64, Arc<AtomicBool>>>,
     pub fatal_inference_exit: AtomicBool,
@@ -706,6 +707,7 @@ impl AppState {
             unlock_tolerance_epoch: AtomicU64::new(0),
             settings_revision: AtomicU64::new(0),
             next_source_generation: AtomicU64::new(0),
+            processed_frames: AtomicU64::new(0),
             switch_submit_lock: Mutex::new(()),
             switch_tokens: Mutex::new(HashMap::new()),
             fatal_inference_exit: AtomicBool::new(false),
@@ -2978,6 +2980,349 @@ fn sanitize_quarantine_summary_json(val: serde_json::Value) -> serde_json::Value
             last_persist_error: rt.last_persist_error.as_deref().map(mask_rtsp_url),
             pipeline_error: pipe_err,
         }
+    }
+
+    /// Render server telemetry in Prometheus text exposition format (`0.0.4`).
+    pub fn render_prometheus_metrics(&self) -> String {
+        use std::fmt::Write as _;
+
+        fn escape_label_value(raw: &str) -> String {
+            let mut out = String::with_capacity(raw.len());
+            for ch in raw.chars() {
+                match ch {
+                    '\\' => out.push_str("\\\\"),
+                    '"' => out.push_str("\\\""),
+                    '\n' => out.push_str("\\n"),
+                    _ => out.push(ch),
+                }
+            }
+            out
+        }
+
+        let gpu = self.gpu.cached_sample();
+        let gpu_label = escape_label_value(&gpu.name);
+        let timings = self.timings.prometheus_snapshot();
+        let mjpeg = self.jpeg_hub.metrics();
+        let encode_fps = self.jpeg_hub.encode_fps();
+        let mjpeg_subs = self.jpeg_hub.subscriber_count();
+        let sse_subs = self.sse_tx.receiver_count();
+        let processed_frames = self.processed_frames.load(Ordering::Relaxed);
+        let outbox_pending = self.outbox.depth();
+        let staging_pending = self.staging_depth();
+        let outbox_quarantined = self.outbox.quarantined_count();
+        let outbox_unresolved = self.outbox.unresolved_count();
+        let snapshot_queue = self.snapshot_writer.queue_depth();
+        let snapshot_failures = self.snapshot_writer.failure_count();
+        let alert_dropped = self.alert_dropped_count();
+        let db_last_write_secs = self.db.last_write_ms().max(0.0) / 1000.0;
+
+        let (
+            capture_fps,
+            inference_fps,
+            dropped_frames,
+            capture_errors,
+            audit_errors,
+            total_crates,
+            passed_crates,
+            defect_crates,
+        ) = {
+            let rt = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
+            (
+                rt.current_frame.capture_fps,
+                rt.current_frame.inference_fps,
+                rt.skipped_live_frames,
+                rt.capture_errors,
+                rt.audit_errors,
+                rt.total_crates,
+                rt.passed_crates,
+                rt.defect_crates,
+            )
+        };
+
+        let mut out = String::with_capacity(4096);
+
+        let _ = writeln!(
+            out,
+            "# HELP aavin_inference_duration_seconds Cumulative inference latency distribution in seconds."
+        );
+        let _ = writeln!(out, "# TYPE aavin_inference_duration_seconds histogram");
+        for (le, count) in &timings.inference_buckets {
+            let _ = writeln!(
+                out,
+                "aavin_inference_duration_seconds_bucket{{le=\"{le}\"}} {count}"
+            );
+        }
+        let _ = writeln!(
+            out,
+            "aavin_inference_duration_seconds_bucket{{le=\"+Inf\"}} {}",
+            timings.inference_count
+        );
+        let _ = writeln!(
+            out,
+            "aavin_inference_duration_seconds_sum {:.6}",
+            timings.inference_sum_seconds
+        );
+        let _ = writeln!(
+            out,
+            "aavin_inference_duration_seconds_count {}",
+            timings.inference_count
+        );
+
+        let _ = writeln!(
+            out,
+            "# HELP aavin_stage_latency_ms Rolling window stage latency percentiles in milliseconds."
+        );
+        let _ = writeln!(out, "# TYPE aavin_stage_latency_ms summary");
+        for s in &timings.stages {
+            let _ = writeln!(
+                out,
+                "aavin_stage_latency_ms{{stage=\"{}\",quantile=\"0.5\"}} {:.2}",
+                s.stage, s.p50_ms
+            );
+            let _ = writeln!(
+                out,
+                "aavin_stage_latency_ms{{stage=\"{}\",quantile=\"0.95\"}} {:.2}",
+                s.stage, s.p95_ms
+            );
+            let _ = writeln!(
+                out,
+                "aavin_stage_latency_ms{{stage=\"{}\",quantile=\"0.99\"}} {:.2}",
+                s.stage, s.p99_ms
+            );
+            let _ = writeln!(
+                out,
+                "aavin_stage_latency_ms_count{{stage=\"{}\"}} {}",
+                s.stage, s.count
+            );
+        }
+
+        let _ = writeln!(
+            out,
+            "# HELP aavin_pipeline_capture_fps Current camera capture EMA frame rate."
+        );
+        let _ = writeln!(out, "# TYPE aavin_pipeline_capture_fps gauge");
+        let _ = writeln!(out, "aavin_pipeline_capture_fps {capture_fps:.2}");
+
+        let _ = writeln!(
+            out,
+            "# HELP aavin_pipeline_inference_fps Current inference pipeline EMA frame rate."
+        );
+        let _ = writeln!(out, "# TYPE aavin_pipeline_inference_fps gauge");
+        let _ = writeln!(out, "aavin_pipeline_inference_fps {inference_fps:.2}");
+
+        let _ = writeln!(
+            out,
+            "# HELP aavin_pipeline_processed_frames_total Total frames processed by the vision pipeline."
+        );
+        let _ = writeln!(out, "# TYPE aavin_pipeline_processed_frames_total counter");
+        let _ = writeln!(out, "aavin_pipeline_processed_frames_total {processed_frames}");
+
+        let _ = writeln!(
+            out,
+            "# HELP aavin_pipeline_dropped_frames_total Total live frames skipped/dropped before processing."
+        );
+        let _ = writeln!(out, "# TYPE aavin_pipeline_dropped_frames_total counter");
+        let _ = writeln!(out, "aavin_pipeline_dropped_frames_total {dropped_frames}");
+
+        let _ = writeln!(
+            out,
+            "# HELP aavin_pipeline_capture_errors_total Total camera capture errors."
+        );
+        let _ = writeln!(out, "# TYPE aavin_pipeline_capture_errors_total counter");
+        let _ = writeln!(out, "aavin_pipeline_capture_errors_total {capture_errors}");
+
+        let _ = writeln!(
+            out,
+            "# HELP aavin_pipeline_audit_errors_total Total database/CSV audit persistence errors."
+        );
+        let _ = writeln!(out, "# TYPE aavin_pipeline_audit_errors_total counter");
+        let _ = writeln!(out, "aavin_pipeline_audit_errors_total {audit_errors}");
+
+        let _ = writeln!(
+            out,
+            "# HELP aavin_mjpeg_published_frames_total Total MJPEG frames published to subscribers."
+        );
+        let _ = writeln!(out, "# TYPE aavin_mjpeg_published_frames_total counter");
+        let _ = writeln!(out, "aavin_mjpeg_published_frames_total {}", mjpeg.published_frames);
+
+        let _ = writeln!(
+            out,
+            "# HELP aavin_mjpeg_encoded_frames_total Total frames compressed by TurboJPEG encoder."
+        );
+        let _ = writeln!(out, "# TYPE aavin_mjpeg_encoded_frames_total counter");
+        let _ = writeln!(out, "aavin_mjpeg_encoded_frames_total {}", mjpeg.encoded_frames);
+
+        let _ = writeln!(
+            out,
+            "# HELP aavin_mjpeg_dropped_mailbox_frames_total Total frames dropped in MJPEG drop-oldest mailbox."
+        );
+        let _ = writeln!(out, "# TYPE aavin_mjpeg_dropped_mailbox_frames_total counter");
+        let _ = writeln!(
+            out,
+            "aavin_mjpeg_dropped_mailbox_frames_total {}",
+            mjpeg.dropped_mailbox_frames
+        );
+
+        let _ = writeln!(
+            out,
+            "# HELP aavin_mjpeg_superseded_drops_total Total MJPEG frames dropped due to superseded session or closed hub."
+        );
+        let _ = writeln!(out, "# TYPE aavin_mjpeg_superseded_drops_total counter");
+        let _ = writeln!(out, "aavin_mjpeg_superseded_drops_total {}", mjpeg.superseded_drops);
+
+        let _ = writeln!(
+            out,
+            "# HELP aavin_mjpeg_encode_errors_total Total TurboJPEG encode errors."
+        );
+        let _ = writeln!(out, "# TYPE aavin_mjpeg_encode_errors_total counter");
+        let _ = writeln!(out, "aavin_mjpeg_encode_errors_total {}", mjpeg.encode_errors);
+
+        let _ = writeln!(
+            out,
+            "# HELP aavin_mjpeg_encode_fps Current MJPEG encode EMA frame rate."
+        );
+        let _ = writeln!(out, "# TYPE aavin_mjpeg_encode_fps gauge");
+        let _ = writeln!(out, "aavin_mjpeg_encode_fps {encode_fps:.2}");
+
+        let _ = writeln!(
+            out,
+            "# HELP aavin_mjpeg_last_frame_bytes Size in bytes of the most recently published JPEG frame."
+        );
+        let _ = writeln!(out, "# TYPE aavin_mjpeg_last_frame_bytes gauge");
+        let _ = writeln!(out, "aavin_mjpeg_last_frame_bytes {}", mjpeg.last_jpeg_bytes);
+
+        let _ = writeln!(
+            out,
+            "# HELP aavin_mjpeg_encoded_bytes_total Cumulative published JPEG payload bytes."
+        );
+        let _ = writeln!(out, "# TYPE aavin_mjpeg_encoded_bytes_total counter");
+        let _ = writeln!(out, "aavin_mjpeg_encoded_bytes_total {}", mjpeg.total_jpeg_bytes);
+
+        let _ = writeln!(
+            out,
+            "# HELP aavin_mjpeg_last_encode_duration_seconds Duration in seconds of the latest JPEG encode."
+        );
+        let _ = writeln!(out, "# TYPE aavin_mjpeg_last_encode_duration_seconds gauge");
+        let _ = writeln!(
+            out,
+            "aavin_mjpeg_last_encode_duration_seconds {:.6}",
+            mjpeg.last_encode_us as f64 / 1_000_000.0
+        );
+
+        let _ = writeln!(
+            out,
+            "# HELP aavin_gpu_memory_used_bytes NVML reported GPU memory currently in use in bytes."
+        );
+        let _ = writeln!(out, "# TYPE aavin_gpu_memory_used_bytes gauge");
+        let _ = writeln!(
+            out,
+            "aavin_gpu_memory_used_bytes{{gpu=\"{gpu_label}\"}} {}",
+            gpu.used_mb.max(0).saturating_mul(1024 * 1024)
+        );
+
+        let _ = writeln!(
+            out,
+            "# HELP aavin_gpu_memory_total_bytes NVML reported total GPU memory in bytes."
+        );
+        let _ = writeln!(out, "# TYPE aavin_gpu_memory_total_bytes gauge");
+        let _ = writeln!(
+            out,
+            "aavin_gpu_memory_total_bytes{{gpu=\"{gpu_label}\"}} {}",
+            gpu.total_mb.max(0).saturating_mul(1024 * 1024)
+        );
+
+        let _ = writeln!(
+            out,
+            "# HELP aavin_outbox_pending_inspections Number of pending inspections in SQLite outbox."
+        );
+        let _ = writeln!(out, "# TYPE aavin_outbox_pending_inspections gauge");
+        let _ = writeln!(out, "aavin_outbox_pending_inspections {outbox_pending}");
+
+        let _ = writeln!(
+            out,
+            "# HELP aavin_staging_pending_inspections Number of exits staged in memory awaiting outbox flush."
+        );
+        let _ = writeln!(out, "# TYPE aavin_staging_pending_inspections gauge");
+        let _ = writeln!(out, "aavin_staging_pending_inspections {staging_pending}");
+
+        let _ = writeln!(
+            out,
+            "# HELP aavin_outbox_quarantined_total Number of unresolved quarantined rows in SQLite outbox."
+        );
+        let _ = writeln!(out, "# TYPE aavin_outbox_quarantined_total gauge");
+        let _ = writeln!(out, "aavin_outbox_quarantined_total {outbox_quarantined}");
+
+        let _ = writeln!(
+            out,
+            "# HELP aavin_outbox_unresolved_total Number of unresolved shutdown exits in SQLite outbox."
+        );
+        let _ = writeln!(out, "# TYPE aavin_outbox_unresolved_total gauge");
+        let _ = writeln!(out, "aavin_outbox_unresolved_total {outbox_unresolved}");
+
+        let _ = writeln!(
+            out,
+            "# HELP aavin_snapshot_queue_depth Current AsyncSnapshotWriter queue depth."
+        );
+        let _ = writeln!(out, "# TYPE aavin_snapshot_queue_depth gauge");
+        let _ = writeln!(out, "aavin_snapshot_queue_depth {snapshot_queue}");
+
+        let _ = writeln!(
+            out,
+            "# HELP aavin_snapshot_failures_total Total snapshot write failures."
+        );
+        let _ = writeln!(out, "# TYPE aavin_snapshot_failures_total counter");
+        let _ = writeln!(out, "aavin_snapshot_failures_total {snapshot_failures}");
+
+        let _ = writeln!(
+            out,
+            "# HELP aavin_alert_dropped_total Total operational alerts dropped due to full alert queue."
+        );
+        let _ = writeln!(out, "# TYPE aavin_alert_dropped_total counter");
+        let _ = writeln!(out, "aavin_alert_dropped_total {alert_dropped}");
+
+        let _ = writeln!(
+            out,
+            "# HELP aavin_db_last_write_seconds Latency in seconds of the latest SQLite commit."
+        );
+        let _ = writeln!(out, "# TYPE aavin_db_last_write_seconds gauge");
+        let _ = writeln!(out, "aavin_db_last_write_seconds {db_last_write_secs:.6}");
+
+        let _ = writeln!(
+            out,
+            "# HELP aavin_sse_subscribers Active SSE /api/v1/stream subscriber count."
+        );
+        let _ = writeln!(out, "# TYPE aavin_sse_subscribers gauge");
+        let _ = writeln!(out, "aavin_sse_subscribers {sse_subs}");
+
+        let _ = writeln!(
+            out,
+            "# HELP aavin_mjpeg_subscribers Active MJPEG /video_feed subscriber count."
+        );
+        let _ = writeln!(out, "# TYPE aavin_mjpeg_subscribers gauge");
+        let _ = writeln!(out, "aavin_mjpeg_subscribers {mjpeg_subs}");
+
+        let _ = writeln!(
+            out,
+            "# HELP aavin_shift_crates_total Total crates logged in the current active shift."
+        );
+        let _ = writeln!(out, "# TYPE aavin_shift_crates_total gauge");
+        let _ = writeln!(out, "aavin_shift_crates_total {total_crates}");
+
+        let _ = writeln!(
+            out,
+            "# HELP aavin_shift_passed_crates_total Passed crates logged in the current active shift."
+        );
+        let _ = writeln!(out, "# TYPE aavin_shift_passed_crates_total gauge");
+        let _ = writeln!(out, "aavin_shift_passed_crates_total {passed_crates}");
+
+        let _ = writeln!(
+            out,
+            "# HELP aavin_shift_defect_crates_total Defect crates logged in the current active shift."
+        );
+        let _ = writeln!(out, "# TYPE aavin_shift_defect_crates_total gauge");
+        let _ = writeln!(out, "aavin_shift_defect_crates_total {defect_crates}");
+
+        out
     }
 }
 

@@ -11,9 +11,10 @@ use aavin_store::{
 use aavin_video::{check_cctv_online, default_cctv_rtsp, detect_hardware_cameras};
 use axum::Router;
 use axum::body::Body;
-use axum::extract::{DefaultBodyLimit, Multipart, Path as AxumPath, Query, State};
+use axum::extract::{DefaultBodyLimit, Multipart, Path as AxumPath, Query, Request, State};
 use axum::http::header::HeaderName;
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, Uri, header};
+use axum::middleware::{self, Next};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -30,6 +31,31 @@ use crate::config::MAX_UPLOAD_BYTES;
 use crate::state::{AppState, ManualTriggerError, PipelineCmd, ResetShiftError, SseEvent};
 
 static UPLOAD_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+const STATIC_STREAM_CHUNK_BYTES: usize = 64 * 1024;
+const CSP_HEADER_VALUE: &str = "default-src 'self'; img-src 'self' data: blob:; connect-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; frame-ancestors 'self'";
+
+async fn security_headers_middleware(req: Request, next: Next) -> Response {
+    let mut resp = next.run(req).await;
+    let headers = resp.headers_mut();
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    headers.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("SAMEORIGIN"));
+    headers.insert(
+        header::REFERRER_POLICY,
+        HeaderValue::from_static("strict-origin-when-cross-origin"),
+    );
+    headers.insert(
+        HeaderName::from_static("permissions-policy"),
+        HeaderValue::from_static("camera=(), microphone=(), geolocation=()"),
+    );
+    headers.insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static(CSP_HEADER_VALUE),
+    );
+    resp
+}
 
 pub fn build_router(state: Arc<AppState>) -> Router {
     let allowed_origins: Vec<HeaderValue> = state
@@ -61,6 +87,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/livez", get(livez))
         .route("/readyz", get(healthz))
         .route("/healthz", get(healthz))
+        .route("/metrics", get(prometheus_metrics))
         .route("/api/auth/status", get(auth_status))
         .route("/api/auth/login", post(auth_login))
         .route("/api/auth/logout", post(auth_logout))
@@ -88,6 +115,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/export_csv", get(export_csv))
         .fallback(spa_fallback)
         .layer(cors)
+        .layer(middleware::from_fn(security_headers_middleware))
         .with_state(state)
 }
 
@@ -96,15 +124,22 @@ fn require_operator_auth(state: &AppState, headers: &HeaderMap) -> Result<(), Re
     if state.auth.is_authorized_headers(headers) {
         return Ok(());
     }
-    Err((
+    Err(no_store_json(
         StatusCode::UNAUTHORIZED,
-        axum::Json(serde_json::json!({
+        serde_json::json!({
             "success": false,
             "auth_required": true,
             "message": "Operator authentication required",
-        })),
-    )
-        .into_response())
+        }),
+    ))
+}
+
+#[allow(clippy::result_large_err)]
+fn require_kiosk_read_auth(state: &AppState, headers: &HeaderMap) -> Result<(), Response> {
+    if state.cfg.kiosk_public_reads {
+        return Ok(());
+    }
+    require_operator_auth(state, headers)
 }
 
 fn origin_from_referer(referer: &str) -> Option<String> {
@@ -270,6 +305,7 @@ async fn auth_status(State(state): State<Arc<AppState>>, headers: HeaderMap) -> 
         serde_json::json!({
             "authenticated": authed,
             "auth_required": true,
+            "kiosk_public_reads": state.cfg.kiosk_public_reads,
         }),
     )
 }
@@ -383,19 +419,47 @@ async fn safe_join(root: &Path, raw_rel: &str) -> Option<PathBuf> {
     Some(target)
 }
 
-async fn serve_file_with_cache(path: PathBuf, cache_control: &'static str) -> Response {
-    match tokio::fs::read(&path).await {
-        Ok(bytes) => {
-            let mime = mime_guess::from_path(&path).first_or_octet_stream();
-            let mut headers = HeaderMap::new();
-            if let Ok(v) = HeaderValue::from_str(mime.as_ref()) {
-                headers.insert(header::CONTENT_TYPE, v);
+fn stream_open_file_body<G>(file: tokio::fs::File, guard: G) -> Body
+where
+    G: Send + 'static,
+{
+    let body_stream = stream::unfold(
+        Some((file, vec![0u8; STATIC_STREAM_CHUNK_BYTES], guard)),
+        |state| async move {
+            let (mut file, mut buf, guard) = state?;
+            match file.read(&mut buf).await {
+                Ok(0) => None,
+                Ok(n) => {
+                    let chunk = Bytes::copy_from_slice(&buf[..n]);
+                    Some((Ok::<Bytes, std::io::Error>(chunk), Some((file, buf, guard))))
+                }
+                Err(e) => Some((Err(e), None)),
             }
-            headers.insert(header::CACHE_CONTROL, HeaderValue::from_static(cache_control));
-            (StatusCode::OK, headers, bytes).into_response()
-        }
-        Err(_) => StatusCode::NOT_FOUND.into_response(),
+        },
+    );
+    Body::from_stream(body_stream)
+}
+
+async fn serve_file_with_cache(path: PathBuf, cache_control: &'static str) -> Response {
+    let Ok(file) = tokio::fs::File::open(&path).await else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let Ok(meta) = file.metadata().await else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    if !meta.is_file() {
+        return StatusCode::NOT_FOUND.into_response();
     }
+    let mime = mime_guess::from_path(&path).first_or_octet_stream();
+    let mut headers = HeaderMap::new();
+    if let Ok(v) = HeaderValue::from_str(mime.as_ref()) {
+        headers.insert(header::CONTENT_TYPE, v);
+    }
+    if let Ok(len) = HeaderValue::from_str(&meta.len().to_string()) {
+        headers.insert(header::CONTENT_LENGTH, len);
+    }
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static(cache_control));
+    (StatusCode::OK, headers, stream_open_file_body(file, ())).into_response()
 }
 
 async fn serve_index(State(state): State<Arc<AppState>>) -> Response {
@@ -468,7 +532,10 @@ async fn spa_fallback(State(state): State<Arc<AppState>>, uri: Uri) -> Response 
     }
 }
 
-async fn video_feed(State(state): State<Arc<AppState>>) -> Response {
+async fn video_feed(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    if let Err(resp) = require_kiosk_read_auth(&state, &headers) {
+        return resp;
+    }
     let sub = state.jpeg_hub.subscribe();
     let shutdown_rx = state.shutdown_tx.subscribe();
     let idle_timeout = state.cfg.mjpeg_idle_timeout;
@@ -518,7 +585,11 @@ async fn video_feed(State(state): State<Arc<AppState>>) -> Response {
 
 async fn sse_stream(
     State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
 ) -> Response {
+    if let Err(resp) = require_kiosk_read_auth(&state, &headers) {
+        return resp;
+    }
     let rx = state.sse_tx.subscribe();
     let shutdown_rx = state.shutdown_tx.subscribe();
     let initial_json = serde_json::to_string(&state.build_stats_payload()).unwrap_or_default();
@@ -653,27 +724,56 @@ async fn diagnostics(State(state): State<Arc<AppState>>, headers: HeaderMap) -> 
     }
 }
 
-async fn get_stats(State(state): State<Arc<AppState>>) -> Response {
-    axum::Json(state.build_stats_payload()).into_response()
+async fn prometheus_metrics(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    if let Err(resp) = require_operator_auth(&state, &headers) {
+        return resp;
+    }
+    let body = state.render_prometheus_metrics();
+    let mut resp_headers = HeaderMap::new();
+    resp_headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("text/plain; version=0.0.4; charset=utf-8"),
+    );
+    resp_headers.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("no-cache, no-store, must-revalidate"),
+    );
+    (StatusCode::OK, resp_headers, body).into_response()
 }
 
-async fn get_crates(State(state): State<Arc<AppState>>) -> Response {
+async fn get_stats(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    if let Err(resp) = require_kiosk_read_auth(&state, &headers) {
+        return resp;
+    }
+    no_store_json(StatusCode::OK, state.build_stats_payload())
+}
+
+async fn get_crates(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    if let Err(resp) = require_kiosk_read_auth(&state, &headers) {
+        return resp;
+    }
     let crates: Vec<_> = {
         let rt = state.runtime.lock().unwrap_or_else(|e| e.into_inner());
         rt.recent_crates.iter().cloned().collect()
     };
-    axum::Json(crates).into_response()
+    no_store_json(StatusCode::OK, crates)
 }
 
-async fn get_alerts(State(state): State<Arc<AppState>>) -> Response {
+async fn get_alerts(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    if let Err(resp) = require_kiosk_read_auth(&state, &headers) {
+        return resp;
+    }
     let alerts: Vec<_> = {
         let rt = state.runtime.lock().unwrap_or_else(|e| e.into_inner());
         rt.alerts.iter().cloned().collect()
     };
-    axum::Json(alerts).into_response()
+    no_store_json(StatusCode::OK, alerts)
 }
 
-async fn get_cameras(State(state): State<Arc<AppState>>) -> Response {
+async fn get_cameras(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    if let Err(resp) = require_operator_auth(&state, &headers) {
+        return resp;
+    }
     let active_cam = {
         let rt = state.runtime.lock().unwrap_or_else(|e| e.into_inner());
         rt.camera_index.clone()
@@ -786,7 +886,7 @@ async fn get_cameras(State(state): State<Arc<AppState>>) -> Response {
     })
     .await;
     match cameras_res {
-        Ok(cameras) => axum::Json(cameras).into_response(),
+        Ok(cameras) => no_store_json(StatusCode::OK, cameras),
         Err(_) => no_store_json(
             StatusCode::INTERNAL_SERVER_ERROR,
             serde_json::json!({
@@ -1794,7 +1894,10 @@ async fn resolve_quarantined_outbox(
         .into_response()
 }
 
-async fn logs_hierarchy(State(state): State<Arc<AppState>>) -> Response {
+async fn logs_hierarchy(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    if let Err(resp) = require_operator_auth(&state, &headers) {
+        return resp;
+    }
     match tokio::task::spawn_blocking(move || {
         let reconcile_err = state.reconcile_shift_logs_if_needed().err().map(|e| e.to_string());
         let mut tree = build_logs_hierarchy(&state.cfg.logs_dir, Local::now().naive_local());
@@ -1813,7 +1916,7 @@ async fn logs_hierarchy(State(state): State<Arc<AppState>>) -> Response {
     })
     .await
     {
-        Ok(tree) => axum::Json(tree).into_response(),
+        Ok(tree) => no_store_json(StatusCode::OK, tree),
         Err(_) => no_store_json(
             StatusCode::INTERNAL_SERVER_ERROR,
             serde_json::json!({
@@ -1839,8 +1942,12 @@ struct LogFolderQuery {
 
 async fn logs_records(
     State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
     Query(q): Query<LogFolderQuery>,
 ) -> Response {
+    if let Err(resp) = require_operator_auth(&state, &headers) {
+        return resp;
+    }
     let limit = q.limit.unwrap_or(500).clamp(1, 2000);
     let logs_dir = state.cfg.logs_dir.clone();
     let db = state.db.clone();
@@ -1862,22 +1969,25 @@ async fn logs_records(
     };
 
     match res {
-        Some(rows) => axum::Json(rows).into_response(),
-        None => (
+        Some(rows) => no_store_json(StatusCode::OK, rows),
+        None => no_store_json(
             StatusCode::NOT_FOUND,
-            axum::Json(serde_json::json!({
+            serde_json::json!({
                 "success": false,
                 "message": "Shift log folder not found",
-            })),
-        )
-            .into_response(),
+            }),
+        ),
     }
 }
 
 async fn logs_export(
     State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
     Query(q): Query<LogFolderQuery>,
 ) -> Response {
+    if let Err(resp) = require_operator_auth(&state, &headers) {
+        return resp;
+    }
     let permit = match tokio::time::timeout(
         Duration::from_millis(250),
         Arc::clone(&state.export_semaphore).acquire_owned(),
@@ -1915,7 +2025,10 @@ async fn logs_export(
     }
 }
 
-async fn export_csv(State(state): State<Arc<AppState>>) -> Response {
+async fn export_csv(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    if let Err(resp) = require_operator_auth(&state, &headers) {
+        return resp;
+    }
     let permit = match tokio::time::timeout(
         Duration::from_millis(250),
         Arc::clone(&state.export_semaphore).acquire_owned(),
@@ -2040,20 +2153,10 @@ async fn stream_csv_file_response(
     permit: tokio::sync::OwnedSemaphorePermit,
 ) -> Result<Response, ()> {
     let file = tokio::fs::File::open(path).await.map_err(|_| ())?;
-    let body_stream = stream::unfold(
-        (file, vec![0u8; 64 * 1024], permit),
-        |(mut file, mut buf, permit)| async move {
-            match file.read(&mut buf).await {
-                Ok(0) => None,
-                Ok(n) => {
-                    let chunk = Bytes::copy_from_slice(&buf[..n]);
-                    Some((Ok::<Bytes, std::io::Error>(chunk), (file, buf, permit)))
-                }
-                Err(e) => Some((Err(e), (file, buf, permit))),
-            }
-        },
-    );
-    Ok(csv_stream_response(Body::from_stream(body_stream), filename))
+    Ok(csv_stream_response(
+        stream_open_file_body(file, permit),
+        filename,
+    ))
 }
 
 fn csv_stream_response(body: Body, filename: &str) -> Response {
@@ -2061,6 +2164,10 @@ fn csv_stream_response(body: Body, filename: &str) -> Response {
     headers.insert(
         header::CONTENT_TYPE,
         HeaderValue::from_static("text/csv; charset=utf-8"),
+    );
+    headers.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("no-cache, no-store, must-revalidate"),
     );
     if let Ok(disp) = HeaderValue::from_str(&format!("attachment; filename=\"{filename}\"")) {
         headers.insert(header::CONTENT_DISPOSITION, disp);
