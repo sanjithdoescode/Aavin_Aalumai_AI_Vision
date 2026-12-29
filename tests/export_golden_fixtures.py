@@ -528,12 +528,16 @@ def export_video_replay_oracle(app) -> None:
         logged = []
         per_frame = []
 
-        with patch.object(stream, "log_crate", lambda s, f: logged.append({
-            "dominant_id": s["dominant_id"],
-            "verified_packets": s["verified_packets"],
-            "verdict": s["verdict"],
-            "verdict_level": s["verdict_level"],
-        })):
+        with patch.object(
+            stream,
+            "log_crate",
+            lambda s, f, out=logged: out.append({
+                "dominant_id": s["dominant_id"],
+                "verified_packets": s["verified_packets"],
+                "verdict": s["verdict"],
+                "verdict_level": s["verdict_level"],
+            }),
+        ):
             for idx, (im, hq) in enumerate(frames):
                 b1, s1, c1 = app.ai_engine.predict_bgr(im, 0.4)
                 locked, hints = stream.accuracy_regulator.get_locked_and_dom_hints()

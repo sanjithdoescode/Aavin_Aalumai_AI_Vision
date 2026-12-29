@@ -184,7 +184,7 @@ async fn bench_flush_auto_log_exits_50_crates_concurrent_load() {
     let dir = temp_data_dir("bench50");
     let mut cfg = ServerConfig::for_test(dir.clone(), real_frontend_dist());
     cfg.initial_camera_source = "cctv".to_string();
-    let mut enc = MjpegEncoder::start(DEFAULT_JPEG_QUALITY);
+    let mut enc = MjpegEncoder::start(DEFAULT_JPEG_QUALITY).unwrap();
     let hub = enc.hub();
     let (tx, _rx) = bounded::<PipelineCmd>(128);
     let state = AppState::init(cfg, hub.clone(), tx).unwrap();
@@ -373,7 +373,7 @@ async fn staging_backpressure_sets_journal_blocked_healthz_503_and_preserves_out
     let dir = temp_data_dir("backpressure");
     let mut cfg = ServerConfig::for_test(dir.clone(), real_frontend_dist());
     cfg.initial_camera_source = "cctv".to_string();
-    let mut enc = MjpegEncoder::start(DEFAULT_JPEG_QUALITY);
+    let mut enc = MjpegEncoder::start(DEFAULT_JPEG_QUALITY).unwrap();
     let hub = enc.hub();
     let (tx, _rx) = bounded::<PipelineCmd>(16);
     let state = AppState::init(cfg, hub.clone(), tx).unwrap();
@@ -473,7 +473,7 @@ fn graceful_shutdown_flushes_in_memory_staged_exits_and_recovers_on_restart() {
     let dir = temp_data_dir("shutdown_flush");
     let mut cfg = ServerConfig::for_test(dir.clone(), real_frontend_dist());
     cfg.initial_camera_source = "cctv".to_string();
-    let mut enc = MjpegEncoder::start(DEFAULT_JPEG_QUALITY);
+    let mut enc = MjpegEncoder::start(DEFAULT_JPEG_QUALITY).unwrap();
     let hub = enc.hub();
     let (tx, _rx) = bounded::<PipelineCmd>(16);
     let state = AppState::init(cfg.clone(), hub.clone(), tx).unwrap();
@@ -594,7 +594,7 @@ fn outbox_legacy_bgr_migration_and_compact_jpeg_roundtrip() {
 
     let mut cfg = ServerConfig::for_test(dir.clone(), real_frontend_dist());
     cfg.initial_camera_source = "cctv".to_string();
-    let mut enc = MjpegEncoder::start(DEFAULT_JPEG_QUALITY);
+    let mut enc = MjpegEncoder::start(DEFAULT_JPEG_QUALITY).unwrap();
     let hub = enc.hub();
     let (tx, _rx) = bounded::<PipelineCmd>(16);
     let state = AppState::init(cfg.clone(), hub.clone(), tx).unwrap();
@@ -628,7 +628,7 @@ fn narrow_admission_lock_and_reset_shift_waits_for_staging_empty() {
     let dir = temp_data_dir("narrow_lock");
     let mut cfg = ServerConfig::for_test(dir.clone(), real_frontend_dist());
     cfg.initial_camera_source = "cctv".to_string();
-    let mut enc = MjpegEncoder::start(DEFAULT_JPEG_QUALITY);
+    let mut enc = MjpegEncoder::start(DEFAULT_JPEG_QUALITY).unwrap();
     let hub = enc.hub();
     let (tx, _rx) = bounded::<PipelineCmd>(16);
     let state = AppState::init(cfg.clone(), hub.clone(), tx).unwrap();
@@ -717,7 +717,7 @@ fn drain_batch_partial_failure_acknowledges_committed_and_retries_remaining_with
     let dir = temp_data_dir("partial_batch_fail");
     let mut cfg = ServerConfig::for_test(dir.clone(), real_frontend_dist());
     cfg.initial_camera_source = "cctv".to_string();
-    let mut enc = MjpegEncoder::start(DEFAULT_JPEG_QUALITY);
+    let mut enc = MjpegEncoder::start(DEFAULT_JPEG_QUALITY).unwrap();
     let hub = enc.hub();
     let (tx, _rx) = bounded::<PipelineCmd>(16);
     let state = AppState::init(cfg.clone(), hub.clone(), tx).unwrap();
@@ -818,7 +818,7 @@ fn burst_128_crate_exits_drains_batched_without_journal_pause() {
     let dir_live = temp_data_dir("burst128_live");
     let mut cfg_live = ServerConfig::for_test(dir_live.clone(), real_frontend_dist());
     cfg_live.initial_camera_source = "cctv".to_string();
-    let mut enc = MjpegEncoder::start(DEFAULT_JPEG_QUALITY);
+    let mut enc = MjpegEncoder::start(DEFAULT_JPEG_QUALITY).unwrap();
     let hub = enc.hub();
     let (tx, _rx) = bounded::<PipelineCmd>(128);
     let state = AppState::init(cfg_live.clone(), hub.clone(), tx).unwrap();

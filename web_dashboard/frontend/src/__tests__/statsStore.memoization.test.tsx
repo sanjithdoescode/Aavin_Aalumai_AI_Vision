@@ -528,4 +528,61 @@ describe('statsStore and dashboard memoization', () => {
     expect(analyticsRenders).toBe(1);
     expect(screen.getByText('30')).toBeTruthy();
   });
+
+  it('keeps KioskApp at zero commits across sub-display 4 Hz telemetry jitter without AnimatedCounter in footer', async () => {
+    let kioskCommits = 0;
+    let measuring = false;
+
+    await act(async () => {
+      render(
+        <Profiler id="KioskApp" onRender={() => { if (measuring) kioskCommits++; }}>
+          <KioskApp />
+        </Profiler>,
+      );
+    });
+    await act(async () => { await new Promise((r) => setTimeout(r, 30)); });
+
+    const es = MockEventSource.instances[0];
+    await act(async () => {
+      es.emitOpen();
+      es.emitEvent('tick', makeStats({}, {
+        fps: 29.81,
+        inference_fps: 29.81,
+        latency_ms: 14.21,
+        frame_age_ms: 12,
+      }));
+    });
+    await act(async () => { await new Promise((r) => setTimeout(r, 10)); });
+
+    const footerList = screen.getByText('Decode').closest('dl');
+    expect(footerList).not.toBeNull();
+    expect(footerList?.querySelectorAll('[data-slot="animated-counter"]')).toHaveLength(0);
+    expect(footerList?.textContent).toContain('29.8 fps');
+    expect(footerList?.textContent).toContain('14.2 ms');
+
+    measuring = true;
+    for (let i = 1; i <= 20; i++) {
+      await act(async () => {
+        es.emitEvent('tick', makeStats({}, {
+          fps: 29.81 + (i % 4) * 0.01,
+          inference_fps: 29.81 + (i % 4) * 0.01,
+          latency_ms: 14.21 + (i % 4) * 0.01,
+          frame_age_ms: 10 + i,
+        }));
+      });
+    }
+    measuring = false;
+    expect(kioskCommits).toBe(0);
+
+    await act(async () => {
+      es.emitEvent('tick', makeStats({}, {
+        fps: 31.4,
+        inference_fps: 31.4,
+        latency_ms: 11.7,
+        frame_age_ms: 10,
+      }));
+    });
+    expect(footerList?.textContent).toContain('31.4 fps');
+    expect(footerList?.textContent).toContain('11.7 ms');
+  });
 });

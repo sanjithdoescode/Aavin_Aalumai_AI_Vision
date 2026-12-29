@@ -153,8 +153,14 @@ export function AuditLog({ crates, unavailable, loaded }: { crates: CrateRecord[
   const [dayId, setDayId] = useState<string | null>(null);
   const [selectedShift, setSelectedShift] = useState<FolderSelection | null>(null);
   const [showRecords, setShowRecords] = useState(false);
-  const [folderCrates, setFolderCrates] = useState<CrateRecord[] | null>(null);
-  const [folderLoading, setFolderLoading] = useState(false);
+  const [folderRetryCount, setFolderRetryCount] = useState(0);
+  const [folderState, setFolderState] = useState<{
+    key: string | null;
+    status: 'idle' | 'loading' | 'success' | 'error';
+    rows: CrateRecord[];
+    error: string;
+  }>({ key: null, status: 'idle', rows: [], error: '' });
+  const folderSeqRef = useRef(0);
   const initializedRef = useRef(false);
 
   const fetchHierarchy = useCallback(async (jumpToCurrent = false) => {
@@ -195,13 +201,18 @@ export function AuditLog({ crates, unavailable, loaded }: { crates: CrateRecord[
     void fetchHierarchy(false);
   }, [fetchHierarchy]);
 
+  const activeShiftKey = selectedShift
+    ? `${selectedShift.month}/${selectedShift.week}/${selectedShift.day}/${selectedShift.shift}`
+    : null;
+
   useEffect(() => {
-    if (!selectedShift) {
-      setFolderCrates(null);
+    const seq = ++folderSeqRef.current;
+    if (!selectedShift || !activeShiftKey) {
+      setFolderState({ key: null, status: 'idle', rows: [], error: '' });
       return;
     }
     const controller = new AbortController();
-    setFolderLoading(true);
+    setFolderState({ key: activeShiftKey, status: 'loading', rows: [], error: '' });
     const params = new URLSearchParams({
       month: selectedShift.month,
       week: selectedShift.week,
@@ -214,17 +225,19 @@ export function AuditLog({ crates, unavailable, loaded }: { crates: CrateRecord[
       cache: 'no-store',
     })
       .then((rows) => {
-        setFolderCrates(rows);
+        if (controller.signal.aborted || folderSeqRef.current !== seq) return;
+        setFolderState({ key: activeShiftKey, status: 'success', rows, error: '' });
         setPage(1);
       })
-      .catch(() => {
-        if (!controller.signal.aborted) setFolderCrates(null);
-      })
-      .finally(() => {
-        if (!controller.signal.aborted) setFolderLoading(false);
+      .catch((err) => {
+        if (controller.signal.aborted || folderSeqRef.current !== seq) return;
+        const message = err instanceof Error && err.message
+          ? err.message
+          : 'Shift inspection records could not be loaded.';
+        setFolderState({ key: activeShiftKey, status: 'error', rows: [], error: message });
       });
     return () => controller.abort();
-  }, [selectedShift]);
+  }, [selectedShift, activeShiftKey, folderRetryCount]);
 
   const activeMonth: MonthFolderNode | undefined = useMemo(
     () => hierarchy?.months?.find((m) => m.id === monthId),
@@ -247,7 +260,22 @@ export function AuditLog({ crates, unavailable, loaded }: { crates: CrateRecord[
     return d?.shifts?.find((item) => item.id === selectedShift.shift);
   }, [hierarchy, selectedShift]);
 
-  const displayedCrates = selectedShift && folderCrates !== null ? folderCrates : crates;
+  const isFolderStateCurrent = Boolean(activeShiftKey && folderState.key === activeShiftKey);
+  const folderLoading = Boolean(selectedShift && (!isFolderStateCurrent || folderState.status === 'loading'));
+  const folderError = selectedShift && isFolderStateCurrent && folderState.status === 'error'
+    ? folderState.error
+    : '';
+  const folderRows = selectedShift && isFolderStateCurrent && folderState.status === 'success'
+    ? folderState.rows
+    : [];
+  const displayedCrates = selectedShift ? folderRows : crates;
+  const isTruncatedShift = Boolean(
+    selectedShift
+    && activeShiftNode
+    && isFolderStateCurrent
+    && folderState.status === 'success'
+    && activeShiftNode.crate_count > folderState.rows.length,
+  );
 
   const filtered = useMemo(() => {
     const query = search.trim().toLowerCase();
@@ -263,6 +291,7 @@ export function AuditLog({ crates, unavailable, loaded }: { crates: CrateRecord[
   const visible = filtered.slice(firstIndex, firstIndex + pageSize);
 
   function goBack() {
+    setSelectedShift(null);
     if (dayId) {
       setDayId(null);
     } else if (weekId) {
@@ -354,7 +383,7 @@ export function AuditLog({ crates, unavailable, loaded }: { crates: CrateRecord[
               variant="ghost"
               size="sm"
               className={`rounded-md px-2 py-1 font-semibold ${!monthId ? 'bg-blue-50 text-[#165bbb]' : 'text-[#475b71] hover:bg-slate-100'}`}
-              onClick={() => { setMonthId(null); setWeekId(null); setDayId(null); }}
+              onClick={() => { setSelectedShift(null); setMonthId(null); setWeekId(null); setDayId(null); }}
             >
               All Months
             </Button>
@@ -365,7 +394,7 @@ export function AuditLog({ crates, unavailable, loaded }: { crates: CrateRecord[
                   variant="ghost"
                   size="sm"
                   className={`rounded-md px-2 py-1 font-semibold ${monthId && !weekId ? 'bg-blue-50 text-[#165bbb]' : 'text-[#475b71] hover:bg-slate-100'}`}
-                  onClick={() => { setWeekId(null); setDayId(null); }}
+                  onClick={() => { setSelectedShift(null); setWeekId(null); setDayId(null); }}
                 >
                   {activeMonth.label}
                 </Button>
@@ -378,7 +407,7 @@ export function AuditLog({ crates, unavailable, loaded }: { crates: CrateRecord[
                   variant="ghost"
                   size="sm"
                   className={`rounded-md px-2 py-1 font-semibold ${weekId && !dayId ? 'bg-blue-50 text-[#165bbb]' : 'text-[#475b71] hover:bg-slate-100'}`}
-                  onClick={() => setDayId(null)}
+                  onClick={() => { setSelectedShift(null); setDayId(null); }}
                 >
                   {activeWeek.label}
                 </Button>
@@ -396,6 +425,11 @@ export function AuditLog({ crates, unavailable, loaded }: { crates: CrateRecord[
         </div>
 
         <div className="p-4 sm:p-5">
+          {(hierarchy?.partial || hierarchy?.degraded) && (
+            <p role="status" className="mb-3 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-sm font-medium text-amber-900">
+              Some shift logs could not be repaired or read ({hierarchy.error_count ?? hierarchy.errors?.length ?? 1} issue(s)); displayed folder totals may be partial.
+            </p>
+          )}
           {hierarchyError ? (
             <p role="alert" className="text-sm font-medium text-rose-800">{hierarchyError}</p>
           ) : hierarchyLoading && !hierarchy ? (
@@ -493,10 +527,17 @@ export function AuditLog({ crates, unavailable, loaded }: { crates: CrateRecord[
                   : 'Recent crate inspections'}
               </h2>
               {activeShiftNode && (
-                <p className="mt-0.5 text-sm text-[#475b71]">
-                  Window {activeShiftNode.window} · Showing latest <AnimatedCounter value={displayedCrates.length} grouping="indian" /> of{' '}
-                  <AnimatedCounter value={activeShiftNode.crate_count} grouping="indian" /> logged crates
-                </p>
+                <div className="mt-0.5 space-y-0.5">
+                  <p className="text-sm text-[#475b71]">
+                    Window {activeShiftNode.window} · Showing latest <AnimatedCounter value={displayedCrates.length} grouping="indian" /> of{' '}
+                    <AnimatedCounter value={activeShiftNode.crate_count} grouping="indian" /> logged crates
+                  </p>
+                  {isTruncatedShift && (
+                    <p role="status" className="text-xs font-semibold text-amber-900">
+                      Showing latest {count(folderRows.length)} of {count(activeShiftNode.crate_count)} crates (view truncated; export shift CSV for full history).
+                    </p>
+                  )}
+                </div>
               )}
             </div>
             <div className="flex flex-wrap items-center gap-2">
@@ -533,6 +574,14 @@ export function AuditLog({ crates, unavailable, loaded }: { crates: CrateRecord[
 
         {folderLoading ? (
           <p role="status" className="px-4 py-8 text-sm text-slate-700">Loading shift records…</p>
+        ) : folderError ? (
+          <div role="alert" className="flex flex-wrap items-center justify-between gap-3 px-4 py-8 text-sm text-rose-800">
+            <span>{folderError}</span>
+            <Button variant="secondary" size="sm" onClick={() => setFolderRetryCount((n) => n + 1)}>
+              <RefreshCw aria-hidden="true" className="size-4" />
+              Retry
+            </Button>
+          </div>
         ) : visible.length ? (
           <div className="overflow-x-auto" role="region" aria-label="Crate inspection table" tabIndex={0}>
             <table className="w-full min-w-195 text-left text-sm">
@@ -571,7 +620,9 @@ export function AuditLog({ crates, unavailable, loaded }: { crates: CrateRecord[
           </div>
         ) : (
           <p role="status" className="px-4 py-8 text-sm text-slate-700">
-            {unavailable ? 'Inspection records could not be refreshed.' : !loaded ? 'Loading inspection records…' : displayedCrates.length ? 'No inspections match these filters.' : 'No inspected crates recorded.'}
+            {selectedShift
+              ? (displayedCrates.length ? 'No inspections match these filters.' : 'No shift inspection records found.')
+              : unavailable ? 'Inspection records could not be refreshed.' : !loaded ? 'Loading inspection records…' : displayedCrates.length ? 'No inspections match these filters.' : 'No inspected crates recorded.'}
           </p>
         )}
 

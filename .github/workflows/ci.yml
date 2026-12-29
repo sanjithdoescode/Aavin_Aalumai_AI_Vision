@@ -45,7 +45,7 @@ jobs:
 
       - name: Ruff syntax & undefined-name check
         run: |
-          .venv_ci/bin/ruff check --select E9,F63,F7,F82 \
+          .venv_ci/bin/ruff check --select E9,F63,F7,F82,B023 \
             web_dashboard/*.py \
             tests/*.py \
             scripts/*.py \
@@ -116,6 +116,7 @@ jobs:
 
       - name: Prepare synthetic video fixture for replay integration test
         run: |
+          echo "GST_REGISTRY_1_0=${RUNNER_TEMP:-/tmp}/gst-registry-ci.bin" >> "$GITHUB_ENV"
           if [ ! -f web_dashboard/uploads/conveyor_inspection_demo.mp4 ]; then
             mkdir -p web_dashboard/uploads
             ffmpeg -loglevel error -f lavfi -i testsrc=duration=2:size=320x180:rate=15 \
@@ -124,7 +125,7 @@ jobs:
 
       - name: Run cargo clippy
         run: |
-          cargo clippy --manifest-path rust_backend/Cargo.toml --workspace --all-targets --locked
+          cargo clippy --manifest-path rust_backend/Cargo.toml --workspace --all-targets --locked -- -D warnings
 
       - name: Run Rust CPU/software workspace tests
         run: |

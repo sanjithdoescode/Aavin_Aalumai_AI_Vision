@@ -28,15 +28,27 @@ impl Detections {
 }
 
 #[inline]
+fn box_is_valid(b: [f32; 4]) -> bool {
+    b.iter().all(|v| v.is_finite()) && b[2] > b[0] && b[3] > b[1]
+}
+
+#[inline]
 fn box_area(b: [f32; 4]) -> f32 {
+    if !box_is_valid(b) {
+        return 0.0;
+    }
     (b[2] - b[0]).max(0.0) * (b[3] - b[1]).max(0.0)
 }
 
 #[inline]
 fn box_inter(a: [f32; 4], b: [f32; 4]) -> f32 {
+    if !box_is_valid(a) || !box_is_valid(b) {
+        return 0.0;
+    }
     let w = (a[2].min(b[2]) - a[0].max(b[0])).max(0.0);
     let h = (a[3].min(b[3]) - a[1].max(b[1])).max(0.0);
-    w * h
+    let inter = w * h;
+    if inter.is_finite() { inter } else { 0.0 }
 }
 
 /// Stable descending score sort (`mergesort` parity with NumPy `argsort(-scores, kind="mergesort")`).
@@ -118,9 +130,19 @@ pub fn dedup_packet_detections(
         return Detections::empty();
     }
 
-    let mut b: Vec<[f32; 4]> = boxes.to_vec();
-    let mut s: Vec<f32> = scores.to_vec();
-    let mut c: Vec<i32> = classes.to_vec();
+    let mut b = Vec::with_capacity(boxes.len());
+    let mut s = Vec::with_capacity(boxes.len());
+    let mut c = Vec::with_capacity(boxes.len());
+    for i in 0..boxes.len().min(scores.len()).min(classes.len()) {
+        if box_is_valid(boxes[i]) && scores[i].is_finite() {
+            b.push(boxes[i]);
+            s.push(scores[i]);
+            c.push(classes[i]);
+        }
+    }
+    if b.is_empty() {
+        return Detections::empty();
+    }
     let mut areas: Vec<f32> = b.iter().copied().map(box_area).collect();
 
     if b.len() >= 6 {
@@ -193,10 +215,10 @@ pub fn postprocess_detections(
     conf_thresh: f32,
     crate_thresh: f32,
 ) -> Detections {
-    if boxes.is_empty() {
+    if boxes.is_empty() || img_w == 0 || img_h == 0 {
         return Detections::empty();
     }
-    let img_area = (img_w * img_h).max(1) as f32;
+    let img_area = img_w.saturating_mul(img_h).max(1) as f32;
 
     let mut cb = Vec::new();
     let mut cs = Vec::new();
@@ -205,7 +227,7 @@ pub fn postprocess_detections(
     let mut ps = Vec::new();
     let mut pc = Vec::new();
 
-    for i in 0..boxes.len() {
+    for i in 0..boxes.len().min(scores.len()).min(classes.len()) {
         let bx = boxes[i];
         let sc = scores[i];
         let cl = classes[i];
@@ -214,7 +236,7 @@ pub fn postprocess_detections(
         }
         let bw = bx[2] - bx[0];
         let bh = bx[3] - bx[1];
-        if bw < 8.0 || bh < 8.0 {
+        if !bw.is_finite() || !bh.is_finite() || bw < 8.0 || bh < 8.0 {
             continue;
         }
         let crate_flag = is_crate_class(cl);
@@ -276,11 +298,17 @@ pub fn fuse_tta_packet_views(
     rescue_conf: f32,
     match_iou: f32,
 ) -> Detections {
+    if !img_w.is_finite() || img_w <= 0.0 {
+        return Detections::empty();
+    }
     let mut ob = Vec::new();
     let mut os = Vec::new();
     let mut oc = Vec::new();
     for i in 0..orig.len() {
-        if orig.scores[i] >= rescue_conf {
+        if orig.scores[i].is_finite()
+            && orig.scores[i] >= rescue_conf
+            && box_is_valid(orig.boxes[i])
+        {
             ob.push(orig.boxes[i]);
             os.push(orig.scores[i]);
             oc.push(orig.classes[i]);
@@ -291,11 +319,14 @@ pub fn fuse_tta_packet_views(
     let mut fs = Vec::new();
     let mut fc = Vec::new();
     for i in 0..flip.len() {
-        if flip.scores[i] >= rescue_conf {
-            let b = flip.boxes[i];
-            fb.push([img_w - b[2], b[1], img_w - b[0], b[3]]);
-            fs.push(flip.scores[i]);
-            fc.push(flip.classes[i]);
+        let b = flip.boxes[i];
+        if flip.scores[i].is_finite() && flip.scores[i] >= rescue_conf && box_is_valid(b) {
+            let flipped = [img_w - b[2], b[1], img_w - b[0], b[3]];
+            if box_is_valid(flipped) {
+                fb.push(flipped);
+                fs.push(flip.scores[i]);
+                fc.push(flip.classes[i]);
+            }
         }
     }
 

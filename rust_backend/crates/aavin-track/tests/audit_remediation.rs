@@ -1,4 +1,5 @@
 use aavin_track::{CrateAccuracyRegulator, Detections, SegmentedCrate, segment_crates_and_packets};
+use std::collections::BTreeMap;
 
 fn make_crate_det(x1: i32, y1: i32, x2: i32, y2: i32, n_pkts: i64, pkt_cls: i32) -> Detections {
     let mut boxes = vec![[x1 as f32, y1 as f32, x2 as f32, y2 as f32]];
@@ -372,4 +373,212 @@ fn m3_non_finite_detections_filtered_before_nms() {
     assert_eq!(out.len(), 1, "only the finite detection may survive: {out:?}");
     assert!(out.scores[0].is_finite());
     assert!(out.boxes[0].iter().all(|v| v.is_finite()));
+}
+
+#[allow(clippy::too_many_arguments)]
+fn step_explicit_class2_trace(
+    reg: &mut CrateAccuracyRegulator,
+    x1: Option<i32>,
+    y1: i32,
+    w: i32,
+    h: i32,
+    n_pkts: i64,
+    axis_hint: &str,
+    roi_margin: f64,
+) -> Vec<SegmentedCrate> {
+    let mut crates = if let Some(x) = x1 {
+        let mut variant_counts = BTreeMap::new();
+        let mut weighted_variants = BTreeMap::new();
+        if n_pkts > 0 {
+            variant_counts.insert("blue_500".to_string(), n_pkts);
+            weighted_variants.insert("blue_500".to_string(), n_pkts as f64 * 0.95);
+        }
+        let bbox = [x, y1, (x + w).min(1280), (y1 + h).min(720)];
+        vec![SegmentedCrate {
+            bbox,
+            raw_bbox: bbox,
+            center: ((bbox[0] + bbox[2]) as f64 * 0.5, (bbox[1] + bbox[3]) as f64 * 0.5),
+            is_explicit_box: true,
+            dominant_id: if n_pkts > 0 {
+                "blue_500".to_string()
+            } else {
+                "empty_crate".to_string()
+            },
+            variant_counts,
+            weighted_variants,
+            total_optical_packets: n_pkts,
+            track_id: 0,
+            raw_optical_packets: n_pkts,
+            temporal_smoothed_packets: n_pkts,
+            verified_packets: n_pkts,
+            expected_packets: 24,
+            is_compensated: false,
+            compensation_type: String::new(),
+            regulation_note: String::new(),
+            regulation_confidence: 1.0,
+            frames_seen: 0,
+            frames_in_roi: 0,
+            in_roi: false,
+            in_center_gate: false,
+            is_edge_clipped: false,
+            is_logged: false,
+            is_passed_locked: false,
+            is_scanning: true,
+            velocity: (0.0, 0.0),
+            packets: Vec::new(),
+        }]
+    } else {
+        Vec::new()
+    };
+    reg.update_and_regulate(&mut crates, 1280, 720, axis_hint, roi_margin, false);
+    crates
+}
+
+#[test]
+fn bug24_gapped_non_pass_history_cannot_lock_or_emit_before_six_consecutive() {
+    let mut reg = CrateAccuracyRegulator::new(12, 0.25, 3);
+    let mut emitted = Vec::new();
+    let xs = [
+        Some(680),
+        Some(680),
+        Some(680),
+        None,
+        Some(680),
+        Some(680),
+        Some(680),
+        Some(780),
+        Some(880),
+        Some(940),
+        None,
+        None,
+        None,
+    ];
+    for (idx, x_opt) in xs.iter().enumerate() {
+        step_explicit_class2_trace(&mut reg, *x_opt, 150, 340, 340, 1, "horizontal", 0.20);
+        if let Some(tr) = reg.tracks.get(&1) {
+            assert!(
+                tr.locked_result.is_none(),
+                "step {}: ordinary lock must NOT latch without 6 consecutive clean frames (consec={}, cum={})",
+                idx + 1,
+                tr.consecutive_roi_frames,
+                tr.frames_in_roi
+            );
+            assert!(
+                !reg.is_track_qualified_for_exit(tr, 6),
+                "step {}: gapped history must not qualify for exit",
+                idx + 1
+            );
+        }
+        emitted.extend(reg.collect_exited_crates(1280, 720, "ltr", 6));
+    }
+    assert!(
+        emitted.is_empty(),
+        "BUG-24 gapped trace (max consecutive <= 4) must emit 0 exits, got {}",
+        emitted.len()
+    );
+}
+
+#[test]
+fn bug24_positive_control_six_clean_frames_pure_pass_and_occlusion_emit_exit() {
+    // 1. Positive control: 6 clean consecutive frames then departure emits 1 defect exit
+    let mut reg_pos = CrateAccuracyRegulator::new(12, 0.25, 3);
+    let mut pos_exits = Vec::new();
+    for x in [680, 680, 680, 680, 680, 680, 780, 880, 940] {
+        step_explicit_class2_trace(&mut reg_pos, Some(x), 150, 340, 340, 1, "horizontal", 0.20);
+        pos_exits.extend(reg_pos.collect_exited_crates(1280, 720, "ltr", 6));
+    }
+    for _ in 0..3 {
+        step_explicit_class2_trace(&mut reg_pos, None, 150, 340, 340, 0, "horizontal", 0.20);
+        pos_exits.extend(reg_pos.collect_exited_crates(1280, 720, "ltr", 6));
+    }
+    assert_eq!(pos_exits.len(), 1, "6 clean frames before departure must emit 1 exit");
+    assert_eq!(pos_exits[0].verified_packets, 1);
+
+    // 2. Pure-pass (5 clean 24-pkt frames) + occlusion during departure preserves lock and emits 1 exit
+    let mut reg_pass = CrateAccuracyRegulator::new(12, 0.25, 3);
+    let mut pass_exits = Vec::new();
+    for step in 0..9 {
+        let (x1, n_pkts) = match step {
+            0..=4 => (460 + step * 20, 24),
+            5..=8 => (660 + (step - 5) * 90, 2),
+            _ => unreachable!(),
+        };
+        let dets = make_crate_det(x1, 150, (x1 + 340).min(1280), 490, n_pkts, 2);
+        let crates = step_reg(&mut reg_pass, &dets, false);
+        if step >= 4 {
+            assert!(crates[0].is_passed_locked);
+            assert_eq!(crates[0].verified_packets, 24);
+        }
+        pass_exits.extend(reg_pass.collect_exited_crates(1280, 720, "ltr", 6));
+    }
+    for _ in 0..3 {
+        step_reg(&mut reg_pass, &Detections::empty(), false);
+        pass_exits.extend(reg_pass.collect_exited_crates(1280, 720, "ltr", 6));
+    }
+    assert_eq!(pass_exits.len(), 1, "pure-pass + departure occlusion must emit 1 exit");
+    assert_eq!(pass_exits[0].verified_packets, 24);
+}
+
+#[test]
+fn bug25_unknown_axis_outside_center_bands_never_latches_until_axis_or_center() {
+    for axis in ["horizontal", "vertical", "auto"] {
+        for margin in [0.20, 0.15] {
+            let mut reg = CrateAccuracyRegulator::new(12, 0.25, 3);
+            for frame in 0..6 {
+                let crates = step_explicit_class2_trace(
+                    &mut reg,
+                    Some(70),
+                    55,
+                    300,
+                    180,
+                    1,
+                    axis,
+                    margin,
+                );
+                let tr = &reg.tracks[&1];
+                assert!(
+                    !tr.entered_center_gate,
+                    "axis={axis} margin={margin} frame={frame}: corner box outside both 0.26..0.68 center bands must not latch gate"
+                );
+                assert!(
+                    !crates[0].in_center_gate,
+                    "axis={axis} margin={margin} frame={frame}: must not expose manual eligibility outside center band"
+                );
+                assert!(
+                    tr.locked_result.is_none(),
+                    "axis={axis} margin={margin} frame={frame}: must not lock outside center band"
+                );
+                assert!(
+                    !reg.is_track_qualified_for_exit(tr, 6),
+                    "axis={axis} margin={margin} frame={frame}: must not qualify for exit outside center band"
+                );
+            }
+        }
+    }
+
+    // Deliberate full-frame static crate remains allowed under auto
+    let mut reg_full = CrateAccuracyRegulator::new(12, 0.25, 3);
+    for _ in 0..12 {
+        step_explicit_class2_trace(&mut reg_full, Some(40), 20, 1200, 680, 24, "auto", 0.20);
+    }
+    assert_eq!(reg_full.collect_exited_crates(1280, 720, "auto", 6).len(), 1);
+
+    // Start stationary off-center in corner [70, 55, 370, 235] under auto, then move horizontally
+    // across true center to acquire horizontal axis and emit one valid eventual exit.
+    let mut reg_move = CrateAccuracyRegulator::new(12, 0.25, 3);
+    let mut move_exits = Vec::new();
+    for x in [70, 70, 70, 70, 70, 70, 150, 230, 310, 390, 460, 510, 560, 610, 720, 840, 950] {
+        let crates =
+            step_explicit_class2_trace(&mut reg_move, Some(x), 55, 300, 180, 1, "auto", 0.20);
+        if x == 70 {
+            assert!(!crates[0].in_center_gate);
+        }
+        move_exits.extend(reg_move.collect_exited_crates(1280, 720, "auto", 6));
+    }
+    for _ in 0..3 {
+        step_explicit_class2_trace(&mut reg_move, None, 55, 300, 180, 0, "auto", 0.20);
+        move_exits.extend(reg_move.collect_exited_crates(1280, 720, "auto", 6));
+    }
+    assert_eq!(reg_move.motion_axis, "horizontal");
+    assert_eq!(move_exits.len(), 1, "one valid exit expected after crossing center");
 }

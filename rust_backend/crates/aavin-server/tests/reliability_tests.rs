@@ -68,7 +68,7 @@ async fn c3_healthz_returns_503_when_inference_fails_to_initialize() {
     cfg.ort_lib_path = data_dir.join("missing_libonnxruntime.so");
     cfg.initial_camera_source = "-1".to_string();
 
-    let encoder = MjpegEncoder::start(DEFAULT_JPEG_QUALITY);
+    let encoder = MjpegEncoder::start(DEFAULT_JPEG_QUALITY).unwrap();
     let jpeg_hub = encoder.hub();
     let (cmd_tx, cmd_rx) = bounded::<PipelineCmd>(16);
     let state = AppState::init(cfg, jpeg_hub.clone(), cmd_tx.clone()).unwrap();
@@ -121,7 +121,7 @@ fn c1_auto_log_preserves_and_retries_pending_exit_on_sqlite_lock() {
     let data_dir = temp_data_dir("c1_lock");
     let mut cfg = ServerConfig::for_test(data_dir.clone(), real_frontend_dist());
     cfg.initial_camera_source = "cctv".to_string();
-    let mut encoder = MjpegEncoder::start(DEFAULT_JPEG_QUALITY);
+    let mut encoder = MjpegEncoder::start(DEFAULT_JPEG_QUALITY).unwrap();
     let jpeg_hub = encoder.hub();
     let (cmd_tx, _cmd_rx) = bounded::<PipelineCmd>(16);
     let state = AppState::init(cfg.clone(), jpeg_hub.clone(), cmd_tx).unwrap();
@@ -225,7 +225,7 @@ async fn c3_persistent_db_failures_degrade_readiness_while_livez_stays_ok() {
     let data_dir = temp_data_dir("c3_db_fail");
     let mut cfg = ServerConfig::for_test(data_dir.clone(), real_frontend_dist());
     cfg.initial_camera_source = "cctv".to_string();
-    let mut encoder = MjpegEncoder::start(DEFAULT_JPEG_QUALITY);
+    let mut encoder = MjpegEncoder::start(DEFAULT_JPEG_QUALITY).unwrap();
     let jpeg_hub = encoder.hub();
     let (cmd_tx, _cmd_rx) = bounded::<PipelineCmd>(16);
     let state = AppState::init(cfg.clone(), jpeg_hub.clone(), cmd_tx).unwrap();
@@ -354,7 +354,7 @@ async fn h2_h3_h4_reset_atomicity_manual_dedup_and_reconnect_stale_guard() {
     let data_dir = temp_data_dir("h234");
     let mut cfg = ServerConfig::for_test(data_dir.clone(), real_frontend_dist());
     cfg.initial_camera_source = "cctv".to_string();
-    let mut encoder = MjpegEncoder::start(DEFAULT_JPEG_QUALITY);
+    let mut encoder = MjpegEncoder::start(DEFAULT_JPEG_QUALITY).unwrap();
     let jpeg_hub = encoder.hub();
     let (cmd_tx, cmd_rx) = bounded::<PipelineCmd>(16);
     let state = AppState::init(cfg, jpeg_hub.clone(), cmd_tx).unwrap();
@@ -509,7 +509,7 @@ fn h1_concurrent_inspections_never_overwrite_shift_totals() {
     let data_dir = temp_data_dir("h1_conc");
     let mut cfg = ServerConfig::for_test(data_dir.clone(), real_frontend_dist());
     cfg.initial_camera_source = "cctv".to_string();
-    let mut encoder = MjpegEncoder::start(DEFAULT_JPEG_QUALITY);
+    let mut encoder = MjpegEncoder::start(DEFAULT_JPEG_QUALITY).unwrap();
     let jpeg_hub = encoder.hub();
     let (cmd_tx, _cmd_rx) = bounded::<PipelineCmd>(16);
     let state = AppState::init(cfg, jpeg_hub.clone(), cmd_tx).unwrap();
@@ -574,7 +574,7 @@ fn h1_concurrent_inspections_never_overwrite_shift_totals() {
 async fn h5_graceful_shutdown_closes_active_sse_and_mjpeg_clients_promptly() {
     let data_dir = temp_data_dir("h5_shutdown");
     let cfg = ServerConfig::for_test(data_dir.clone(), real_frontend_dist());
-    let mut encoder = MjpegEncoder::start(DEFAULT_JPEG_QUALITY);
+    let mut encoder = MjpegEncoder::start(DEFAULT_JPEG_QUALITY).unwrap();
     let jpeg_hub = encoder.hub();
     let (cmd_tx, _cmd_rx) = bounded::<PipelineCmd>(16);
     let state = AppState::init(cfg, jpeg_hub.clone(), cmd_tx).unwrap();
@@ -648,7 +648,7 @@ fn h8_non_720p_software_frame_uses_actual_dimensions_for_gate_roi_and_exit() {
     let data_dir = temp_data_dir("h8_640x480");
     let mut cfg = ServerConfig::for_test(data_dir.clone(), real_frontend_dist());
     cfg.allow_replay_persistence = true;
-    let mut encoder = MjpegEncoder::start(DEFAULT_JPEG_QUALITY);
+    let mut encoder = MjpegEncoder::start(DEFAULT_JPEG_QUALITY).unwrap();
     let jpeg_hub = encoder.hub();
     let (cmd_tx, _cmd_rx) = bounded::<PipelineCmd>(16);
     let state = AppState::init(cfg, jpeg_hub.clone(), cmd_tx).unwrap();
@@ -726,7 +726,7 @@ async fn h6_h7_h11_auth_cors_rtsp_redaction_confinement_and_upload_quota() {
     let mut cfg = ServerConfig::for_test(data_dir.clone(), real_frontend_dist());
     cfg.initial_camera_source = "rtsp://admin:SuperSecretPass99@10.0.0.5:554/live/ch0".to_string();
     cfg.max_upload_dir_bytes = 64;
-    let mut encoder = MjpegEncoder::start(DEFAULT_JPEG_QUALITY);
+    let mut encoder = MjpegEncoder::start(DEFAULT_JPEG_QUALITY).unwrap();
     let jpeg_hub = encoder.hub();
     let (cmd_tx, _cmd_rx) = bounded::<PipelineCmd>(16);
     let state = AppState::init(cfg, jpeg_hub.clone(), cmd_tx).unwrap();

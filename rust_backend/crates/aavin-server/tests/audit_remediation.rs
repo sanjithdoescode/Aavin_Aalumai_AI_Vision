@@ -59,7 +59,7 @@ async fn c1_replay_and_sim_sources_block_manual_trigger_and_report_distinct_stat
     cfg.no_infer = true;
     cfg.initial_camera_source = "-1".to_string();
 
-    let encoder = MjpegEncoder::start(DEFAULT_JPEG_QUALITY);
+    let encoder = MjpegEncoder::start(DEFAULT_JPEG_QUALITY).unwrap();
     let jpeg_hub = encoder.hub();
     let (cmd_tx, cmd_rx) = bounded::<PipelineCmd>(16);
     let state = AppState::init(cfg, jpeg_hub.clone(), cmd_tx.clone()).unwrap();
@@ -217,7 +217,7 @@ fn c1_ten_replay_loops_zero_prod_writes_and_ten_isolated_writes_and_restore_on_c
     let mut cfg = ServerConfig::for_test(prod_dir.clone(), real_frontend_dist());
     cfg.initial_camera_source = "file:conveyor_inspection_demo.mp4".to_string();
     cfg.allow_replay_persistence = false;
-    let mut encoder = MjpegEncoder::start(DEFAULT_JPEG_QUALITY);
+    let mut encoder = MjpegEncoder::start(DEFAULT_JPEG_QUALITY).unwrap();
     let hub = encoder.hub();
     let (tx, _rx) = bounded::<PipelineCmd>(16);
     let state = AppState::init(cfg, hub.clone(), tx).unwrap();
@@ -256,7 +256,7 @@ fn c1_ten_replay_loops_zero_prod_writes_and_ten_isolated_writes_and_restore_on_c
     let mut iso_cfg = ServerConfig::for_test(iso_dir.clone(), real_frontend_dist());
     iso_cfg.initial_camera_source = "file:conveyor_inspection_demo.mp4".to_string();
     iso_cfg.allow_replay_persistence = true;
-    let mut encoder2 = MjpegEncoder::start(DEFAULT_JPEG_QUALITY);
+    let mut encoder2 = MjpegEncoder::start(DEFAULT_JPEG_QUALITY).unwrap();
     let hub2 = encoder2.hub();
     let (tx2, _rx2) = bounded::<PipelineCmd>(16);
     let iso_state = AppState::init(iso_cfg, hub2.clone(), tx2).unwrap();
@@ -294,7 +294,7 @@ async fn c1_live_file_replay_reports_replay_status_and_blocks_writes() {
     let mut cfg = ServerConfig::for_test(dir.clone(), real_frontend_dist());
     cfg.no_infer = true;
     cfg.initial_camera_source = "file:demo.mp4".to_string();
-    let encoder = MjpegEncoder::start(DEFAULT_JPEG_QUALITY);
+    let encoder = MjpegEncoder::start(DEFAULT_JPEG_QUALITY).unwrap();
     let hub = encoder.hub();
     let (tx, rx) = bounded::<PipelineCmd>(16);
     let state = AppState::init(cfg, hub.clone(), tx.clone()).unwrap();
@@ -343,7 +343,7 @@ async fn c5_server_env_db_precedence_restart_and_mid_track_strict_unlock() {
     cfg.conveyor_axis = "horizontal".to_string();
     cfg.belt_direction = "ltr".to_string();
 
-    let mut enc = MjpegEncoder::start(DEFAULT_JPEG_QUALITY);
+    let mut enc = MjpegEncoder::start(DEFAULT_JPEG_QUALITY).unwrap();
     let hub = enc.hub();
     let (tx, rx) = bounded::<PipelineCmd>(16);
     let state = AppState::init(cfg.clone(), hub.clone(), tx).unwrap();
@@ -468,7 +468,7 @@ async fn c5_server_env_db_precedence_restart_and_mid_track_strict_unlock() {
     drop(state);
 
     // Simulate restart with same cfg & DB: DB settings must override env defaults
-    let mut enc2 = MjpegEncoder::start(DEFAULT_JPEG_QUALITY);
+    let mut enc2 = MjpegEncoder::start(DEFAULT_JPEG_QUALITY).unwrap();
     let hub2 = enc2.hub();
     let (tx2, _rx2) = bounded::<PipelineCmd>(16);
     let state2 = AppState::init(cfg, hub2.clone(), tx2).unwrap();
@@ -489,7 +489,7 @@ fn c3_server_stall_recovery_prevents_recount_of_logged_parked_crate() {
     let dir = temp_data_dir("c3_server_stall");
     let mut cfg = ServerConfig::for_test(dir.clone(), real_frontend_dist());
     cfg.initial_camera_source = "cctv".to_string();
-    let mut enc = MjpegEncoder::start(DEFAULT_JPEG_QUALITY);
+    let mut enc = MjpegEncoder::start(DEFAULT_JPEG_QUALITY).unwrap();
     let hub = enc.hub();
     let (tx, _rx) = bounded::<PipelineCmd>(16);
     let state = AppState::init(cfg, hub.clone(), tx).unwrap();
@@ -627,7 +627,7 @@ async fn h2_journal_capacity_warning_frozen_identity_and_shutdown_unresolved_aud
     let dir = temp_data_dir("h2_journal");
     let mut cfg = ServerConfig::for_test(dir.clone(), real_frontend_dist());
     cfg.initial_camera_source = "cctv".to_string();
-    let enc = MjpegEncoder::start(DEFAULT_JPEG_QUALITY);
+    let enc = MjpegEncoder::start(DEFAULT_JPEG_QUALITY).unwrap();
     let hub = enc.hub();
     let (tx, _rx) = bounded::<PipelineCmd>(16);
     let state = AppState::init(cfg, hub.clone(), tx).unwrap();
@@ -797,7 +797,7 @@ fn h3_stale_epoch_not_marked_logged_and_full_cmd_queue_shift_reset_barrier() {
     let dir = temp_data_dir("h3_epoch");
     let mut cfg = ServerConfig::for_test(dir.clone(), real_frontend_dist());
     cfg.initial_camera_source = "cctv".to_string();
-    let enc = MjpegEncoder::start(DEFAULT_JPEG_QUALITY);
+    let enc = MjpegEncoder::start(DEFAULT_JPEG_QUALITY).unwrap();
     let hub = enc.hub();
     // Fill cmd_tx completely (capacity 2) before reset_shift
     let (tx, rx) = bounded::<PipelineCmd>(2);
@@ -883,7 +883,7 @@ async fn m9_settings_blocked_db_full_queue_unlock_and_revision() {
     let dir = temp_data_dir("m9_settings");
     let mut cfg = ServerConfig::for_test(dir.clone(), real_frontend_dist());
     cfg.initial_camera_source = "cctv".to_string();
-    let enc = MjpegEncoder::start(DEFAULT_JPEG_QUALITY);
+    let enc = MjpegEncoder::start(DEFAULT_JPEG_QUALITY).unwrap();
     let hub = enc.hub();
     // Pre-fill cmd_tx so try_send would fail; out-of-band unlock_tolerance_epoch must still advance!
     let (tx, _rx) = bounded::<PipelineCmd>(1);
@@ -953,7 +953,7 @@ fn h1_stats_payload_computes_dynamic_age_and_exposes_persistence_health() {
     let dir = temp_data_dir("h1_stats");
     let mut cfg = ServerConfig::for_test(dir.clone(), real_frontend_dist());
     cfg.initial_camera_source = "cctv".to_string();
-    let enc = MjpegEncoder::start(DEFAULT_JPEG_QUALITY);
+    let enc = MjpegEncoder::start(DEFAULT_JPEG_QUALITY).unwrap();
     let hub = enc.hub();
     let (tx, _rx) = bounded::<PipelineCmd>(8);
     let state = AppState::init(cfg, hub.clone(), tx).unwrap();
@@ -998,7 +998,7 @@ async fn h4_nonblocking_cmd_submission_busy_on_full_queue_and_skips_expired_swit
     let dir = temp_data_dir("h4_cmd");
     let mut cfg = ServerConfig::for_test(dir.clone(), real_frontend_dist());
     cfg.initial_camera_source = "cctv".to_string();
-    let mut enc = MjpegEncoder::start(DEFAULT_JPEG_QUALITY);
+    let mut enc = MjpegEncoder::start(DEFAULT_JPEG_QUALITY).unwrap();
     let hub = enc.hub();
     // Bounded channel size 1, pre-filled so full!
     let (tx, _rx) = bounded::<PipelineCmd>(1);
@@ -1025,7 +1025,7 @@ async fn h4_nonblocking_cmd_submission_busy_on_full_queue_and_skips_expired_swit
     let mut cfg2 = ServerConfig::for_test(dir2.clone(), real_frontend_dist());
     cfg2.no_infer = true;
     cfg2.initial_camera_source = "-1".to_string();
-    let enc2 = MjpegEncoder::start(DEFAULT_JPEG_QUALITY);
+    let enc2 = MjpegEncoder::start(DEFAULT_JPEG_QUALITY).unwrap();
     let hub2 = enc2.hub();
     let (tx2, rx2) = bounded::<PipelineCmd>(8);
     let state2 = AppState::init(cfg2, hub2.clone(), tx2.clone()).unwrap();
@@ -1117,13 +1117,13 @@ fn h9_server_app_state_rejects_second_owner_across_alias() {
 
     let mut cfg1 = ServerConfig::for_test(dir.clone(), real_frontend_dist());
     cfg1.initial_camera_source = "cctv".to_string();
-    let enc1 = MjpegEncoder::start(DEFAULT_JPEG_QUALITY);
+    let enc1 = MjpegEncoder::start(DEFAULT_JPEG_QUALITY).unwrap();
     let (tx1, _rx1) = bounded::<PipelineCmd>(8);
     let s1 = AppState::init(cfg1, enc1.hub(), tx1).unwrap();
 
     let mut cfg2 = ServerConfig::for_test(alias.clone(), real_frontend_dist());
     cfg2.initial_camera_source = "cctv".to_string();
-    let enc2 = MjpegEncoder::start(DEFAULT_JPEG_QUALITY);
+    let enc2 = MjpegEncoder::start(DEFAULT_JPEG_QUALITY).unwrap();
     let (tx2, _rx2) = bounded::<PipelineCmd>(8);
     assert!(
         AppState::init(cfg2, enc2.hub(), tx2).is_err(),
@@ -1142,7 +1142,7 @@ async fn h11_server_healthz_degrades_on_quarantined_outbox_and_resolves_via_api(
     let dir = temp_data_dir("h11_srv");
     let mut cfg = ServerConfig::for_test(dir.clone(), real_frontend_dist());
     cfg.initial_camera_source = "cctv".to_string();
-    let enc = MjpegEncoder::start(DEFAULT_JPEG_QUALITY);
+    let enc = MjpegEncoder::start(DEFAULT_JPEG_QUALITY).unwrap();
     let hub = enc.hub();
     let (tx, _rx) = bounded::<PipelineCmd>(8);
     let state = AppState::init(cfg, hub.clone(), tx).unwrap();

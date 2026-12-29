@@ -389,6 +389,14 @@ const ShiftResetControls = memo(function ShiftResetControls({
   );
 });
 
+function selectLiveCameraTelemetry(stats: ProductionStats | null) {
+  const frame = stats?.current_frame;
+  return {
+    stalled: Boolean(frame?.is_stalled || frame?.pipeline_status === 'STALE' || isFrameAgeStale(frame)),
+    pipelineStatus: frame?.pipeline_status,
+  };
+}
+
 export const LiveOperations = memo(function LiveOperations({ statsStore, live, cameraReconnectKey = 0, onTriggerInspection, onResetShift, onTogglePrecision }: {
   statsStore: StatsStore;
   live: boolean;
@@ -397,7 +405,16 @@ export const LiveOperations = memo(function LiveOperations({ statsStore, live, c
   onResetShift: () => Promise<void>;
   onTogglePrecision?: (enabled: boolean) => Promise<unknown>;
 }) {
-  const camera = useCameraFeed(cameraReconnectKey);
+  const cameraTelemetry = useStatsSelector(statsStore, selectLiveCameraTelemetry);
+  const cameraRaw = useCameraFeed(cameraReconnectKey, {
+    live,
+    stalled: cameraTelemetry.stalled,
+    pipelineStatus: cameraTelemetry.pipelineStatus,
+  });
+  const camera = {
+    ...cameraRaw,
+    unavailable: cameraRaw.unavailable || cameraRaw.stale,
+  };
 
   return (
     <div className="space-y-4">

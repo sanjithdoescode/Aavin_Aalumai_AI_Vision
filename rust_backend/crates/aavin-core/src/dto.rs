@@ -160,6 +160,16 @@ pub struct MonthFolderNode {
 pub struct LogsHierarchy {
     pub current_shift: ShiftInfo,
     pub months: Vec<MonthFolderNode>,
+    #[serde(default)]
+    pub partial: bool,
+    #[serde(default)]
+    pub degraded: bool,
+    #[serde(default)]
+    pub error_count: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub errors: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reconcile_error: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -289,6 +299,10 @@ pub struct DiagnosticsData {
     pub stage_timings_ms: Option<BTreeMap<String, serde_json::Value>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub db_last_write_ms: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_persist_error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pipeline_error: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

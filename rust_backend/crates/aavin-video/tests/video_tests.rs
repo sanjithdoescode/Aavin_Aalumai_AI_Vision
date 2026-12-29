@@ -26,6 +26,14 @@ fn read_vm_rss_kb() -> u64 {
 }
 
 fn find_5mp_mkv() -> PathBuf {
+    if let Ok(explicit) = std::env::var("AAVIN_5MP_TEST_MKV")
+        && !explicit.trim().is_empty()
+    {
+        let p = PathBuf::from(explicit.trim());
+        assert!(p.is_file(), "AAVIN_5MP_TEST_MKV does not exist: {}", p.display());
+        verify_optional_mkv_sha256(&p);
+        return p;
+    }
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     // crates/aavin-video -> rust_backend -> Aavin-RFDETR
     let root = manifest_dir
@@ -38,11 +46,39 @@ fn find_5mp_mkv() -> PathBuf {
         root.join("recordings/session_2026-12-15_17-09-14/part001_170914_00000.mkv"),
     ];
     for c in &candidates {
-        if c.exists() {
+        if c.is_file() {
+            verify_optional_mkv_sha256(c);
             return c.clone();
         }
     }
-    panic!("5MP test MKV not found in any expected location: {candidates:?}");
+    panic!(
+        "5MP test MKV not found in AAVIN_5MP_TEST_MKV or expected locations: {candidates:?}"
+    );
+}
+
+fn verify_optional_mkv_sha256(path: &PathBuf) {
+    let Ok(expected) = std::env::var("AAVIN_5MP_TEST_MKV_SHA256") else {
+        return;
+    };
+    let expected = expected.trim().to_ascii_lowercase();
+    if expected.is_empty() {
+        return;
+    }
+    let out = std::process::Command::new("sha256sum")
+        .arg(path)
+        .output()
+        .expect("run sha256sum on 5MP MKV");
+    assert!(out.status.success(), "sha256sum failed on {}", path.display());
+    let actual = String::from_utf8_lossy(&out.stdout)
+        .split_whitespace()
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    assert_eq!(
+        actual, expected,
+        "checksum mismatch on {}: expected {expected}, got {actual}",
+        path.display()
+    );
 }
 
 #[test]
@@ -122,7 +158,8 @@ fn rtsp_reconnect_and_watchdog_stress() {
             reconnect_delay: Duration::from_millis(120),
             use_h264: false,
         },
-    );
+    )
+    .expect("start GstRTSPReader");
     let deadline = Instant::now() + Duration::from_secs(8);
     while Instant::now() < deadline && reader.telemetry().reconnect_count < 2 {
         thread::sleep(Duration::from_millis(50));
@@ -170,7 +207,8 @@ fn rtsp_reconnect_and_watchdog_stress() {
             reconnect_delay: Duration::from_millis(120),
             use_h264: false,
         },
-    );
+    )
+    .expect("start GstRTSPReader watchdog");
     let wd_deadline = Instant::now() + Duration::from_secs(10);
     while Instant::now() < wd_deadline && wd_reader.telemetry().reconnect_count < 2 {
         thread::sleep(Duration::from_millis(50));
@@ -283,7 +321,7 @@ fn simulation_hud_overlay_and_turbojpeg_gating() {
     assert_eq!(&one_shot[one_shot.len() - 2..], &[0xFF, 0xD9]);
 
     // Subscriber-gated MjpegEncoder check
-    let mut enc = MjpegEncoder::start(DEFAULT_JPEG_QUALITY);
+    let mut enc = MjpegEncoder::start(DEFAULT_JPEG_QUALITY).expect("start MjpegEncoder");
     let hub = enc.hub();
     assert_eq!(hub.subscriber_count(), 0);
     assert!(!enc.submit_if_needed(&overlaid, Instant::now(), false));
@@ -318,9 +356,13 @@ fn simulation_hud_overlay_and_turbojpeg_gating() {
     assert!(t_stop.elapsed() < Duration::from_secs(2));
 }
 
-#[test]
-fn video_file_5mp_nvdec_multi_loop_soak() {
-    let mkv_path = find_5mp_mkv();
+fn assert_nvdec_multi_loop_decode(
+    mkv_path: PathBuf,
+    label: &str,
+    expected_w: u32,
+    expected_h: u32,
+    min_frames_per_loop: usize,
+) {
     let max_loops = 3u64;
     let mut reader = VideoFileReader::start(
         mkv_path,
@@ -329,7 +371,8 @@ fn video_file_5mp_nvdec_multi_loop_soak() {
             max_loops: Some(max_loops),
             prefer_nvdec: true,
         },
-    );
+    )
+    .expect("start VideoFileReader");
 
     let mut frames_per_loop = vec![0usize; max_loops as usize];
     let mut rss_per_loop = vec![0u64; max_loops as usize];
@@ -345,7 +388,7 @@ fn video_file_5mp_nvdec_multi_loop_soak() {
             }
             if t_start.elapsed() > Duration::from_secs(60) {
                 panic!(
-                    "5MP soak timed out at epoch={} total={}",
+                    "{label} NVDEC soak timed out at epoch={} total={}",
                     reader.loop_epoch(),
                     total_cuda_frames
                 );
@@ -360,17 +403,17 @@ fn video_file_5mp_nvdec_multi_loop_soak() {
         match frame.payload {
             FramePayload::CudaNv12 { sample, info } => {
                 let mapped = MappedCudaNv12::map(&sample, &info, color)
-                    .expect("MappedCudaNv12::map failed on 5MP frame");
-                assert_eq!(mapped.width, 2880);
-                assert_eq!(mapped.height, 1620);
+                    .expect("MappedCudaNv12::map failed");
+                assert_eq!(mapped.width, expected_w as i32);
+                assert_eq!(mapped.height, expected_h as i32);
                 assert_ne!(mapped.y_ptr, 0);
                 assert_ne!(mapped.uv_ptr, 0);
-                assert!(mapped.y_stride >= 2880);
+                assert!(mapped.y_stride >= expected_w as i32);
                 total_cuda_frames += 1;
             }
             FramePayload::HostBgr { .. } => {
                 panic!(
-                    "expected zero-copy CudaNv12 from NVDEC on 5MP MKV, got HostBgr (mode={})",
+                    "expected zero-copy CudaNv12 from NVDEC on {label}, got HostBgr (mode={})",
                     reader.decode_mode()
                 );
             }
@@ -386,7 +429,7 @@ fn video_file_5mp_nvdec_multi_loop_soak() {
     reader.stop();
 
     println!(
-        "5MP NVDEC soak: mode={mode} epochs={seen_epochs:?} final_epoch={final_epoch} total_cuda={total_cuda_frames} frames_per_loop={frames_per_loop:?} rss_kb_per_loop={rss_per_loop:?} elapsed={:.2}s",
+        "{label} NVDEC soak: mode={mode} epochs={seen_epochs:?} final_epoch={final_epoch} total_cuda={total_cuda_frames} frames_per_loop={frames_per_loop:?} rss_kb_per_loop={rss_per_loop:?} elapsed={:.2}s",
         t_start.elapsed().as_secs_f64()
     );
 
@@ -394,8 +437,8 @@ fn video_file_5mp_nvdec_multi_loop_soak() {
     assert_eq!(final_epoch, max_loops);
     assert_eq!(seen_epochs, vec![0, 1, 2]);
     assert!(
-        frames_per_loop.iter().all(|&n| n >= 90),
-        "expected >= 90 frames per loop, got {frames_per_loop:?}"
+        frames_per_loop.iter().all(|&n| n >= min_frames_per_loop),
+        "expected >= {min_frames_per_loop} frames per loop, got {frames_per_loop:?}"
     );
     assert_eq!(
         frames_per_loop[0], frames_per_loop[1],
@@ -410,11 +453,58 @@ fn video_file_5mp_nvdec_multi_loop_soak() {
     let rss_loop3 = rss_per_loop[(max_loops - 1) as usize] as f64;
     assert!(rss_loop1 > 0.0 && rss_loop3 > 0.0);
     let drift_pct = ((rss_loop3 - rss_loop1) / rss_loop1) * 100.0;
-    println!("5MP NVDEC soak RSS drift (loop 1 -> loop 3): {drift_pct:+.2}%");
+    println!("{label} NVDEC soak RSS drift (loop 1 -> loop 3): {drift_pct:+.2}%");
     assert!(
         drift_pct < 5.0,
         "RSS drift {drift_pct:+.2}% exceeded 5% budget (loop1={rss_loop1} KB, loop3={rss_loop3} KB)"
     );
+}
+
+#[test]
+fn video_file_5mp_nvdec_multi_loop_soak() {
+    let mkv_path = find_5mp_mkv();
+    assert_nvdec_multi_loop_decode(mkv_path, "5MP Real", 2880, 1620, 90);
+}
+
+#[test]
+#[ignore = "synthetic decoder smoke test separate from real 5MP oracle/soak; requires ffmpeg and nvh265dec"]
+fn synthetic_nvdec_multi_loop_decode_smoke() {
+    let dir = std::env::temp_dir().join(format!(
+        "aavin_synth_nvdec_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let synth_mkv = dir.join("synthetic_5mp.mkv");
+    let status = std::process::Command::new("ffmpeg")
+        .args([
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=gray:size=2880x1620:rate=25",
+            "-frames:v",
+            "45",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:v",
+            "libx265",
+            "-preset",
+            "ultrafast",
+            "-x265-params",
+            "pools=1:frame-threads=1:log-level=error",
+            "-y",
+        ])
+        .arg(&synth_mkv)
+        .status()
+        .expect("run ffmpeg to build synthetic HEVC smoke clip");
+    assert!(status.success(), "ffmpeg synthetic HEVC generation failed");
+    assert_nvdec_multi_loop_decode(synth_mkv, "5MP Synthetic Smoke", 2880, 1620, 45);
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -588,4 +678,298 @@ async fn jpeg_stream_hub_watch_slow_subscriber_skips_superseded_and_wakes_on_clo
     drop(sub_slow);
     assert_eq!(hub.subscriber_count(), 0);
     assert!(!hub.should_encode(false));
+}
+
+#[test]
+fn bug10_zero_frame_corrupt_file_bounds_empty_passes_without_infinite_spin() {
+    let dir = std::env::temp_dir().join(format!(
+        "aavin_bug10_empty_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let corrupt_mkv = dir.join("empty_corrupt.mkv");
+    std::fs::write(&corrupt_mkv, b"").unwrap();
+
+    let mut reader = VideoFileReader::start(
+        corrupt_mkv.clone(),
+        VideoFileConfig {
+            paced: false,
+            max_loops: Some(1),
+            prefer_nvdec: false,
+        },
+    )
+    .expect("start VideoFileReader");
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline && reader.loop_epoch() < 1 {
+        let _ = reader.next_frame(Duration::from_millis(50));
+    }
+    let epoch = reader.loop_epoch();
+    let t_stop = Instant::now();
+    reader.stop();
+    let _ = std::fs::remove_dir_all(&dir);
+
+    assert!(
+        epoch >= 1,
+        "zero-frame corrupt video with max_loops=Some(1) spun indefinitely without advancing loop_epoch (epoch={epoch})"
+    );
+    assert!(
+        t_stop.elapsed() < Duration::from_secs(1),
+        "VideoFileReader::stop took too long: {:?}",
+        t_stop.elapsed()
+    );
+}
+
+#[test]
+fn bug08_video_workers_and_encoder_propagate_spawn_failures() {
+    use aavin_video::WebcamReader;
+
+    assert!(MjpegEncoder::start_with_spawn_failure_for_test(DEFAULT_JPEG_QUALITY).is_err());
+    assert!(
+        VideoFileReader::start_with_spawn_failure_for_test(
+            PathBuf::from("/nonexistent/video.mkv"),
+            VideoFileConfig::default(),
+        )
+        .is_err()
+    );
+    assert!(
+        GstRTSPReader::start_with_spawn_failure_for_test(
+            "rtsp://127.0.0.1:554/live/ch0".to_string(),
+            RtspConfig::default(),
+        )
+        .is_err()
+    );
+    assert!(WebcamReader::start_with_spawn_failure_for_test(0, 640, 480).is_err());
+}
+
+#[test]
+fn bug10_ffprobe_timeout_kills_and_reaps_hung_child() {
+    use aavin_video::file::probe_codec_and_fps_with_bin_timeout;
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = std::env::temp_dir().join(format!(
+        "aavin_bug10_ffprobe_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let pid_file = dir.join("child.pid");
+    let script = dir.join("hung_ffprobe.sh");
+    std::fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\necho $$ > \"{}\"\nexec sleep 30\n",
+            pid_file.display()
+        ),
+    )
+    .unwrap();
+    let mut perms = std::fs::metadata(&script).unwrap().permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&script, perms).unwrap();
+
+    let dummy_vid = dir.join("clip.mkv");
+    std::fs::write(&dummy_vid, b"dummy").unwrap();
+
+    let t0 = Instant::now();
+    let (codec, fps) = probe_codec_and_fps_with_bin_timeout(
+        &dummy_vid,
+        script.as_os_str(),
+        Duration::from_millis(120),
+    );
+    let elapsed = t0.elapsed();
+    assert_eq!(codec, "");
+    assert_eq!(fps, 25.0);
+    assert!(
+        elapsed < Duration::from_secs(1),
+        "hung ffprobe exceeded timeout significantly: {elapsed:?}"
+    );
+
+    if let Ok(pid_str) = std::fs::read_to_string(&pid_file) {
+        let pid = pid_str.trim();
+        let proc_dir = PathBuf::from(format!("/proc/{pid}"));
+        let gone = !proc_dir.exists()
+            || std::fs::read_to_string(proc_dir.join("stat"))
+                .map(|s| !s.contains(" R ") && !s.contains(" S ") && !s.contains(" Z "))
+                .unwrap_or(true);
+        assert!(
+            gone,
+            "hung ffprobe child pid {pid} was not killed and reaped cleanly"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn bug10_hundred_start_stop_cycles_do_not_hang_or_leak_fds() {
+    let dir = std::env::temp_dir().join(format!(
+        "aavin_bug10_cycles_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let dummy = dir.join("nonexistent_clip.mkv");
+
+    let count_open_fds = || -> usize {
+        std::fs::read_dir("/proc/self/fd")
+            .map(|rd| rd.count())
+            .unwrap_or(0)
+    };
+    // Warm up GStreamer once before measuring baseline FDs
+    {
+        let mut warm = VideoFileReader::start(
+            dummy.clone(),
+            VideoFileConfig {
+                paced: false,
+                max_loops: Some(1),
+                prefer_nvdec: false,
+            },
+        )
+        .unwrap();
+        warm.stop();
+    }
+    let fd_before = count_open_fds();
+    let t0 = Instant::now();
+    for _ in 0..100 {
+        let mut r = VideoFileReader::start(
+            dummy.clone(),
+            VideoFileConfig {
+                paced: false,
+                max_loops: Some(1),
+                prefer_nvdec: false,
+            },
+        )
+        .expect("start cycle");
+        r.stop();
+    }
+    let elapsed = t0.elapsed();
+    let fd_after = count_open_fds();
+    let _ = std::fs::remove_dir_all(&dir);
+
+    assert!(
+        elapsed < Duration::from_secs(10),
+        "100 VideoFileReader start/stop cycles took too long: {elapsed:?}"
+    );
+    assert!(
+        fd_after <= fd_before + 16,
+        "FD leak across 100 VideoFileReader start/stop cycles: before={fd_before}, after={fd_after}"
+    );
+}
+
+#[tokio::test]
+async fn bug11_session_fence_blocks_stale_frames_and_gates_zero_subscribers() {
+    use aavin_core::BgrImage;
+    use bytes::Bytes;
+
+    let mut enc = MjpegEncoder::start(DEFAULT_JPEG_QUALITY).expect("start MjpegEncoder");
+    let hub = enc.hub();
+    let img_s1 = Arc::new(BgrImage::new(160, 120, 10));
+    let img_s2 = Arc::new(BgrImage::new(160, 120, 200));
+
+    // Zero subscribers -> encoding suppressed
+    assert!(!enc.submit_if_needed_for_session(&img_s1, Instant::now(), false, 1));
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    assert!(hub.latest().is_none(), "zero subscribers must suppress encoding");
+
+    // Subscribe in session 1 and receive frame 1
+    let mut sub_active = hub.subscribe();
+    let mut sub_slow = hub.subscribe();
+    enc.submit_for_session(Arc::clone(&img_s1), Instant::now(), 1);
+    let f1 = tokio::time::timeout(Duration::from_secs(2), sub_active.recv())
+        .await
+        .expect("s1 frame timeout")
+        .expect("s1 frame");
+    assert_eq!(f1.session_id, 1);
+
+    // Switch session 1 -> 2 BEFORE sub_slow reads session 1's frame
+    hub.set_active_session(2);
+    // Attempt late/stale session 1 publish directly and via encoder
+    assert!(
+        !hub.publish_for_session(1, Bytes::from_static(b"\xff\xd8\xff\xd9"), 160, 120, Instant::now()),
+        "hub must reject direct publication for superseded session 1"
+    );
+    enc.submit_for_session(Arc::clone(&img_s1), Instant::now(), 1);
+
+    // New viewer attaching right after session switch must NOT see session 1
+    let mut sub_new = hub.subscribe();
+    assert!(
+        tokio::time::timeout(Duration::from_millis(80), sub_new.recv())
+            .await
+            .is_err(),
+        "newly attached viewer must not receive cached session 1 frame"
+    );
+
+    // Now publish valid session 2 frame
+    enc.submit_for_session(Arc::clone(&img_s2), Instant::now(), 2);
+    let f_slow = tokio::time::timeout(Duration::from_secs(2), sub_slow.recv())
+        .await
+        .expect("slow sub s2 timeout")
+        .expect("slow sub s2 frame");
+    let f_new = tokio::time::timeout(Duration::from_secs(2), sub_new.recv())
+        .await
+        .expect("new sub s2 timeout")
+        .expect("new sub s2 frame");
+    assert_eq!(f_slow.session_id, 2, "slow viewer must skip stale session 1 frame");
+    assert_eq!(f_new.session_id, 2, "new viewer must receive session 2 frame");
+
+    drop(sub_active);
+    drop(sub_slow);
+    drop(sub_new);
+    enc.stop();
+}
+
+#[tokio::test]
+async fn perf10_mjpeg_encoder_tracks_metrics_and_reuses_worker_buffer() {
+    use aavin_core::BgrImage;
+
+    let mut enc = MjpegEncoder::start(DEFAULT_JPEG_QUALITY).expect("start MjpegEncoder");
+    let hub = enc.hub();
+    let mut sub = hub.subscribe();
+    let img = Arc::new(BgrImage::new(640, 480, 96));
+
+    // Rapidly submit several frames for session 1 so drop-oldest mailbox backpressure triggers
+    // and ensure a stale session 0 submission increments superseded_drops.
+    enc.submit_for_session(Arc::clone(&img), Instant::now(), 0);
+    for _ in 0..8 {
+        enc.submit_for_session(Arc::clone(&img), Instant::now(), 1);
+    }
+
+    let frame = tokio::time::timeout(Duration::from_secs(2), sub.recv())
+        .await
+        .expect("encoded frame timeout")
+        .expect("encoded frame");
+    assert_eq!(frame.session_id, 1);
+    assert!(frame.bytes.starts_with(&[0xff, 0xd8]));
+    assert!(frame.bytes.ends_with(&[0xff, 0xd9]));
+
+    // Verify zero-copy subslice relationship: `bytes` resides directly inside `multipart_chunk`
+    // immediately before the trailing `\r\n`.
+    let chunk_start = frame.multipart_chunk.as_ptr() as usize;
+    let chunk_end = chunk_start + frame.multipart_chunk.len();
+    let bytes_start = frame.bytes.as_ptr() as usize;
+    let bytes_end = bytes_start + frame.bytes.len();
+    assert!(
+        bytes_start > chunk_start && bytes_end + 2 == chunk_end,
+        "frame.bytes must be an interior zero-copy subslice of frame.multipart_chunk"
+    );
+
+    let metrics = enc.metrics();
+    assert!(metrics.encoded_frames >= 1);
+    assert_eq!(metrics.encode_errors, 0);
+    assert!(metrics.superseded_drops >= 1);
+    assert_eq!(metrics.last_jpeg_bytes, frame.bytes.len());
+    assert!(metrics.total_jpeg_bytes >= frame.bytes.len() as u64);
+    assert!(hub.metrics().published_frames >= 1);
+
+    drop(sub);
+    enc.stop();
 }

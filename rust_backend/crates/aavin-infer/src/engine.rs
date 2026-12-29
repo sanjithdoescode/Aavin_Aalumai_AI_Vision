@@ -147,20 +147,11 @@ impl ActiveProvider {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
+// Matches OpenCV cv2.VideoCapture default studio-range BT.601 decode (`full_range: false, bt709: false`) on untagged MKV.
+#[derive(Debug, Clone, Copy, Default)]
 pub struct Nv12ColorSpec {
     pub full_range: bool,
     pub bt709: bool,
-}
-
-impl Default for Nv12ColorSpec {
-    fn default() -> Self {
-        // Matches OpenCV cv2.VideoCapture default studio-range BT.601 decode on untagged MKV.
-        Self {
-            full_range: false,
-            bt709: false,
-        }
-    }
 }
 
 #[derive(Debug, Clone)]
@@ -171,6 +162,100 @@ pub struct EngineConfig {
     pub dyn_pass2_onnx: Option<PathBuf>,
     pub dyn_pass2_cache_dir: Option<PathBuf>,
     pub device_id: i32,
+}
+
+impl EngineConfig {
+    /// Locate `libonnxruntime.so*` from `AAVIN_ORT_LIB`, the default venv path, or venv discovery.
+    pub fn discover_ort_lib(project_root: &Path) -> PathBuf {
+        if let Ok(override_path) = std::env::var("AAVIN_ORT_LIB")
+            && !override_path.trim().is_empty()
+        {
+            return PathBuf::from(override_path);
+        }
+        let default = project_root.join(
+            ".venv_linux/lib/python3.11/site-packages/onnxruntime/capi/libonnxruntime.so.1.31.0",
+        );
+        if default.exists() {
+            return default;
+        }
+        let venv_lib = project_root.join(".venv_linux/lib");
+        if let Ok(py_dirs) = std::fs::read_dir(&venv_lib) {
+            let mut candidates = Vec::new();
+            for py_dir in py_dirs.flatten() {
+                let capi = py_dir.path().join("site-packages/onnxruntime/capi");
+                if let Ok(entries) = std::fs::read_dir(&capi) {
+                    for ent in entries.flatten() {
+                        let name = ent.file_name();
+                        let name_s = name.to_string_lossy();
+                        if name_s.starts_with("libonnxruntime.so") && ent.path().is_file() {
+                            candidates.push(ent.path());
+                        }
+                    }
+                }
+            }
+            candidates.sort();
+            if let Some(found) = candidates.pop() {
+                return found;
+            }
+        }
+        default
+    }
+
+    /// Resolve inference paths, cache locations, CUDA device, and batched-TTA settings using
+    /// the production environment precedence rules (`AAVIN_ORT_LIB`, `AAVIN_MODEL_PATH`,
+    /// `AAVIN_TRT_CACHE`, `AAVIN_BATCHED_TTA`, `AAVIN_DYN_PASS2_ONNX`, `AAVIN_DYN_PASS2_CACHE`,
+    /// `AAVIN_CUDA_DEVICE_ID`), with optional caller override for batched TTA.
+    pub fn resolve_for_root(project_root: &Path, batched_tta_override: Option<bool>) -> Self {
+        let ort_lib_path = Self::discover_ort_lib(project_root);
+        let onnx_path = std::env::var("AAVIN_MODEL_PATH")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| project_root.join("model/rfdetr-nano-544.onnx"));
+        let trt_cache_dir = std::env::var("AAVIN_TRT_CACHE")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| project_root.join("model/trt_cache"));
+        let default_dyn_onnx = std::env::var("AAVIN_DYN_PASS2_ONNX")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| project_root.join("model/dyn_test/rfdetr-nano-544-dyn.onnx"));
+        let default_dyn_cache = std::env::var("AAVIN_DYN_PASS2_CACHE")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| project_root.join("model/dyn_test/trt_cache"));
+
+        let batched_tta = batched_tta_override.unwrap_or_else(|| match std::env::var("AAVIN_BATCHED_TTA") {
+            Ok(v) => aavin_core::parse_env_bool(&v).unwrap_or_else(|| default_dyn_onnx.exists()),
+            Err(_) => default_dyn_onnx.exists(),
+        });
+        let (dyn_pass2_onnx, dyn_pass2_cache_dir) = if batched_tta {
+            (Some(default_dyn_onnx), Some(default_dyn_cache))
+        } else {
+            (None, None)
+        };
+        let device_id = std::env::var("AAVIN_CUDA_DEVICE_ID")
+            .ok()
+            .and_then(|s| s.trim().parse::<i32>().ok())
+            .unwrap_or(0);
+
+        Self {
+            ort_lib_path,
+            onnx_path,
+            trt_cache_dir,
+            dyn_pass2_onnx,
+            dyn_pass2_cache_dir,
+            device_id,
+        }
+    }
+
+    /// Returns true when a dynamic batch=2 Pass-2 ONNX model is configured.
+    pub fn batched_tta_enabled(&self) -> bool {
+        self.dyn_pass2_onnx.is_some()
+    }
 }
 
 /// Decode `[300, 4]` boxes + `[300, 8]` logits into pre-NMS xyxy detections, failing cleanly
@@ -462,6 +547,15 @@ fn init_cuda_runtime(
     }
 }
 
+/// Scoped handle proving a full packed BGR frame was uploaded into `dev_bgr_stage`
+/// for the current monotonic generation and exact frame dimensions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UploadedBgrFrame {
+    generation: u64,
+    width: usize,
+    height: usize,
+}
+
 pub struct InferenceEngine {
     // Drop bindings and pinned/device buffers before their sessions and keep
     // the borrowed ORT compute stream alive until all device resources are released.
@@ -474,6 +568,10 @@ pub struct InferenceEngine {
     run_opts: RunOptions,
     dev_bgr_stage: Option<CudaSlice<u8>>,
     host_bgr_upload: Option<PinnedHostSlice<u8>>,
+    bgr_upload_next_gen: u64,
+    active_bgr_upload: Option<UploadedBgrFrame>,
+    bgr_upload_calls: u64,
+    bgr_upload_bytes: u64,
     dev_bgr_out: Option<CudaSlice<u8>>,
     host_bgr_out: Option<PinnedHostSlice<u8>>,
     dev_gray_160: CudaSlice<u8>,
@@ -588,6 +686,10 @@ impl InferenceEngine {
             run_opts,
             dev_bgr_stage: None,
             host_bgr_upload: None,
+            bgr_upload_next_gen: 0,
+            active_bgr_upload: None,
+            bgr_upload_calls: 0,
+            bgr_upload_bytes: 0,
             dev_bgr_out: None,
             host_bgr_out: None,
             dev_gray_160,
@@ -598,6 +700,29 @@ impl InferenceEngine {
 
     pub fn has_batched_tta(&self) -> bool {
         self.pass2_session.is_some() && self.pass2_io_b2.is_some()
+    }
+
+    /// Cumulative `(upload_calls, upload_bytes)` performed by `upload_bgr_staged`.
+    pub fn bgr_upload_stats(&self) -> (u64, u64) {
+        (self.bgr_upload_calls, self.bgr_upload_bytes)
+    }
+
+    /// Reset cumulative BGR HtoD upload telemetry counters.
+    pub fn reset_bgr_upload_stats(&mut self) {
+        self.bgr_upload_calls = 0;
+        self.bgr_upload_bytes = 0;
+    }
+
+    /// Invalidate any active scoped BGR frame handle (used on kernel/session fault recovery).
+    pub fn invalidate_bgr_upload(&mut self) {
+        self.active_bgr_upload = None;
+    }
+
+    /// Return current `(device_bgr_stage_bytes, pinned_host_upload_bytes)` staging capacities.
+    pub fn bgr_staging_capacities(&self) -> (usize, usize) {
+        let dev = self.dev_bgr_stage.as_ref().map_or(0, |b| b.len());
+        let host = self.host_bgr_upload.as_ref().map_or(0, |b| b.len());
+        (dev, host)
     }
 
     /// Cumulative number of `stream.synchronize()` calls issued by this engine.
@@ -613,6 +738,9 @@ impl InferenceEngine {
     fn synchronize_stream(&mut self) -> Result<()> {
         let res = self.stream.synchronize();
         self.readback.on_stream_synchronized(res.is_ok());
+        if res.is_err() {
+            self.active_bgr_upload = None;
+        }
         res.map_err(Into::into)
     }
 
@@ -666,6 +794,7 @@ impl InferenceEngine {
     fn upload_bgr_staged(&mut self, frame: &BgrImage) -> Result<u64> {
         self.finish_nv12_frame()?;
         self.readback.clear_all();
+        self.active_bgr_upload = None;
         let needed = frame.data.len();
         anyhow::ensure!(
             frame.width > 0
@@ -697,7 +826,47 @@ impl InferenceEngine {
                 self.stream.cu_stream(),
             )?;
         }
+        self.bgr_upload_calls = self.bgr_upload_calls.saturating_add(1);
+        self.bgr_upload_bytes = self.bgr_upload_bytes.saturating_add(needed as u64);
         Ok(ptr)
+    }
+
+    /// Upload a packed BGR frame once onto the GPU staging buffer and return a scoped
+    /// generation-tagged handle that later crop/TTA passes can reuse without another HtoD copy.
+    pub fn begin_bgr_frame(&mut self, frame: &BgrImage) -> Result<UploadedBgrFrame> {
+        self.upload_bgr_staged(frame)?;
+        self.bgr_upload_next_gen = self.bgr_upload_next_gen.saturating_add(1);
+        let handle = UploadedBgrFrame {
+            generation: self.bgr_upload_next_gen,
+            width: frame.width,
+            height: frame.height,
+        };
+        self.active_bgr_upload = Some(handle);
+        Ok(handle)
+    }
+
+    fn resolve_bgr_ptr_with_upload(
+        &mut self,
+        frame: &BgrImage,
+        uploaded: Option<&UploadedBgrFrame>,
+    ) -> Result<(u64, UploadedBgrFrame)> {
+        let needed = frame.width.saturating_mul(frame.height).saturating_mul(3);
+        if let Some(&req) = uploaded
+            && Some(req) == self.active_bgr_upload
+            && req.width == frame.width
+            && req.height == frame.height
+            && frame.data.len() == needed
+            && self
+                .dev_bgr_stage
+                .as_ref()
+                .is_some_and(|b| b.len() >= needed)
+        {
+            let (ptr, _guard) = self.dev_bgr_stage.as_ref().unwrap().device_ptr(&self.stream);
+            return Ok((ptr, req));
+        }
+        let handle = self.begin_bgr_frame(frame)?;
+        let (ptr, _guard) = self.dev_bgr_stage.as_ref().unwrap().device_ptr(&self.stream);
+        Ok((ptr, handle))
     }
 
     fn launch_cfg_2d(w: usize, h: usize) -> LaunchConfig {
@@ -713,6 +882,9 @@ impl InferenceEngine {
             .pass1_io
             .run(&mut self.pass1_session, &self.run_opts, &self.stream);
         self.readback.on_stream_synchronized(res.is_ok());
+        if res.is_err() {
+            self.active_bgr_upload = None;
+        }
         res
     }
 
@@ -727,9 +899,13 @@ impl InferenceEngine {
             .context("batched pass2 io not loaded")?
             .run(session, &self.run_opts, &self.stream);
         self.readback.on_stream_synchronized(res.is_ok());
+        if res.is_err() {
+            self.active_bgr_upload = None;
+        }
         res
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn launch_bgr_crop_kernel(
         &self,
         src_ptr: u64,
@@ -867,6 +1043,67 @@ impl InferenceEngine {
         Ok((orig, flip))
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn run_bgr_crop_from_ptr(
+        &mut self,
+        src_ptr: u64,
+        src_w: i32,
+        src_h: i32,
+        crop_x1: i32,
+        crop_y1: i32,
+        crop_w: i32,
+        crop_h: i32,
+        flip_mode: i32,
+        conf_thresh: f32,
+    ) -> Result<Detections> {
+        let out_ptr = self.pass1_io.input_ptr;
+        if let Err(err) = self.launch_bgr_crop_kernel(
+            src_ptr,
+            out_ptr,
+            src_w,
+            src_h,
+            crop_x1,
+            crop_y1,
+            crop_w,
+            crop_h,
+            flip_mode,
+            true,
+        ) {
+            self.active_bgr_upload = None;
+            let _ = self.synchronize_stream();
+            return Err(err);
+        }
+        self.run_pass1_bound()?;
+        self.decode_pass1_crop(conf_thresh).inspect_err(|_| {
+            self.active_bgr_upload = None;
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn predict_bgr_crop_with_upload(
+        &mut self,
+        frame: &BgrImage,
+        uploaded: Option<&UploadedBgrFrame>,
+        crop_x1: i32,
+        crop_y1: i32,
+        crop_w: i32,
+        crop_h: i32,
+        conf_thresh: f32,
+    ) -> Result<Detections> {
+        let (src_ptr, _) = self.resolve_bgr_ptr_with_upload(frame, uploaded)?;
+        self.run_bgr_crop_from_ptr(
+            src_ptr,
+            frame.width as i32,
+            frame.height as i32,
+            crop_x1,
+            crop_y1,
+            crop_w,
+            crop_h,
+            0,
+            conf_thresh,
+        )
+    }
+
     pub fn predict_bgr_crop_raw(
         &mut self,
         frame: &BgrImage,
@@ -876,25 +1113,34 @@ impl InferenceEngine {
         crop_h: i32,
         conf_thresh: f32,
     ) -> Result<Detections> {
-        let src_ptr = self.upload_bgr_staged(frame)?;
-        let out_ptr = self.pass1_io.input_ptr;
-        if let Err(err) = self.launch_bgr_crop_kernel(
+        self.predict_bgr_crop_with_upload(frame, None, crop_x1, crop_y1, crop_w, crop_h, conf_thresh)
+    }
+
+    /// Run Pass-2 H-flip crop prediction directly on GPU after crop resizing,
+    /// reusing `uploaded` when still active on the CUDA staging buffer.
+    #[allow(clippy::too_many_arguments)]
+    pub fn predict_bgr_crop_flipped_with_upload(
+        &mut self,
+        frame: &BgrImage,
+        uploaded: Option<&UploadedBgrFrame>,
+        crop_x1: i32,
+        crop_y1: i32,
+        crop_w: i32,
+        crop_h: i32,
+        conf_thresh: f32,
+    ) -> Result<Detections> {
+        let (src_ptr, _) = self.resolve_bgr_ptr_with_upload(frame, uploaded)?;
+        self.run_bgr_crop_from_ptr(
             src_ptr,
-            out_ptr,
             frame.width as i32,
             frame.height as i32,
             crop_x1,
             crop_y1,
             crop_w,
             crop_h,
-            0,
-            true,
-        ) {
-            let _ = self.synchronize_stream();
-            return Err(err);
-        }
-        self.run_pass1_bound()?;
-        self.decode_pass1_crop(conf_thresh)
+            2,
+            conf_thresh,
+        )
     }
 
     /// Run Pass-2 H-flip crop prediction directly on GPU after crop resizing.
@@ -907,39 +1153,30 @@ impl InferenceEngine {
         crop_h: i32,
         conf_thresh: f32,
     ) -> Result<Detections> {
-        let src_ptr = self.upload_bgr_staged(frame)?;
-        let out_ptr = self.pass1_io.input_ptr;
-        if let Err(err) = self.launch_bgr_crop_kernel(
-            src_ptr,
-            out_ptr,
-            frame.width as i32,
-            frame.height as i32,
+        self.predict_bgr_crop_flipped_with_upload(
+            frame,
+            None,
             crop_x1,
             crop_y1,
             crop_w,
             crop_h,
-            2,
-            true,
-        ) {
-            let _ = self.synchronize_stream();
-            return Err(err);
-        }
-        self.run_pass1_bound()?;
-        self.decode_pass1_crop(conf_thresh)
+            conf_thresh,
+        )
     }
 
-    /// Run Pass-2 orig + H-flip TTA in ONE batched `batch=2` TensorRT call when configured,
-    /// otherwise falls back to two sequential `batch=1` calls on `pass1_session` from one upload.
-    pub fn predict_bgr_crop_tta_pair_raw(
+    /// Run Pass-2 orig + H-flip TTA from an already-uploaded or newly uploaded frame.
+    #[allow(clippy::too_many_arguments)]
+    pub fn predict_bgr_crop_tta_pair_with_upload(
         &mut self,
         frame: &BgrImage,
+        uploaded: Option<&UploadedBgrFrame>,
         crop_x1: i32,
         crop_y1: i32,
         crop_w: i32,
         crop_h: i32,
         conf_thresh: f32,
     ) -> Result<(Detections, Detections)> {
-        let src_ptr = self.upload_bgr_staged(frame)?;
+        let (src_ptr, _) = self.resolve_bgr_ptr_with_upload(frame, uploaded)?;
         if self.has_batched_tta() {
             let out_ptr = self.pass2_io_b2.as_ref().unwrap().input_ptr;
             if let Err(err) = self.launch_bgr_crop_kernel(
@@ -954,17 +1191,18 @@ impl InferenceEngine {
                 1,
                 true,
             ) {
+                self.active_bgr_upload = None;
                 let _ = self.synchronize_stream();
                 return Err(err);
             }
             self.run_pass2_b2_bound()?;
-            return self.decode_pass2_b2_pair(conf_thresh);
+            return self.decode_pass2_b2_pair(conf_thresh).inspect_err(|_| {
+                self.active_bgr_upload = None;
+            });
         }
 
-        let out_ptr = self.pass1_io.input_ptr;
-        if let Err(err) = self.launch_bgr_crop_kernel(
+        let orig = self.run_bgr_crop_from_ptr(
             src_ptr,
-            out_ptr,
             frame.width as i32,
             frame.height as i32,
             crop_x1,
@@ -972,17 +1210,10 @@ impl InferenceEngine {
             crop_w,
             crop_h,
             0,
-            true,
-        ) {
-            let _ = self.synchronize_stream();
-            return Err(err);
-        }
-        self.run_pass1_bound()?;
-        let orig = self.decode_pass1_crop(conf_thresh)?;
-
-        self.launch_bgr_crop_kernel(
+            conf_thresh,
+        )?;
+        let flip = self.run_bgr_crop_from_ptr(
             src_ptr,
-            out_ptr,
             frame.width as i32,
             frame.height as i32,
             crop_x1,
@@ -990,17 +1221,43 @@ impl InferenceEngine {
             crop_w,
             crop_h,
             2,
-            true,
+            conf_thresh,
         )?;
-        self.run_pass1_bound()?;
-        let flip = self.decode_pass1_crop(conf_thresh)?;
         Ok((orig, flip))
     }
 
-    pub fn predict_bgr(&mut self, frame: &BgrImage, conf_thresh: f32) -> Result<Detections> {
+    /// Run Pass-2 orig + H-flip TTA in ONE batched `batch=2` TensorRT call when configured,
+    /// otherwise falls back to two sequential `batch=1` calls on `pass1_session` from one upload.
+    pub fn predict_bgr_crop_tta_pair_raw(
+        &mut self,
+        frame: &BgrImage,
+        crop_x1: i32,
+        crop_y1: i32,
+        crop_w: i32,
+        crop_h: i32,
+        conf_thresh: f32,
+    ) -> Result<(Detections, Detections)> {
+        self.predict_bgr_crop_tta_pair_with_upload(
+            frame,
+            None,
+            crop_x1,
+            crop_y1,
+            crop_w,
+            crop_h,
+            conf_thresh,
+        )
+    }
+
+    /// Run Pass-1 inference on `frame` and return a scoped `UploadedBgrFrame` handle so
+    /// downstream Pass-2 crops against the same base frame avoid re-uploading bytes.
+    pub fn predict_bgr_scoped(
+        &mut self,
+        frame: &BgrImage,
+        conf_thresh: f32,
+    ) -> Result<(Detections, UploadedBgrFrame)> {
         let crate_thresh = conf_thresh.min((conf_thresh * 0.72).max(0.28));
         let query_thresh = conf_thresh.min(crate_thresh);
-        let src_ptr = self.upload_bgr_staged(frame)?;
+        let (src_ptr, handle) = self.resolve_bgr_ptr_with_upload(frame, None)?;
         let out_ptr = self.pass1_io.input_ptr;
         if let Err(err) = self.launch_bgr_crop_kernel(
             src_ptr,
@@ -1014,6 +1271,7 @@ impl InferenceEngine {
             0,
             false,
         ) {
+            self.active_bgr_upload = None;
             let _ = self.synchronize_stream();
             return Err(err);
         }
@@ -1024,8 +1282,15 @@ impl InferenceEngine {
             frame.width as f32,
             frame.height as f32,
             query_thresh,
-        )?;
-        Ok(postprocess_with_thresholds(raw, frame.width, frame.height, conf_thresh))
+        )
+        .inspect_err(|_| {
+            self.active_bgr_upload = None;
+        })?;
+        Ok((postprocess_with_thresholds(raw, frame.width, frame.height, conf_thresh), handle))
+    }
+
+    pub fn predict_bgr(&mut self, frame: &BgrImage, conf_thresh: f32) -> Result<Detections> {
+        self.predict_bgr_scoped(frame, conf_thresh).map(|(d, _)| d)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1293,13 +1558,33 @@ impl InferenceEngine {
     /// reusable pinned `host_gray_160` buffer during `predict_nv12_device` with
     /// zero additional CUDA synchronizations.
     pub fn take_nv12_motion_gray_160x120(&mut self) -> Result<Option<Vec<u8>>> {
+        let mut dst = Vec::with_capacity(MOTION_GRAY_LEN);
+        if self.take_nv12_motion_gray_into(&mut dst)? {
+            Ok(Some(dst))
+        } else {
+            Ok(None)
+        }
+    }
+
+    /// Borrow the already-synchronized 160x120 motion grayscale slice directly from pinned
+    /// host memory without allocating a `Vec<u8>`.
+    pub fn nv12_motion_gray_slice(&self) -> Result<Option<&[u8]>> {
         if !self.readback.motion_gray_ready {
             return Ok(None);
         }
+        Ok(Some(&self.host_gray_160.as_slice()?[..MOTION_GRAY_LEN]))
+    }
+
+    /// Copy the 160x120 motion grayscale frame into caller-owned reusable `dst`,
+    /// preserving `dst`'s existing heap allocation across frames.
+    pub fn take_nv12_motion_gray_into(&mut self, dst: &mut Vec<u8>) -> Result<bool> {
+        if !self.readback.motion_gray_ready {
+            return Ok(false);
+        }
         self.readback.motion_gray_ready = false;
-        Ok(Some(
-            self.host_gray_160.as_slice()?[..MOTION_GRAY_LEN].to_vec(),
-        ))
+        dst.clear();
+        dst.extend_from_slice(&self.host_gray_160.as_slice()?[..MOTION_GRAY_LEN]);
+        Ok(true)
     }
 
     /// Enqueue an asynchronous working-resolution BGR readback into the reusable
@@ -1537,7 +1822,9 @@ impl InferenceEngine {
             return Err(err);
         }
         self.run_pass1_bound()?;
-        self.decode_pass1_crop(conf_thresh)
+        self.decode_pass1_crop(conf_thresh).inspect_err(|_| {
+            self.active_bgr_upload = None;
+        })
     }
 
     /// Run Pass-2 H-flip crop prediction directly from NV12 CUDA memory after crop resizing.
@@ -1578,7 +1865,9 @@ impl InferenceEngine {
             return Err(err);
         }
         self.run_pass1_bound()?;
-        self.decode_pass1_crop(conf_thresh)
+        self.decode_pass1_crop(conf_thresh).inspect_err(|_| {
+            self.active_bgr_upload = None;
+        })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1619,7 +1908,9 @@ impl InferenceEngine {
                 return Err(err);
             }
             self.run_pass2_b2_bound()?;
-            return self.decode_pass2_b2_pair(conf_thresh);
+            return self.decode_pass2_b2_pair(conf_thresh).inspect_err(|_| {
+                self.active_bgr_upload = None;
+            });
         }
         let orig = self.predict_nv12_crop_raw(
             y_ptr, y_stride, uv_ptr, uv_stride, src_w, src_h, crop_x1, crop_y1, crop_w, crop_h,
@@ -1920,5 +2211,31 @@ mod tests {
             err.to_string().contains("Missing libonnxruntime"),
             "unexpected error: {err}"
         );
+    }
+
+    #[test]
+    fn resolve_for_root_discovers_ort_and_honors_batched_override() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("aavin_eng_cfg_{}_{}", std::process::id(), nanos));
+        let capi = root.join(".venv_linux/lib/python3.12/site-packages/onnxruntime/capi");
+        let dyn_dir = root.join("model/dyn_test");
+        std::fs::create_dir_all(&capi).unwrap();
+        std::fs::create_dir_all(&dyn_dir).unwrap();
+        let alt_ort = capi.join("libonnxruntime.so.1.99.0");
+        let dyn_onnx = dyn_dir.join("rfdetr-nano-544-dyn.onnx");
+        std::fs::write(&alt_ort, b"ort").unwrap();
+        std::fs::write(&dyn_onnx, b"dyn").unwrap();
+
+        let auto_cfg = EngineConfig::resolve_for_root(&root, None);
+        assert_eq!(auto_cfg.ort_lib_path, alt_ort);
+        assert_eq!(auto_cfg.dyn_pass2_onnx.as_deref(), Some(dyn_onnx.as_path()));
+
+        let disabled_cfg = EngineConfig::resolve_for_root(&root, Some(false));
+        assert!(!disabled_cfg.batched_tta_enabled());
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

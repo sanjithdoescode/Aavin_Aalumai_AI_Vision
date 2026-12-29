@@ -110,7 +110,7 @@ async fn full_react_api_contract_sse_mjpeg_and_unix_socket() {
 
     let mut cfg = ServerConfig::for_test(data_dir.clone(), dist);
     cfg.initial_camera_source = "cctv".to_string();
-    let mut encoder = MjpegEncoder::start(DEFAULT_JPEG_QUALITY);
+    let mut encoder = MjpegEncoder::start(DEFAULT_JPEG_QUALITY).unwrap();
     let jpeg_hub = encoder.hub();
     let (cmd_tx, cmd_rx) = bounded::<PipelineCmd>(16);
 
@@ -414,17 +414,66 @@ async fn full_react_api_contract_sse_mjpeg_and_unix_socket() {
     .await;
     assert!(h.starts_with("HTTP/1.1 400"), "{h}");
 
-    let ok_body = format!(
-        "--{boundary}\r\nContent-Disposition: form-data; name=\"video\"; filename=\"../test_clip.mp4\"\r\nContent-Type: video/mp4\r\n\r\nFAKE_MP4_BYTES\r\n--{boundary}--\r\n"
-    );
-    let (h, b) = http_raw(
-        port,
-        &format!(
-            "POST /api/upload_video HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {token}\r\nContent-Type: multipart/form-data; boundary={boundary}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{ok_body}",
-            ok_body.len()
-        ),
+    const VALID_MP4_HEX: &str = "\
+0000001c6674797069736f6d0000020069736f6d69736f326d7034310000000866726565\
+0000001a6d646174000001b3001007000001b610c0a3047b6fdf000003416d6f6f760000\
+006c6d766864000000000000000000000000000003e80000006400010000010000000000\
+000000000000000100000000000000000000000000000001000000000000000000000000\
+000040000000000000000000000000000000000000000000000000000000000000020000\
+026b7472616b0000005c746b686400000003000000000000000000000001000000000000\
+006400000000000000000000000000000000000100000000000000000000000000000001\
+000000000000000000000000000040000000001000000010000000000024656474730000\
+001c656c73740000000000000001000000640000000000010000000001e36d6469610000\
+00206d646864000000000000000000000000000028000000040055c400000000002d6864\
+6c72000000000000000076696465000000000000000000000000566964656f48616e646c\
+6572000000018e6d696e6600000014766d68640000000100000000000000000000002464\
+696e660000001c6472656600000000000000010000000c75726c20000000010000014e73\
+74626c000000ea737473640000000000000001000000da6d703476000000000000000100\
+000000000000000000000000000000001000100048000000480000000000000001134c61\
+766336322e32382e313032206d706567340000000000000000000000000018ffff000000\
+606573647300000000038080804f0001000480808041201100000000030d40000005a005\
+8080802f000001b001000001b58913000001000000012000c48d88005500840214630000\
+01b24c61766336322e32382e313032068080800102000000107061737000000001000000\
+0100000014627472740000000000030d40000005a0000000187374747300000000000000\
+0100000001000004000000001c7374736300000000000000010000000100000001000000\
+01000000147374737a000000000000001200000001000000147374636f00000000000000\
+010000002c00000062756474610000005a6d657461000000000000002168646c72000000\
+00000000006d6469726170706c0000000000000000000000002d696c737400000025a974\
+6f6f0000001d6461746100000001000000004c61766636322e31322e313032";
+    let valid_mp4 = (0..VALID_MP4_HEX.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&VALID_MP4_HEX[i..i + 2], 16).unwrap())
+        .collect::<Vec<u8>>();
+    assert_eq!(valid_mp4.len(), 895);
+    let mut ok_req_body = format!(
+        "--{boundary}\r\nContent-Disposition: form-data; name=\"video\"; filename=\"../test_clip.mp4\"\r\nContent-Type: video/mp4\r\n\r\n"
     )
-    .await;
+    .into_bytes();
+    ok_req_body.extend_from_slice(&valid_mp4);
+    ok_req_body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+    let mut ok_req = format!(
+        "POST /api/upload_video HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {token}\r\nContent-Type: multipart/form-data; boundary={boundary}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        ok_req_body.len()
+    )
+    .into_bytes();
+    ok_req.extend_from_slice(&ok_req_body);
+    let (h, b) = {
+        let mut s = tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .unwrap();
+        s.write_all(&ok_req).await.unwrap();
+        s.flush().await.unwrap();
+        let mut resp_buf = Vec::new();
+        s.read_to_end(&mut resp_buf).await.unwrap();
+        let split = resp_buf
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+            .unwrap();
+        (
+            String::from_utf8_lossy(&resp_buf[..split]).to_string(),
+            resp_buf[split + 4..].to_vec(),
+        )
+    };
     assert!(h.starts_with("HTTP/1.1 200 OK"), "{h}");
     let up: serde_json::Value = serde_json::from_slice(&b).unwrap();
     assert_eq!(up["filename"], "test_clip.mp4");

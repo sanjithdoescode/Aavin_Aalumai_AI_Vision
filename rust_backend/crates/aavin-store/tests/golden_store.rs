@@ -117,7 +117,7 @@ fn snapshot_writer_writes_full_and_thumb() {
     let snap = tmp.join("crate_TEST.jpg");
     let thumb = tmp.join("thumb_TEST.jpg");
     {
-        let writer = AsyncSnapshotWriter::start(&tmp, 7, 5 * 1024 * 1024 * 1024);
+        let writer = AsyncSnapshotWriter::start(&tmp, 7, 5 * 1024 * 1024 * 1024).unwrap();
         writer.write(snap.clone(), thumb.clone(), BgrImage::new(320, 240, 120)).unwrap();
         assert!(writer.write(tmp.join("missing/fail.jpg"), thumb.clone(), BgrImage::new(32, 24, 0)).is_err());
         assert_eq!(writer.failure_count(), 1);

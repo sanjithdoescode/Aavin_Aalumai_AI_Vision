@@ -6,7 +6,7 @@ use aavin_track::{
 };
 use anyhow::Result;
 
-use crate::engine::{InferenceEngine, MODEL_IN_H, MODEL_IN_W, Nv12ColorSpec};
+use crate::engine::{InferenceEngine, MODEL_IN_H, MODEL_IN_W, Nv12ColorSpec, UploadedBgrFrame};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum MotionAxis {
@@ -23,6 +23,20 @@ impl MotionAxis {
             "vertical" => Self::Vertical,
             _ => Self::Auto,
         }
+    }
+}
+
+/// Resolve the Pass-2 ROI gating axis identically to production (`aavin-server` / Python):
+/// explicit horizontal/vertical overrides win, live CCTV/RTSP defaults to horizontal,
+/// otherwise fall back to the tracker's detected axis.
+pub fn resolve_refine_motion_axis(cfg_axis: &str, is_live_cctv: bool, tracker_axis: &str) -> MotionAxis {
+    let trimmed = cfg_axis.trim();
+    if trimmed.eq_ignore_ascii_case("horizontal") || trimmed.eq_ignore_ascii_case("vertical") {
+        MotionAxis::from_axis_str(trimmed)
+    } else if is_live_cctv {
+        MotionAxis::Horizontal
+    } else {
+        MotionAxis::from_axis_str(tracker_axis)
     }
 }
 
@@ -90,6 +104,7 @@ fn get_dom_hint(cb: [f32; 4], hints: &BTreeMap<(i32, i32), String>) -> Option<St
     best_dom
 }
 
+#[allow(clippy::too_many_arguments)]
 fn map_and_filter(
     dets: &Detections,
     src_cw: usize,
@@ -175,12 +190,32 @@ fn is_candidate_in_roi(
             in_band && !clipped_y
         }
         MotionAxis::Auto => {
-            let in_band = cx >= 0.15 * fw && cx <= 0.85 * fw && cy >= 0.15 * fh && cy <= 0.85 * fh;
-            in_band && !(clipped_x || clipped_y)
+            let bw = (cb[2] - cb[0]).max(1.0) as f64;
+            let bh = (cb[3] - cb[1]).max(1.0) as f64;
+            let is_full_frame = bw >= 0.72 * fw && bh >= 0.72 * fh;
+            if is_full_frame {
+                cx >= 0.15 * fw && cx <= 0.85 * fw && cy >= 0.15 * fh && cy <= 0.85 * fh
+            } else {
+                let in_band = cx >= roi_margin * fw
+                    && cx <= (1.0 - roi_margin) * fw
+                    && cy >= roi_margin * fh
+                    && cy <= (1.0 - roi_margin) * fh;
+                in_band && !(clipped_x || clipped_y)
+            }
         }
     }
 }
 
+type CandidateSelection = (
+    Vec<usize>,
+    Vec<usize>,
+    BTreeMap<usize, usize>,
+    BTreeMap<usize, Vec<usize>>,
+    BTreeSet<usize>,
+    Vec<(usize, Option<String>)>,
+);
+
+#[allow(clippy::too_many_arguments)]
 fn select_candidates(
     pass1: &Detections,
     img_w: usize,
@@ -190,14 +225,7 @@ fn select_candidates(
     max_crops: usize,
     roi_margin: f64,
     motion_axis: MotionAxis,
-) -> (
-    Vec<usize>,
-    Vec<usize>,
-    BTreeMap<usize, usize>,
-    BTreeMap<usize, Vec<usize>>,
-    BTreeSet<usize>,
-    Vec<(usize, Option<String>)>,
-) {
+) -> CandidateSelection {
     let crate_indices: Vec<usize> = (0..pass1.len())
         .filter(|&i| is_crate_class(pass1.classes[i]))
         .collect();
@@ -354,6 +382,31 @@ pub fn refine_small_crates_bgr(
     dom_hints: &BTreeMap<(i32, i32), String>,
     opts: RefineOptions,
 ) -> Result<Detections> {
+    refine_small_crates_bgr_with_upload(
+        engine,
+        frame_bgr,
+        hq_frame_bgr,
+        None,
+        pass1,
+        locked_boxes,
+        dom_hints,
+        opts,
+    )
+}
+
+/// Same Pass-2 refinement as `refine_small_crates_bgr`, optionally reusing `uploaded_base`
+/// from Pass-1 so 720p/1080p crops and H-flip TTA perform zero redundant HtoD uploads.
+#[allow(clippy::too_many_arguments)]
+pub fn refine_small_crates_bgr_with_upload(
+    engine: &mut InferenceEngine,
+    frame_bgr: &BgrImage,
+    hq_frame_bgr: Option<&BgrImage>,
+    uploaded_base: Option<&UploadedBgrFrame>,
+    pass1: &Detections,
+    locked_boxes: &[[i32; 4]],
+    dom_hints: &BTreeMap<(i32, i32), String>,
+    opts: RefineOptions,
+) -> Result<Detections> {
     if opts.disable_refine || pass1.is_empty() || frame_bgr.data.is_empty() {
         return Ok(pass1.clone());
     }
@@ -380,6 +433,12 @@ pub fn refine_small_crates_bgr(
     if selected.is_empty() && dropped_p1.is_empty() {
         return Ok(pass1.clone());
     }
+
+    let mut owned_src_upload: Option<UploadedBgrFrame> = if !use_hq {
+        uploaded_base.copied()
+    } else {
+        None
+    };
 
     let mut replaced_crates = BTreeSet::new();
     let mut p2_added = Vec::new();
@@ -418,10 +477,20 @@ pub fn refine_small_crates_bgr(
         };
         let rescue_conf = 0.22f32.max(crop_conf - 0.14);
 
-        let (active_img, ax1, ay1, aw, ah) = if let Some(ref enh) = enh_crop_opt {
-            (enh, 0i32, 0i32, enh.width as i32, enh.height as i32)
+        let (active_img, active_upload, ax1, ay1, aw, ah) = if let Some(ref enh) = enh_crop_opt {
+            (enh, None, 0i32, 0i32, enh.width as i32, enh.height as i32)
         } else {
-            (src_img, sx1 as i32, sy1 as i32, src_cw as i32, src_ch as i32)
+            if owned_src_upload.is_none() {
+                owned_src_upload = Some(engine.begin_bgr_frame(src_img)?);
+            }
+            (
+                src_img,
+                owned_src_upload,
+                sx1 as i32,
+                sy1 as i32,
+                src_cw as i32,
+                src_ch as i32,
+            )
         };
 
         let may_tta = opts.enable_tta
@@ -430,8 +499,9 @@ pub fn refine_small_crates_bgr(
             && !matches!(dom_hint.as_deref(), Some("red_1000") | Some("blue_200"));
 
         let (raw, tta_flip_opt) = if may_tta && engine.has_batched_tta() {
-            let (orig, flip) = engine.predict_bgr_crop_tta_pair_raw(
+            let (orig, flip) = engine.predict_bgr_crop_tta_pair_with_upload(
                 active_img,
+                active_upload.as_ref(),
                 ax1,
                 ay1,
                 aw,
@@ -440,7 +510,15 @@ pub fn refine_small_crates_bgr(
             )?;
             (orig, Some(flip))
         } else {
-            let orig = engine.predict_bgr_crop_raw(active_img, ax1, ay1, aw, ah, rescue_conf)?;
+            let orig = engine.predict_bgr_crop_with_upload(
+                active_img,
+                active_upload.as_ref(),
+                ax1,
+                ay1,
+                aw,
+                ah,
+                rescue_conf,
+            )?;
             (orig, None)
         };
         let hi = filter_high_conf(&raw, crop_conf);
@@ -459,8 +537,9 @@ pub fn refine_small_crates_bgr(
             let flip = if let Some(precomputed) = tta_flip_opt {
                 precomputed
             } else {
-                engine.predict_bgr_crop_flipped_raw(
+                engine.predict_bgr_crop_flipped_with_upload(
                     active_img,
+                    active_upload.as_ref(),
                     ax1,
                     ay1,
                     aw,
@@ -758,5 +837,40 @@ mod tests {
         let (_, _, _, _, _, sel) =
             select_candidates(&inside, w, h, &locked_far, &hints, 1, 0.20, MotionAxis::Auto);
         assert_eq!(sel.len(), 1, "non-overlapping locked track must not block active crate");
+    }
+
+    #[test]
+    fn bug15_candidate_selection_boundary_trace() {
+        let hints = BTreeMap::new();
+        // Horizontal 1280x720: [50, 150, 350, 430] is clipped at left 4.5% edge (57.6) and cx=200 < 256
+        let edge_box = crate_det(vec![[50.0, 150.0, 350.0, 430.0]]);
+        let (_, _, _, _, _, sel) =
+            select_candidates(&edge_box, 1280, 720, &[], &hints, 1, 0.20, MotionAxis::Horizontal);
+        assert!(sel.is_empty(), "[50,150,350,430] must fail horizontal edge & ROI band check");
+
+        let center_box = crate_det(vec![[450.0, 150.0, 750.0, 450.0]]);
+        let (_, _, _, _, _, sel_ok) =
+            select_candidates(&center_box, 1280, 720, &[], &hints, 1, 0.20, MotionAxis::Horizontal);
+        assert_eq!(sel_ok.len(), 1);
+    }
+
+    #[test]
+    fn resolve_refine_motion_axis_matches_production_precedence() {
+        assert_eq!(
+            resolve_refine_motion_axis("vertical", true, "horizontal"),
+            MotionAxis::Vertical
+        );
+        assert_eq!(
+            resolve_refine_motion_axis("auto", true, "auto"),
+            MotionAxis::Horizontal
+        );
+        assert_eq!(
+            resolve_refine_motion_axis("auto", false, "vertical"),
+            MotionAxis::Vertical
+        );
+        assert_eq!(
+            resolve_refine_motion_axis("auto", false, "auto"),
+            MotionAxis::Auto
+        );
     }
 }

@@ -1,6 +1,6 @@
 use std::fmt::Write as _;
 use std::future::Future;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::task::{Context, Poll, Wake, Waker};
 use std::thread::{self, JoinHandle};
@@ -22,9 +22,23 @@ pub struct EncodedFrame {
     /// Pre-framed HTTP `multipart/x-mixed-replace` chunk ready to stream directly.
     pub multipart_chunk: Bytes,
     pub seq: u64,
+    pub session_id: u64,
     pub width: usize,
     pub height: usize,
     pub captured_at: Instant,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct JpegStreamMetrics {
+    pub published_frames: u64,
+    pub encoded_frames: u64,
+    pub dropped_mailbox_frames: u64,
+    pub superseded_drops: u64,
+    pub encode_errors: u64,
+    pub last_jpeg_bytes: usize,
+    pub total_jpeg_bytes: u64,
+    pub last_encode_us: u64,
+    pub last_publish_age_us: u64,
 }
 
 #[derive(Default)]
@@ -34,10 +48,39 @@ struct HubMetrics {
     last_encode_at: Option<Instant>,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Default)]
+struct HubAtomics {
+    published_frames: AtomicU64,
+    superseded_drops: AtomicU64,
+    last_jpeg_bytes: AtomicUsize,
+    total_jpeg_bytes: AtomicU64,
+    last_publish_age_us: AtomicU64,
+}
+
+#[derive(Default)]
+struct EncoderAtomics {
+    encoded_frames: AtomicU64,
+    dropped_mailbox_frames: AtomicU64,
+    superseded_drops: AtomicU64,
+    encode_errors: AtomicU64,
+    last_encode_us: AtomicU64,
+}
+
+#[derive(Debug, Clone)]
 struct WatchState {
     latest: Option<EncodedFrame>,
+    active_session: u64,
     closed: bool,
+}
+
+impl Default for WatchState {
+    fn default() -> Self {
+        Self {
+            latest: None,
+            active_session: 1,
+            closed: false,
+        }
+    }
 }
 
 struct ThreadWaker(thread::Thread);
@@ -56,7 +99,9 @@ impl Wake for ThreadWaker {
 /// with RAII subscriber gating.
 pub struct JpegStreamHub {
     subscribers: AtomicUsize,
+    active_session: AtomicU64,
     metrics: Mutex<HubMetrics>,
+    atomics: HubAtomics,
     tx: watch::Sender<WatchState>,
 }
 
@@ -72,7 +117,8 @@ impl SubscriberGuard {
     /// Asynchronously wait for the next unpublished frame without blocking OS threads.
     ///
     /// Slow subscribers automatically skip superseded frames and receive only the latest
-    /// published frame. Returns `None` immediately when `JpegStreamHub::close` is called.
+    /// published frame for the active source session. Returns `None` immediately when
+    /// `JpegStreamHub::close` is called.
     pub async fn recv(&mut self) -> Option<EncodedFrame> {
         loop {
             {
@@ -81,6 +127,7 @@ impl SubscriberGuard {
                     return None;
                 }
                 if let Some(ref frame) = state.latest
+                    && frame.session_id == state.active_session
                     && frame.seq > self.last_seq
                 {
                     self.last_seq = frame.seq;
@@ -111,9 +158,42 @@ impl JpegStreamHub {
         let (tx, _rx) = watch::channel(WatchState::default());
         Self {
             subscribers: AtomicUsize::new(0),
+            active_session: AtomicU64::new(1),
             metrics: Mutex::new(HubMetrics::default()),
+            atomics: HubAtomics::default(),
             tx,
         }
+    }
+
+    pub fn metrics(&self) -> JpegStreamMetrics {
+        JpegStreamMetrics {
+            published_frames: self.atomics.published_frames.load(Ordering::Relaxed),
+            superseded_drops: self.atomics.superseded_drops.load(Ordering::Relaxed),
+            last_jpeg_bytes: self.atomics.last_jpeg_bytes.load(Ordering::Relaxed),
+            total_jpeg_bytes: self.atomics.total_jpeg_bytes.load(Ordering::Relaxed),
+            last_publish_age_us: self.atomics.last_publish_age_us.load(Ordering::Relaxed),
+            ..Default::default()
+        }
+    }
+
+    #[inline]
+    pub fn active_session(&self) -> u64 {
+        self.active_session.load(Ordering::Acquire)
+    }
+
+    /// Fence subsequent MJPEG publications to `session_id` and discard any cached
+    /// frame from a previous session so slow or new viewers never observe stale frames.
+    pub fn set_active_session(&self, session_id: u64) {
+        self.active_session.store(session_id, Ordering::Release);
+        self.tx.send_modify(|s| {
+            s.active_session = session_id;
+            if s.latest
+                .as_ref()
+                .is_some_and(|f| f.session_id != session_id)
+            {
+                s.latest = None;
+            }
+        });
     }
 
     pub fn subscribe(self: &Arc<Self>) -> SubscriberGuard {
@@ -144,50 +224,123 @@ impl JpegStreamHub {
     }
 
     pub fn latest(&self) -> Option<EncodedFrame> {
-        self.tx.borrow().latest.clone()
+        let state = self.tx.borrow();
+        state
+            .latest
+            .as_ref()
+            .filter(|f| f.session_id == state.active_session)
+            .cloned()
     }
 
     pub fn publish(&self, bytes: Bytes, width: usize, height: usize, captured_at: Instant) {
-        let jpeg_len = bytes.len();
-        // "--frame\r\nContent-Type: image/jpeg\r\nContent-Length: " (51) + decimal len (<=20) + "\r\n\r\n" (4) + "\r\n" (2) = <=77 bytes.
-        let mut buf = BytesMut::with_capacity(80 + jpeg_len);
-        buf.put_slice(b"--frame\r\nContent-Type: image/jpeg\r\nContent-Length: ");
-        let _ = write!(&mut buf, "{jpeg_len}");
-        buf.put_slice(b"\r\n\r\n");
-        let jpeg_start = buf.len();
-        buf.put_slice(&bytes);
-        let jpeg_end = buf.len();
-        buf.put_slice(b"\r\n");
+        let session_id = self.active_session();
+        let _ = self.publish_for_session(session_id, bytes, width, height, captured_at);
+    }
 
-        let multipart_chunk = buf.freeze();
-        let raw_jpeg = multipart_chunk.slice(jpeg_start..jpeg_end);
-
-        let now = Instant::now();
-        let mut g = self.metrics.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(prev) = g.last_encode_at {
-            let dt = now.duration_since(prev).as_secs_f64();
-            if dt > 0.0 {
-                let inst_fps = 1.0 / dt;
-                g.encode_fps = if g.encode_fps <= 0.0 {
-                    inst_fps
-                } else {
-                    g.encode_fps * 0.8 + inst_fps * 0.2
-                };
-            }
+    /// Publish a pre-encoded JPEG payload slice for `session_id`, packing the HTTP multipart
+    /// framing header, payload, and trailing CRLF into one exact-sized `Bytes` allocation.
+    pub fn publish_slice_for_session(
+        &self,
+        session_id: u64,
+        jpeg_bytes: &[u8],
+        width: usize,
+        height: usize,
+        captured_at: Instant,
+    ) -> bool {
+        if self.active_session.load(Ordering::Acquire) != session_id || self.is_closed() {
+            self.atomics.superseded_drops.fetch_add(1, Ordering::Relaxed);
+            return false;
         }
-        g.last_encode_at = Some(now);
-        g.seq += 1;
+        let (raw_jpeg, multipart_chunk) = build_multipart_frame(jpeg_bytes);
+        self.publish_parts_for_session(
+            session_id,
+            raw_jpeg,
+            multipart_chunk,
+            width,
+            height,
+            captured_at,
+        )
+    }
+
+    /// Publish an encoded frame only if `session_id` still matches the hub's active session.
+    pub fn publish_for_session(
+        &self,
+        session_id: u64,
+        bytes: Bytes,
+        width: usize,
+        height: usize,
+        captured_at: Instant,
+    ) -> bool {
+        self.publish_slice_for_session(session_id, &bytes, width, height, captured_at)
+    }
+
+    fn publish_parts_for_session(
+        &self,
+        session_id: u64,
+        raw_jpeg: Bytes,
+        multipart_chunk: Bytes,
+        width: usize,
+        height: usize,
+        captured_at: Instant,
+    ) -> bool {
+        if self.active_session.load(Ordering::Acquire) != session_id || self.is_closed() {
+            self.atomics.superseded_drops.fetch_add(1, Ordering::Relaxed);
+            return false;
+        }
+        let jpeg_len = raw_jpeg.len();
+        let now = Instant::now();
+        let seq = {
+            let mut g = self.metrics.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(prev) = g.last_encode_at {
+                let dt = now.duration_since(prev).as_secs_f64();
+                if dt > 0.0 {
+                    let inst_fps = 1.0 / dt;
+                    g.encode_fps = if g.encode_fps <= 0.0 {
+                        inst_fps
+                    } else {
+                        g.encode_fps * 0.8 + inst_fps * 0.2
+                    };
+                }
+            }
+            g.last_encode_at = Some(now);
+            g.seq += 1;
+            g.seq
+        };
         let frame = EncodedFrame {
             bytes: raw_jpeg,
             multipart_chunk,
-            seq: g.seq,
+            seq,
+            session_id,
             width,
             height,
             captured_at,
         };
-        self.tx.send_modify(|s| {
+        let mut accepted = false;
+        self.tx.send_if_modified(|s| {
+            if s.closed || s.active_session != session_id {
+                return false;
+            }
             s.latest = Some(frame);
+            accepted = true;
+            true
         });
+        if accepted {
+            let age_us = now
+                .saturating_duration_since(captured_at)
+                .as_micros()
+                .min(u128::from(u64::MAX)) as u64;
+            self.atomics.published_frames.fetch_add(1, Ordering::Relaxed);
+            self.atomics.last_jpeg_bytes.store(jpeg_len, Ordering::Relaxed);
+            self.atomics
+                .total_jpeg_bytes
+                .fetch_add(jpeg_len as u64, Ordering::Relaxed);
+            self.atomics
+                .last_publish_age_us
+                .store(age_us, Ordering::Relaxed);
+        } else {
+            self.atomics.superseded_drops.fetch_add(1, Ordering::Relaxed);
+        }
+        accepted
     }
 
     /// Synchronous helper for non-async callers and tests, backed by `tokio::sync::watch`.
@@ -200,6 +353,7 @@ impl JpegStreamHub {
             {
                 let state = rx.borrow_and_update();
                 if let Some(ref f) = state.latest
+                    && f.session_id == state.active_session
                     && f.seq > after_seq
                 {
                     return Some(f.clone());
@@ -239,6 +393,7 @@ impl JpegStreamHub {
 struct PendingFrame {
     frame: Arc<BgrImage>,
     captured_at: Instant,
+    session_id: u64,
 }
 
 #[derive(Default)]
@@ -255,39 +410,79 @@ pub struct MjpegEncoder {
     running: Arc<AtomicBool>,
     mailbox: Arc<(Mutex<MailboxState>, Condvar)>,
     hub: Arc<JpegStreamHub>,
+    encoder_metrics: Arc<EncoderAtomics>,
     worker: Option<JoinHandle<()>>,
 }
 
 impl MjpegEncoder {
-    pub fn start(quality: i32) -> Self {
+    pub fn start(quality: i32) -> Result<Self> {
+        Self::start_with_spawn_control(quality, false)
+    }
+
+    #[doc(hidden)]
+    pub fn start_with_spawn_failure_for_test(quality: i32) -> Result<Self> {
+        Self::start_with_spawn_control(quality, true)
+    }
+
+    fn start_with_spawn_control(quality: i32, fail_spawn: bool) -> Result<Self> {
         let q = quality.clamp(10, 100);
+        // Fail fast if libjpeg-turbo cannot initialize in this environment.
+        let mut probe = turbojpeg::Compressor::new()
+            .map_err(|e| anyhow::anyhow!("turbojpeg Compressor::new failed: {e}"))?;
+        probe
+            .set_quality(q)
+            .map_err(|e| anyhow::anyhow!("turbojpeg set_quality({q}) failed: {e}"))?;
+        probe
+            .set_subsamp(turbojpeg::Subsamp::Sub2x2)
+            .map_err(|e| anyhow::anyhow!("turbojpeg set_subsamp failed: {e}"))?;
+        drop(probe);
+
         let running = Arc::new(AtomicBool::new(true));
         let mailbox = Arc::new((Mutex::new(MailboxState::default()), Condvar::new()));
         let hub = Arc::new(JpegStreamHub::new());
+        let encoder_metrics = Arc::new(EncoderAtomics::default());
 
         let r_run = Arc::clone(&running);
         let r_mb = Arc::clone(&mailbox);
         let r_hub = Arc::clone(&hub);
+        let r_metrics = Arc::clone(&encoder_metrics);
 
+        if fail_spawn {
+            anyhow::bail!("injected MjpegEncoder spawn failure");
+        }
+
+        let (init_tx, init_rx) = std::sync::mpsc::sync_channel::<Result<()>>(1);
         let worker = thread::Builder::new()
             .name("MjpegEncoder".to_string())
             .spawn(move || {
                 let mut compressor = match turbojpeg::Compressor::new() {
                     Ok(mut c) => {
                         if let Err(e) = c.set_quality(q) {
-                            record_gst_diagnostic(format!("turbojpeg set_quality({q}) failed: {e}"));
+                            let _ = init_tx.send(Err(anyhow::anyhow!(
+                                "turbojpeg set_quality({q}) failed: {e}"
+                            )));
+                            return;
                         }
                         if let Err(e) = c.set_subsamp(turbojpeg::Subsamp::Sub2x2) {
-                            record_gst_diagnostic(format!("turbojpeg set_subsamp failed: {e}"));
+                            let _ = init_tx.send(Err(anyhow::anyhow!(
+                                "turbojpeg set_subsamp failed: {e}"
+                            )));
+                            return;
                         }
+                        let _ = init_tx.send(Ok(()));
                         c
                     }
                     Err(e) => {
+                        let _ = init_tx.send(Err(anyhow::anyhow!(
+                            "turbojpeg Compressor::new failed: {e}"
+                        )));
                         record_gst_diagnostic(format!("turbojpeg Compressor::new failed: {e}"));
                         return;
                     }
                 };
 
+                // Reuse worker compression buffer across frames to eliminate per-frame tj3Alloc/Vec churn.
+                let mut scratch: Vec<u8> = Vec::new();
                 while r_run.load(Ordering::Acquire) {
                     let pending = {
                         let (lock, cv) = &*r_mb;
@@ -303,6 +498,10 @@ impl MjpegEncoder {
                     let Some(item) = pending else {
                         continue;
                     };
+                    if item.session_id != r_hub.active_session() {
+                        r_metrics.superseded_drops.fetch_add(1, Ordering::Relaxed);
+                        continue;
+                    }
                     let img = turbojpeg::Image {
                         pixels: item.frame.data.as_slice(),
                         width: item.frame.width,
@@ -310,29 +509,100 @@ impl MjpegEncoder {
                         height: item.frame.height,
                         format: turbojpeg::PixelFormat::BGR,
                     };
-                    match compressor.compress_to_vec(img) {
-                        Ok(buf) => {
-                            r_hub.publish(
-                                Bytes::from(buf),
+                    let needed = turbojpeg::compressed_buf_len(
+                        item.frame.width,
+                        item.frame.height,
+                        turbojpeg::Subsamp::Sub2x2,
+                    )
+                    .unwrap_or_else(|_| item.frame.data.len().saturating_add(4096));
+                    if scratch.len() < needed {
+                        scratch.resize(needed, 0);
+                    }
+                    let t_enc = Instant::now();
+                    let publish_ok = match compressor.compress_to_slice(img, &mut scratch) {
+                        Ok(jpeg_len) => {
+                            let encode_us = t_enc
+                                .elapsed()
+                                .as_micros()
+                                .min(u128::from(u64::MAX)) as u64;
+                            r_metrics.encoded_frames.fetch_add(1, Ordering::Relaxed);
+                            r_metrics.last_encode_us.store(encode_us, Ordering::Relaxed);
+                            r_hub.publish_slice_for_session(
+                                item.session_id,
+                                &scratch[..jpeg_len],
                                 item.frame.width,
                                 item.frame.height,
                                 item.captured_at,
-                            );
+                            )
                         }
-                        Err(e) => {
-                            record_gst_diagnostic(format!("turbojpeg encode failed: {e}"));
-                        }
+                        Err(slice_err) => match compressor.compress_to_owned(img) {
+                            Ok(owned) => {
+                                let encode_us = t_enc
+                                    .elapsed()
+                                    .as_micros()
+                                    .min(u128::from(u64::MAX)) as u64;
+                                r_metrics.encoded_frames.fetch_add(1, Ordering::Relaxed);
+                                r_metrics.last_encode_us.store(encode_us, Ordering::Relaxed);
+                                r_hub.publish_slice_for_session(
+                                    item.session_id,
+                                    &owned,
+                                    item.frame.width,
+                                    item.frame.height,
+                                    item.captured_at,
+                                )
+                            }
+                            Err(e) => {
+                                r_metrics.encode_errors.fetch_add(1, Ordering::Relaxed);
+                                record_gst_diagnostic(format!(
+                                    "turbojpeg encode failed ({slice_err}): {e}"
+                                ));
+                                continue;
+                            }
+                        },
+                    };
+                    if !publish_ok {
+                        r_metrics.superseded_drops.fetch_add(1, Ordering::Relaxed);
                     }
                 }
             })
-            .ok();
+            .map_err(|e| anyhow::anyhow!("failed to spawn MjpegEncoder thread: {e}"))?;
 
-        Self {
+        match init_rx.recv() {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => {
+                running.store(false, Ordering::Release);
+                let _ = worker.join();
+                return Err(e);
+            }
+            Err(e) => {
+                running.store(false, Ordering::Release);
+                let _ = worker.join();
+                return Err(anyhow::anyhow!("MjpegEncoder exited during initialization: {e}"));
+            }
+        }
+
+        Ok(Self {
             running,
             mailbox,
             hub,
-            worker,
-        }
+            encoder_metrics,
+            worker: Some(worker),
+        })
+    }
+
+    pub fn metrics(&self) -> JpegStreamMetrics {
+        let mut m = self.hub.metrics();
+        m.encoded_frames = self.encoder_metrics.encoded_frames.load(Ordering::Relaxed);
+        m.dropped_mailbox_frames = self
+            .encoder_metrics
+            .dropped_mailbox_frames
+            .load(Ordering::Relaxed);
+        m.superseded_drops = m
+            .superseded_drops
+            .saturating_add(self.encoder_metrics.superseded_drops.load(Ordering::Relaxed));
+        m.encode_errors = self.encoder_metrics.encode_errors.load(Ordering::Relaxed);
+        m.last_encode_us = self.encoder_metrics.last_encode_us.load(Ordering::Relaxed);
+        m
     }
 
     pub fn hub(&self) -> Arc<JpegStreamHub> {
@@ -340,11 +610,37 @@ impl MjpegEncoder {
     }
 
     pub fn submit(&self, frame: impl Into<Arc<BgrImage>>, captured_at: Instant) {
+        let session_id = self.hub.active_session();
+        self.submit_for_session(frame, captured_at, session_id);
+    }
+
+    /// Submit a frame tagged with `session_id`; frames from superseded sessions are dropped.
+    pub fn submit_for_session(
+        &self,
+        frame: impl Into<Arc<BgrImage>>,
+        captured_at: Instant,
+        session_id: u64,
+    ) {
+        if session_id != self.hub.active_session() || self.hub.is_closed() {
+            self.encoder_metrics
+                .superseded_drops
+                .fetch_add(1, Ordering::Relaxed);
+            return;
+        }
         let (lock, cv) = &*self.mailbox;
         let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if g.closed {
+            return;
+        }
+        if g.pending.is_some() {
+            self.encoder_metrics
+                .dropped_mailbox_frames
+                .fetch_add(1, Ordering::Relaxed);
+        }
         g.pending = Some(PendingFrame {
             frame: frame.into(),
             captured_at,
+            session_id,
         });
         cv.notify_one();
     }
@@ -356,10 +652,24 @@ impl MjpegEncoder {
         captured_at: Instant,
         force_snapshot: bool,
     ) -> bool {
-        if !self.hub.should_encode(force_snapshot) {
+        let session_id = self.hub.active_session();
+        self.submit_if_needed_for_session(frame, captured_at, force_snapshot, session_id)
+    }
+
+    pub fn submit_if_needed_for_session(
+        &self,
+        frame: &BgrImage,
+        captured_at: Instant,
+        force_snapshot: bool,
+        session_id: u64,
+    ) -> bool {
+        if !self.hub.should_encode(force_snapshot)
+            || session_id != self.hub.active_session()
+            || self.hub.is_closed()
+        {
             return false;
         }
-        self.submit(Arc::new(frame.clone()), captured_at);
+        self.submit_for_session(Arc::new(frame.clone()), captured_at, session_id);
         true
     }
 
@@ -397,5 +707,23 @@ pub fn encode_bgr_jpeg(frame: &BgrImage, quality: i32) -> Result<Bytes> {
         height: frame.height,
         format: turbojpeg::PixelFormat::BGR,
     };
-    Ok(Bytes::from(compressor.compress_to_vec(img)?))
+    let owned = compressor.compress_to_owned(img)?;
+    Ok(Bytes::copy_from_slice(&owned))
+}
+
+fn build_multipart_frame(jpeg_bytes: &[u8]) -> (Bytes, Bytes) {
+    let jpeg_len = jpeg_bytes.len();
+    // "--frame\r\nContent-Type: image/jpeg\r\nContent-Length: " (51) + decimal len (<=20) + "\r\n\r\n" (4) + "\r\n" (2) = <=77 bytes.
+    let mut buf = BytesMut::with_capacity(80 + jpeg_len);
+    buf.put_slice(b"--frame\r\nContent-Type: image/jpeg\r\nContent-Length: ");
+    let _ = write!(&mut buf, "{jpeg_len}");
+    buf.put_slice(b"\r\n\r\n");
+    let jpeg_start = buf.len();
+    buf.put_slice(jpeg_bytes);
+    let jpeg_end = buf.len();
+    buf.put_slice(b"\r\n");
+
+    let multipart_chunk = buf.freeze();
+    let raw_jpeg = multipart_chunk.slice(jpeg_start..jpeg_end);
+    (raw_jpeg, multipart_chunk)
 }

@@ -4,7 +4,9 @@ import { alertKey } from '../lib/format';
 import type { ProductionStats, CrateRecord, AlertItem, FrameStatus } from '../types';
 
 const LIVE_TIMEOUT_MS = 3500;
-const SSE_RECONNECT_MS = 2500;
+const SILENT_OPEN_TIMEOUT_MS = 4500;
+const SSE_RECONNECT_MIN_MS = 2100;
+const SSE_RECONNECT_JITTER_MS = 400;
 const EVENT_SOURCE_CLOSED = typeof EventSource !== 'undefined' && typeof EventSource.CLOSED === 'number'
   ? EventSource.CLOSED
   : 2;
@@ -354,6 +356,44 @@ export function useSSE({ monitor = false }: { monitor?: boolean; showTelemetry?:
       }
     };
 
+    const clearTickTimer = () => {
+      if (tickTimer !== undefined) {
+        window.clearTimeout(tickTimer);
+        tickTimer = undefined;
+      }
+    };
+    const clearReconnectTimer = () => {
+      if (reconnectTimer !== undefined) {
+        window.clearTimeout(reconnectTimer);
+        reconnectTimer = undefined;
+      }
+    };
+    const scheduleReconnect = () => {
+      if (disposed || reconnectTimer !== undefined) return;
+      const delay = SSE_RECONNECT_MIN_MS + Math.floor(Math.random() * SSE_RECONNECT_JITTER_MS);
+      reconnectTimer = window.setTimeout(() => {
+        reconnectTimer = undefined;
+        connect();
+      }, delay);
+    };
+    const armTickDeadline = (currentEs: EventSource, timeoutMs: number) => {
+      clearTickTimer();
+      tickTimer = window.setTimeout(() => {
+        tickTimer = undefined;
+        if (disposed || es !== currentEs) return;
+        refreshOnOpen = true;
+        updateConnected(false);
+        updateReceivedTick(false);
+        updateTickExpired(true);
+        updateStreamError(true);
+        currentEs.close();
+        es = null;
+        scheduleReconnect();
+      }, timeoutMs);
+    };
+
+    let lastSessionKey: string | null = null;
+
     async function read<T>(part: keyof typeof requestIds, path: string, accept: (data: T) => void) {
       const request = ++requestIds[part];
       const currentShift = shift;
@@ -414,6 +454,9 @@ export function useSSE({ monitor = false }: { monitor?: boolean; showTelemetry?:
       currentEs.onopen = () => {
         if (disposed || es !== currentEs) return;
         updateConnected(true);
+        if (!hasReceivedTick) {
+          armTickDeadline(currentEs, SILENT_OPEN_TIMEOUT_MS);
+        }
         if (refreshOnOpen) {
           setReconnectCount((count) => count + 1);
           hydrate();
@@ -429,24 +472,27 @@ export function useSSE({ monitor = false }: { monitor?: boolean; showTelemetry?:
         // EventSource closes permanently on HTTP 502/503 (e.g., nginx during service restart);
         // schedule a fresh EventSource so recovery never stalls.
         if (currentEs.readyState === EVENT_SOURCE_CLOSED) {
+          clearTickTimer();
           currentEs.close();
           es = null;
-          if (reconnectTimer === undefined) {
-            reconnectTimer = window.setTimeout(() => {
-              reconnectTimer = undefined;
-              connect();
-            }, SSE_RECONNECT_MS);
-          }
+          scheduleReconnect();
+        } else {
+          armTickDeadline(currentEs, SILENT_OPEN_TIMEOUT_MS);
         }
       };
+      armTickDeadline(currentEs, SILENT_OPEN_TIMEOUT_MS);
       listen<ProductionStats>('tick', (data) => {
+        const nextSessionKey = `${data.source_generation ?? ''}:${data.shift_start ?? ''}:${data.current_shift?.key ?? ''}`;
+        if (lastSessionKey !== null && lastSessionKey !== nextSessionKey) {
+          hydrate();
+        }
+        lastSessionKey = nextSessionKey;
         tickVersion++;
         statsStore.set(data);
         updateReceivedTick(true);
         updateStreamError(false);
         updateTickExpired(false);
-        window.clearTimeout(tickTimer);
-        tickTimer = window.setTimeout(() => updateTickExpired(true), LIVE_TIMEOUT_MS);
+        armTickDeadline(currentEs, LIVE_TIMEOUT_MS);
       });
       if (!monitor) {
         listen<CrateRecord>('crate', (crate) => {
@@ -463,7 +509,7 @@ export function useSSE({ monitor = false }: { monitor?: boolean; showTelemetry?:
         shift++;
         updateReceivedTick(false);
         updateTickExpired(false);
-        window.clearTimeout(tickTimer);
+        armTickDeadline(currentEs, SILENT_OPEN_TIMEOUT_MS);
         statsStore.set(null);
         setCrates([]);
         setCratesLoaded(false);
@@ -478,8 +524,8 @@ export function useSSE({ monitor = false }: { monitor?: boolean; showTelemetry?:
     return () => {
       disposed = true;
       refresh.current = () => {};
-      window.clearTimeout(tickTimer);
-      if (reconnectTimer !== undefined) window.clearTimeout(reconnectTimer);
+      clearTickTimer();
+      clearReconnectTimer();
       es?.close();
       es = null;
       controller.abort();

@@ -62,7 +62,26 @@ pub struct WebcamReader {
 }
 
 impl WebcamReader {
-    pub fn start(device_index: u32, width: u32, height: u32) -> Self {
+    pub fn start(device_index: u32, width: u32, height: u32) -> anyhow::Result<Self> {
+        Self::start_with_spawn_control(device_index, width, height, false)
+    }
+
+    #[doc(hidden)]
+    pub fn start_with_spawn_failure_for_test(
+        device_index: u32,
+        width: u32,
+        height: u32,
+    ) -> anyhow::Result<Self> {
+        Self::start_with_spawn_control(device_index, width, height, true)
+    }
+
+    fn start_with_spawn_control(
+        device_index: u32,
+        width: u32,
+        height: u32,
+        fail_spawn: bool,
+    ) -> anyhow::Result<Self> {
+        gst::init().map_err(|e| anyhow::anyhow!("gst::init failed: {e}"))?;
         let running = Arc::new(AtomicBool::new(true));
         let slot = Arc::new(LatestFrameSlot::new());
         let frame_id = Arc::new(AtomicU64::new(0));
@@ -70,6 +89,10 @@ impl WebcamReader {
         let r_run = Arc::clone(&running);
         let r_slot = Arc::clone(&slot);
         let r_fid = Arc::clone(&frame_id);
+
+        if fail_spawn {
+            anyhow::bail!("injected WebcamReader spawn failure");
+        }
 
         let worker = thread::Builder::new()
             .name("WebcamReader".to_string())
@@ -114,8 +137,32 @@ impl WebcamReader {
                         continue;
                     }
 
+                    let bus = pipeline.bus();
                     let mut wd = WebcamWatchdog::new(Duration::from_millis(2500), Instant::now());
                     while r_run.load(Ordering::Acquire) {
+                        if let Some(bus_ref) = bus.as_ref() {
+                            let mut bus_fatal = false;
+                            while let Some(msg) = bus_ref.pop() {
+                                match msg.view() {
+                                    gst::MessageView::Error(err) => {
+                                        record_gst_diagnostic(format!(
+                                            "WebcamReader bus error on {dev}: {}",
+                                            err.error()
+                                        ));
+                                        bus_fatal = true;
+                                        break;
+                                    }
+                                    gst::MessageView::Eos(_) => {
+                                        bus_fatal = true;
+                                        break;
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            if bus_fatal {
+                                break;
+                            }
+                        }
                         let mut published = false;
                         if let Some(sample) = appsink.try_pull_sample(gst::ClockTime::from_mseconds(250))
                             && let Some(caps) = sample.caps()
@@ -158,14 +205,14 @@ impl WebcamReader {
                     }
                 }
             })
-            .ok();
+            .map_err(|e| anyhow::anyhow!("failed to spawn WebcamReader thread: {e}"))?;
 
-        Self {
+        Ok(Self {
             running,
             slot,
             frame_id,
-            worker,
-        }
+            worker: Some(worker),
+        })
     }
 
     pub fn wait_for_frame(&self, last_id: u64, timeout: Duration) -> Option<CapturedVideoFrame> {

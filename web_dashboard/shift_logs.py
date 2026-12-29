@@ -16,10 +16,14 @@ import csv
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 import json
+import os
 from pathlib import Path
 import re
+import shutil
+import tempfile
 import threading
-from typing import Any, Dict, List, Optional
+import time
+from typing import Any, Dict, List, Optional, Tuple
 
 
 SHIFT_DEFINITIONS: tuple[Dict[str, Any], ...] = (
@@ -140,6 +144,86 @@ def get_shift_csv_path(logs_dir: Path, dt: Optional[datetime] = None) -> Path:
     return Path(logs_dir) / info.rel_dir / "audit_log.csv"
 
 
+def _atomic_write_csv(csv_path: Path, rows: List[List[Any]]) -> None:
+    """Write canonical header + rows cleanly via temp file, fsync, and atomic replace."""
+    csv_path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(
+        prefix=".tmp_audit_",
+        suffix=".csv",
+        dir=str(csv_path.parent),
+    )
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="") as tf:
+            writer = csv.writer(tf, lineterminator="\n")
+            writer.writerow(CSV_HEADER)
+            writer.writerows(rows)
+            tf.flush()
+            os.fsync(tf.fileno())
+        os.replace(tmp_name, csv_path)
+        try:
+            dir_fd = os.open(str(csv_path.parent), os.O_RDONLY)
+            try:
+                os.fsync(dir_fd)
+            finally:
+                os.close(dir_fd)
+        except OSError:
+            pass
+    except BaseException:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
+def _quarantine_corrupt_csv(csv_path: Path) -> Optional[Path]:
+    """Preserve a suspect/corrupt CSV before atomic repair so no forensic bytes are lost."""
+    if not csv_path.is_file():
+        return None
+    backup = csv_path.with_name(f"{csv_path.name}.corrupt-{os.getpid()}-{time.time_ns()}")
+    try:
+        shutil.copy2(csv_path, backup)
+        return backup
+    except OSError:
+        return None
+
+
+def _inspect_existing_csv(csv_path: Path) -> Tuple[bool, List[List[str]]]:
+    """Validate canonical header, fixed 8-column records, UTF-8, and trailing newline."""
+    if not csv_path.exists():
+        return True, []
+    if csv_path.is_dir():
+        raise IsADirectoryError(f"Expected CSV file, found directory: {csv_path}")
+    raw = csv_path.read_bytes()
+    if not raw:
+        return True, []
+    ends_with_nl = raw.endswith(b"\n")
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        text = raw.decode("utf-8", errors="replace")
+        return False, _parse_salvageable_rows(text)
+    rows = _parse_salvageable_rows(text)
+    lines = list(csv.reader(text.splitlines()))
+    if not lines or lines[0] != CSV_HEADER:
+        return False, rows
+    all_fixed_width = all(len(r) == len(CSV_HEADER) for r in lines[1:])
+    if not ends_with_nl or not all_fixed_width:
+        return False, rows
+    return True, rows
+
+
+def _parse_salvageable_rows(text: str) -> List[List[str]]:
+    lines = list(csv.reader(text.splitlines()))
+    if not lines or lines[0] != CSV_HEADER:
+        return []
+    salvaged: List[List[str]] = []
+    for row in lines[1:]:
+        if len(row) == len(CSV_HEADER) and row[0].strip() and row[1].strip():
+            salvaged.append(row)
+    return salvaged
+
+
 def append_crate_to_shift_log(
     logs_dir: Path,
     dt: datetime,
@@ -148,23 +232,31 @@ def append_crate_to_shift_log(
     """Append a single crate inspection row to its hierarchical shift CSV file."""
     info = classify_shift(dt)
     csv_path = Path(logs_dir) / info.rel_dir / "audit_log.csv"
+    new_row = [
+        dt.strftime("%Y-%m-%d %H:%M:%S"),
+        crate_record.get("crate_id", ""),
+        info.label,
+        crate_record.get("verdict", ""),
+        crate_record.get("total_packets", crate_record.get("verified_packets", 0)),
+        crate_record.get("total_liters", 0.0),
+        crate_record.get("total_value_rs", 0.0),
+        json.dumps(crate_record.get("breakdown", {}), ensure_ascii=False),
+    ]
     with _log_write_lock:
         csv_path.parent.mkdir(parents=True, exist_ok=True)
-        write_header = not csv_path.exists() or csv_path.stat().st_size == 0
-        with open(csv_path, "a", newline="", encoding="utf-8") as f:
-            writer = csv.writer(f)
-            if write_header:
-                writer.writerow(CSV_HEADER)
-            writer.writerow([
-                dt.strftime("%Y-%m-%d %H:%M:%S"),
-                crate_record.get("crate_id", ""),
-                info.label,
-                crate_record.get("verdict", ""),
-                crate_record.get("total_packets", crate_record.get("verified_packets", 0)),
-                crate_record.get("total_liters", 0.0),
-                crate_record.get("total_value_rs", 0.0),
-                json.dumps(crate_record.get("breakdown", {}), ensure_ascii=False),
-            ])
+        if csv_path.exists() and csv_path.stat().st_size > 0:
+            is_healthy, valid_rows = _inspect_existing_csv(csv_path)
+            if not is_healthy:
+                _quarantine_corrupt_csv(csv_path)
+                _atomic_write_csv(csv_path, [*valid_rows, new_row])
+                return csv_path
+            with open(csv_path, "a", newline="", encoding="utf-8") as f:
+                writer = csv.writer(f, lineterminator="\n")
+                writer.writerow(new_row)
+                f.flush()
+                os.fsync(f.fileno())
+        else:
+            _atomic_write_csv(csv_path, [new_row])
     return csv_path
 
 
@@ -252,38 +344,33 @@ def sync_db_crates_to_folders(logs_dir: Path, db: Any, shift_id: Optional[int] =
     written = 0
     with _log_write_lock:
         for csv_path, file_rows in grouped.items():
+            is_healthy, valid_rows = _inspect_existing_csv(csv_path)
             existing_keys: set[tuple[str, str]] = set()
-            file_exists_nonempty = csv_path.exists() and csv_path.stat().st_size > 0
-            if file_exists_nonempty:
-                try:
-                    with open(csv_path, "r", encoding="utf-8", newline="") as rf:
-                        reader = csv.DictReader(rf)
-                        for row in reader:
-                            ts = str(row.get("Timestamp", "")).strip()
-                            cid = str(row.get("Crate_ID", "")).strip()
-                            if ts and cid:
-                                existing_keys.add((ts, cid))
-                except Exception:
-                    pass
-            missing = []
+            merged_rows: List[List[Any]] = []
+            for row in valid_rows:
+                key = (row[0].strip(), row[1].strip())
+                if key[0] and key[1] and key not in existing_keys:
+                    existing_keys.add(key)
+                    merged_rows.append(row)
+
+            added = 0
             for ts_str, cid, csv_row in file_rows:
-                if (ts_str, cid) not in existing_keys:
-                    existing_keys.add((ts_str, cid))
-                    missing.append(csv_row)
-            if not missing:
+                key = (ts_str.strip(), cid.strip())
+                if key not in existing_keys:
+                    existing_keys.add(key)
+                    merged_rows.append(csv_row)
+                    added += 1
+
+            if is_healthy and added == 0:
                 continue
-            csv_path.parent.mkdir(parents=True, exist_ok=True)
-            mode = "a" if file_exists_nonempty else "w"
-            with open(csv_path, mode, newline="", encoding="utf-8") as f:
-                writer = csv.writer(f)
-                if not file_exists_nonempty:
-                    writer.writerow(CSV_HEADER)
-                writer.writerows(missing)
-            written += len(missing)
+            if not is_healthy and csv_path.exists() and csv_path.stat().st_size > 0:
+                _quarantine_corrupt_csv(csv_path)
+            _atomic_write_csv(csv_path, merged_rows)
+            written += added
     return written
 
 
-def _summarize_csv(csv_path: Path) -> Dict[str, Any]:
+def _summarize_csv_checked(csv_path: Path) -> Tuple[Dict[str, Any], Optional[str]]:
     crates = 0
     passed = 0
     defects = 0
@@ -291,31 +378,54 @@ def _summarize_csv(csv_path: Path) -> Dict[str, Any]:
     liters = 0.0
     value_rs = 0.0
     unrecognized = 0
+    csv_error: Optional[str] = None
 
-    with open(csv_path, "r", encoding="utf-8", newline="") as f:
-        reader = csv.DictReader(f)
-        for row in reader:
-            crates += 1
-            verdict = str(row.get("Verdict", ""))
-            level = _verdict_level_from_text(verdict)
-            if level == "pass":
-                passed += 1
-            elif level in ("defect", "warn"):
-                defects += 1
-            elif not _is_recognized_verdict_text(verdict):
-                unrecognized += 1
-            try:
-                packets += int(float(row.get("Total_Packets") or 0))
-            except ValueError:
-                pass
-            try:
-                liters += float(row.get("Liters") or 0.0)
-            except ValueError:
-                pass
-            try:
-                value_rs += float(row.get("Value_Rs") or 0.0)
-            except ValueError:
-                pass
+    try:
+        if csv_path.is_dir():
+            raise IsADirectoryError(f"Expected CSV file, found directory: {csv_path}")
+        raw = csv_path.read_bytes()
+        text = raw.decode("utf-8")
+        lines = list(csv.reader(text.splitlines()))
+        if not lines:
+            return {
+                "crate_count": 0,
+                "passed_count": 0,
+                "defect_count": 0,
+                "total_packets": 0,
+                "total_liters": 0.0,
+                "total_value_rs": 0.0,
+                "unrecognized_count": 0,
+            }, None
+        if lines[0] != CSV_HEADER:
+            csv_error = f"Invalid CSV header in {csv_path}"
+        else:
+            for row_num, raw_row in enumerate(lines[1:], start=2):
+                if len(raw_row) != len(CSV_HEADER):
+                    csv_error = csv_error or f"Truncated CSV row {row_num} in {csv_path}"
+                    continue
+                crates += 1
+                verdict = str(raw_row[3])
+                level = _verdict_level_from_text(verdict)
+                if level == "pass":
+                    passed += 1
+                elif level in ("defect", "warn"):
+                    defects += 1
+                elif not _is_recognized_verdict_text(verdict):
+                    unrecognized += 1
+                try:
+                    packets += int(float(raw_row[4] or 0))
+                except ValueError:
+                    pass
+                try:
+                    liters += float(raw_row[5] or 0.0)
+                except ValueError:
+                    pass
+                try:
+                    value_rs += float(raw_row[6] or 0.0)
+                except ValueError:
+                    pass
+    except Exception as exc:
+        csv_error = str(exc)
 
     return {
         "crate_count": crates,
@@ -325,7 +435,11 @@ def _summarize_csv(csv_path: Path) -> Dict[str, Any]:
         "total_liters": round(liters, 2),
         "total_value_rs": round(value_rs, 2),
         "unrecognized_count": unrecognized,
-    }
+    }, csv_error
+
+
+def _summarize_csv(csv_path: Path) -> Dict[str, Any]:
+    return _summarize_csv_checked(csv_path)[0]
 
 
 def _format_month_label(month_folder: str) -> str:
@@ -372,6 +486,7 @@ def build_logs_hierarchy(logs_dir: Path, now: Optional[datetime] = None) -> Dict
     logs_root = Path(logs_dir)
     current_shift = classify_shift(now)
     months: List[Dict[str, Any]] = []
+    errors: List[str] = []
 
     if logs_root.exists():
         month_dirs = sorted([p for p in logs_root.iterdir() if p.is_dir()], reverse=True)
@@ -393,7 +508,9 @@ def build_logs_hierarchy(logs_dir: Path, now: Optional[datetime] = None) -> Dict
                         if not csv_path.exists():
                             continue
                         defn = SHIFT_BY_FOLDER.get(folder_name, OFF_SHIFT_DEFINITION)
-                        metrics = _summarize_csv(csv_path)
+                        metrics, csv_err = _summarize_csv_checked(csv_path)
+                        if csv_err is not None:
+                            errors.append(csv_err)
                         is_current = (
                             month_dir.name == current_shift.month_folder
                             and week_dir.name == current_shift.week_folder
@@ -434,6 +551,11 @@ def build_logs_hierarchy(logs_dir: Path, now: Optional[datetime] = None) -> Dict
     return {
         "current_shift": current_shift.to_dict(),
         "months": months,
+        "partial": bool(errors),
+        "degraded": bool(errors),
+        "error_count": len(errors),
+        "errors": errors,
+        "reconcile_error": None,
     }
 
 
