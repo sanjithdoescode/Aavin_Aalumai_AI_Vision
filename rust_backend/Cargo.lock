@@ -79,7 +79,6 @@ dependencies = [
  "rusqlite",
  "serde",
  "serde_json",
- "thiserror 2.0.24",
  "turbojpeg",
 ]
 
@@ -100,7 +99,6 @@ version = "0.1.0"
 dependencies = [
  "aavin-core",
  "aavin-infer",
- "aavin-track",
  "ab_glyph",
  "anyhow",
  "bytes",
@@ -112,7 +110,6 @@ dependencies = [
  "image",
  "imageproc",
  "libloading 0.9.1",
- "serde",
  "tokio",
  "turbojpeg",
 ]
