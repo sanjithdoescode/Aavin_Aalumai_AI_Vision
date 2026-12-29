@@ -276,5 +276,292 @@ def test_bug17_python_csv_repair_and_partial_hierarchy(tmp_path):
     assert tree.get("degraded") is True
 
 
+def test_csv_summary_cache_hits_and_is_current_without_reparse(tmp_path, monkeypatch):
+    from unittest.mock import patch
+    import shift_logs
+
+    logs_dir = tmp_path / "logs"
+    morning_dt = datetime(2026, 11, 29, 10, 15, 0)
+    evening_dt = datetime(2026, 11, 29, 15, 30, 0)
+
+    append_crate_to_shift_log(
+        logs_dir,
+        morning_dt,
+        {
+            "crate_id": "CR-CACHE-001",
+            "verdict": "PASS",
+            "total_packets": 24,
+            "total_liters": 12.0,
+            "total_value_rs": 600.0,
+            "breakdown": {"blue_500": 24},
+        },
+    )
+    append_crate_to_shift_log(
+        logs_dir,
+        evening_dt,
+        {
+            "crate_id": "CR-CACHE-002",
+            "verdict": "UNDERFILLED (20/24)",
+            "total_packets": 20,
+            "total_liters": 10.0,
+            "total_value_rs": 500.0,
+            "breakdown": {"blue_500": 20},
+        },
+    )
+
+    shift_logs.clear_csv_summary_cache_for_dir(logs_dir)
+    try:
+        with patch.object(
+            shift_logs,
+            "_summarize_csv_checked",
+            wraps=shift_logs._summarize_csv_checked,
+        ) as spy:
+            cold = build_logs_hierarchy(logs_dir, now=morning_dt)
+            assert spy.call_count == 2
+            assert shift_logs.csv_summary_cache_entry_count_for_dir(logs_dir) == 2
+
+            # Warm call with same `now` must not re-parse any CSV
+            warm = build_logs_hierarchy(logs_dir, now=morning_dt)
+            assert spy.call_count == 2
+            assert warm == cold
+
+            # Mutating returned hierarchy metrics must not corrupt cached entries
+            warm["months"][0]["weeks"][0]["days"][0]["shifts"][0]["crate_count"] = 999
+            warm_again = build_logs_hierarchy(logs_dir, now=morning_dt)
+            assert spy.call_count == 2
+            assert warm_again["months"][0]["weeks"][0]["days"][0]["shifts"][0]["crate_count"] == 1
+
+            # Changing `now` updates `is_current` without re-parsing CSVs
+            shifted = build_logs_hierarchy(logs_dir, now=evening_dt)
+            assert spy.call_count == 2
+            shifts = shifted["months"][0]["weeks"][0]["days"][0]["shifts"]
+            assert [s["is_current"] for s in shifts] == [False, True]
+    finally:
+        shift_logs.clear_csv_summary_cache_for_dir(logs_dir)
+
+
+def test_csv_summary_cache_invalidation_on_writes_and_external_edits(tmp_path):
+    import os
+    from unittest.mock import patch
+    import shift_logs
+
+    logs_dir = tmp_path / "logs"
+    morning_dt = datetime(2026, 11, 29, 10, 15, 0)
+    evening_dt = datetime(2026, 11, 29, 15, 30, 0)
+
+    csv_morning = append_crate_to_shift_log(
+        logs_dir,
+        morning_dt,
+        {
+            "crate_id": "CR-INV-001",
+            "verdict": "PASS",
+            "total_packets": 24,
+            "total_liters": 12.0,
+            "total_value_rs": 600.0,
+            "breakdown": {"blue_500": 24},
+        },
+    )
+    append_crate_to_shift_log(
+        logs_dir,
+        evening_dt,
+        {
+            "crate_id": "CR-INV-002",
+            "verdict": "PASS",
+            "total_packets": 24,
+            "total_liters": 12.0,
+            "total_value_rs": 600.0,
+            "breakdown": {"blue_500": 24},
+        },
+    )
+
+    shift_logs.clear_csv_summary_cache_for_dir(logs_dir)
+    try:
+        with patch.object(
+            shift_logs,
+            "_summarize_csv_checked",
+            wraps=shift_logs._summarize_csv_checked,
+        ) as spy:
+            tree1 = build_logs_hierarchy(logs_dir, now=morning_dt)
+            assert tree1["months"][0]["crate_count"] == 2
+            assert spy.call_count == 2
+
+            # Append to morning shift: only morning CSV should be re-parsed
+            append_crate_to_shift_log(
+                logs_dir,
+                morning_dt,
+                {
+                    "crate_id": "CR-INV-003",
+                    "verdict": "DEFECT",
+                    "total_packets": 18,
+                    "total_liters": 9.0,
+                    "total_value_rs": 450.0,
+                    "breakdown": {"blue_500": 18},
+                },
+            )
+            tree2 = build_logs_hierarchy(logs_dir, now=morning_dt)
+            assert spy.call_count == 3
+            assert tree2["months"][0]["crate_count"] == 3
+            assert tree2["months"][0]["defect_count"] == 1
+
+            # External edit with same byte length but bumped mtime_ns invalidates cache
+            orig_stat = csv_morning.stat()
+            content = csv_morning.read_text(encoding="utf-8")
+            updated = content.replace(",DEFECT,", ",PASSED,", 1)
+            assert len(updated.encode("utf-8")) == orig_stat.st_size
+            csv_morning.write_text(updated, encoding="utf-8")
+            os.utime(csv_morning, ns=(orig_stat.st_atime_ns, orig_stat.st_mtime_ns + 1_000_000))
+
+            tree3 = build_logs_hierarchy(logs_dir, now=morning_dt)
+            assert spy.call_count == 4
+            assert tree3["months"][0]["defect_count"] == 0
+            assert tree3["months"][0]["passed_count"] == 3
+
+            # sync_db_crates_to_folders invalidates the updated shift CSV
+            class DummyDb:
+                def iter_shift_crates_for_csv(self, shift_id=None):
+                    return [
+                        {
+                            "created_at": "2026-11-29 10:25:00",
+                            "crate_id": "CR-INV-004",
+                            "verdict": "PASS",
+                            "verified_packets": 24,
+                            "total_liters": 12.0,
+                            "total_value_rs": 600.0,
+                            "breakdown_json": '{"blue_500": 24}',
+                        },
+                    ]
+
+            written = shift_logs.sync_db_crates_to_folders(logs_dir, DummyDb())
+            assert written == 1
+            tree4 = build_logs_hierarchy(logs_dir, now=morning_dt)
+            assert spy.call_count == 5
+            assert tree4["months"][0]["crate_count"] == 4
+    finally:
+        shift_logs.clear_csv_summary_cache_for_dir(logs_dir)
+
+
+def test_csv_summary_cache_pruning_on_deletion_and_concurrent_missing(tmp_path):
+    from unittest.mock import patch
+    import shift_logs
+
+    logs_dir = tmp_path / "logs"
+    morning_dt = datetime(2026, 11, 29, 10, 15, 0)
+    evening_dt = datetime(2026, 11, 29, 15, 30, 0)
+
+    csv_morning = append_crate_to_shift_log(
+        logs_dir,
+        morning_dt,
+        {
+            "crate_id": "CR-PRUNE-001",
+            "verdict": "PASS",
+            "total_packets": 24,
+            "total_liters": 12.0,
+            "total_value_rs": 600.0,
+            "breakdown": {"blue_500": 24},
+        },
+    )
+    append_crate_to_shift_log(
+        logs_dir,
+        evening_dt,
+        {
+            "crate_id": "CR-PRUNE-002",
+            "verdict": "PASS",
+            "total_packets": 24,
+            "total_liters": 12.0,
+            "total_value_rs": 600.0,
+            "breakdown": {"blue_500": 24},
+        },
+    )
+
+    shift_logs.clear_csv_summary_cache_for_dir(logs_dir)
+    try:
+        build_logs_hierarchy(logs_dir, now=morning_dt)
+        assert shift_logs.csv_summary_cache_entry_count_for_dir(logs_dir) == 2
+
+        # Delete morning CSV -> next hierarchy build prunes stale cache entry
+        csv_morning.unlink()
+        tree = build_logs_hierarchy(logs_dir, now=morning_dt)
+        assert tree["months"][0]["crate_count"] == 1
+        assert shift_logs.csv_summary_cache_entry_count_for_dir(logs_dir) == 1
+
+        # Concurrent FileNotFoundError during stat() does not fail the request
+        orig_stat = Path.stat
+
+        def flaky_stat(self, *args, **kwargs):
+            if self.name == "audit_log.csv":
+                raise FileNotFoundError(str(self))
+            return orig_stat(self, *args, **kwargs)
+
+        with patch.object(Path, "stat", flaky_stat):
+            empty_tree = build_logs_hierarchy(logs_dir, now=morning_dt)
+            assert empty_tree["months"] == []
+            assert empty_tree["partial"] is False
+            assert shift_logs.csv_summary_cache_entry_count_for_dir(logs_dir) == 0
+    finally:
+        shift_logs.clear_csv_summary_cache_for_dir(logs_dir)
+
+
+def test_csv_summary_cache_lru_eviction(tmp_path, monkeypatch):
+    from unittest.mock import patch
+    import shift_logs
+
+    logs_dir = tmp_path / "logs"
+    dts = [
+        datetime(2026, 11, 27, 10, 0, 0),
+        datetime(2026, 11, 28, 10, 0, 0),
+        datetime(2026, 11, 29, 10, 0, 0),
+    ]
+    paths = []
+    for idx, dt in enumerate(dts, start=1):
+        paths.append(
+            append_crate_to_shift_log(
+                logs_dir,
+                dt,
+                {
+                    "crate_id": f"CR-LRU-{idx:03d}",
+                    "verdict": "PASS",
+                    "total_packets": 24,
+                    "total_liters": 12.0,
+                    "total_value_rs": 600.0,
+                    "breakdown": {"blue_500": 24},
+                },
+            )
+        )
+
+    shift_logs.clear_csv_summary_cache_for_dir(None)
+    monkeypatch.setattr(shift_logs, "_CSV_SUMMARY_CACHE_MAX_ENTRIES", 2)
+    try:
+        with patch.object(
+            shift_logs,
+            "_summarize_csv_checked",
+            wraps=shift_logs._summarize_csv_checked,
+        ) as spy:
+            # Load p0 and p1 into cache (order: p0 oldest, p1 newest)
+            shift_logs._summarize_csv_cached(paths[0])
+            shift_logs._summarize_csv_cached(paths[1])
+            assert spy.call_count == 2
+            assert shift_logs.csv_summary_cache_entry_count_for_dir(logs_dir) == 2
+
+            # Touch p0 so p1 becomes least-recently-used
+            shift_logs._summarize_csv_cached(paths[0])
+            assert spy.call_count == 2
+
+            # Insert p2 -> should evict p1, keeping p0 and p2
+            shift_logs._summarize_csv_cached(paths[2])
+            assert spy.call_count == 3
+            assert shift_logs.csv_summary_cache_entry_count_for_dir(logs_dir) == 2
+
+            # p0 is still cached (no new parse)
+            shift_logs._summarize_csv_cached(paths[0])
+            assert spy.call_count == 3
+
+            # p1 was evicted (requires re-parse)
+            shift_logs._summarize_csv_cached(paths[1])
+            assert spy.call_count == 4
+            assert shift_logs.csv_summary_cache_entry_count_for_dir(logs_dir) == 2
+    finally:
+        shift_logs.clear_csv_summary_cache_for_dir(None)
+
+
 if __name__ == "__main__":
     unittest.main()

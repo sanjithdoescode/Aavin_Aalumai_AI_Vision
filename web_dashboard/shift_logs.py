@@ -12,6 +12,7 @@ Shifts:
 from __future__ import annotations
 
 import ast
+from collections import OrderedDict
 import csv
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
@@ -20,6 +21,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import stat
 import tempfile
 import threading
 import time
@@ -74,6 +76,74 @@ CSV_HEADER = [
 
 _SAFE_SEGMENT_RE = re.compile(r"^[A-Za-z0-9_-]+$")
 _log_write_lock = threading.Lock()
+
+_CSV_SUMMARY_CACHE_MAX_ENTRIES = 4096
+_csv_summary_cache: OrderedDict[str, Tuple[int, int, Dict[str, Any]]] = OrderedDict()
+_csv_summary_cache_lock = threading.Lock()
+
+
+def _empty_metrics() -> Dict[str, Any]:
+    return {
+        "crate_count": 0,
+        "passed_count": 0,
+        "defect_count": 0,
+        "total_packets": 0,
+        "total_liters": 0.0,
+        "total_value_rs": 0.0,
+        "unrecognized_count": 0,
+    }
+
+
+def _csv_cache_key(csv_path: Path | str) -> str:
+    try:
+        return os.path.realpath(os.fspath(csv_path))
+    except OSError:
+        return os.path.abspath(os.fspath(csv_path))
+
+
+def _dir_cache_prefix(logs_dir: Path | str) -> str:
+    resolved = _csv_cache_key(logs_dir)
+    return resolved if resolved.endswith(os.sep) else resolved + os.sep
+
+
+def _invalidate_csv_summary_cache(csv_path: Path | str) -> None:
+    cache_key = _csv_cache_key(csv_path)
+    with _csv_summary_cache_lock:
+        _csv_summary_cache.pop(cache_key, None)
+
+
+def _prune_csv_summary_cache(logs_root: Path | str, live_paths: set[str]) -> int:
+    prefix = _dir_cache_prefix(logs_root)
+    with _csv_summary_cache_lock:
+        stale = [
+            path
+            for path in _csv_summary_cache
+            if path.startswith(prefix) and path not in live_paths
+        ]
+        for path in stale:
+            del _csv_summary_cache[path]
+        return len(stale)
+
+
+def clear_csv_summary_cache_for_dir(logs_dir: Optional[Path] = None) -> int:
+    """Clear cached CSV summaries under ``logs_dir`` (or all entries if ``None``)."""
+    with _csv_summary_cache_lock:
+        if logs_dir is None:
+            count = len(_csv_summary_cache)
+            _csv_summary_cache.clear()
+            return count
+        prefix = _dir_cache_prefix(logs_dir)
+        stale = [path for path in _csv_summary_cache if path.startswith(prefix)]
+        for path in stale:
+            del _csv_summary_cache[path]
+        return len(stale)
+
+
+def csv_summary_cache_entry_count_for_dir(logs_dir: Path) -> int:
+    """Return the number of cached CSV summaries under ``logs_dir``."""
+    prefix = _dir_cache_prefix(logs_dir)
+    with _csv_summary_cache_lock:
+        return sum(1 for path in _csv_summary_cache if path.startswith(prefix))
 
 
 @dataclass(frozen=True)
@@ -168,6 +238,7 @@ def _atomic_write_csv(csv_path: Path, rows: List[List[Any]]) -> None:
                 os.close(dir_fd)
         except OSError:
             pass
+        _invalidate_csv_summary_cache(csv_path)
     except BaseException:
         try:
             os.unlink(tmp_name)
@@ -255,6 +326,7 @@ def append_crate_to_shift_log(
                 writer.writerow(new_row)
                 f.flush()
                 os.fsync(f.fileno())
+            _invalidate_csv_summary_cache(csv_path)
         else:
             _atomic_write_csv(csv_path, [new_row])
     return csv_path
@@ -366,6 +438,7 @@ def sync_db_crates_to_folders(logs_dir: Path, db: Any, shift_id: Optional[int] =
             if not is_healthy and csv_path.exists() and csv_path.stat().st_size > 0:
                 _quarantine_corrupt_csv(csv_path)
             _atomic_write_csv(csv_path, merged_rows)
+            _invalidate_csv_summary_cache(csv_path)
             written += added
     return written
 
@@ -442,6 +515,64 @@ def _summarize_csv(csv_path: Path) -> Dict[str, Any]:
     return _summarize_csv_checked(csv_path)[0]
 
 
+def _summarize_csv_checked_cached(
+    csv_path: Path,
+    cache_key: Optional[str] = None,
+) -> Optional[Tuple[Dict[str, Any], Optional[str]]]:
+    """Return cached ``(metrics, csv_error)`` keyed by resolved path, mtime_ns, and size.
+
+    Returns ``None`` if the file disappears concurrently (``FileNotFoundError``).
+    Degraded/malformed CSVs (``csv_error is not None``) are not cached so external
+    repairs take effect immediately.
+    """
+    try:
+        stat_res = csv_path.stat()
+    except FileNotFoundError:
+        key = cache_key if cache_key is not None else _csv_cache_key(csv_path)
+        with _csv_summary_cache_lock:
+            _csv_summary_cache.pop(key, None)
+        return None
+    except OSError as exc:
+        return _empty_metrics(), str(exc)
+
+    if stat.S_ISDIR(stat_res.st_mode):
+        return _empty_metrics(), f"Expected CSV file, found directory: {csv_path}"
+
+    key = cache_key if cache_key is not None else _csv_cache_key(csv_path)
+    mtime_ns = stat_res.st_mtime_ns
+    size = stat_res.st_size
+
+    with _csv_summary_cache_lock:
+        cached = _csv_summary_cache.get(key)
+        if cached is not None and cached[0] == mtime_ns and cached[1] == size:
+            _csv_summary_cache.move_to_end(key)
+            return dict(cached[2]), None
+
+    metrics, csv_err = _summarize_csv_checked(csv_path)
+    if csv_err is not None:
+        with _csv_summary_cache_lock:
+            _csv_summary_cache.pop(key, None)
+        if not csv_path.exists():
+            return None
+        return dict(metrics), csv_err
+
+    with _csv_summary_cache_lock:
+        _csv_summary_cache[key] = (mtime_ns, size, dict(metrics))
+        _csv_summary_cache.move_to_end(key)
+        while len(_csv_summary_cache) > _CSV_SUMMARY_CACHE_MAX_ENTRIES:
+            _csv_summary_cache.popitem(last=False)
+
+    return dict(metrics), None
+
+
+def _summarize_csv_cached(csv_path: Path) -> Dict[str, Any]:
+    """Return cached CSV summary metrics for ``csv_path``."""
+    result = _summarize_csv_checked_cached(csv_path)
+    if result is None:
+        return _empty_metrics()
+    return result[0]
+
+
 def _format_month_label(month_folder: str) -> str:
     try:
         return datetime.strptime(month_folder, "%Y-%m").strftime("%B %Y")
@@ -483,10 +614,12 @@ def _sum_metrics(children: List[Dict[str, Any]]) -> Dict[str, Any]:
 
 def build_logs_hierarchy(logs_dir: Path, now: Optional[datetime] = None) -> Dict[str, Any]:
     """Build the Month -> Week -> Day -> Shift folder tree with aggregated metrics."""
-    logs_root = Path(logs_dir)
+    resolved_root_str = _csv_cache_key(logs_dir)
+    logs_root = Path(resolved_root_str)
     current_shift = classify_shift(now)
     months: List[Dict[str, Any]] = []
     errors: List[str] = []
+    live_paths: set[str] = set()
 
     if logs_root.exists():
         month_dirs = sorted([p for p in logs_root.iterdir() if p.is_dir()], reverse=True)
@@ -505,10 +638,13 @@ def build_logs_hierarchy(logs_dir: Path, now: Optional[datetime] = None) -> Dict
                         if shift_dir is None:
                             continue
                         csv_path = shift_dir / "audit_log.csv"
-                        if not csv_path.exists():
+                        cache_key = str(csv_path)
+                        summary_res = _summarize_csv_checked_cached(csv_path, cache_key=cache_key)
+                        if summary_res is None:
                             continue
+                        metrics, csv_err = summary_res
+                        live_paths.add(cache_key)
                         defn = SHIFT_BY_FOLDER.get(folder_name, OFF_SHIFT_DEFINITION)
-                        metrics, csv_err = _summarize_csv_checked(csv_path)
                         if csv_err is not None:
                             errors.append(csv_err)
                         is_current = (
@@ -547,6 +683,8 @@ def build_logs_hierarchy(logs_dir: Path, now: Optional[datetime] = None) -> Dict
                     "weeks": weeks,
                     **_sum_metrics(weeks),
                 })
+
+    _prune_csv_summary_cache(resolved_root_str, live_paths)
 
     return {
         "current_shift": current_shift.to_dict(),
