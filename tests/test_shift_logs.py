@@ -224,5 +224,57 @@ class ShiftLogsTests(unittest.TestCase):
             self.assertEqual(dec7[0]["verified_packets"], 10)
 
 
+def test_bug17_python_csv_repair_and_partial_hierarchy(tmp_path):
+    import shift_logs
+
+    class DummyDb:
+        def iter_shift_crates_for_csv(self, shift_id=None):
+            return [
+                {
+                    "created_at": "2026-12-15 10:00:00",
+                    "crate_id": "CR-SAME",
+                    "verdict": "PASSED (12.0L / 24 Pkts)",
+                    "verified_packets": 24,
+                    "total_liters": 12.0,
+                    "total_value_rs": 528.0,
+                    "breakdown_json": '{"blue_500": 24}',
+                },
+                {
+                    "created_at": "2026-12-15 10:05:00",
+                    "crate_id": "CR-SAME",
+                    "verdict": "PASSED (12.0L / 24 Pkts)",
+                    "verified_packets": 24,
+                    "total_liters": 12.0,
+                    "total_value_rs": 528.0,
+                    "breakdown_json": '{"blue_500": 24}',
+                },
+            ]
+
+    logs_dir = tmp_path / "logs"
+    csv_path = logs_dir / "2026-12/Week-51/2026-12-15/Morning_Shift/audit_log.csv"
+    csv_path.parent.mkdir(parents=True)
+    # Truncated line without trailing newline & wrong header
+    csv_path.write_text("Bad1,Bad2\n2026-12-15 10:00:00,broken", encoding="utf-8")
+
+    written = shift_logs.sync_db_crates_to_folders(logs_dir, DummyDb())
+    assert written == 2
+
+    repaired = csv_path.read_text(encoding="utf-8")
+    assert repaired.endswith("\n")
+    lines = repaired.strip().splitlines()
+    assert lines[0] == ",".join(shift_logs.CSV_HEADER)
+    assert len(lines) == 3
+
+    backups = [p for p in csv_path.parent.iterdir() if ".corrupt" in p.name]
+    assert len(backups) == 1
+
+    # Unreadable shift CSV triggers partial/degraded hierarchy flag instead of silent skip
+    bad_dir = logs_dir / "2026-12/Week-51/2026-12-14/Morning_Shift/audit_log.csv"
+    bad_dir.mkdir(parents=True)
+    tree = shift_logs.build_logs_hierarchy(logs_dir, now=datetime(2026, 12, 15, 10, 0, 0))
+    assert tree.get("partial") is True
+    assert tree.get("degraded") is True
+
+
 if __name__ == "__main__":
     unittest.main()

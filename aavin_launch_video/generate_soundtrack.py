@@ -193,14 +193,17 @@ left = np.tanh((left / peak) * 1.15) * 0.92
 right = np.tanh((right / peak) * 1.15) * 0.92
 
 stereo_audio = np.stack([left, right], axis=1)
-wav_path = "/home/aavin/Downloads/Aavin-RFDETR/aavin_launch_video/public/audio/aavin_instrumental_soundtrack.wav"
+audio_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "public", "audio")
+os.makedirs(audio_dir, exist_ok=True)
+wav_path = os.path.join(audio_dir, "aavin_instrumental_soundtrack.wav")
+mp3_path = os.path.join(audio_dir, "aavin_instrumental_soundtrack.mp3")
 wav.write(wav_path, sample_rate, (stereo_audio * 32767).astype(np.int16))
 
-mp3_path = "/home/aavin/Downloads/Aavin-RFDETR/aavin_launch_video/public/audio/aavin_instrumental_soundtrack.mp3"
 subprocess.run([
     "ffmpeg", "-y", "-i", wav_path,
     "-codec:a", "libmp3lame", "-b:a", "320k",
     mp3_path
 ], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+os.remove(wav_path)
 
 print(f"Generated 40s fast-paced soundtrack: {mp3_path} ({os.path.getsize(mp3_path)} bytes)")

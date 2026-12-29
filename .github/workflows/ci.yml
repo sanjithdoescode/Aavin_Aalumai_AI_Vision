@@ -48,18 +48,14 @@ jobs:
           .venv_ci/bin/ruff check --select E9,F63,F7,F82,B023 \
             web_dashboard/*.py \
             tests/*.py \
-            scripts/*.py \
-            Aavin_Vision_Portable/ \
-            aavin_deployment_package/
+            scripts/*.py
 
       - name: Bytecode compile check
         run: |
           .venv_ci/bin/python -m compileall -q \
             web_dashboard \
             scripts \
-            tests \
-            Aavin_Vision_Portable \
-            aavin_deployment_package
+            tests
 
       - name: Run pytest suite
         run: |
@@ -113,6 +109,18 @@ jobs:
         uses: Swatinem/rust-cache@v2
         with:
           workspaces: rust_backend
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v7
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: web_dashboard/frontend/package-lock.json
+
+      - name: Build frontend dist bundle for server tests
+        run: |
+          npm --prefix web_dashboard/frontend ci
+          npm --prefix web_dashboard/frontend run build
 
       - name: Prepare synthetic video fixture for replay integration test
         run: |
@@ -191,7 +199,7 @@ jobs:
       - name: Validate shell script syntax & shellcheck errors
         run: |
           shopt -s nullglob
-          scripts=(*.sh scripts/*.sh Aavin_Vision_Portable/*.sh)
+          scripts=(*.sh scripts/*.sh)
           for f in "${scripts[@]}"; do
             bash -n "$f"
           done

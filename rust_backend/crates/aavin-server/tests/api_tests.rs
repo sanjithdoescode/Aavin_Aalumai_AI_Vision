@@ -220,7 +220,10 @@ async fn full_react_api_contract_sse_mjpeg_and_unix_socket() {
     assert_eq!(stats["total_crates"], 0);
     assert!(stats["current_shift"]["key"].is_string());
 
-    let (h, b) = http_get(port, "/api/cameras").await;
+    let (unauth_cams_h, _) = http_get(port, "/api/cameras").await;
+    assert!(unauth_cams_h.starts_with("HTTP/1.1 401"), "{unauth_cams_h}");
+
+    let (h, b) = http_get_auth(port, "/api/cameras", &token).await;
     assert!(h.starts_with("HTTP/1.1 200 OK"), "{h}");
     let cams: Vec<serde_json::Value> = serde_json::from_slice(&b).unwrap();
     assert!(cams.iter().any(|c| c["id"] == "cctv"));
@@ -307,8 +310,21 @@ async fn full_react_api_contract_sse_mjpeg_and_unix_socket() {
     let (h, _) = http_get(port, "/snapshots/..%2F..%2Fetc%2Fpasswd").await;
     assert!(h.starts_with("HTTP/1.1 404"), "{h}");
 
-    // 5. Shift logs hierarchy, records, export, and full CSV export
-    let (h, b) = http_get(port, "/api/logs/hierarchy").await;
+    // 5. Shift logs hierarchy, records, export, and full CSV export (operator auth required)
+    for gated in [
+        "/api/logs/hierarchy",
+        "/api/logs/records?month=2026-12&week=Week-53&day=2026-12-28&shift=Morning_Shift",
+        "/api/logs/export?month=2026-12&week=Week-53&day=2026-12-28&shift=Morning_Shift",
+        "/api/export_csv",
+    ] {
+        let (unauth_h, _) = http_get(port, gated).await;
+        assert!(
+            unauth_h.starts_with("HTTP/1.1 401"),
+            "expected 401 for unauthenticated {gated}, got {unauth_h}"
+        );
+    }
+
+    let (h, b) = http_get_auth(port, "/api/logs/hierarchy", &token).await;
     assert!(h.starts_with("HTTP/1.1 200 OK"), "{h}");
     let tree: serde_json::Value = serde_json::from_slice(&b).unwrap();
     let m = tree["months"][0]["id"].as_str().unwrap();
@@ -318,25 +334,27 @@ async fn full_react_api_contract_sse_mjpeg_and_unix_socket() {
         .as_str()
         .unwrap();
 
-    let (h, b) = http_get(
+    let (h, b) = http_get_auth(
         port,
         &format!("/api/logs/records?month={m}&week={w}&day={d}&shift={s}&limit=500"),
+        &token,
     )
     .await;
     assert!(h.starts_with("HTTP/1.1 200 OK"), "{h}");
     let recs: Vec<serde_json::Value> = serde_json::from_slice(&b).unwrap();
     assert_eq!(recs[0]["crate_id"], crate_id);
 
-    let (h, b) = http_get(
+    let (h, b) = http_get_auth(
         port,
         &format!("/api/logs/export?month={m}&week={w}&day={d}&shift={s}"),
+        &token,
     )
     .await;
     assert!(h.starts_with("HTTP/1.1 200 OK"), "{h}");
     assert!(h.contains("text/csv"), "{h}");
     assert!(String::from_utf8_lossy(&b).contains(&crate_id));
 
-    let (h, b) = http_get(port, "/api/export_csv").await;
+    let (h, b) = http_get_auth(port, "/api/export_csv", &token).await;
     assert!(h.starts_with("HTTP/1.1 200 OK"), "{h}");
     assert!(String::from_utf8_lossy(&b).contains(&crate_id));
 
@@ -737,6 +755,7 @@ async fn logs_hierarchy_skips_reconcile_when_healthy_and_recovers_when_dirty() {
     let state = AppState::init(cfg, hub, cmd_tx).expect("AppState::init");
     assert!(!state.is_csv_reconcile_needed());
 
+    let token = state.api_token().to_string();
     let app = build_router(state.clone());
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -772,7 +791,7 @@ async fn logs_hierarchy_skips_reconcile_when_healthy_and_recovers_when_dirty() {
         .expect("persist direct sqlite row");
 
     // Healthy GET /api/logs/hierarchy must NOT run reconcile_db_to_shift_logs.
-    let (h, b) = http_get(port, "/api/logs/hierarchy").await;
+    let (h, b) = http_get_auth(port, "/api/logs/hierarchy", &token).await;
     assert!(h.starts_with("HTTP/1.1 200 OK"), "{h}");
     let tree: serde_json::Value = serde_json::from_slice(&b).unwrap();
     assert_eq!(
@@ -783,7 +802,7 @@ async fn logs_hierarchy_skips_reconcile_when_healthy_and_recovers_when_dirty() {
 
     // 2. Marking dirty triggers repair on the next GET /api/logs/hierarchy.
     state.mark_csv_reconcile_needed();
-    let (h, b) = http_get(port, "/api/logs/hierarchy").await;
+    let (h, b) = http_get_auth(port, "/api/logs/hierarchy", &token).await;
     assert!(h.starts_with("HTTP/1.1 200 OK"), "{h}");
     let tree: serde_json::Value = serde_json::from_slice(&b).unwrap();
     assert_eq!(total_hierarchy_crates(&tree), 1);
@@ -825,7 +844,7 @@ async fn logs_hierarchy_skips_reconcile_when_healthy_and_recovers_when_dirty() {
 
     // Clear filesystem obstruction and verify GET /api/logs/hierarchy repairs both rows.
     std::fs::remove_dir(&csv_path).expect("remove blocking dir");
-    let (h, b) = http_get(port, "/api/logs/hierarchy").await;
+    let (h, b) = http_get_auth(port, "/api/logs/hierarchy", &token).await;
     assert!(h.starts_with("HTTP/1.1 200 OK"), "{h}");
     let tree: serde_json::Value = serde_json::from_slice(&b).unwrap();
     assert_eq!(total_hierarchy_crates(&tree), 2);
@@ -881,6 +900,7 @@ async fn startup_reconcile_failure_marks_dirty_and_recovers_on_next_hierarchy_re
     // Resolve the filesystem issue and verify GET /api/logs/hierarchy repairs the CSV.
     std::fs::remove_file(&month_blocker).expect("remove month blocker file");
 
+    let token = state.api_token().to_string();
     let app = build_router(state.clone());
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -894,7 +914,7 @@ async fn startup_reconcile_failure_marks_dirty_and_recovers_on_next_hierarchy_re
             .unwrap();
     });
 
-    let (h, b) = http_get(port, "/api/logs/hierarchy").await;
+    let (h, b) = http_get_auth(port, "/api/logs/hierarchy", &token).await;
     assert!(h.starts_with("HTTP/1.1 200 OK"), "{h}");
     let tree: serde_json::Value = serde_json::from_slice(&b).unwrap();
     assert_eq!(total_hierarchy_crates(&tree), 1);
@@ -980,6 +1000,7 @@ async fn bench_logs_hierarchy_dirty_gated_vs_unconditional_reconcile() {
         let state = AppState::init(cfg, hub, cmd_tx).expect("AppState::init");
         assert!(!state.is_csv_reconcile_needed());
 
+        let token = state.api_token().to_string();
         let app = build_router(state.clone());
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -994,7 +1015,7 @@ async fn bench_logs_hierarchy_dirty_gated_vs_unconditional_reconcile() {
         });
 
         // Warm cache
-        let (h, b) = http_get(port, "/api/logs/hierarchy").await;
+        let (h, b) = http_get_auth(port, "/api/logs/hierarchy", &token).await;
         assert!(h.starts_with("HTTP/1.1 200 OK"), "{h}");
         let warm_tree: serde_json::Value = serde_json::from_slice(&b).unwrap();
         assert_eq!(total_hierarchy_crates(&warm_tree), total_rows as u64);
@@ -1003,7 +1024,7 @@ async fn bench_logs_hierarchy_dirty_gated_vs_unconditional_reconcile() {
         let mut gated_ms = Vec::new();
         for _ in 0..20 {
             let t0 = Instant::now();
-            let (h, b) = http_get(port, "/api/logs/hierarchy").await;
+            let (h, b) = http_get_auth(port, "/api/logs/hierarchy", &token).await;
             let dt_ms = t0.elapsed().as_secs_f64() * 1000.0;
             assert!(h.starts_with("HTTP/1.1 200 OK"), "{h}");
             let tree: serde_json::Value = serde_json::from_slice(&b).unwrap();

@@ -3,6 +3,19 @@ use std::path::{Path, PathBuf};
 
 pub const MAX_UPLOAD_BYTES: usize = 512 * 1024 * 1024; // 512 MiB
 
+/// Return true when `host` resolves syntactically to a loopback interface.
+pub fn is_loopback_host(host: &str) -> bool {
+    let trimmed = host.trim();
+    let unwrapped = trimmed
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(trimmed);
+    unwrapped.eq_ignore_ascii_case("localhost")
+        || unwrapped
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
+}
+
 /// Consistent case-insensitive truthy parser aligned across Rust and Python env flags.
 pub fn parse_bool_env(raw: &str) -> bool {
     aavin_core::parse_env_bool(raw) == Some(true)
@@ -62,6 +75,7 @@ pub struct ServerConfig {
     pub max_fps: Option<f64>,
     pub jpeg_quality: i32,
     pub cors_allowed_origins: Vec<String>,
+    pub kiosk_public_reads: bool,
     pub min_free_disk_bytes: u64,
     pub max_upload_dir_bytes: u64,
     pub allow_replay_persistence: bool,
@@ -253,6 +267,11 @@ impl ServerConfig {
         let (dyn_pass2_onnx, dyn_pass2_cache_dir) =
             (resolved_engine.dyn_pass2_onnx, resolved_engine.dyn_pass2_cache_dir);
 
+        let kiosk_public_reads = env::var("AAVIN_KIOSK_PUBLIC_READS")
+            .ok()
+            .and_then(|raw| aavin_core::parse_env_bool(&raw))
+            .unwrap_or_else(|| !use_socket && is_loopback_host(&host));
+
         let mjpeg_idle_timeout = std::time::Duration::from_millis(
             env::var("AAVIN_MJPEG_IDLE_TIMEOUT_MS")
                 .ok()
@@ -303,6 +322,7 @@ impl ServerConfig {
             max_fps,
             jpeg_quality,
             cors_allowed_origins,
+            kiosk_public_reads,
             min_free_disk_bytes,
             max_upload_dir_bytes,
             allow_replay_persistence,
@@ -353,6 +373,7 @@ impl ServerConfig {
             max_fps: Some(15.0),
             jpeg_quality: 82,
             cors_allowed_origins: Vec::new(),
+            kiosk_public_reads: true,
             min_free_disk_bytes: 64 * 1024 * 1024,
             max_upload_dir_bytes: 512 * 1024 * 1024,
             allow_replay_persistence: false,
@@ -482,5 +503,62 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&root_with_model);
         let _ = std::fs::remove_dir_all(&root_no_model);
+    }
+
+    #[test]
+    fn kiosk_public_reads_defaults_securely_on_non_loopback_and_socket() {
+        let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = EnvGuard::new(&[
+            "AAVIN_HOST",
+            "AAVIN_USE_SOCKET",
+            "AAVIN_KIOSK_PUBLIC_READS",
+        ]);
+
+        assert!(is_loopback_host("127.0.0.1"));
+        assert!(is_loopback_host("localhost"));
+        assert!(is_loopback_host("::1"));
+        assert!(is_loopback_host("[::1]"));
+        assert!(!is_loopback_host("0.0.0.0"));
+        assert!(!is_loopback_host("192.168.1.10"));
+
+        // Loopback TCP without socket defaults to public kiosk reads = true.
+        unsafe {
+            env::set_var("AAVIN_HOST", "127.0.0.1");
+            env::set_var("AAVIN_USE_SOCKET", "0");
+            env::remove_var("AAVIN_KIOSK_PUBLIC_READS");
+        }
+        assert!(ServerConfig::from_env_and_args().kiosk_public_reads);
+
+        // Non-loopback host defaults to false.
+        unsafe {
+            env::set_var("AAVIN_HOST", "0.0.0.0");
+            env::set_var("AAVIN_USE_SOCKET", "0");
+            env::remove_var("AAVIN_KIOSK_PUBLIC_READS");
+        }
+        assert!(!ServerConfig::from_env_and_args().kiosk_public_reads);
+
+        // Unix socket (reverse proxy exposure) defaults to false even when AAVIN_HOST=127.0.0.1.
+        unsafe {
+            env::set_var("AAVIN_HOST", "127.0.0.1");
+            env::set_var("AAVIN_USE_SOCKET", "1");
+            env::remove_var("AAVIN_KIOSK_PUBLIC_READS");
+        }
+        assert!(!ServerConfig::from_env_and_args().kiosk_public_reads);
+
+        // Explicit AAVIN_KIOSK_PUBLIC_READS=1 opts in over socket or non-loopback.
+        unsafe {
+            env::set_var("AAVIN_HOST", "0.0.0.0");
+            env::set_var("AAVIN_USE_SOCKET", "1");
+            env::set_var("AAVIN_KIOSK_PUBLIC_READS", "1");
+        }
+        assert!(ServerConfig::from_env_and_args().kiosk_public_reads);
+
+        // Explicit AAVIN_KIOSK_PUBLIC_READS=0 disables even on loopback TCP.
+        unsafe {
+            env::set_var("AAVIN_HOST", "127.0.0.1");
+            env::set_var("AAVIN_USE_SOCKET", "0");
+            env::set_var("AAVIN_KIOSK_PUBLIC_READS", "0");
+        }
+        assert!(!ServerConfig::from_env_and_args().kiosk_public_reads);
     }
 }

@@ -1,19 +1,18 @@
 #!/usr/bin/env bash
 # ===============================================================================
-#   AAVIN VISION AI - SAFE BACKUP & RUST CUTOVER HELPER (DRY-RUN BY DEFAULT)
+#   AAVIN VISION AI - SAFE BACKUP & RUST DEPLOYMENT HELPER (DRY-RUN BY DEFAULT)
 # ===============================================================================
 # Safely snapshots SQLite WAL DB (using sqlite3 online backup via Python stdlib)
-# and web_dashboard/frontend/dist before cutting over aavin-vision.service from
-# Python Gunicorn to the Rust `aavin-server` binary.
+# and web_dashboard/frontend/dist before installing or updating aavin-vision.service
+# for the compiled Rust `aavin-server` binary.
 #
 # Usage:
 #   ./scripts/backup_and_cutover.sh --dry-run          # default: verify preflight plan
 #   ./scripts/backup_and_cutover.sh --backup           # write verified offline backup to backups/
-#   ./scripts/backup_and_cutover.sh --apply            # backup + clear rollback + install + verify Rust
-#   ./scripts/backup_and_cutover.sh --rollback         # switch service to Python + verify Python (DBs untouched)
+#   ./scripts/backup_and_cutover.sh --apply            # backup + install unit + verify Rust
 #   ./scripts/backup_and_cutover.sh --restore-backup DIR --confirm-restore [--force] [--target-backend rust|python]
 #   ./scripts/backup_and_cutover.sh --recover-swap     # finish interrupted restore swap on DATA_DIR
-#   ./scripts/backup_and_cutover.sh --verify rust|python  # verify active backend health/version
+#   ./scripts/backup_and_cutover.sh --verify rust      # verify active Rust backend health/version
 
 set -euo pipefail
 
@@ -42,7 +41,6 @@ if [[ $# -gt 0 ]]; then
         --dry-run) MODE="dry-run" ;;
         --backup) MODE="backup" ;;
         --apply) MODE="apply" ;;
-        --rollback) MODE="rollback" ;;
         --recover-swap) MODE="recover-swap" ;;
         --restore-backup)
             MODE="restore-backup"
@@ -69,8 +67,8 @@ if [[ $# -gt 0 ]]; then
         --verify)
             MODE="verify"
             VERIFY_TARGET="${2:-rust}"
-            if [[ "$VERIFY_TARGET" != "rust" && "$VERIFY_TARGET" != "python" ]]; then
-                echo "Usage: $0 --verify [rust|python]" >&2
+            if [[ "$VERIFY_TARGET" != "rust" ]]; then
+                echo "Usage: $0 --verify rust" >&2
                 exit 1
             fi
             ;;
@@ -182,9 +180,6 @@ case "$MODE" in
         echo "  3. sudo install -m 0644 \"$SERVICE_REPO\" \"$SERVICE_SYS\""
         echo "  4. sudo systemctl daemon-reload && sudo systemctl restart aavin-vision.service"
         echo "  5. Verify /healthz via socket '$HEALTH_SOCKET' (or '$HEALTH_URL') for Rust backend + frame progress"
-        echo ""
-        echo "Instant rollback command (keeps Python runtime available):"
-        echo "  ./scripts/backup_and_cutover.sh --rollback"
         ;;
     backup)
         do_backup
@@ -198,22 +193,9 @@ case "$MODE" in
         sudo systemctl daemon-reload
         sudo systemctl restart aavin-vision.service
         verify_backend_health "rust" || {
-            echo "[ERROR] Rust verification failed; switching unit back to Python without modifying databases" >&2
-            sudo mkdir -p "$OVERRIDE_DIR"
-            printf '[Service]\nEnvironment=AAVIN_BACKEND=python\n' | sudo tee "$ROLLBACK_CONF" >/dev/null
-            sudo systemctl daemon-reload
-            sudo systemctl restart aavin-vision.service
+            echo "[ERROR] Rust verification failed; check journalctl -u aavin-vision.service or restore from backup via --restore-backup." >&2
             exit 1
         }
-        ;;
-    rollback)
-        [[ ! -e "$DATA_DIR/.restore_swap_plan.json" ]] || { echo "[ERROR] Incomplete swap plan present; run --recover-swap first" >&2; exit 1; }
-        echo "[*] Rolling back aavin-vision.service to Python Gunicorn via systemd override (databases preserved)..."
-        sudo mkdir -p "$OVERRIDE_DIR"
-        printf '[Service]\nEnvironment=AAVIN_BACKEND=python\n' | sudo tee "$ROLLBACK_CONF" >/dev/null
-        sudo systemctl daemon-reload
-        sudo systemctl restart aavin-vision.service
-        verify_backend_health "python"
         ;;
     restore-backup)
         restore_backup "$RESTORE_DIR"

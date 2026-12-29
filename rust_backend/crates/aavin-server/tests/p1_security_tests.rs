@@ -419,3 +419,141 @@ async fn sec03_upload_validates_codec_before_publish_preserves_replay_and_enforc
     let _ = fs::remove_dir_all(&data_dir);
     let _ = fs::remove_dir_all(&data_dir2);
 }
+
+#[tokio::test]
+async fn sec04_sensitive_exports_logs_cameras_and_non_public_kiosk_reads_require_auth() {
+    let data_dir = temp_data_dir("sec04");
+    let mut cfg = ServerConfig::for_test(data_dir.clone(), real_frontend_dist());
+    cfg.no_infer = true;
+    cfg.kiosk_public_reads = false;
+
+    let mut encoder = MjpegEncoder::start(DEFAULT_JPEG_QUALITY).unwrap();
+    let (cmd_tx, _cmd_rx) = bounded::<PipelineCmd>(8);
+    let state = AppState::init(cfg, encoder.hub(), cmd_tx).unwrap();
+    let token = state.api_token().to_string();
+
+    let app = build_router(state.clone());
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let srv = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    // 1. /api/auth/status advertises kiosk_public_reads=false
+    let (ah, ab) = http_raw_bytes(
+        port,
+        b"GET /api/auth/status HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert!(ah.starts_with("HTTP/1.1 200 OK"), "{ah}");
+    let auth_status: serde_json::Value = serde_json::from_slice(&ab).unwrap();
+    assert_eq!(auth_status["kiosk_public_reads"], false);
+    assert_eq!(auth_status["authenticated"], false);
+
+    // 2. All sensitive exports, audit logs, cameras, and gated kiosk reads return 401 unauthenticated
+    for path in [
+        "/api/export_csv",
+        "/api/logs/hierarchy",
+        "/api/logs/records?month=2026-12&week=Week-53&day=2026-12-29&shift=Morning_Shift",
+        "/api/logs/export?month=2026-12&week=Week-53&day=2026-12-29&shift=Morning_Shift",
+        "/api/cameras",
+        "/api/stats",
+        "/api/crates",
+        "/api/alerts",
+        "/api/v1/stream",
+        "/video_feed",
+    ] {
+        let req = format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+        let (h, b) = http_raw_bytes(port, req.as_bytes()).await;
+        assert!(
+            h.starts_with("HTTP/1.1 401"),
+            "expected 401 for unauthenticated {path}, got {h} body={}",
+            String::from_utf8_lossy(&b)
+        );
+    }
+
+    // 3. Login for session cookie and verify cookie authorizes JSON, SSE, and MJPEG reads
+    let login_body = serde_json::json!({ "token": token }).to_string();
+    let login_req = format!(
+        "POST /api/auth/login HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: http://127.0.0.1:{port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{login_body}",
+        login_body.len()
+    );
+    let (lh, _) = http_raw_bytes(port, login_req.as_bytes()).await;
+    assert!(lh.starts_with("HTTP/1.1 200 OK"), "{lh}");
+    let cookie_kv = lh
+        .lines()
+        .find(|l| l.to_ascii_lowercase().starts_with("set-cookie:"))
+        .unwrap()
+        .split(':')
+        .nth(1)
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .trim()
+        .to_string();
+
+    for path in ["/api/stats", "/api/crates", "/api/alerts", "/api/cameras", "/api/logs/hierarchy"] {
+        let req = format!(
+            "GET {path} HTTP/1.1\r\nHost: localhost\r\nCookie: {cookie_kv}\r\nConnection: close\r\n\r\n"
+        );
+        let (h, _) = http_raw_bytes(port, req.as_bytes()).await;
+        assert!(
+            h.starts_with("HTTP/1.1 200 OK"),
+            "cookie auth should allow {path}, got {h}"
+        );
+    }
+
+    // SSE stream accepts cookie auth
+    let mut sse_sock = tokio::net::TcpStream::connect(("127.0.0.1", port))
+        .await
+        .unwrap();
+    sse_sock
+        .write_all(
+            format!(
+                "GET /api/v1/stream HTTP/1.1\r\nHost: localhost\r\nCookie: {cookie_kv}\r\nConnection: close\r\n\r\n"
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+    let mut sse_buf = vec![0u8; 4096];
+    let n = tokio::time::timeout(Duration::from_secs(2), sse_sock.read(&mut sse_buf))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        String::from_utf8_lossy(&sse_buf[..n]).contains("text/event-stream"),
+        "expected SSE stream with valid cookie"
+    );
+    drop(sse_sock);
+
+    // MJPEG stream accepts Bearer or cookie auth
+    let mut mjpeg_sock = tokio::net::TcpStream::connect(("127.0.0.1", port))
+        .await
+        .unwrap();
+    mjpeg_sock
+        .write_all(
+            format!(
+                "GET /video_feed HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {token}\r\nConnection: close\r\n\r\n"
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+    let mut mjpeg_head = vec![0u8; 512];
+    let mn = tokio::time::timeout(Duration::from_secs(2), mjpeg_sock.read(&mut mjpeg_head))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        String::from_utf8_lossy(&mjpeg_head[..mn]).contains("multipart/x-mixed-replace"),
+        "expected MJPEG response with Bearer token"
+    );
+    drop(mjpeg_sock);
+
+    srv.abort();
+    encoder.stop();
+    drop(state);
+    let _ = fs::remove_dir_all(&data_dir);
+}

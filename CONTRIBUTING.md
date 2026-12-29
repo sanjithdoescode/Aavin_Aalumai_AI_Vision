@@ -17,9 +17,8 @@ Run the same checks enforced by `.github/workflows/ci.yml`:
 ### Python
 ```bash
 ruff check --select E9,F63,F7,F82,B023 \
-  web_dashboard/*.py tests/*.py scripts/*.py \
-  Aavin_Vision_Portable/ aavin_deployment_package/
-python -m compileall -q web_dashboard scripts tests Aavin_Vision_Portable aavin_deployment_package
+  web_dashboard/*.py tests/*.py scripts/*.py
+python -m compileall -q web_dashboard scripts tests
 python -m pytest -v tests/
 ```
 
@@ -42,8 +41,8 @@ npm test
 
 ### Shell & Config
 ```bash
-bash -n *.sh scripts/*.sh Aavin_Vision_Portable/*.sh
-shellcheck -S error *.sh scripts/*.sh Aavin_Vision_Portable/*.sh
+bash -n *.sh scripts/*.sh
+shellcheck -S error *.sh scripts/*.sh
 ```
 
 Or run the unified release-readiness script:

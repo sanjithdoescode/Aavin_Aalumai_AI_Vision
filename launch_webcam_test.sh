@@ -65,20 +65,20 @@ echo "Select Input Source:"
 echo "  [c] Hi-Focus CCTV Camera (HIPC-T4515-ADLS-I2 @ 192.168.1.2) [RTSP / H.265]"
 echo "  [0] Camera index 0 (/dev/video0 or default webcam)"
 echo "  [1] Camera index 1 (/dev/video1 or external industrial camera)"
-echo "  [s] Sample Test Image (sample_purple_crate_40pkts.jpg)"
+echo "  [s] Sample Test Image (sample_crate.jpg)"
 echo ""
 read -r -p "Enter source [default: c]: " SOURCE_CHOICE
 SOURCE_CHOICE=${SOURCE_CHOICE:-c}
 
 if [ "$SOURCE_CHOICE" = "s" ] || [ "$SOURCE_CHOICE" = "S" ]; then
-    SOURCE="$SCRIPT_DIR/aavin_deployment_package/test_samples/sample_purple_crate_40pkts.jpg"
+    SOURCE="$SCRIPT_DIR/AAVIN_TRAINED_MODEL_CORE/minimal_inference_example/sample_crate.jpg"
 elif [ "$SOURCE_CHOICE" = "c" ] || [ "$SOURCE_CHOICE" = "C" ]; then
     SOURCE="cctv"
 else
     SOURCE="$SOURCE_CHOICE"
 fi
 
-OUTPUT_DIR="$SCRIPT_DIR/aavin_deployment_package/inspection_results"
+OUTPUT_DIR="$SCRIPT_DIR/inspection_results"
 mkdir -p "$OUTPUT_DIR"
 
 echo ""
@@ -93,9 +93,9 @@ if [ "$MODE" = "2" ]; then
     echo -e "${GREEN}Starting Standalone ONNX Mode...${NC}"
     ONNX_FILE="$SCRIPT_DIR/AAVIN_TRAINED_MODEL_CORE/model/rfdetr-nano-544.onnx"
     if [ ! -f "$ONNX_FILE" ]; then
-        ONNX_FILE="$SCRIPT_DIR/aavin_deployment_package/rfdetr-nano-544.onnx"
+        ONNX_FILE="$SCRIPT_DIR/model/rfdetr-nano-544.onnx"
     fi
-    exec "$PYTHON_BIN" "$SCRIPT_DIR/aavin_deployment_package/aavin_inspector.py" \
+    exec "$PYTHON_BIN" "$SCRIPT_DIR/scripts/aavin_inspector.py" \
         --model "$ONNX_FILE" \
         --source "$SOURCE" \
         --output-dir "$OUTPUT_DIR" \
@@ -106,7 +106,7 @@ else
     if [ ! -f "$PTH_FILE" ]; then
         PTH_FILE="$SCRIPT_DIR/runs/rfdetr_nano_v2/checkpoint_best_total.pth"
     fi
-    exec "$PYTHON_BIN" "$SCRIPT_DIR/aavin_deployment_package/aavin_inspector.py" \
+    exec "$PYTHON_BIN" "$SCRIPT_DIR/scripts/aavin_inspector.py" \
         --model "$PTH_FILE" \
         --source "$SOURCE" \
         --output-dir "$OUTPUT_DIR" \

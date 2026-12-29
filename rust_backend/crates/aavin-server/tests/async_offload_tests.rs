@@ -212,26 +212,35 @@ async fn response_parity_path_traversal_and_cancelled_upload_cleanup() {
     assert!(h.to_ascii_lowercase().contains("cache-control: no-cache"), "{h}");
     assert_eq!(b, b"<html>index</html>");
 
-    // 2. Path traversal and symlink escape rejection
-    for bad in [
-        "/assets/escape.js",
-        "/assets/..%2Findex.html",
-        "/snapshots/escape.jpg",
-        "/snapshots/..%2Foutside_secret.txt",
+    // 2. Path traversal and symlink escape rejection (authenticated for gated export routes)
+    for bad_public in ["/assets/escape.js", "/assets/..%2Findex.html", "/snapshots/escape.jpg", "/snapshots/..%2Foutside_secret.txt"] {
+        let (h, _) = http_get(port, bad_public).await;
+        assert!(
+            h.starts_with("HTTP/1.1 404"),
+            "expected 404 for traversal/symlink path {bad_public}, got {h}"
+        );
+    }
+    for bad_export in [
         "/api/logs/export?month=..&week=Week_4&day=2026-12-24&shift=Morning",
         "/api/logs/export?month=2026-12&week=Week_4&day=2026-12-24&shift=Evil",
     ] {
-        let (h, _) = http_get(port, bad).await;
+        let (unauth_h, _) = http_get(port, bad_export).await;
+        assert!(
+            unauth_h.starts_with("HTTP/1.1 401"),
+            "expected 401 for unauthenticated {bad_export}, got {unauth_h}"
+        );
+        let (h, _) = http_get_auth(port, bad_export, &token).await;
         assert!(
             h.starts_with("HTTP/1.1 404"),
-            "expected 404 for traversal/symlink path {bad}, got {h}"
+            "expected 404 for traversal/symlink path {bad_export}, got {h}"
         );
     }
 
     // Valid logs_export
-    let (h, b) = http_get(
+    let (h, b) = http_get_auth(
         port,
         "/api/logs/export?month=2026-12&week=Week_4&day=2026-12-24&shift=Morning",
+        &token,
     )
     .await;
     assert!(h.starts_with("HTTP/1.1 200 OK"), "{h}");

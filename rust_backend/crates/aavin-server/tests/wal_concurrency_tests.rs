@@ -205,9 +205,12 @@ async fn export_csv_http_runs_concurrently_with_persist_inspection_at() {
         latencies_ms
     });
 
+    let token = state.api_token().to_string();
     let (head, body) = http_raw(
         port,
-        "GET /api/export_csv HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        &format!(
+            "GET /api/export_csv HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {token}\r\nConnection: close\r\n\r\n"
+        ),
     )
     .await;
     running.store(false, Ordering::Release);

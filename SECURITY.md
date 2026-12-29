@@ -21,7 +21,7 @@ tab on `sanjithdoescode/Aavin_Aalumai_AI_Vision`) or directly through the
 internal Aavin engineering escalation channel.
 
 Include:
-- Affected component (`rust_backend`, `web_dashboard`, `scripts`, `Aavin_Vision_Portable`, or `aavin_deployment_package`)
+- Affected component (`rust_backend`, `web_dashboard`, `scripts`, or `deploy`)
 - Reproduction steps or proof-of-concept
 - Potential operational impact (e.g., auth bypass, RTSP credential exposure, DB corruption, unauthenticated control endpoints)
 
@@ -32,6 +32,15 @@ Every pull request and push to `main` runs:
 - **Static analysis**: `bandit -lll` (Python SAST) and CodeQL (`.github/workflows/codeql.yml` for Python and JavaScript/TypeScript)
 - **Secret scanning**: `gitleaks` against working tree and commit history (configured via `.gitleaks.toml`)
 - **Weekly dependency updates**: `.github/dependabot.yml` across Cargo, npm, pip, and GitHub Actions
+
+## Production Transport, Reverse Proxy & Endpoint Auth
+
+- **TLS Termination & Secure Cookies**: Terminate TLS at the reverse proxy (`deploy/nginx-aavin-vision.conf` or `deploy/Caddyfile`) over the Unix socket `/run/aavin-vision/gunicorn.sock` (`0660`), preserve the client `Host` header for CSRF `Origin`/`Referer` enforcement, emit `Strict-Transport-Security`, and set `AAVIN_COOKIE_SECURE=1` in `/etc/aavin-vision/aavin-vision.env` so `aavin_session` cookies carry the `Secure`, `HttpOnly`, and `SameSite=Strict` attributes.
+- **HTTP Security Headers**: `aavin-server` attaches `X-Content-Type-Options: nosniff`, `X-Frame-Options: SAMEORIGIN`, `Referrer-Policy: strict-origin-when-cross-origin`, `Permissions-Policy: camera=(), microphone=(), geolocation=()`, and a strict `Content-Security-Policy` to every response.
+- **Authenticated Endpoints**:
+  - Control writes (`POST /api/settings`, `/api/trigger_crate`, `/api/reset_shift`, `/api/upload_video`, `/api/outbox/quarantine/{id}/resolve`) require operator authentication plus CSRF same-origin validation for cookie sessions.
+  - Sensitive reads & exports (`GET /api/export_csv`, `/api/logs/*`, `/api/cameras`, `/api/v1/diagnostics`, `/api/outbox/quarantine`, `/metrics`) always require operator authentication (`Authorization: Bearer`, `X-Aavin-Token`, or `aavin_session` cookie).
+  - Kiosk telemetry & video reads (`GET /api/stats`, `/api/crates`, `/api/alerts`, `/api/v1/stream`, `/video_feed`) default to authenticated (`AAVIN_KIOSK_PUBLIC_READS=0`) whenever bound to a non-loopback host or Unix socket, and allow unauthenticated loopback-only reads only when bound to `127.0.0.1`/`::1`/`localhost` (or explicitly opted in via `AAVIN_KIOSK_PUBLIC_READS=1`).
 
 ## Operational Security Rules
 

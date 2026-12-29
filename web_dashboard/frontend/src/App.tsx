@@ -102,7 +102,7 @@ const HealthBanners = memo(function HealthBanners({
 export function App() {
   const path = useDashboardPath();
   const showTelemetry = path !== '/audit';
-  const { statsStore, crates, cratesLoaded, alerts, errors, live, streamError, receivedTick, reconnectCount, refreshCrates, retry } = useSSE({ showTelemetry });
+  const { statsStore, crates, cratesLoaded, alerts, errors, live, streamError, receivedTick, reconnectCount, authRequired, refreshCrates, retry } = useSSE({ showTelemetry });
   const connectionSlice = useStatsSelector(statsStore, selectConnectionSlice, { enabled: showTelemetry });
   const { countingActive, connectionLabel } = deriveConnectionInfo(connectionSlice, live, streamError, receivedTick);
 
@@ -205,8 +205,10 @@ export function App() {
 
   const handleViewAudit = useCallback(() => navigateTo('/audit'), []);
 
-  const dataFailed = (path === '/audit' && errors.crates)
-    || (['/', '/quality', '/analytics', '/settings'].includes(path) && !live && errors.stats);
+  const dataFailed = !authRequired && (
+    (path === '/audit' && errors.crates)
+    || (['/', '/quality', '/analytics', '/settings'].includes(path) && !live && errors.stats)
+  );
 
   const alertItems: NotificationStackItem[] = useMemo(() => alerts.map((alert) => ({
     id: alertKey(alert),
@@ -259,6 +261,12 @@ export function App() {
           </form>
         </div>
       )}
+      {authRequired && !authenticated && (
+        <div role="status" className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-blue-200 bg-blue-50 p-3 text-sm text-blue-950">
+          <span>Operator authentication is required to stream live production telemetry and camera feeds.</span>
+          <Button variant="secondary" size="sm" onClick={openAuthModal}>Unlock</Button>
+        </div>
+      )}
       {dataFailed && (
         <div role="status" className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-300 bg-amber-50 p-3 text-sm text-amber-950">
           <span>Some dashboard data could not be refreshed.</span>
@@ -272,6 +280,7 @@ export function App() {
             statsStore={statsStore}
             live={live}
             cameraReconnectKey={reconnectCount}
+            cameraEnabled={!authRequired || authenticated}
             onTriggerInspection={inspect}
             onResetShift={resetShift}
             onTogglePrecision={handleTogglePrecision}

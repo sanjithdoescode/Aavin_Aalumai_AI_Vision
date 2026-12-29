@@ -185,14 +185,6 @@ else
     check_pass "OpenCV $($PYTHON_BIN -c 'import cv2; print(cv2.__version__)') & Pillow image engines verified"
 fi
 
-# Test Flask & Web Server
-if ! $PYTHON_BIN -c "import flask" >/dev/null 2>&1; then
-    NEED_PIP_FIX=true
-    check_warn "Flask web server framework is missing."
-else
-    check_pass "Flask web application server library verified"
-fi
-
 # Test RF-DETR
 if ! $PYTHON_BIN -c "import rfdetr" >/dev/null 2>&1; then
     NEED_PIP_FIX=true
@@ -206,10 +198,10 @@ if [ "$NEED_PIP_FIX" = true ]; then
     echo "  [AUTO-FIX] Resolving and installing missing Python dependencies..."
     if [ "$HAS_NVIDIA_SMI" = true ]; then
         uv pip install --python "$PYTHON_BIN" torch torchvision --index-url https://download.pytorch.org/whl/cu130 >/dev/null 2>&1
-        uv pip install --python "$PYTHON_BIN" "flask>=3.0.0" "opencv-python>=4.8.0" "pillow>=10.0.0" "numpy>=1.24.0,<2.0.0" onnxruntime-gpu rfdetr >/dev/null 2>&1
+        uv pip install --python "$PYTHON_BIN" "opencv-python>=4.8.0" "pillow>=10.0.0" "numpy>=1.24.0,<2.0.0" onnxruntime-gpu rfdetr >/dev/null 2>&1
     else
         uv pip install --python "$PYTHON_BIN" torch torchvision --index-url https://download.pytorch.org/whl/cpu >/dev/null 2>&1
-        uv pip install --python "$PYTHON_BIN" "flask>=3.0.0" "opencv-python>=4.8.0" "pillow>=10.0.0" "numpy>=1.24.0,<2.0.0" onnxruntime rfdetr >/dev/null 2>&1
+        uv pip install --python "$PYTHON_BIN" "opencv-python>=4.8.0" "pillow>=10.0.0" "numpy>=1.24.0,<2.0.0" onnxruntime rfdetr >/dev/null 2>&1
     fi
     check_fixed "Repaired all Python machine learning dependencies."
 fi
@@ -283,7 +275,7 @@ echo -e "${BOLD}[7/8] Checking Directory Permissions & Network Port...${NC}"
 # Ensure directories exist
 mkdir -p "$SCRIPT_DIR/web_dashboard/snapshots"
 mkdir -p "$SCRIPT_DIR/web_dashboard/uploads"
-mkdir -p "$SCRIPT_DIR/aavin_deployment_package/inspection_results"
+mkdir -p "$SCRIPT_DIR/inspection_results"
 check_pass "Snapshots, uploads, and inspection directories verified writable"
 
 # Check camera permissions
@@ -312,7 +304,7 @@ else
 fi
 
 # Ensure executable scripts
-chmod +x "$SCRIPT_DIR"/*.sh "$SCRIPT_DIR"/Aavin_Vision_Portable/*.sh 2>/dev/null || true
+chmod +x "$SCRIPT_DIR"/*.sh "$SCRIPT_DIR"/scripts/*.sh 2>/dev/null || true
 check_pass "Executable permissions verified on all launcher scripts"
 
 # -----------------------------------------------------------------------------
