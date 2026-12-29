@@ -102,6 +102,7 @@ pub struct JpegStreamHub {
     active_session: AtomicU64,
     metrics: Mutex<HubMetrics>,
     atomics: HubAtomics,
+    encoder_metrics: Mutex<Option<Arc<EncoderAtomics>>>,
     tx: watch::Sender<WatchState>,
 }
 
@@ -161,19 +162,34 @@ impl JpegStreamHub {
             active_session: AtomicU64::new(1),
             metrics: Mutex::new(HubMetrics::default()),
             atomics: HubAtomics::default(),
+            encoder_metrics: Mutex::new(None),
             tx,
         }
     }
 
     pub fn metrics(&self) -> JpegStreamMetrics {
-        JpegStreamMetrics {
+        let mut m = JpegStreamMetrics {
             published_frames: self.atomics.published_frames.load(Ordering::Relaxed),
             superseded_drops: self.atomics.superseded_drops.load(Ordering::Relaxed),
             last_jpeg_bytes: self.atomics.last_jpeg_bytes.load(Ordering::Relaxed),
             total_jpeg_bytes: self.atomics.total_jpeg_bytes.load(Ordering::Relaxed),
             last_publish_age_us: self.atomics.last_publish_age_us.load(Ordering::Relaxed),
             ..Default::default()
+        };
+        if let Some(ref em) = *self
+            .encoder_metrics
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+        {
+            m.encoded_frames = em.encoded_frames.load(Ordering::Relaxed);
+            m.dropped_mailbox_frames = em.dropped_mailbox_frames.load(Ordering::Relaxed);
+            m.superseded_drops = m
+                .superseded_drops
+                .saturating_add(em.superseded_drops.load(Ordering::Relaxed));
+            m.encode_errors = em.encode_errors.load(Ordering::Relaxed);
+            m.last_encode_us = em.last_encode_us.load(Ordering::Relaxed);
         }
+        m
     }
 
     #[inline]
@@ -441,6 +457,9 @@ impl MjpegEncoder {
         let mailbox = Arc::new((Mutex::new(MailboxState::default()), Condvar::new()));
         let hub = Arc::new(JpegStreamHub::new());
         let encoder_metrics = Arc::new(EncoderAtomics::default());
+        *hub.encoder_metrics
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(Arc::clone(&encoder_metrics));
 
         let r_run = Arc::clone(&running);
         let r_mb = Arc::clone(&mailbox);
@@ -591,18 +610,7 @@ impl MjpegEncoder {
     }
 
     pub fn metrics(&self) -> JpegStreamMetrics {
-        let mut m = self.hub.metrics();
-        m.encoded_frames = self.encoder_metrics.encoded_frames.load(Ordering::Relaxed);
-        m.dropped_mailbox_frames = self
-            .encoder_metrics
-            .dropped_mailbox_frames
-            .load(Ordering::Relaxed);
-        m.superseded_drops = m
-            .superseded_drops
-            .saturating_add(self.encoder_metrics.superseded_drops.load(Ordering::Relaxed));
-        m.encode_errors = self.encoder_metrics.encode_errors.load(Ordering::Relaxed);
-        m.last_encode_us = self.encoder_metrics.last_encode_us.load(Ordering::Relaxed);
-        m
+        self.hub.metrics()
     }
 
     pub fn hub(&self) -> Arc<JpegStreamHub> {

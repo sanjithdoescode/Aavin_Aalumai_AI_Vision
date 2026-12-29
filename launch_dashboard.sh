@@ -2,13 +2,13 @@
 # ===============================================================================
 #   AAVIN DAIRY VISION AI - PRODUCTION DASHBOARD LAUNCHER (UBUNTU / LINUX)
 # ===============================================================================
-# Defaults to the compiled Rust `aavin-server` release binary (single-camera
-# 5MP zero-copy NVDEC + TensorRT FP16).
+# Launches the compiled Rust `aavin-server` production backend (single-camera
+# 5MP zero-copy NVDEC + TensorRT FP16) and ensures the React + Vite frontend
+# bundle (`web_dashboard/frontend/dist`) is compiled and up to date.
 #
-# Rollback / fallback flags (retained for 1-week post-cutover window):
-#   --python  (or AAVIN_BACKEND=python)  Launch legacy Python Gunicorn server
-#   --dev     (or AAVIN_BACKEND=dev)     Launch legacy Python Flask dev server
-#   --rust    (or AAVIN_BACKEND=rust)    Force Rust backend
+# Optional flags:
+#   --rust    (or AAVIN_BACKEND=rust)    Explicitly confirm Rust backend (default)
+#   Any remaining arguments are forwarded directly to `aavin-server`.
 
 set -e
 
@@ -37,15 +37,17 @@ elif [[ "${AAVIN_ENV_FILE:-}" != "/dev/null" && -f "$SCRIPT_DIR/.env" && -r "$SC
 fi
 
 BACKEND="${AAVIN_BACKEND:-rust}"
-if [[ "${1:-}" == "--python" ]]; then
-    BACKEND="python"
-    shift
-elif [[ "${1:-}" == "--dev" ]]; then
-    BACKEND="dev"
-    shift
+if [[ "${1:-}" == "--python" || "${1:-}" == "--dev" ]]; then
+    echo -e "${RED}[ERROR] $1 has been removed: the legacy Python/Flask backend is retired. Use Rust (default).${NC}" >&2
+    exit 1
 elif [[ "${1:-}" == "--rust" ]]; then
     BACKEND="rust"
     shift
+fi
+
+if [[ "$BACKEND" != "rust" ]]; then
+    echo -e "${RED}[ERROR] Unsupported AAVIN_BACKEND='$BACKEND'. Only the Rust backend ('rust') is supported.${NC}" >&2
+    exit 1
 fi
 
 echo -e "${CYAN}${BOLD}"
@@ -58,10 +60,48 @@ echo -e "  - Localhost Dashboard:  ${BOLD}http://localhost:${AAVIN_PORT:-5000}${
 echo -e "  - Overhead Kiosk View:  ${BOLD}http://localhost:${AAVIN_PORT:-5000}/monitor${NC}"
 echo ""
 
-# Auto-build React + Vite frontend if dist is missing
-if [ ! -d "$SCRIPT_DIR/web_dashboard/frontend/dist" ] && command -v npm >/dev/null 2>&1; then
-    echo -e "${CYAN}[*] Compiling optimized React + TypeScript UI bundle...${NC}"
-    (cd "$SCRIPT_DIR/web_dashboard/frontend" && npm run build)
+# Auto-build React + Vite frontend when dist/ is missing or older than source inputs
+FRONTEND_DIR="$SCRIPT_DIR/web_dashboard/frontend"
+DIST_DIR="$FRONTEND_DIR/dist"
+NEEDS_FRONTEND_BUILD=0
+
+if [[ ! -f "$DIST_DIR/index.html" || ! -f "$DIST_DIR/monitor.html" ]]; then
+    NEEDS_FRONTEND_BUILD=1
+else
+    watch_paths=()
+    for candidate in \
+        "$FRONTEND_DIR/src" \
+        "$FRONTEND_DIR/index.html" \
+        "$FRONTEND_DIR/monitor.html" \
+        "$FRONTEND_DIR/package.json" \
+        "$FRONTEND_DIR/package-lock.json" \
+        "$FRONTEND_DIR/vite.config.ts" \
+        "$FRONTEND_DIR/tsconfig.json"; do
+        if [[ -e "$candidate" ]]; then
+            watch_paths+=("$candidate")
+        fi
+    done
+    if [[ ${#watch_paths[@]} -gt 0 ]] && [[ -n "$(find "${watch_paths[@]}" -type f \( -newer "$DIST_DIR/index.html" -o -newer "$DIST_DIR/monitor.html" \) -print -quit 2>/dev/null)" ]]; then
+        NEEDS_FRONTEND_BUILD=1
+    fi
+fi
+
+if [[ "$NEEDS_FRONTEND_BUILD" -eq 1 ]]; then
+    if command -v npm >/dev/null 2>&1; then
+        echo -e "${CYAN}[*] Compiling optimized React + TypeScript UI bundle...${NC}"
+        (
+            cd "$FRONTEND_DIR"
+            if [[ ! -d "$FRONTEND_DIR/node_modules" ]]; then
+                npm ci
+            fi
+            npm run build
+        )
+    elif [[ ! -f "$DIST_DIR/index.html" || ! -f "$DIST_DIR/monitor.html" ]]; then
+        echo -e "${RED}[ERROR] Frontend bundle missing in $DIST_DIR and npm is not installed.${NC}" >&2
+        exit 1
+    else
+        echo -e "${YELLOW}[WARNING] Frontend sources look newer than $DIST_DIR, but npm is not installed; serving existing bundle.${NC}" >&2
+    fi
 fi
 
 RUST_BIN="${AAVIN_RUST_BIN:-$SCRIPT_DIR/rust_backend/target/release/aavin-server}"
@@ -74,12 +114,10 @@ if [[ -e "$DATA_DIR_CHECK/.restore_swap_plan.json" ]]; then
     exit 1
 fi
 
-if [[ "$BACKEND" == "rust" ]]; then
-    if [[ ! -x "$RUST_BIN" ]]; then
-        echo -e "${RED}[ERROR] BACKEND=rust requested, but Rust binary missing/not executable: $RUST_BIN${NC}" >&2
-        echo -e "${RED}[ERROR] Refusing automatic fallback to Python backend to protect shared journal compatibility.${NC}" >&2
-        exit 1
-    fi
+if [[ ! -x "$RUST_BIN" ]]; then
+    echo -e "${RED}[ERROR] Rust binary missing/not executable: $RUST_BIN${NC}" >&2
+    echo -e "${RED}[ERROR] Build with: cargo build --manifest-path rust_backend/Cargo.toml --release --bin aavin-server --locked${NC}" >&2
+    exit 1
 fi
 
 # Restrict newly created database, upload, log, and runtime file modes
@@ -97,48 +135,10 @@ if [[ "${AAVIN_USE_SOCKET:-0}" != "1" && -n "${DISPLAY:-${WAYLAND_DISPLAY:-}}" &
     ) &
 fi
 
-if [[ "$BACKEND" == "rust" ]]; then
-    LD_LIBS="$SITE_PKGS/nvidia/cu13/lib:$SITE_PKGS/nvidia/cudnn/lib:$SITE_PKGS/tensorrt_libs:$SITE_PKGS/onnxruntime/capi:$SITE_PKGS/nvidia/cusparselt/lib:$SITE_PKGS/nvidia/nccl/lib:/usr/lib/x86_64-linux-gnu"
-    export LD_LIBRARY_PATH="$LD_LIBS:${LD_LIBRARY_PATH:-}"
-    export AAVIN_PROJECT_ROOT="$SCRIPT_DIR"
-    export AAVIN_DATA_DIR="${AAVIN_DATA_DIR:-$SCRIPT_DIR/web_dashboard}"
-    export AAVIN_CAMERA_SOURCE="${AAVIN_CAMERA_SOURCE:-cctv}"
-    echo -e "${GREEN}${BOLD}[*] Launching Rust Production Backend (aavin-server)...${NC}"
-    exec "$RUST_BIN" "$@"
-fi
-
-# Legacy Python rollback path (--python / AAVIN_BACKEND=python / --dev)
-PYTHON_BIN=""
-if [ -f "$SCRIPT_DIR/.venv_linux/bin/python" ]; then
-    PYTHON_BIN="$SCRIPT_DIR/.venv_linux/bin/python"
-    VENV_DIR="$SCRIPT_DIR/.venv_linux"
-elif [ -f "$SCRIPT_DIR/.venv/bin/python" ]; then
-    PYTHON_BIN="$SCRIPT_DIR/.venv/bin/python"
-    VENV_DIR="$SCRIPT_DIR/.venv"
-else
-    echo -e "${RED}[ERROR] Python virtual environment not found!${NC}"
-    exit 1
-fi
-
-CPU_CORES=$(nproc 2>/dev/null || echo 6)
-OPTIMAL_THREADS=$(( CPU_CORES > 4 ? 4 : 2 ))
-export OMP_NUM_THREADS=$OPTIMAL_THREADS
-export MKL_NUM_THREADS=$OPTIMAL_THREADS
-export OPENBLAS_NUM_THREADS=1
-export NUMEXPR_NUM_THREADS=$OPTIMAL_THREADS
-export OMP_WAIT_POLICY=PASSIVE
-export PYTORCH_CUDA_ALLOC_CONF="expandable_segments:True"
-
-NV_LIBS=$(find "$VENV_DIR" -type d -name "lib" 2>/dev/null | grep -E 'nvidia/(cu|cudnn|cublas)' | paste -sd ":" - || true)
-if [ -n "$NV_LIBS" ]; then
-    export LD_LIBRARY_PATH="$NV_LIBS:${LD_LIBRARY_PATH:-}"
-fi
-
-if [[ "$BACKEND" == "dev" ]]; then
-    echo -e "${YELLOW}[*] Launching legacy Flask development server (--dev)...${NC}"
-    exec "$PYTHON_BIN" -u "$SCRIPT_DIR/web_dashboard/app.py"
-fi
-
-echo -e "${YELLOW}${BOLD}[*] Launching legacy Python WSGI Server (Gunicorn rollback path)...${NC}"
-cd "$SCRIPT_DIR/web_dashboard"
-exec "$PYTHON_BIN" -m gunicorn -c "$SCRIPT_DIR/web_dashboard/gunicorn.conf.py" app:app
+LD_LIBS="$SITE_PKGS/nvidia/cu13/lib:$SITE_PKGS/nvidia/cudnn/lib:$SITE_PKGS/tensorrt_libs:$SITE_PKGS/onnxruntime/capi:$SITE_PKGS/nvidia/cusparselt/lib:$SITE_PKGS/nvidia/nccl/lib:/usr/lib/x86_64-linux-gnu"
+export LD_LIBRARY_PATH="$LD_LIBS:${LD_LIBRARY_PATH:-}"
+export AAVIN_PROJECT_ROOT="$SCRIPT_DIR"
+export AAVIN_DATA_DIR="${AAVIN_DATA_DIR:-$SCRIPT_DIR/web_dashboard}"
+export AAVIN_CAMERA_SOURCE="${AAVIN_CAMERA_SOURCE:-cctv}"
+echo -e "${GREEN}${BOLD}[*] Launching Rust Production Backend (aavin-server)...${NC}"
+exec "$RUST_BIN" "$@"

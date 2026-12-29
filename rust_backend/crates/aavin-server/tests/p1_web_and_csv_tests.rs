@@ -51,6 +51,7 @@ async fn bug17_logs_hierarchy_surfaces_degraded_status_when_reconcile_or_csv_fai
     fs::create_dir_all(bad_shift.join("audit_log.csv")).unwrap();
     state.mark_csv_reconcile_needed();
 
+    let token = state.api_token().to_string();
     let app = build_router(state.clone());
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -58,10 +59,27 @@ async fn bug17_logs_hierarchy_surfaces_degraded_status_when_reconcile_or_csv_fai
         let _ = axum::serve(listener, app).await;
     });
 
-    let mut sock = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
-    sock.write_all(b"GET /api/logs/hierarchy HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+    let mut unauth_sock = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    unauth_sock
+        .write_all(b"GET /api/logs/hierarchy HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
         .await
         .unwrap();
+    let mut unauth_buf = Vec::new();
+    unauth_sock.read_to_end(&mut unauth_buf).await.unwrap();
+    assert!(
+        String::from_utf8_lossy(&unauth_buf).starts_with("HTTP/1.1 401"),
+        "expected 401 for unauthenticated /api/logs/hierarchy"
+    );
+
+    let mut sock = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    sock.write_all(
+        format!(
+            "GET /api/logs/hierarchy HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {token}\r\nConnection: close\r\n\r\n"
+        )
+        .as_bytes(),
+    )
+    .await
+    .unwrap();
     let mut buf = Vec::new();
     sock.read_to_end(&mut buf).await.unwrap();
     let split = buf.windows(4).position(|w| w == b"\r\n\r\n").unwrap();

@@ -397,10 +397,11 @@ function selectLiveCameraTelemetry(stats: ProductionStats | null) {
   };
 }
 
-export const LiveOperations = memo(function LiveOperations({ statsStore, live, cameraReconnectKey = 0, onTriggerInspection, onResetShift, onTogglePrecision }: {
+export const LiveOperations = memo(function LiveOperations({ statsStore, live, cameraReconnectKey = 0, cameraEnabled = true, onTriggerInspection, onResetShift, onTogglePrecision }: {
   statsStore: StatsStore;
   live: boolean;
   cameraReconnectKey?: number;
+  cameraEnabled?: boolean;
   onTriggerInspection: () => Promise<void>;
   onResetShift: () => Promise<void>;
   onTogglePrecision?: (enabled: boolean) => Promise<unknown>;
@@ -410,6 +411,7 @@ export const LiveOperations = memo(function LiveOperations({ statsStore, live, c
     live,
     stalled: cameraTelemetry.stalled,
     pipelineStatus: cameraTelemetry.pipelineStatus,
+    enabled: cameraEnabled,
   });
   const camera = {
     ...cameraRaw,

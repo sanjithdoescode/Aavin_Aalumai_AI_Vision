@@ -75,14 +75,26 @@ export const SettingsView = memo(function SettingsView({ statsStore, live, onUpd
   const autoLogValue = autoLog ?? stats.auto_log_enabled;
   const errorCorrectionValue = errorCorrection ?? (stats.error_correction_enabled ?? true);
 
-  async function fetchCameras(signal?: AbortSignal) {
+  async function fetchCameras(signal?: AbortSignal, { promptAuth = false } = {}) {
     setLoadingCameras(true);
     setCameraListError('');
     try {
-      const list = await getJson<CameraOption[]>('/api/cameras', { signal });
+      const list = await getJson<CameraOption[]>('/api/cameras', {
+        signal,
+        cache: 'no-store',
+        promptAuthOn401: promptAuth,
+      });
       if (!signal?.aborted) setCameras(list);
-    } catch {
-      if (!signal?.aborted) setCameraListError('Unable to refresh camera sources.');
+    } catch (error) {
+      if (!signal?.aborted) {
+        const status = (error as { status?: number } | undefined)?.status;
+        if (status === 401) {
+          setCameras([]);
+          setCameraListError('Operator authentication required to view camera sources.');
+        } else {
+          setCameraListError('Unable to refresh camera sources.');
+        }
+      }
     } finally {
       if (!signal?.aborted) setLoadingCameras(false);
     }
@@ -115,16 +127,20 @@ export const SettingsView = memo(function SettingsView({ statsStore, live, onUpd
 
   useEffect(() => {
     const controller = new AbortController();
-    void fetchCameras(controller.signal);
+    void fetchCameras(controller.signal, { promptAuth: false });
     void fetchDiagnostics(controller.signal, { promptAuth: false });
     const onAuthChanged = (e: Event) => {
       const detail = (e as CustomEvent<{ authenticated?: boolean }>).detail;
       if (detail?.authenticated === false) {
+        setCameras([]);
+        setLoadingCameras(false);
+        setCameraListError('Operator authentication required to view camera sources.');
         setDiagnostics(null);
         setLoadingDiagnostics(false);
         setDiagnosticsError('Operator authentication required to view pipeline diagnostics.');
         return;
       }
+      void fetchCameras(controller.signal, { promptAuth: false });
       void fetchDiagnostics(controller.signal, { promptAuth: false });
     };
     window.addEventListener('aavin-auth-changed', onAuthChanged);
@@ -215,7 +231,7 @@ export const SettingsView = memo(function SettingsView({ statsStore, live, onUpd
         <section aria-labelledby="camera-settings" className="console-panel min-w-0 p-4 sm:p-5">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <h2 id="camera-settings" className="flex items-center gap-2 text-lg font-bold"><Camera aria-hidden="true" className="size-5 text-blue-700" />Camera source</h2>
-            <Button variant="secondary" size="sm" disabled={loadingCameras || Boolean(pending)} onClick={() => void fetchCameras()}>
+            <Button variant="secondary" size="sm" disabled={loadingCameras || Boolean(pending)} onClick={() => void fetchCameras(undefined, { promptAuth: true })}>
               <RefreshCw aria-hidden="true" className="size-4" />{loadingCameras ? 'Refreshing…' : 'Refresh sources'}
             </Button>
           </div>

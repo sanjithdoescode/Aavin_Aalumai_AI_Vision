@@ -1,6 +1,7 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { App } from '../App';
+import { KioskApp } from '../kiosk/KioskApp';
 
 class MockEventSource {
   static instances: MockEventSource[] = [];
@@ -157,7 +158,19 @@ describe('BUG-22 auth session and passive diagnostics safety', () => {
           headers: { 'Content-Type': 'application/json' },
         });
       }
-      if (url.includes('/api/crates') || url.includes('/api/alerts') || url.includes('/api/cameras')) {
+      if (url.includes('/api/cameras')) {
+        if (!authed) {
+          return new Response(JSON.stringify({ success: false, message: 'Operator authentication required' }), {
+            status: 401,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }
+        return new Response(JSON.stringify([{ id: 'cctv', name: 'CCTV', active: true, source_type: 'cctv' }]), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      if (url.includes('/api/crates') || url.includes('/api/alerts')) {
         return new Response(JSON.stringify([]), {
           status: 200,
           headers: { 'Content-Type': 'application/json' },
@@ -277,5 +290,59 @@ describe('BUG-22 auth session and passive diagnostics safety', () => {
     // Must remain authenticated (Lock button visible, modal closed)
     expect(screen.getByRole('button', { name: /Lock operator session/i })).toBeTruthy();
     expect(screen.queryByRole('dialog')).toBeNull();
+  });
+
+  it('gates KioskApp telemetry and video feed when kiosk_public_reads is false until unlocked', async () => {
+    let authed = false;
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes('/api/auth/status')) {
+        return new Response(
+          JSON.stringify({ authenticated: authed, auth_required: true, kiosk_public_reads: false }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      if (url.includes('/api/auth/login')) {
+        authed = true;
+        return new Response(JSON.stringify({ success: true, authenticated: true }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      if (url.includes('/api/stats')) {
+        if (!authed) {
+          return new Response(JSON.stringify({ success: false, auth_required: true }), {
+            status: 401,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }
+        return new Response(JSON.stringify(makeStats()), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      return new Response(JSON.stringify({ status: 'alive', live: true, boot_id: 'b1' }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }));
+
+    await act(async () => {
+      render(<KioskApp reloadPage={vi.fn()} />);
+      await new Promise((r) => setTimeout(r, 40));
+    });
+
+    expect(screen.getByRole('heading', { name: /Kiosk Operator Sign-In/i })).toBeTruthy();
+    expect(screen.queryByAltText('Overhead view of the conveyor inspection line')).toBeNull();
+
+    fireEvent.change(screen.getByLabelText(/Operator Token/i), { target: { value: 'kiosk-secret' } });
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: /^Unlock Kiosk$/i }));
+      await new Promise((r) => setTimeout(r, 50));
+    });
+
+    expect(screen.queryByRole('heading', { name: /Kiosk Operator Sign-In/i })).toBeNull();
+    const img = screen.getByAltText('Overhead view of the conveyor inspection line') as HTMLImageElement;
+    expect(img.getAttribute('src')).toBe('/video_feed');
   });
 });

@@ -1,4 +1,4 @@
-"""Regression tests for bounded chunked CSV streaming in Python DB and Flask routes."""
+"""Regression tests for bounded chunked CSV streaming in Python ProductionDB."""
 
 from __future__ import annotations
 
@@ -7,8 +7,6 @@ import io
 from pathlib import Path
 import sqlite3
 import sys
-
-import pytest
 
 WEB_DASHBOARD_DIR = Path(__file__).resolve().parent.parent / "web_dashboard"
 if str(WEB_DASHBOARD_DIR) not in sys.path:
@@ -120,71 +118,3 @@ def test_iter_shift_crates_for_csv_batches_byte_identical_and_lock_free(tmp_path
             writer.writerows(batch)
         assert buf.getvalue().encode("utf-8") == expected
 
-
-def test_flask_export_csv_and_logs_export_streaming(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
-    import app as app_mod
-
-    db_path = tmp_path / "flask_prod.db"
-    test_db = ProductionDB(db_path)
-    shift = test_db.get_or_create_active_shift({}, {})
-    shift_id = int(shift["shift_id"])
-
-    logs_dir = tmp_path / "logs"
-    logs_dir.mkdir(parents=True, exist_ok=True)
-    flat_csv = logs_dir / "audit_log.csv"
-
-    monkeypatch.setattr(app_mod, "db", test_db)
-    monkeypatch.setattr(app_mod, "LOGS_DIR", logs_dir)
-    monkeypatch.setattr(app_mod, "AUDIT_LOG_CSV", flat_csv)
-    monkeypatch.setattr(app_mod.state, "shift_id", shift_id)
-    monkeypatch.setattr(app_mod, "CSV_EXPORT_BATCH_SIZE", 50)
-
-    client = app_mod.app.test_client()
-
-    # 1. Empty shift with no fallback flat file -> 404.
-    resp = client.get("/api/export_csv")
-    assert resp.status_code == 404
-
-    # 2. Empty shift with large flat audit_log.csv (> 64 KiB) -> streamed fallback.
-    flat_lines = ["Timestamp,Crate_ID,Verdict,Total_Packets,Liters,Value_Rs,Breakdown\n"]
-    for i in range(1200):
-        flat_lines.append(
-            f'2026-12-24 12:00:00,FLAT-{i:05d},PASSED (12.0L / 24 Pkts),24,12.0,528.0,"{{""blue_500"": 24}}"\n'
-        )
-    flat_payload = "".join(flat_lines).encode("utf-8")
-    assert len(flat_payload) > 64 * 1024
-    flat_csv.write_bytes(flat_payload)
-
-    resp = client.get("/api/export_csv")
-    assert resp.status_code == 200
-    assert resp.is_streamed
-    assert "text/csv" in resp.content_type
-    assert "attachment; filename=aavin_audit_" in resp.headers.get("Content-Disposition", "")
-    assert resp.get_data() == flat_payload
-
-    # 3. /api/logs/export streams large shift CSV (> 64 KiB) in chunks.
-    shift_folder = logs_dir / "2026-12" / "Week_52" / "2026-12-24" / "Shift_1_Morning"
-    shift_folder.mkdir(parents=True, exist_ok=True)
-    (shift_folder / "audit_log.csv").write_bytes(flat_payload)
-
-    resp = client.get(
-        "/api/logs/export?month=2026-12&week=Week_52&day=2026-12-24&shift=Shift_1_Morning"
-    )
-    assert resp.status_code == 200
-    assert resp.is_streamed
-    assert "text/csv" in resp.content_type
-    assert (
-        resp.headers.get("Content-Disposition")
-        == "attachment; filename=aavin_audit_2026-12-24_Shift_1_Morning.csv"
-    )
-    assert resp.get_data() == flat_payload
-
-    # 4. Multi-batch SQLite shift streams byte-identical CSV via /api/export_csv.
-    _seed_crates(db_path, shift_id, 135, prefix="DB")
-    expected_db_csv = _format_legacy_csv(test_db.iter_shift_crates_for_csv(shift_id))
-
-    resp = client.get("/api/export_csv")
-    assert resp.status_code == 200
-    assert resp.is_streamed
-    assert "text/csv" in resp.content_type
-    assert resp.get_data() == expected_db_csv

@@ -131,6 +131,27 @@ fn query_nvml(nvml: Option<&Nvml>) -> Option<GpuSample> {
 
 pub const ROLLING_STAGE_WINDOW: usize = 240;
 
+pub const INFERENCE_LATENCY_BUCKETS_SECS: &[f64] = &[
+    0.005, 0.01, 0.015, 0.025, 0.05, 0.075, 0.1, 0.25, 0.5, 1.0, 2.5,
+];
+
+#[derive(Debug, Clone)]
+pub struct StagePercentiles {
+    pub stage: &'static str,
+    pub p50_ms: f64,
+    pub p95_ms: f64,
+    pub p99_ms: f64,
+    pub count: usize,
+}
+
+#[derive(Debug, Clone)]
+pub struct PrometheusTimingSnapshot {
+    pub stages: Vec<StagePercentiles>,
+    pub inference_buckets: Vec<(f64, u64)>,
+    pub inference_count: u64,
+    pub inference_sum_seconds: f64,
+}
+
 fn new_hist() -> Histogram<u64> {
     // 1 us to 60 s, 3 significant digits
     Histogram::<u64>::new_with_bounds(1, 60_000_000, 3).expect("valid hdrhistogram bounds")
@@ -166,33 +187,30 @@ impl RollingStage {
         }
     }
 
-    fn summary(&self, scratch: &mut Histogram<u64>) -> (f64, f64, serde_json::Value) {
+    fn percentiles(&self, scratch: &mut Histogram<u64>) -> (f64, f64, f64, usize) {
         if self.len == 0 {
-            return (
-                0.0,
-                0.0,
-                serde_json::json!({
-                    "p50": 0.0,
-                    "p95": 0.0,
-                    "p99": 0.0,
-                    "count": 0,
-                    "window_size": ROLLING_STAGE_WINDOW,
-                }),
-            );
+            return (0.0, 0.0, 0.0, 0);
         }
         scratch.reset();
         for &us in self.iter_samples() {
             let _ = scratch.record(us);
         }
         let round2 = |us: u64| ((us as f64 / 1000.0) * 100.0).round() / 100.0;
-        let p50 = round2(scratch.value_at_quantile(0.50));
-        let p95 = round2(scratch.value_at_quantile(0.95));
-        let p99 = round2(scratch.value_at_quantile(0.99));
+        (
+            round2(scratch.value_at_quantile(0.50)),
+            round2(scratch.value_at_quantile(0.95)),
+            round2(scratch.value_at_quantile(0.99)),
+            self.len,
+        )
+    }
+
+    fn summary(&self, scratch: &mut Histogram<u64>) -> (f64, f64, serde_json::Value) {
+        let (p50, p95, p99, count) = self.percentiles(scratch);
         let val = serde_json::json!({
             "p50": p50,
             "p95": p95,
             "p99": p99,
-            "count": self.len,
+            "count": count,
             "window_size": ROLLING_STAGE_WINDOW,
         });
         (p50, p95, val)
@@ -206,6 +224,13 @@ impl RollingStage {
 }
 
 #[derive(Clone, Copy, Default)]
+struct CumulativeInferenceStats {
+    bucket_counts: [u64; 11],
+    count: u64,
+    sum_us: u128,
+}
+
+#[derive(Clone, Copy, Default)]
 struct HistSet {
     queue_wait: RollingStage,
     decode: RollingStage,
@@ -215,6 +240,7 @@ struct HistSet {
     track: RollingStage,
     overlay: RollingStage,
     total: RollingStage,
+    cumulative: CumulativeInferenceStats,
 }
 
 /// Reusable HDRHistogram scratch kept completely outside `StageTimings::inner`.
@@ -280,7 +306,8 @@ impl StageTimings {
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         g.queue_wait.push_ms(queue_wait_ms);
         g.decode.push_ms(decode_ms);
-        g.inference.push_ms(pass1_ms + pass2_ms.unwrap_or(0.0));
+        let inf_ms = pass1_ms + pass2_ms.unwrap_or(0.0);
+        g.inference.push_ms(inf_ms);
         g.pass1.push_ms(pass1_ms);
         if let Some(p2) = pass2_ms {
             g.pass2.push_ms(p2);
@@ -290,6 +317,18 @@ impl StageTimings {
             g.overlay.push_ms(ov);
         }
         g.total.push_ms(total_ms);
+        if inf_ms.is_finite() && inf_ms >= 0.0 {
+            let inf_us = (inf_ms * 1000.0).round().clamp(1.0, 60_000_000.0) as u64;
+            let inf_secs = inf_us as f64 / 1_000_000.0;
+            g.cumulative.count = g.cumulative.count.saturating_add(1);
+            g.cumulative.sum_us = g.cumulative.sum_us.saturating_add(u128::from(inf_us));
+            for (idx, &bound) in INFERENCE_LATENCY_BUCKETS_SECS.iter().enumerate() {
+                if inf_secs <= bound {
+                    g.cumulative.bucket_counts[idx] =
+                        g.cumulative.bucket_counts[idx].saturating_add(1);
+                }
+            }
+        }
     }
 
     fn format_samples(
@@ -344,9 +383,50 @@ impl StageTimings {
         (p50, p95)
     }
 
+    pub fn prometheus_snapshot(&self) -> PrometheusTimingSnapshot {
+        let copied = *self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut scratch = self.eval_scratch.lock().unwrap_or_else(|e| e.into_inner());
+        let mut stages = Vec::with_capacity(8);
+        for (stage, rolling) in [
+            ("queue_wait", copied.queue_wait),
+            ("decode", copied.decode),
+            ("inference", copied.inference),
+            ("pass1", copied.pass1),
+            ("pass2", copied.pass2),
+            ("track", copied.track),
+            ("overlay", copied.overlay),
+            ("total", copied.total),
+        ] {
+            let (p50_ms, p95_ms, p99_ms, count) = rolling.percentiles(&mut scratch);
+            stages.push(StagePercentiles {
+                stage,
+                p50_ms,
+                p95_ms,
+                p99_ms,
+                count,
+            });
+        }
+        let inference_buckets = INFERENCE_LATENCY_BUCKETS_SECS
+            .iter()
+            .copied()
+            .zip(copied.cumulative.bucket_counts)
+            .collect();
+        PrometheusTimingSnapshot {
+            stages,
+            inference_buckets,
+            inference_count: copied.cumulative.count,
+            inference_sum_seconds: copied.cumulative.sum_us as f64 / 1_000_000.0,
+        }
+    }
+
     pub fn reset(&self) {
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        *g = HistSet::default();
+        // Preserve cumulative Prometheus histogram counters monotonically across shift resets.
+        let cumulative = g.cumulative;
+        *g = HistSet {
+            cumulative,
+            ..HistSet::default()
+        };
     }
 }
 
@@ -428,5 +508,36 @@ mod tests {
         let ((ep50, ep95), emap) = timings.snapshot_with_inference_using(&mut ext_scratch);
         assert_eq!((ep50, ep95), (p50, p95));
         assert_eq!(emap, map);
+    }
+
+    #[test]
+    fn prometheus_snapshot_preserves_cumulative_histogram_across_reset() {
+        let timings = StageTimings::new();
+        timings.record_with_queue(0.2, 1.0, 4.0, None, 0.5, Some(0.2), 5.9); // 4ms = 0.004s <= 0.005
+        timings.record_with_queue(0.3, 1.2, 18.0, Some(2.0), 0.7, Some(0.3), 22.5); // 20ms = 0.020s <= 0.025
+        timings.record_with_queue(0.4, 1.5, 90.0, None, 0.9, Some(0.4), 93.2); // 90ms = 0.090s <= 0.100
+
+        let snap1 = timings.prometheus_snapshot();
+        assert_eq!(snap1.inference_count, 3);
+        assert!((snap1.inference_sum_seconds - 0.114).abs() < 0.001);
+        let inf = snap1.stages.iter().find(|s| s.stage == "inference").unwrap();
+        assert_eq!(inf.count, 3);
+        assert!((inf.p50_ms - 20.0).abs() < 0.1);
+        assert!((inf.p99_ms - 90.0).abs() < 0.5);
+
+        // Cumulative buckets must be non-decreasing
+        let mut prev = 0u64;
+        for &(_, cnt) in &snap1.inference_buckets {
+            assert!(cnt >= prev);
+            prev = cnt;
+        }
+        assert!(prev <= snap1.inference_count);
+
+        // Shift reset clears rolling window but preserves monotonic cumulative histogram
+        timings.reset();
+        let snap2 = timings.prometheus_snapshot();
+        assert_eq!(snap2.inference_count, 3);
+        let inf2 = snap2.stages.iter().find(|s| s.stage == "inference").unwrap();
+        assert_eq!(inf2.count, 0);
     }
 }

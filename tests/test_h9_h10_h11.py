@@ -18,7 +18,6 @@ sys.path.insert(0, str(PROJECT_ROOT / "scripts"))
 
 def test_h9_standalone_inspector_excludes_containers_and_handles_empty_and_multi_crate():
     import aavin_inspector as ins
-    assert (PROJECT_ROOT / "Aavin_Vision_Portable/scripts/aavin_inspector.py").read_text() == Path(ins.__file__).read_text()
 
     assert "Blue_Crater" not in ins.CRATE_RULES
     assert "Orange_Crater" not in ins.CRATE_RULES

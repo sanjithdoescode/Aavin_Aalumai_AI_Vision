@@ -16,8 +16,6 @@ model/
 runs/
 dataset/
 AAVIN_TRAINED_MODEL_CORE/model/
-Aavin_Vision_Portable/model/
-aavin_deployment_package/*.onnx
 
 # Runtime databases, logs, snapshots & uploads
 *.db
@@ -27,9 +25,15 @@ aavin_deployment_package/*.onnx
 *.csv.*
 web_dashboard/snapshots/
 web_dashboard/uploads/
-Aavin_Vision_Portable/web_dashboard/snapshots/
-Aavin_Vision_Portable/web_dashboard/uploads/
+inspection_results/
 onnxruntime_profile__*.json
+
+# Compiled frontend build artifacts (built automatically by launch_dashboard.sh & CI)
+web_dashboard/frontend/dist/
+
+# Intermediate synthesized launch audio (derived .mp3 is kept in aavin_launch_video/public/audio/)
+aavin_launch_video/public/audio/*.wav
+aavin_launch_video/public/audio/aavin_calm_soundtrack.mp3
 
 # Local secrets & environment files
 .env
@@ -37,6 +41,7 @@ onnxruntime_profile__*.json
 !.env.example
 *.env
 .aavin_api_token
+.aavin_data_dir.lock
 
 # Build / media outputs
 *.mp4

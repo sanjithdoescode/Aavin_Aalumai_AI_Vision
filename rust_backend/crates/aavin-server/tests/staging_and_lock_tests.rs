@@ -264,11 +264,14 @@ async fn bench_flush_auto_log_exits_50_crates_concurrent_load() {
     // Concurrent CSV export load (/api/export_csv)
     let r_csv = Arc::clone(&running);
     let c_ok = Arc::clone(&csv_ok);
+    let tok_csv = token.clone();
     let csv_task = tokio::spawn(async move {
         while r_csv.load(Ordering::Acquire) {
             let (head, _) = http_raw(
                 port,
-                "GET /api/export_csv HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+                &format!(
+                    "GET /api/export_csv HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {tok_csv}\r\nConnection: close\r\n\r\n"
+                ),
             )
             .await;
             if head.starts_with("HTTP/1.1 200") {
