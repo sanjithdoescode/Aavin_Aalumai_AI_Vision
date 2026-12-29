@@ -66,8 +66,8 @@ def main():
                 start = time.perf_counter()
                 last_timestamp = frames[0][0] - 1 / fps
 
-                def record_inspection(summary, _frame):
-                    logged.append((summary["dominant_id"], summary["verified_packets"], summary["verdict"]))
+                def record_inspection(summary, _frame, out=logged):
+                    out.append((summary["dominant_id"], summary["verified_packets"], summary["verdict"]))
 
                 with patch.object(camera_stream, "log_crate", record_inspection):
                     for timestamp, image in frames:

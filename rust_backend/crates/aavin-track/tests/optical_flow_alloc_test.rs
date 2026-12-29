@@ -123,4 +123,27 @@ fn steady_state_fallback_frames_make_fewer_than_20_heap_allocations() {
         max_bgr_allocs < 20,
         "expected < 20 heap allocations per steady-state ConveyorMotionDetector::update fallback frame, got {max_bgr_allocs}"
     );
+
+    // Verify borrowed 160x120 slice path performs zero heap allocations in steady state.
+    let mut det_slice = ConveyorMotionDetector::new(1.2, 10);
+    let slice_frames: Vec<Vec<u8>> = (0..12).map(|i| make_textured_gray_160x120(i * 3)).collect();
+    for g in &slice_frames[..5] {
+        let _ = det_slice.update_gray_160x120_slice(g, 1280, 720, &[], dt, None);
+    }
+    let mut max_slice_allocs = 0usize;
+    for g in &slice_frames[5..] {
+        ALLOC_COUNT.store(0, Ordering::SeqCst);
+        COUNTING.store(true, Ordering::SeqCst);
+        let _ = det_slice.update_gray_160x120_slice(g, 1280, 720, &[], dt, None);
+        COUNTING.store(false, Ordering::SeqCst);
+        let allocs = ALLOC_COUNT.load(Ordering::SeqCst);
+        max_slice_allocs = max_slice_allocs.max(allocs);
+    }
+    println!(
+        "steady-state update_gray_160x120_slice max heap allocations/frame: {max_slice_allocs}"
+    );
+    assert_eq!(
+        max_slice_allocs, 0,
+        "update_gray_160x120_slice must allocate 0 heap buffers per steady-state frame, got {max_slice_allocs}"
+    );
 }

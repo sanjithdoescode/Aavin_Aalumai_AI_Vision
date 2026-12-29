@@ -108,7 +108,7 @@ async fn export_csv_http_runs_concurrently_with_persist_inspection_at() {
     let dir = temp_data_dir("export_csv");
     let mut cfg = ServerConfig::for_test(dir.clone(), real_frontend_dist());
     cfg.initial_camera_source = "cctv".to_string();
-    let mut enc = MjpegEncoder::start(DEFAULT_JPEG_QUALITY);
+    let mut enc = MjpegEncoder::start(DEFAULT_JPEG_QUALITY).unwrap();
     let hub = enc.hub();
     let (tx, _rx) = bounded::<PipelineCmd>(16);
     let state = AppState::init(cfg.clone(), hub.clone(), tx).unwrap();
@@ -247,7 +247,7 @@ async fn update_settings_offloads_sqlite_write_without_blocking_tokio_worker() {
     let dir = temp_data_dir("settings_offload");
     let mut cfg = ServerConfig::for_test(dir.clone(), real_frontend_dist());
     cfg.initial_camera_source = "cctv".to_string();
-    let mut enc = MjpegEncoder::start(DEFAULT_JPEG_QUALITY);
+    let mut enc = MjpegEncoder::start(DEFAULT_JPEG_QUALITY).unwrap();
     let hub = enc.hub();
     let (tx, _rx) = bounded::<PipelineCmd>(16);
     let state = AppState::init(cfg.clone(), hub.clone(), tx).unwrap();

@@ -1,14 +1,31 @@
 type ApiResponse = { success?: boolean; message?: string; error?: string; auth_required?: boolean };
 
-export async function getJson<T>(url: string, init?: RequestInit): Promise<T> {
-  const response = await fetch(url, { credentials: 'same-origin', ...init });
-  if (response.status === 401) {
-    window.dispatchEvent(new CustomEvent('aavin-auth-required'));
+export type GetJsonOptions = RequestInit & { promptAuthOn401?: boolean };
+
+let authGeneration = 0;
+
+export function getAuthGeneration(): number {
+  return authGeneration;
+}
+
+export function bumpAuthGeneration(): number {
+  authGeneration += 1;
+  return authGeneration;
+}
+
+export async function getJson<T>(url: string, init?: GetJsonOptions): Promise<T> {
+  const { promptAuthOn401 = true, ...fetchInit } = init ?? {};
+  const requestGeneration = authGeneration;
+  const response = await fetch(url, { credentials: 'same-origin', ...fetchInit });
+  if (response.status === 401 && promptAuthOn401 && requestGeneration === authGeneration) {
+    window.dispatchEvent(new CustomEvent('aavin-auth-required', { detail: { generation: requestGeneration } }));
   }
   const data = await response.json().catch(() => null) as T | null;
   const result = data as ApiResponse | null;
   if (!response.ok || result?.success === false || data == null) {
-    throw new Error(result?.message || result?.error || `Request failed (HTTP ${response.status}).`);
+    const err = new Error(result?.message || result?.error || `Request failed (HTTP ${response.status}).`);
+    (err as Error & { status?: number }).status = response.status;
+    throw err;
   }
   return data;
 }
@@ -31,7 +48,10 @@ export function postForm(url: string, body: FormData) {
 }
 
 export function getAuthStatus() {
-  return getJson<{ authenticated: boolean; auth_required: boolean }>('/api/auth/status');
+  return getJson<{ authenticated: boolean; auth_required: boolean }>('/api/auth/status', {
+    cache: 'no-store',
+    promptAuthOn401: false,
+  });
 }
 
 export async function loginOperator(token: string) {
@@ -39,13 +59,21 @@ export async function loginOperator(token: string) {
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ token }),
   });
-  window.dispatchEvent(new CustomEvent('aavin-auth-changed', { detail: { authenticated: true } }));
+  const nextAuthenticated = Boolean(res.authenticated);
+  const generation = bumpAuthGeneration();
+  window.dispatchEvent(new CustomEvent('aavin-auth-changed', {
+    detail: { authenticated: nextAuthenticated, generation },
+  }));
   return res;
 }
 
 export async function logoutOperator() {
   const res = await post<{ authenticated: boolean }>('/api/auth/logout');
-  window.dispatchEvent(new CustomEvent('aavin-auth-changed', { detail: { authenticated: false } }));
+  const nextAuthenticated = Boolean(res.authenticated);
+  const generation = bumpAuthGeneration();
+  window.dispatchEvent(new CustomEvent('aavin-auth-changed', {
+    detail: { authenticated: nextAuthenticated, generation },
+  }));
   return res;
 }
 

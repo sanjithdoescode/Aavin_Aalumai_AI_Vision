@@ -88,14 +88,26 @@ export const SettingsView = memo(function SettingsView({ statsStore, live, onUpd
     }
   }
 
-  async function fetchDiagnostics(signal?: AbortSignal) {
+  async function fetchDiagnostics(signal?: AbortSignal, { promptAuth = false } = {}) {
     setLoadingDiagnostics(true);
     setDiagnosticsError('');
     try {
-      const data = await getJson<DiagnosticsData>('/api/v1/diagnostics', { signal });
+      const data = await getJson<DiagnosticsData>('/api/v1/diagnostics', {
+        signal,
+        cache: 'no-store',
+        promptAuthOn401: promptAuth,
+      });
       if (!signal?.aborted) setDiagnostics(data);
-    } catch {
-      if (!signal?.aborted) setDiagnosticsError('Unable to refresh diagnostics.');
+    } catch (error) {
+      if (!signal?.aborted) {
+        const status = (error as { status?: number } | undefined)?.status;
+        if (status === 401) {
+          setDiagnostics(null);
+          setDiagnosticsError('Operator authentication required to view pipeline diagnostics.');
+        } else {
+          setDiagnosticsError('Unable to refresh diagnostics.');
+        }
+      }
     } finally {
       if (!signal?.aborted) setLoadingDiagnostics(false);
     }
@@ -104,9 +116,16 @@ export const SettingsView = memo(function SettingsView({ statsStore, live, onUpd
   useEffect(() => {
     const controller = new AbortController();
     void fetchCameras(controller.signal);
-    void fetchDiagnostics(controller.signal);
-    const onAuthChanged = () => {
-      void fetchDiagnostics(controller.signal);
+    void fetchDiagnostics(controller.signal, { promptAuth: false });
+    const onAuthChanged = (e: Event) => {
+      const detail = (e as CustomEvent<{ authenticated?: boolean }>).detail;
+      if (detail?.authenticated === false) {
+        setDiagnostics(null);
+        setLoadingDiagnostics(false);
+        setDiagnosticsError('Operator authentication required to view pipeline diagnostics.');
+        return;
+      }
+      void fetchDiagnostics(controller.signal, { promptAuth: false });
     };
     window.addEventListener('aavin-auth-changed', onAuthChanged);
     return () => {
@@ -284,7 +303,7 @@ export const SettingsView = memo(function SettingsView({ statsStore, live, onUpd
       <section aria-labelledby="diagnostics" className="console-panel p-4 sm:p-5">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <h2 id="diagnostics" className="flex items-center gap-2 text-lg font-bold"><Terminal aria-hidden="true" className="size-5 text-blue-700" />Pipeline diagnostics</h2>
-          <Button type="button" variant="secondary" size="sm" disabled={loadingDiagnostics} onClick={() => void fetchDiagnostics()}>
+          <Button type="button" variant="secondary" size="sm" disabled={loadingDiagnostics} onClick={() => void fetchDiagnostics(undefined, { promptAuth: true })}>
             <RefreshCw aria-hidden="true" className="size-4" />{loadingDiagnostics ? 'Refreshing…' : 'Refresh diagnostics'}
           </Button>
         </div>

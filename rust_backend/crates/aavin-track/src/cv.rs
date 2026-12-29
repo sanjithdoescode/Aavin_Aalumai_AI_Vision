@@ -71,7 +71,7 @@ fn linear_to_srgb(v: f32) -> f32 {
 
 #[inline]
 fn lab_f(t: f32) -> f32 {
-    const T_THR: f32 = 0.008856451679035631; // (6/29)^3
+    const T_THR: f32 = 0.008_856_452; // (6/29)^3
     if t > T_THR {
         t.cbrt()
     } else {
@@ -92,7 +92,7 @@ fn lab_f_inv(t: f32) -> f32 {
 /// Convert BGR u8 to OpenCV 8-bit CIE Lab `(L in 0..255, a in 0..255, b in 0..255)`.
 pub fn bgr_to_lab_u8(src: &BgrImage) -> Vec<[u8; 3]> {
     let mut out = Vec::with_capacity(src.width * src.height);
-    for px in src.data.chunks_exact(3) {
+    for px in src.data.as_chunks::<3>().0 {
         let b = srgb_to_linear(px[0] as f32 / 255.0);
         let g = srgb_to_linear(px[1] as f32 / 255.0);
         let r = srgb_to_linear(px[2] as f32 / 255.0);
@@ -135,7 +135,7 @@ pub fn lab_u8_to_bgr(lab: &[[u8; 3]], width: usize, height: usize) -> BgrImage {
         let y = lab_f_inv(fy);
         let z = lab_f_inv(fz) * 1.088754;
 
-        let r = linear_to_srgb(3.240479 * x - 1.537150 * y - 0.498535 * z);
+        let r = linear_to_srgb(3.240479 * x - 1.537_15 * y - 0.498535 * z);
         let g = linear_to_srgb(-0.969256 * x + 1.875992 * y + 0.041556 * z);
         let b = linear_to_srgb(0.055648 * x - 0.204043 * y + 1.057311 * z);
 
@@ -556,7 +556,11 @@ fn good_features_to_track_into(
         }
     }
 
-    scratch.candidates.sort_by(|a, b| b.0.total_cmp(&a.0));
+    scratch.candidates.sort_unstable_by(|a, b| {
+        b.0.total_cmp(&a.0)
+            .then_with(|| a.2.cmp(&b.2))
+            .then_with(|| a.1.cmp(&b.1))
+    });
     let min_dist_sq = min_distance * min_distance;
     if kept.capacity() < max_corners {
         kept.reserve(max_corners - kept.capacity());
@@ -1218,6 +1222,7 @@ fn calc_optical_flow_pyr_lk_with_pyramids(
 
 /// Pure-Rust 3-level pyramidal Lucas-Kanade optical flow (`cv2.calcOpticalFlowPyrLK` equivalent).
 /// Returns `(p1, status)` for each input point in `p0`.
+#[allow(clippy::too_many_arguments)]
 pub fn calc_optical_flow_pyr_lk(
     prev_gray: &[u8],
     curr_gray: &[u8],
@@ -1229,6 +1234,10 @@ pub fn calc_optical_flow_pyr_lk(
     max_iters: usize,
     eps: f32,
 ) -> (Vec<[f32; 2]>, Vec<bool>) {
+    let expected = w.saturating_mul(h);
+    if w == 0 || h == 0 || prev_gray.len() < expected || curr_gray.len() < expected {
+        return (p0.to_vec(), vec![false; p0.len()]);
+    }
     let mut pyr_prev = ImagePyramid::default();
     let mut pyr_curr = ImagePyramid::default();
     let mut derivs = PyramidDerivs::default();
@@ -1279,7 +1288,7 @@ fn median_f64(vals: &mut [f64]) -> f64 {
     if vals.is_empty() {
         return 0.0;
     }
-    vals.sort_by(|a, b| a.total_cmp(b));
+    vals.sort_unstable_by(|a, b| a.total_cmp(b));
     let n = vals.len();
     if n % 2 == 1 {
         vals[n / 2]
@@ -1361,6 +1370,22 @@ impl ConveyorMotionDetector {
         self.prev_derivs_valid = false;
     }
 
+    pub fn has_valid_pyramid_cache(&self) -> bool {
+        self.prev_pyr_valid
+    }
+
+    pub fn reset(&mut self) {
+        self.history.clear();
+        self.vx_history.clear();
+        self.vy_history.clear();
+        self.prev_gray = None;
+        self.last_frame_dims = None;
+        self.invalidate_pyramid_cache();
+        self.current_state = ConveyorState::Unknown;
+        self.current_speed_px = 0.0;
+        self.dominant_axis = "auto".to_string();
+    }
+
     fn update_gray_160x120_core(
         &mut self,
         roi_curr: &[u8],
@@ -1370,6 +1395,10 @@ impl ConveyorMotionDetector {
         dt: Option<f64>,
         crate_vectors: Option<&[(f64, f64)]>,
     ) -> ConveyorState {
+        if orig_w < 2 || orig_h < 2 {
+            self.reset();
+            return ConveyorState::Unknown;
+        }
         if self.last_frame_dims != Some((orig_w, orig_h)) {
             self.invalidate_pyramid_cache();
             self.last_frame_dims = Some((orig_w, orig_h));
@@ -1539,6 +1568,33 @@ impl ConveyorMotionDetector {
             crate_vectors,
         );
         self.prev_gray = Some(roi_curr);
+        state
+    }
+
+    /// Borrow a 160x120 grayscale buffer and update the internal previous-frame
+    /// buffer in place with zero per-frame heap allocations in steady state.
+    pub fn update_gray_160x120_slice(
+        &mut self,
+        roi_curr: &[u8],
+        orig_w: usize,
+        orig_h: usize,
+        crate_displacements: &[f64],
+        dt: Option<f64>,
+        crate_vectors: Option<&[(f64, f64)]>,
+    ) -> ConveyorState {
+        let state = self.update_gray_160x120_core(
+            roi_curr,
+            orig_w,
+            orig_h,
+            crate_displacements,
+            dt,
+            crate_vectors,
+        );
+        let prev = self
+            .prev_gray
+            .get_or_insert_with(|| Vec::with_capacity(roi_curr.len()));
+        prev.clear();
+        prev.extend_from_slice(roi_curr);
         state
     }
 

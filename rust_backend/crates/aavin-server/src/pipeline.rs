@@ -6,12 +6,12 @@ use std::time::{Duration, Instant};
 
 use aavin_core::{BgrImage, evaluate_crate_fields, py_round};
 use aavin_infer::{
-    EngineConfig, InferenceEngine, MotionAxis, Nv12ColorSpec, Nv12ReadbackOptions, RefineOptions,
-    refine_small_crates_bgr, refine_small_crates_nv12,
+    EngineConfig, InferenceEngine, Nv12ColorSpec, Nv12ReadbackOptions, RefineOptions,
+    refine_small_crates_bgr_with_upload, refine_small_crates_nv12,
 };
 use aavin_track::{
-    ConveyorMotionDetector, CrateAccuracyRegulator, Detections, SegmentedCrate,
-    segment_crates_and_packets,
+    ConveyorMotionDetector, CrateAccuracyRegulator, Detections, SegmentationWorkspace,
+    SegmentedCrate, segment_crates_and_packets_with_workspace,
 };
 use aavin_video::{
     CrateOverlayItem, DEFAULT_HUD_HEIGHT, FramePayload, GstRTSPReader, HudOverlayInput,
@@ -21,7 +21,7 @@ use aavin_video::{
 };
 use crossbeam_channel::Receiver;
 
-use crate::state::{AdmissionOutcome, AppState, FrozenExit, PipelineCmd};
+use crate::state::{AdmissionOutcome, AppState, FrozenExit, ManualSlotOutcome, PipelineCmd};
 
 const DEFAULT_WORK_W: usize = 1280;
 const DEFAULT_WORK_H: usize = 720;
@@ -83,7 +83,7 @@ impl InferenceRecoveryTracker {
 
     pub fn record_reinit_success(&mut self) {
         self.consecutive_failures = 0;
-        self.reinit_attempts = 0;
+        self.reinit_attempts = self.reinit_attempts.saturating_add(1);
         self.prolonged_notified = false;
     }
 
@@ -108,11 +108,25 @@ fn build_engine_config(state: &AppState) -> EngineConfig {
     }
 }
 
-/// Compute inspection gate coordinates relative to the active frame's working dimensions.
+fn source_state_for_opened(active: &ActiveSource, pipe_status: &str) -> String {
+    if pipe_status == "STANDBY" && matches!(active, ActiveSource::Unavailable) {
+        "standby".to_string()
+    } else if matches!(active, ActiveSource::Unavailable) {
+        "error".to_string()
+    } else {
+        "opening".to_string()
+    }
+}
+
+#[inline]
+pub(crate) fn initial_frame_validity(no_infer: bool) -> bool {
+    no_infer
+}
 pub fn should_allow_tta(processed_frame_idx: u64) -> bool {
     processed_frame_idx.is_multiple_of(2)
 }
 
+/// Compute inspection gate coordinates relative to the active frame's working dimensions.
 pub fn compute_gate_coords(work_w: usize, work_h: usize) -> (f64, f64) {
     (work_w as f64 * 0.50, work_h as f64 * 0.52)
 }
@@ -132,12 +146,13 @@ pub fn step_tracking_for_frame(
     enable_compensation: bool,
     dt_inv: f64,
 ) -> (Vec<SegmentedCrate>, Option<usize>, String, f64, f64) {
-    step_tracking_for_frame_with_axis(
+    step_tracking_for_frame_core(
         dets,
         work_w,
         work_h,
         host_bgr_opt,
         gray_160_opt,
+        None,
         reg,
         motion,
         "auto",
@@ -161,9 +176,148 @@ pub fn step_tracking_for_frame_with_axis(
     enable_compensation: bool,
     dt_inv: f64,
 ) -> (Vec<SegmentedCrate>, Option<usize>, String, f64, f64) {
+    step_tracking_for_frame_core(
+        dets,
+        work_w,
+        work_h,
+        host_bgr_opt,
+        gray_160_opt,
+        None,
+        reg,
+        motion,
+        axis_hint,
+        roi_margin,
+        enable_compensation,
+        dt_inv,
+    )
+}
+
+/// Borrow a caller-owned reusable 160x120 grayscale slice for optical-flow updates
+/// without per-frame heap allocation.
+#[allow(clippy::too_many_arguments)]
+pub fn step_tracking_for_frame_with_gray_slice(
+    dets: &Detections,
+    work_w: usize,
+    work_h: usize,
+    host_bgr_opt: Option<&BgrImage>,
+    gray_160_slice: Option<&[u8]>,
+    reg: &mut CrateAccuracyRegulator,
+    motion: &mut ConveyorMotionDetector,
+    axis_hint: &str,
+    roi_margin: f64,
+    enable_compensation: bool,
+    dt_inv: f64,
+) -> (Vec<SegmentedCrate>, Option<usize>, String, f64, f64) {
+    let mut seg_ws = SegmentationWorkspace::default();
+    let mut pred_buf = Vec::new();
+    step_tracking_for_frame_core_with_ws(
+        dets,
+        work_w,
+        work_h,
+        host_bgr_opt,
+        None,
+        gray_160_slice,
+        reg,
+        motion,
+        axis_hint,
+        roi_margin,
+        enable_compensation,
+        dt_inv,
+        &mut seg_ws,
+        &mut pred_buf,
+    )
+}
+
+/// Zero-alloc variant reusing caller-owned segmentation & predicted-center scratch buffers.
+#[allow(clippy::too_many_arguments)]
+pub fn step_tracking_for_frame_with_workspace(
+    dets: &Detections,
+    work_w: usize,
+    work_h: usize,
+    host_bgr_opt: Option<&BgrImage>,
+    gray_160_slice: Option<&[u8]>,
+    reg: &mut CrateAccuracyRegulator,
+    motion: &mut ConveyorMotionDetector,
+    axis_hint: &str,
+    roi_margin: f64,
+    enable_compensation: bool,
+    dt_inv: f64,
+    seg_ws: &mut SegmentationWorkspace,
+    pred_buf: &mut Vec<(i64, (f64, f64))>,
+) -> (Vec<SegmentedCrate>, Option<usize>, String, f64, f64) {
+    step_tracking_for_frame_core_with_ws(
+        dets,
+        work_w,
+        work_h,
+        host_bgr_opt,
+        None,
+        gray_160_slice,
+        reg,
+        motion,
+        axis_hint,
+        roi_margin,
+        enable_compensation,
+        dt_inv,
+        seg_ws,
+        pred_buf,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn step_tracking_for_frame_core(
+    dets: &Detections,
+    work_w: usize,
+    work_h: usize,
+    host_bgr_opt: Option<&BgrImage>,
+    gray_160_opt: Option<Vec<u8>>,
+    gray_160_slice: Option<&[u8]>,
+    reg: &mut CrateAccuracyRegulator,
+    motion: &mut ConveyorMotionDetector,
+    axis_hint: &str,
+    roi_margin: f64,
+    enable_compensation: bool,
+    dt_inv: f64,
+) -> (Vec<SegmentedCrate>, Option<usize>, String, f64, f64) {
+    let mut seg_ws = SegmentationWorkspace::default();
+    let mut pred_buf = Vec::new();
+    step_tracking_for_frame_core_with_ws(
+        dets,
+        work_w,
+        work_h,
+        host_bgr_opt,
+        gray_160_opt,
+        gray_160_slice,
+        reg,
+        motion,
+        axis_hint,
+        roi_margin,
+        enable_compensation,
+        dt_inv,
+        &mut seg_ws,
+        &mut pred_buf,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn step_tracking_for_frame_core_with_ws(
+    dets: &Detections,
+    work_w: usize,
+    work_h: usize,
+    host_bgr_opt: Option<&BgrImage>,
+    gray_160_opt: Option<Vec<u8>>,
+    gray_160_slice: Option<&[u8]>,
+    reg: &mut CrateAccuracyRegulator,
+    motion: &mut ConveyorMotionDetector,
+    axis_hint: &str,
+    roi_margin: f64,
+    enable_compensation: bool,
+    dt_inv: f64,
+    seg_ws: &mut SegmentationWorkspace,
+    pred_buf: &mut Vec<(i64, (f64, f64))>,
+) -> (Vec<SegmentedCrate>, Option<usize>, String, f64, f64) {
     let hud_h = (DEFAULT_HUD_HEIGHT as i32).min((work_h as i32 / 4).max(1));
     let (ref_w, ref_h) = reg.get_reference_crate_size();
-    let pred = reg.get_predicted_crate_centers();
+    reg.fill_predicted_crate_centers(pred_buf);
     let split_axis_hint = if axis_hint == "horizontal" || axis_hint == "vertical" {
         axis_hint
     } else if reg.motion_axis == "horizontal" || reg.motion_axis == "vertical" {
@@ -171,7 +325,7 @@ pub fn step_tracking_for_frame_with_axis(
     } else {
         "auto"
     };
-    let mut crates = segment_crates_and_packets(
+    let mut crates = segment_crates_and_packets_with_workspace(
         &dets.boxes,
         &dets.scores,
         &dets.classes,
@@ -182,7 +336,8 @@ pub fn step_tracking_for_frame_with_axis(
         ref_w,
         ref_h,
         host_bgr_opt,
-        Some(&pred),
+        Some(pred_buf.as_slice()),
+        seg_ws,
     );
     let (disps, vecs) = reg.update_and_regulate(
         &mut crates,
@@ -192,7 +347,9 @@ pub fn step_tracking_for_frame_with_axis(
         roi_margin,
         enable_compensation,
     );
-    if let Some(g) = gray_160_opt {
+    if let Some(g_slice) = gray_160_slice {
+        let _ = motion.update_gray_160x120_slice(g_slice, work_w, work_h, &disps, Some(dt_inv), Some(&vecs));
+    } else if let Some(g) = gray_160_opt {
         let _ = motion.update_gray_160x120(g, work_w, work_h, &disps, Some(dt_inv), Some(&vecs));
     } else if let Some(bgr) = host_bgr_opt {
         let _ = motion.update(bgr, &disps, Some(dt_inv), Some(&vecs));
@@ -297,19 +454,12 @@ pub fn flush_auto_log_exits_with_dir(
     session_id: u64,
     belt_direction: &str,
 ) -> anyhow::Result<()> {
-    let exits = reg.collect_exited_crates(img_w, img_h, belt_direction, 6);
-    for ex in exits {
-        let tid = ex.track_id;
-        match state.stage_exit(shift_epoch, session_id, ex, fallback_frame)? {
-            AdmissionOutcome::Admitted(_) | AdmissionOutcome::DuplicateTrack => {
-                reg.mark_logged(Some(tid));
-            }
-            AdmissionOutcome::StaleEpoch => {
-                // Keep track unlogged cleanly when an old-epoch exit is refused.
-            }
-        }
-    }
-    Ok(())
+    let mut frozen_queue: Vec<FrozenExit> = reg
+        .collect_exited_crates(img_w, img_h, belt_direction, 6)
+        .into_iter()
+        .map(|ex| state.freeze_exit(shift_epoch, session_id, ex, fallback_frame, None))
+        .collect();
+    flush_frozen_queue_inner(state, reg, &mut frozen_queue, true)
 }
 
 /// Freeze qualified exits once per detection, perform bounded retries under shutdown,
@@ -330,24 +480,59 @@ pub fn flush_exits_with_shutdown_policy(
         .into_iter()
         .map(|ex| state.freeze_exit(shift_epoch, session_id, ex, fallback_frame, None))
         .collect();
-    flush_frozen_queue(state, reg, &mut frozen_queue)
+    flush_frozen_queue_inner(state, reg, &mut frozen_queue, true)
 }
 
-fn flush_frozen_queue(
+fn flush_frozen_queue_inner(
     state: &AppState,
     reg: &mut CrateAccuracyRegulator,
     frozen_queue: &mut Vec<FrozenExit>,
+    wait_on_pending_manual: bool,
 ) -> anyhow::Result<()> {
-    while !frozen_queue.is_empty() {
-        let frozen = &frozen_queue[0];
-        match state.stage_frozen_exit(frozen) {
+    let mut idx = 0usize;
+    while idx < frozen_queue.len() {
+        let tid = frozen_queue[idx].exit.track_id;
+        match state.stage_frozen_exit(&frozen_queue[idx]) {
             Ok(AdmissionOutcome::Admitted(_)) | Ok(AdmissionOutcome::DuplicateTrack) => {
-                let tid = frozen.exit.track_id;
-                frozen_queue.remove(0);
+                frozen_queue.remove(idx);
                 reg.mark_logged(Some(tid));
             }
             Ok(AdmissionOutcome::StaleEpoch) => {
-                frozen_queue.remove(0);
+                frozen_queue.remove(idx);
+            }
+            Ok(AdmissionOutcome::PendingManual(slot)) => {
+                if !wait_on_pending_manual {
+                    if slot.current() == ManualSlotOutcome::Committed {
+                        frozen_queue.remove(idx);
+                        reg.mark_logged(Some(tid));
+                    } else if slot.current() == ManualSlotOutcome::Pending {
+                        idx += 1;
+                    }
+                    continue;
+                }
+                match slot.wait_resolved(&state.shutting_down) {
+                    ManualSlotOutcome::Committed => {
+                        frozen_queue.remove(idx);
+                        reg.mark_logged(Some(tid));
+                    }
+                    ManualSlotOutcome::Failed | ManualSlotOutcome::StaleEpoch => {
+                        // Loop immediately on the same `idx`: stage_frozen_exit will now
+                        // either admit the automatic exit or reject StaleEpoch cleanly.
+                    }
+                    ManualSlotOutcome::Pending => {
+                        // Only possible if shutting_down became true while manual is still pending.
+                        if state.shutting_down.load(Ordering::Acquire) {
+                            let rem: Vec<FrozenExit> = frozen_queue.drain(idx..).collect();
+                            for item in rem {
+                                state.record_unresolved_shutdown_exit(
+                                    &item,
+                                    "shutdown occurred while competing manual inspection was pending",
+                                );
+                            }
+                            anyhow::bail!("Shutdown occurred while competing manual inspection was pending");
+                        }
+                    }
+                }
             }
             Err(err) => {
                 if state.shutting_down.load(Ordering::Acquire) {
@@ -355,18 +540,28 @@ fn flush_frozen_queue(
                     for _ in 0..5 {
                         let _ = state.flush_staging_to_outbox();
                         let _ = state.drain_one();
-                        match state.stage_frozen_exit(&frozen_queue[0]) {
+                        match state.stage_frozen_exit(&frozen_queue[idx]) {
                             Ok(AdmissionOutcome::Admitted(_)) | Ok(AdmissionOutcome::DuplicateTrack) => {
-                                let tid = frozen_queue[0].exit.track_id;
-                                frozen_queue.remove(0);
+                                frozen_queue.remove(idx);
                                 reg.mark_logged(Some(tid));
                                 last_err.clear();
                                 break;
                             }
                             Ok(AdmissionOutcome::StaleEpoch) => {
-                                frozen_queue.remove(0);
+                                frozen_queue.remove(idx);
                                 last_err.clear();
                                 break;
+                            }
+                            Ok(AdmissionOutcome::PendingManual(slot)) => {
+                                if slot.wait_resolved(&state.shutting_down)
+                                    == ManualSlotOutcome::Committed
+                                {
+                                    frozen_queue.remove(idx);
+                                    reg.mark_logged(Some(tid));
+                                    last_err.clear();
+                                    break;
+                                }
+                                last_err = "competing manual inspection still pending".to_string();
                             }
                             Err(retry_err) => {
                                 last_err = retry_err.to_string();
@@ -375,7 +570,7 @@ fn flush_frozen_queue(
                         }
                     }
                     if !last_err.is_empty() {
-                        for rem in frozen_queue.drain(..) {
+                        for rem in frozen_queue.drain(idx..) {
                             state.record_unresolved_shutdown_exit(&rem, &last_err);
                         }
                         anyhow::bail!(
@@ -408,6 +603,7 @@ impl Drop for PipelineExitGuard {
                 *err = Some("VisionPipeline loop terminated unexpectedly".to_string());
             }
         }
+        self.state.notify_pipeline_exited();
     }
 }
 
@@ -489,7 +685,8 @@ fn open_source(
         } else {
             masked.clone()
         };
-        let reader = GstRTSPReader::start(url, RtspConfig::default());
+        let reader = GstRTSPReader::start(url, RtspConfig::default())
+            .map_err(|e| format!("RTSP reader failed to start: {e:#}"))?;
         return Ok((
             ActiveSource::Rtsp(reader),
             stored_index,
@@ -508,7 +705,8 @@ fn open_source(
                 max_loops: video_max_loops,
                 prefer_nvdec: true,
             },
-        );
+        )
+        .map_err(|e| format!("Video file reader failed to start: {e:#}"))?;
         return Ok((
             ActiveSource::File {
                 reader,
@@ -521,7 +719,8 @@ fn open_source(
     }
 
     if let Ok(idx) = trimmed.parse::<u32>() {
-        let reader = WebcamReader::start(idx, DEFAULT_WORK_W as u32, DEFAULT_WORK_H as u32);
+        let reader = WebcamReader::start(idx, DEFAULT_WORK_W as u32, DEFAULT_WORK_H as u32)
+            .map_err(|e| format!("Webcam reader failed to start: {e:#}"))?;
         return Ok((
             ActiveSource::Webcam(reader),
             idx.to_string(),
@@ -570,13 +769,21 @@ fn run_pipeline_loop(
                     rt.current_frame.has_crate = false;
                 }
                 *state.pipeline_error.lock().unwrap_or_else(|l| l.into_inner()) = Some(msg);
-                // Bounded retry (up to 3 attempts spaced 5s apart) while keeping /livez=200 & /healthz=503
+                // Bounded retry (up to cfg.infer_init_max_retries attempts spaced by cfg.infer_init_retry_delay)
+                // while keeping /livez=200 & /healthz=503 until exhausted.
                 let mut recovered: Option<InferenceEngine> = None;
                 let mut init_retries = 0u32;
                 let mut last_attempt = Instant::now();
                 let mut shutdown_requested = false;
-                while !state.shutting_down.load(Ordering::Acquire) {
-                    if init_retries < 3 && last_attempt.elapsed() >= Duration::from_secs(5) {
+                if state.cfg.infer_init_max_retries == 0 {
+                    state.fatal_inference_exit.store(true, Ordering::Release);
+                    state.request_shutdown();
+                    shutdown_requested = true;
+                }
+                while !shutdown_requested && !state.shutting_down.load(Ordering::Acquire) {
+                    if init_retries < state.cfg.infer_init_max_retries
+                        && last_attempt.elapsed() >= state.cfg.infer_init_retry_delay
+                    {
                         init_retries += 1;
                         last_attempt = Instant::now();
                         match InferenceEngine::new(&build_engine_config(&state)) {
@@ -597,14 +804,21 @@ fn run_pipeline_loop(
                             }
                             Err(retry_err) => {
                                 let rmsg = format!(
-                                    "InferenceEngine retry {init_retries}/3 failed: {retry_err:#}"
+                                    "InferenceEngine retry {init_retries}/{} failed: {retry_err:#}",
+                                    state.cfg.infer_init_max_retries
                                 );
                                 record_gst_diagnostic(&rmsg);
                                 *state.pipeline_error.lock().unwrap_or_else(|l| l.into_inner()) = Some(rmsg);
+                                if init_retries >= state.cfg.infer_init_max_retries {
+                                    state.fatal_inference_exit.store(true, Ordering::Release);
+                                    state.request_shutdown();
+                                    shutdown_requested = true;
+                                    break;
+                                }
                             }
                         }
                     }
-                    let cmd = match cmd_rx.recv_timeout(Duration::from_millis(100)) {
+                    let cmd = match cmd_rx.recv_timeout(Duration::from_millis(50)) {
                         Ok(cmd) => cmd,
                         Err(crossbeam_channel::RecvTimeoutError::Timeout) => continue,
                         Err(_) => {
@@ -657,14 +871,7 @@ fn run_pipeline_loop(
         rt.camera_index = init_id;
         rt.active_source_label = init_label;
         rt.source_logging_eligible = init_eligible;
-        rt.source_state = if matches!(active, ActiveSource::Unavailable) {
-            "error"
-        } else if pipe_status == "STANDBY" {
-            "opening"
-        } else {
-            "ready"
-        }
-        .to_string();
+        rt.source_state = source_state_for_opened(&active, &pipe_status);
         rt.current_frame.pipeline_status = pipe_status.clone();
         rt.current_frame.logging_eligible = init_eligible || state.effective_allow_replay_persistence();
     }
@@ -692,11 +899,25 @@ fn run_pipeline_loop(
 
     let mut tracker_epoch = state.shift_epoch.load(Ordering::Acquire);
     let mut tracker_unlock_epoch = state.unlock_tolerance_epoch.load(Ordering::Acquire);
+    let mut tracker_marks_seq = state.committed_marks_seq();
     let mut frozen_pending: Vec<FrozenExit> = Vec::new();
     let mut bgr_pool = BgrBufferPool::new(BGR_BUFFER_POOL_CAP);
     let mut last_stream_frame: Option<Arc<BgrImage>> = None;
+    let mut motion_gray_scratch: Vec<u8> = Vec::with_capacity(aavin_infer::MOTION_GRAY_LEN);
+    let mut seg_ws = SegmentationWorkspace::default();
+    let mut pred_centers_scratch: Vec<(i64, (f64, f64))> = Vec::with_capacity(16);
     loop {
+        if state.is_quiesce_requested() && !frozen_pending.is_empty() {
+            let _ = flush_frozen_queue_inner(&state, &mut reg, &mut frozen_pending, true);
+        }
         state.pipeline_quiesce_checkpoint();
+        let cur_marks_seq = state.committed_marks_seq();
+        if cur_marks_seq != tracker_marks_seq {
+            for tid in state.logged_tracks_for_session(source_session_id) {
+                reg.mark_logged(Some(tid));
+            }
+            tracker_marks_seq = cur_marks_seq;
+        }
         // Handle pending control commands promptly
         let mut shutdown = false;
         while let Ok(cmd) = cmd_rx.try_recv() {
@@ -723,23 +944,16 @@ fn run_pipeline_loop(
                     expires_at,
                     reply,
                 } => {
-                    if Instant::now() > expires_at {
+                    if state.is_switch_stale_or_cancelled(generation, expires_at) {
+                        state.clear_switch_token(generation);
                         let _ = reply.send(Err(
-                            "Timed out switching camera source (expired in queue)".to_string(),
+                            "Timed out or superseded switching camera source (expired in queue)"
+                                .to_string(),
                         ));
                         continue;
                     }
-                    let latest_gen = state.next_source_generation.load(Ordering::Acquire);
-                    if generation < latest_gen {
-                        let _ = reply.send(Err(
-                            "Superseded by newer camera switch request".to_string(),
-                        ));
-                        continue;
-                    }
-                    {
-                        let mut rt = state.runtime.lock().unwrap_or_else(|e| e.into_inner());
-                        rt.source_generation = generation;
-                        rt.source_state = "opening".to_string();
+                    if !state.cfg.test_switch_open_delay.is_zero() {
+                        thread::sleep(state.cfg.test_switch_open_delay);
                     }
                     match open_source(
                         &source,
@@ -747,7 +961,24 @@ fn run_pipeline_loop(
                         state.cfg.max_fps,
                         state.cfg.video_max_loops,
                     ) {
-                        Ok((new_src, new_id, new_label, new_status)) => {
+                        Ok((mut new_src, new_id, new_label, new_status)) => {
+                            if state.is_switch_stale_or_cancelled(generation, expires_at) {
+                                new_src.stop();
+                                state.clear_switch_token(generation);
+                                let _ = reply.send(Err(
+                                    "Timed out or superseded switching camera source before commit"
+                                        .to_string(),
+                                ));
+                                continue;
+                            }
+                            if !frozen_pending.is_empty() {
+                                let _ = flush_frozen_queue_inner(
+                                    &state,
+                                    &mut reg,
+                                    &mut frozen_pending,
+                                    false,
+                                );
+                            }
                             active.stop();
                             active = new_src;
                             pipe_status = new_status;
@@ -769,12 +1000,9 @@ fn run_pipeline_loop(
                                 let mut rt = state.runtime.lock().unwrap_or_else(|e| e.into_inner());
                                 rt.source_session_id = rt.source_session_id.saturating_add(1);
                                 source_session_id = rt.source_session_id;
+                                state.jpeg_hub.set_active_session(source_session_id);
                                 rt.source_generation = generation;
-                                rt.source_state = if pipe_status == "STANDBY" {
-                                    "opening".to_string()
-                                } else {
-                                    "ready".to_string()
-                                };
+                                rt.source_state = source_state_for_opened(&active, &pipe_status);
                                 rt.source_logging_eligible = new_eligible;
                                 rt.active_track_id = None;
                                 rt.active_track_logged = false;
@@ -797,12 +1025,13 @@ fn run_pipeline_loop(
                             if let Some(prev) = prev_annotated {
                                 bgr_pool.recycle_arc(prev);
                             }
-                            state.add_alert(format!("Switched camera source: {new_label}"), "info", None);
+                            state.clear_switch_token(generation);
+                            state.add_alert(format!("Switched camera source: {}", mask_rtsp_url(&new_label)), "info", None);
                             let _ = reply.send(Ok(format!("Switched to {new_label}")));
                         }
                         Err(err) => {
-                            let mut rt = state.runtime.lock().unwrap_or_else(|e| e.into_inner());
-                            rt.source_state = "error".to_string();
+                            state.clear_switch_token(generation);
+                            state.add_alert("Failed to switch camera source".to_string(), "warn", None);
                             let _ = reply.send(Err(err));
                         }
                     }
@@ -1039,20 +1268,14 @@ fn run_pipeline_loop(
         let mut dt_p2: Option<f64> = None;
         let mut dt_ov: Option<f64> = None;
         let mut host_bgr_opt: Option<BgrImage> = None;
-        let mut gray_160_opt: Option<Vec<u8>> = None;
+        let mut has_gray_160 = false;
         let mut dets = Detections::empty();
-        let mut valid = engine.is_none();
-        let refine_motion_axis = {
-            let cfg_axis = state.cfg.conveyor_axis.as_str();
-            let active_axis = if cfg_axis == "horizontal" || cfg_axis == "vertical" {
-                cfg_axis
-            } else if matches!(active, ActiveSource::Rtsp(_)) {
-                "horizontal"
-            } else {
-                reg.motion_axis.as_str()
-            };
-            MotionAxis::from_axis_str(active_axis)
-        };
+        let mut valid = initial_frame_validity(state.cfg.no_infer);
+        let refine_motion_axis = aavin_infer::resolve_refine_motion_axis(
+            state.cfg.conveyor_axis.as_str(),
+            matches!(active, ActiveSource::Rtsp(_)),
+            reg.motion_axis.as_str(),
+        );
         let (work_w, work_h): (usize, usize) = match payload {
             FramePayload::CudaNv12 { sample, info } => {
                 let Some((ww, wh)) =
@@ -1089,9 +1312,9 @@ fn run_pipeline_loop(
                                 Ok(p1) => {
                                     valid = true;
                                     dt_p1 = t_p1.elapsed().as_secs_f64() * 1000.0;
-                                    match eng.take_nv12_motion_gray_160x120() {
-                                        Ok(Some(g)) => gray_160_opt = Some(g),
-                                        Ok(None) => {
+                                    match eng.take_nv12_motion_gray_into(&mut motion_gray_scratch) {
+                                        Ok(true) => has_gray_160 = true,
+                                        Ok(false) => {
                                             record_gst_diagnostic(
                                                 "NV12 motion extraction missing after Pass-1",
                                             );
@@ -1245,16 +1468,17 @@ fn run_pipeline_loop(
                 let dims = (frame.width, frame.height);
                 if let Some(eng) = engine.as_mut() {
                     let t_p1 = Instant::now();
-                    match eng.predict_bgr(&frame, conf_thresh) {
-                        Ok(p1) => {
+                    match eng.predict_bgr_scoped(&frame, conf_thresh) {
+                        Ok((p1, uploaded_base)) => {
                             valid = true;
                             dt_p1 = t_p1.elapsed().as_secs_f64() * 1000.0;
                             let (locked, hints) = reg.get_locked_and_dom_hints();
                             let t_p2 = Instant::now();
-                            match refine_small_crates_bgr(
+                            match refine_small_crates_bgr_with_upload(
                                 eng,
                                 &frame,
                                 hq_frame.as_ref(),
+                                Some(&uploaded_base),
                                 &p1,
                                 &locked,
                                 &hints,
@@ -1381,18 +1605,24 @@ fn run_pipeline_loop(
         } else {
             "auto"
         };
-        let (crates, active_idx, axis, gate_x, gate_y) = step_tracking_for_frame_with_axis(
+        let (crates, active_idx, axis, gate_x, gate_y) = step_tracking_for_frame_with_workspace(
             &dets,
             work_w,
             work_h,
             host_bgr_opt.as_ref(),
-            gray_160_opt,
+            if has_gray_160 {
+                Some(motion_gray_scratch.as_slice())
+            } else {
+                None
+            },
             &mut reg,
             &mut motion,
             axis_hint,
             roi_margin,
             error_correction && !strict_mode,
             dt_inv,
+            &mut seg_ws,
+            &mut pred_centers_scratch,
         );
         let crates_in_view = crates.len();
 
@@ -1519,7 +1749,8 @@ fn run_pipeline_loop(
                     ));
                 }
             }
-            while let Err(e) = flush_frozen_queue(&state, &mut reg, &mut frozen_pending) {
+            while let Err(e) = flush_frozen_queue_inner(&state, &mut reg, &mut frozen_pending, false)
+            {
                 if state.shutting_down.load(Ordering::Acquire) {
                     eprintln!("Shutdown exited with unresolved inspections: {e:#}");
                     break;
@@ -1617,7 +1848,7 @@ fn run_pipeline_loop(
                 if has_crate {
                     annotated_for_trigger = Some(Arc::clone(&shared));
                 }
-                encoder.submit(Arc::clone(&shared), captured_at);
+                encoder.submit_for_session(Arc::clone(&shared), captured_at, source_session_id);
                 if let Some(prev) = last_stream_frame.replace(shared) {
                     bgr_pool.recycle_arc(prev);
                 }
@@ -1732,6 +1963,11 @@ fn run_pipeline_loop(
         frame_counter += 1;
     }
 
+    if !frozen_pending.is_empty()
+        && let Err(e) = flush_frozen_queue_inner(&state, &mut reg, &mut frozen_pending, true)
+    {
+        eprintln!("Shutdown exited with unresolved pipeline inspections: {e:#}");
+    }
     active.stop();
     encoder.stop();
 }
@@ -2192,5 +2428,85 @@ mod tests {
         // 5. Becoming active crate
         let inactive = roi_snapshot_score(false, 25, 25, true, 0.0);
         assert!(s1 > inactive);
+    }
+
+    #[test]
+    fn bug07_engine_none_in_infer_mode_does_not_mark_frame_valid() {
+        assert!(super::initial_frame_validity(true));
+        assert!(
+            !super::initial_frame_validity(false),
+            "non-no_infer mode must NEVER treat missing engine as valid frame"
+        );
+    }
+
+    #[test]
+    fn perf05_bgr_pool_120_frame_stress_with_faults_and_slow_consumers_plateaus_capacity() {
+        let mut pool = BgrBufferPool::new(BGR_BUFFER_POOL_CAP);
+        const HD_BYTES: usize = 1280 * 720 * 3;
+        const FHD_BYTES: usize = 1920 * 1080 * 3;
+        const QVGA_BYTES: usize = 320 * 240 * 3;
+
+        // Warm 4 buffers so pool stabilizes at capacity cap.
+        let mut seed_arcs = Vec::new();
+        for _ in 0..BGR_BUFFER_POOL_CAP {
+            let mut b = pool.checkout(HD_BYTES);
+            b.resize(HD_BYTES, 0x20);
+            seed_arcs.push(Arc::new(BgrImage {
+                width: 1280,
+                height: 720,
+                data: b,
+            }));
+        }
+        for a in seed_arcs {
+            pool.recycle_arc(a);
+        }
+        assert_eq!(pool.len(), BGR_BUFFER_POOL_CAP);
+
+        let mut steady_ptrs = std::collections::HashSet::new();
+        let mut live_slow_clones = std::collections::HashSet::new();
+        for i in 0..120usize {
+            let mut buf = pool.checkout(HD_BYTES);
+            let ptr = buf.as_ptr() as usize;
+            buf.resize(HD_BYTES, (i & 0xFF) as u8);
+            let arc = Arc::new(BgrImage {
+                width: 1280,
+                height: 720,
+                data: buf,
+            });
+            if i % 19 == 0 {
+                // Simulate downstream slow subscriber holding an Arc across one frame,
+                // causing pool to serve a 5th buffer while live, then recycling it cleanly.
+                let slow_clone = Arc::clone(&arc);
+                pool.recycle_arc(arc);
+                let backup = pool.checkout(HD_BYTES);
+                live_slow_clones.insert(ptr);
+                pool.recycle_vec(backup);
+                pool.recycle_arc(slow_clone);
+            } else {
+                steady_ptrs.insert(ptr);
+                pool.recycle_arc(arc);
+            }
+            assert!(pool.len() <= BGR_BUFFER_POOL_CAP);
+        }
+        assert!(
+            steady_ptrs.len() <= BGR_BUFFER_POOL_CAP,
+            "120 steady-state frames must stabilize within pooled buffers (saw {} unique pointers)",
+            steady_ptrs.len()
+        );
+        assert!(
+            !live_slow_clones.is_empty(),
+            "slow-consumer branch must exercise non-blocking Arc ownership"
+        );
+
+        // Transient resolution jump (1080p) and shrink (QVGA) remain bounded cleanly.
+        let mut big = pool.checkout(FHD_BYTES);
+        assert!(big.capacity() >= FHD_BYTES);
+        big.resize(FHD_BYTES, 0x77);
+        pool.recycle_vec(big);
+        let small = pool.checkout(QVGA_BYTES);
+        assert!(small.capacity() >= QVGA_BYTES);
+        assert!(small.capacity() <= QVGA_BYTES * 2);
+        pool.recycle_vec(small);
+        assert!(pool.len() <= BGR_BUFFER_POOL_CAP);
     }
 }

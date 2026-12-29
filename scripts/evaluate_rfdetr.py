@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import argparse
-import os
 import sys
 from pathlib import Path
 
@@ -41,9 +40,9 @@ def parse_args() -> argparse.Namespace:
 
 
 def evaluate_split(model: RFDETRNano, split: str) -> dict:
-    print(f"\n==========================================")
+    print("\n==========================================")
     print(f"Evaluating split: {split}")
-    print(f"==========================================")
+    print("==========================================")
     metrics = model.evaluate(
         dataset_dir=str(DATASET_DIR),
         dataset_file="yolo",

@@ -10,7 +10,6 @@ import sqlite3
 import sys
 import tempfile
 import threading
-import time
 
 if "AAVIN_DATA_DIR" not in os.environ:
     _fallback_test_dir = tempfile.TemporaryDirectory(prefix="aavin_test_data_")

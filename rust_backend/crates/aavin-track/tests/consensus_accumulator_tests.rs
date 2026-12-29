@@ -682,7 +682,7 @@ fn compute_pass_consensus_handles_external_roi_observations_mutation_and_axis_ch
             conf_sum: 19.1 + i as f64 * 0.1,
         });
     }
-    tr.roi_observations = obs;
+    tr.roi_observations = obs.into();
 
     let got = reg.compute_pass_consensus(&tr, "blue_500", true);
     let exp = reference_compute_pass_consensus(&reg.motion_axis, &tr, "blue_500", true);
@@ -694,6 +694,113 @@ fn compute_pass_consensus_handles_external_roi_observations_mutation_and_axis_ch
     let got2 = reg.compute_pass_consensus(&tr, "blue_500", false);
     let exp2 = reference_compute_pass_consensus(&reg.motion_axis, &tr, "blue_500", false);
     assert_consensus_eq(&got2, &exp2, "external_mutate_and_axis_switch");
+}
+
+#[test]
+fn bug26_same_length_observation_edits_invalidate_consensus_cache() {
+    let mut reg = CrateAccuracyRegulator::new(12, 0.25, 3);
+    reg.motion_axis = "horizontal".to_string();
+
+    let make_obs = |raw_count: i64, dom: &str, cx_norm: f64, w: f64| {
+        let mut vc = BTreeMap::new();
+        vc.insert(dom.to_string(), raw_count);
+        let mut wv = BTreeMap::new();
+        wv.insert(dom.to_string(), w);
+        RoiObservation {
+            raw_count,
+            variant_counts_weighted: wv,
+            variant_counts: vc,
+            cx_norm,
+            cy_norm: 0.50,
+            conf_sum: 20.0,
+        }
+    };
+
+    // Build an initial 6-element core window synchronized via push_observation/compute_pass_consensus.
+    let mut tr = CrateTrackRecord::new(1, [400, 200, 720, 500], (560.0, 350.0));
+    tr.roi_observations = VecDeque::from(vec![
+        make_obs(24, "gold_500", 0.50, 21.6),
+        make_obs(24, "gold_500", 0.50, 21.6),
+        make_obs(24, "gold_500", 0.50, 21.6),
+        make_obs(24, "gold_500", 0.50, 21.6),
+        make_obs(24, "gold_500", 0.50, 21.6),
+        make_obs(24, "gold_500", 0.50, 21.6),
+    ])
+    .into();
+    let seed = reg.compute_pass_consensus(&tr, "gold_500", true);
+    let seed_exp = reference_compute_pass_consensus(&reg.motion_axis, &tr, "gold_500", true);
+    assert_consensus_eq(&seed, &seed_exp, "seed");
+
+    // 1. Prime `tr.consensus_acc` on frame via `update_and_regulate`-equivalent state by calling
+    // compute after building from_observations (use update_and_regulate directly to populate acc).
+    let mut cr = make_segmented_crate(
+        [450, 200, 750, 500],
+        [("gold_500".to_string(), 20)].into_iter().collect(),
+        [("gold_500".to_string(), 17.6)].into_iter().collect(),
+        "gold_500",
+    );
+    for _ in 0..10 {
+        reg.update_and_regulate(std::slice::from_mut(&mut cr), 1280, 720, "horizontal", 0.20, true);
+    }
+    let tid = *reg.tracks.keys().next().expect("active track");
+
+    // Verify synced baseline on track
+    {
+        let tracked = &reg.tracks[&tid];
+        let base_got = reg.compute_pass_consensus(tracked, "gold_500", true);
+        let base_exp = reference_compute_pass_consensus(&reg.motion_axis, tracked, "gold_500", true);
+        assert_consensus_eq(&base_got, &base_exp, "synced_baseline");
+    }
+
+    // Case A: Interior (middle element) raw_count edit keeping len, front, and back identical.
+    {
+        let tracked = reg.tracks.get_mut(&tid).unwrap();
+        let len = tracked.roi_observations.len();
+        assert!(len >= 6);
+        for mid in 1..len - 1 {
+            tracked.roi_observations[mid].raw_count = 18;
+            tracked.roi_observations[mid].variant_counts.clear();
+            tracked.roi_observations[mid].variant_counts.insert("gold_500".to_string(), 18);
+            tracked.roi_observations[mid].variant_counts_weighted.clear();
+            tracked.roi_observations[mid].variant_counts_weighted.insert("gold_500".to_string(), 15.0);
+        }
+    }
+    {
+        let tracked = &reg.tracks[&tid];
+        let got = reg.compute_pass_consensus(tracked, "gold_500", true);
+        let exp = reference_compute_pass_consensus(&reg.motion_axis, tracked, "gold_500", true);
+        assert_consensus_eq(&got, &exp, "same_length_interior_raw_count_edit");
+    }
+
+    // Case B: Variant-map edit on front/middle/back keeping raw_count, conf_sum, cx_norm, cy_norm identical!
+    {
+        let tracked = reg.tracks.get_mut(&tid).unwrap();
+        for obs in &mut tracked.roi_observations {
+            obs.variant_counts.clear();
+            obs.variant_counts.insert("blue_500".to_string(), obs.raw_count);
+            obs.variant_counts_weighted.clear();
+            obs.variant_counts_weighted.insert("blue_500".to_string(), 25.0);
+        }
+    }
+    {
+        let tracked = &reg.tracks[&tid];
+        let got = reg.compute_pass_consensus(tracked, "gold_500", true);
+        let exp = reference_compute_pass_consensus(&reg.motion_axis, tracked, "gold_500", true);
+        assert_consensus_eq(&got, &exp, "same_length_variant_map_only_edit");
+    }
+
+    // Case C: Also ensure subsequent `update_and_regulate` push rebuilds stale accumulator cleanly.
+    let mut cr_next = make_segmented_crate(
+        [460, 200, 760, 500],
+        [("blue_500".to_string(), 18)].into_iter().collect(),
+        [("blue_500".to_string(), 19.0)].into_iter().collect(),
+        "blue_500",
+    );
+    reg.update_and_regulate(std::slice::from_mut(&mut cr_next), 1280, 720, "horizontal", 0.20, true);
+    let tracked = &reg.tracks[&tid];
+    let got_after_push = reg.compute_pass_consensus(tracked, "gold_500", true);
+    let exp_after_push = reference_compute_pass_consensus(&reg.motion_axis, tracked, "gold_500", true);
+    assert_consensus_eq(&got_after_push, &exp_after_push, "push_after_same_length_edit");
 }
 
 fn run_multi_crate_benchmark(n_crates: usize, n_frames: usize) -> std::time::Duration {

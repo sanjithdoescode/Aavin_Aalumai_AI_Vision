@@ -136,11 +136,11 @@ if [ "$MODE" = "1" ]; then
     $PIP_CMD torch torchvision --index-url https://download.pytorch.org/whl/cu130
     
     echo -e "    ${BOLD}Installing ONNX Runtime GPU and Application Dependencies...${NC}"
-    $PIP_CMD "flask>=3.0.0" "gunicorn>=21.0.0" "opencv-python>=4.8.0" "pillow>=10.0.0" "numpy>=1.24.0,<2.0.0" onnxruntime-gpu rfdetr
+    $PIP_CMD "flask>=3.1.3" "flask-compress>=1.26" "gunicorn>=27.0.1" "opencv-python-headless>=4.8.0" "pillow>=13.0.0" "numpy>=1.24.0,<2.0.0" "scipy>=1.11.0" "supervision>=0.34.2" onnxruntime-gpu rfdetr
 else
     echo -e "    ${BOLD}Installing CPU-optimized PyTorch and ONNX Runtime...${NC}"
     $PIP_CMD torch torchvision --index-url https://download.pytorch.org/whl/cpu
-    $PIP_CMD "flask>=3.0.0" "gunicorn>=21.0.0" "opencv-python>=4.8.0" "pillow>=10.0.0" "numpy>=1.24.0,<2.0.0" onnxruntime rfdetr
+    $PIP_CMD -r "$SCRIPT_DIR/requirements.txt" rfdetr
 fi
 
 # -----------------------------------------------------------------------------

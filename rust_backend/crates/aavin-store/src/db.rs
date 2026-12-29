@@ -491,12 +491,16 @@ impl ProductionDB {
         Ok(())
     }
 
-    fn insert_alert_tx(tx: &rusqlite::Transaction<'_>, shift_id: i64, alert: &AlertRecord) -> Result<()> {
-        let now_str = Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
+    fn insert_alert_tx(
+        tx: &rusqlite::Transaction<'_>,
+        shift_id: i64,
+        created_at: &str,
+        alert: &AlertRecord,
+    ) -> Result<()> {
         tx.execute(
             "INSERT INTO alerts (shift_id, created_at, timestamp_str, message, level, crate_id)
              VALUES (?, ?, ?, ?, ?, ?)",
-            params![shift_id, now_str, alert.timestamp, alert.message, alert.level, alert.crate_id],
+            params![shift_id, created_at, alert.timestamp, alert.message, alert.level, alert.crate_id],
         )?;
         Ok(())
     }
@@ -530,7 +534,8 @@ impl ProductionDB {
         }
         Self::save_booth_tx(&tx, booth)?;
         if let Some(a) = alert {
-            Self::insert_alert_tx(&tx, shift_id, a)?;
+            let created_at = observed.format("%Y-%m-%d %H:%M:%S").to_string();
+            Self::insert_alert_tx(&tx, shift_id, &created_at, a)?;
         }
         tx.commit()?;
         self.set_last_write_ms(started);
@@ -722,34 +727,71 @@ impl ProductionDB {
         Ok(out)
     }
 
-    pub fn iter_shift_crates_for_csv_export(&self, shift_id: Option<i64>) -> Result<Vec<CsvExportRow>> {
+    pub fn max_crate_rowid(&self, shift_id: Option<i64>) -> Result<Option<i64>> {
         let conn = self.readers.acquire()?;
-        let map_row = |r: &rusqlite::Row<'_>| -> rusqlite::Result<CsvExportRow> {
-            Ok(CsvExportRow {
-                created_at: r.get(0)?,
-                crate_id: r.get(1)?,
-                verdict: r.get(2)?,
-                verified_packets: r.get(3)?,
-                total_liters: r.get(4)?,
-                total_value_rs: r.get(5)?,
-                breakdown_json: r.get(6)?,
-            })
+        let max_id: Option<i64> = if let Some(sid) = shift_id {
+            conn.query_row(
+                "SELECT MAX(id) FROM crates WHERE shift_id = ?",
+                params![sid],
+                |r| r.get(0),
+            )?
+        } else {
+            conn.query_row("SELECT MAX(id) FROM crates", [], |r| r.get(0))?
         };
+        Ok(max_id)
+    }
+
+    pub fn list_shift_ids_with_crates(&self) -> Result<Vec<i64>> {
+        let conn = self.readers.acquire()?;
+        let mut stmt = conn.prepare("SELECT DISTINCT shift_id FROM crates ORDER BY shift_id ASC")?;
+        let mut out = Vec::new();
+        for r in stmt.query_map([], |row| row.get(0))? {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn fetch_crates_export_page(
+        &self,
+        shift_id: Option<i64>,
+        after_id: i64,
+        max_id: i64,
+        limit: usize,
+    ) -> Result<Vec<(i64, CsvExportRow)>> {
+        if limit == 0 || after_id >= max_id {
+            return Ok(Vec::new());
+        }
+        let conn = self.readers.acquire()?;
+        let map_row = |r: &rusqlite::Row<'_>| -> rusqlite::Result<(i64, CsvExportRow)> {
+            Ok((
+                r.get(0)?,
+                CsvExportRow {
+                    created_at: r.get(1)?,
+                    crate_id: r.get(2)?,
+                    verdict: r.get(3)?,
+                    verified_packets: r.get(4)?,
+                    total_liters: r.get(5)?,
+                    total_value_rs: r.get(6)?,
+                    breakdown_json: r.get(7)?,
+                },
+            ))
+        };
+        let lim = limit.min(i64::MAX as usize) as i64;
         let mut out = Vec::new();
         if let Some(sid) = shift_id {
             let mut stmt = conn.prepare(
-                "SELECT created_at, crate_id, verdict, verified_packets, total_liters, total_value_rs, breakdown_json
-                 FROM crates WHERE shift_id = ? ORDER BY id ASC",
+                "SELECT id, created_at, crate_id, verdict, verified_packets, total_liters, total_value_rs, breakdown_json
+                 FROM crates WHERE shift_id = ? AND id > ? AND id <= ? ORDER BY id ASC LIMIT ?",
             )?;
-            for r in stmt.query_map(params![sid], map_row)? {
+            for r in stmt.query_map(params![sid, after_id, max_id, lim], map_row)? {
                 out.push(r?);
             }
         } else {
             let mut stmt = conn.prepare(
-                "SELECT created_at, crate_id, verdict, verified_packets, total_liters, total_value_rs, breakdown_json
-                 FROM crates ORDER BY id ASC",
+                "SELECT id, created_at, crate_id, verdict, verified_packets, total_liters, total_value_rs, breakdown_json
+                 FROM crates WHERE id > ? AND id <= ? ORDER BY id ASC LIMIT ?",
             )?;
-            for r in stmt.query_map([], map_row)? {
+            for r in stmt.query_map(params![after_id, max_id, lim], map_row)? {
                 out.push(r?);
             }
         }
@@ -798,6 +840,26 @@ impl ProductionDB {
             )?;
             for r in stmt.query_map(params![cursor, page_limit as i64], map_row)? {
                 out.push(r?);
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn iter_shift_crates_for_csv_export(&self, shift_id: Option<i64>) -> Result<Vec<CsvExportRow>> {
+        let Some(max_id) = self.max_crate_rowid(shift_id)? else {
+            return Ok(Vec::new());
+        };
+        let mut after_id = 0i64;
+        let mut out = Vec::new();
+        loop {
+            let page = self.fetch_crates_export_page(shift_id, after_id, max_id, 4096)?;
+            if page.is_empty() {
+                break;
+            }
+            after_id = page.last().map(|(id, _)| *id).unwrap_or(max_id);
+            out.extend(page.into_iter().map(|(_, row)| row));
+            if after_id >= max_id {
+                break;
             }
         }
         Ok(out)
@@ -865,9 +927,19 @@ impl ProductionDB {
     }
 
     pub fn insert_alert(&self, shift_id: i64, alert: &AlertRecord) -> Result<()> {
+        let created_at = Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
+        self.insert_alert_at(shift_id, &created_at, alert)
+    }
+
+    pub fn insert_alert_at(
+        &self,
+        shift_id: i64,
+        created_at: &str,
+        alert: &AlertRecord,
+    ) -> Result<()> {
         let mut conn = self.writer.lock().unwrap_or_else(|e| e.into_inner());
         let tx = conn.transaction()?;
-        Self::insert_alert_tx(&tx, shift_id, alert)?;
+        Self::insert_alert_tx(&tx, shift_id, created_at, alert)?;
         tx.commit()?;
         Ok(())
     }

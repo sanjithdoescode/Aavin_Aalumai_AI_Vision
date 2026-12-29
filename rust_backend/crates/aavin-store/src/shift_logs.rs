@@ -272,6 +272,113 @@ pub fn resolve_shift_csv_path(
     Some(resolved)
 }
 
+fn inspect_existing_csv(csv_path: &Path) -> Result<(bool, Vec<Vec<String>>)> {
+    if !csv_path.exists() {
+        return Ok((true, Vec::new()));
+    }
+    if csv_path.is_dir() {
+        anyhow::bail!("Expected shift CSV file, found directory: {}", csv_path.display());
+    }
+    let raw = fs::read(csv_path)?;
+    if raw.is_empty() {
+        return Ok((true, Vec::new()));
+    }
+    let ends_with_nl = raw.ends_with(b"\n");
+    let (utf8_ok, text) = match std::str::from_utf8(&raw) {
+        Ok(s) => (true, std::borrow::Cow::Borrowed(s)),
+        Err(_) => (false, String::from_utf8_lossy(&raw)),
+    };
+    let mut rdr = csv::ReaderBuilder::new()
+        .flexible(true)
+        .has_headers(false)
+        .from_reader(text.as_bytes());
+    let mut iter = rdr.records();
+    let Some(first_res) = iter.next() else {
+        return Ok((utf8_ok && ends_with_nl, Vec::new()));
+    };
+    let Ok(first) = first_res else {
+        return Ok((false, Vec::new()));
+    };
+    let header_ok = first.len() == CSV_HEADER.len()
+        && first.iter().zip(CSV_HEADER.iter()).all(|(a, &b)| a == b);
+    if !header_ok {
+        return Ok((false, Vec::new()));
+    }
+    let mut all_rows_ok = true;
+    let mut valid_rows = Vec::new();
+    for rec_res in iter {
+        match rec_res {
+            Ok(rec)
+                if rec.len() == CSV_HEADER.len()
+                    && !rec.get(0).unwrap_or("").trim().is_empty()
+                    && !rec.get(1).unwrap_or("").trim().is_empty() =>
+            {
+                valid_rows.push(rec.iter().map(str::to_string).collect());
+            }
+            _ => {
+                all_rows_ok = false;
+            }
+        }
+    }
+    Ok((utf8_ok && ends_with_nl && all_rows_ok, valid_rows))
+}
+
+fn quarantine_corrupt_csv(csv_path: &Path) {
+    if !csv_path.is_file() {
+        return;
+    }
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let backup = csv_path.with_file_name(format!(
+        "audit_log.csv.corrupt-{}-{nanos}",
+        std::process::id()
+    ));
+    let _ = fs::copy(csv_path, backup);
+}
+
+fn atomic_write_csv(csv_path: &Path, rows: &[Vec<String>]) -> Result<()> {
+    let parent = csv_path.parent().unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent)?;
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp_path = parent.join(format!(
+        ".tmp_audit_{}_{nanos}.csv",
+        std::process::id()
+    ));
+    let tmp_file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp_path)?;
+    let write_res = (|| -> Result<()> {
+        let mut wtr = csv::WriterBuilder::new().from_writer(tmp_file);
+        wtr.write_record(CSV_HEADER)?;
+        for row in rows {
+            wtr.write_record(row)?;
+        }
+        let mut inner = wtr.into_inner()?;
+        std::io::Write::flush(&mut inner)?;
+        inner.sync_all()?;
+        Ok(())
+    })();
+    if let Err(e) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(e);
+    }
+    if let Err(e) = fs::rename(&tmp_path, csv_path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(e.into());
+    }
+    if let Ok(dir_handle) = fs::File::open(parent) {
+        let _ = dir_handle.sync_all();
+    }
+    invalidate_csv_summary_cache(csv_path);
+    Ok(())
+}
+
 pub fn append_crate_to_shift_log(
     logs_dir: &Path,
     dt: NaiveDateTime,
@@ -279,17 +386,7 @@ pub fn append_crate_to_shift_log(
 ) -> Result<PathBuf> {
     let info = classify_shift(dt);
     let csv_path = logs_dir.join(shift_rel_dir(&info)).join("audit_log.csv");
-    let _guard = LOG_WRITE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(parent) = csv_path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    let write_header = !csv_path.exists() || fs::metadata(&csv_path).map(|m| m.len() == 0).unwrap_or(true);
-    let file = OpenOptions::new().create(true).append(true).open(&csv_path)?;
-    let mut wtr = csv::Writer::from_writer(file);
-    if write_header {
-        wtr.write_record(CSV_HEADER)?;
-    }
-    wtr.write_record([
+    let new_row = vec![
         dt.format("%Y-%m-%d %H:%M:%S").to_string(),
         rec.crate_id.clone(),
         info.label,
@@ -298,60 +395,92 @@ pub fn append_crate_to_shift_log(
         rec.total_liters.to_string(),
         rec.total_value_rs.to_string(),
         serde_json::to_string(&rec.breakdown)?,
-    ])?;
-    wtr.flush()?;
-    invalidate_csv_summary_cache(&csv_path);
+    ];
+    let _guard = LOG_WRITE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let nonempty = csv_path.exists() && fs::metadata(&csv_path).map(|m| m.len() > 0).unwrap_or(false);
+    if nonempty {
+        let (is_healthy, mut valid_rows) = inspect_existing_csv(&csv_path)?;
+        if !is_healthy {
+            quarantine_corrupt_csv(&csv_path);
+            valid_rows.push(new_row);
+            atomic_write_csv(&csv_path, &valid_rows)?;
+            return Ok(csv_path);
+        }
+        let file = OpenOptions::new().append(true).open(&csv_path)?;
+        let mut wtr = csv::Writer::from_writer(file);
+        wtr.write_record(&new_row)?;
+        let mut inner = wtr.into_inner()?;
+        std::io::Write::flush(&mut inner)?;
+        inner.sync_data()?;
+        invalidate_csv_summary_cache(&csv_path);
+        return Ok(csv_path);
+    }
+    atomic_write_csv(&csv_path, &[new_row])?;
     Ok(csv_path)
 }
 
-fn summarize_csv(csv_path: &Path) -> FolderMetrics {
+fn summarize_csv_checked(csv_path: &Path) -> Result<(FolderMetrics, Option<String>)> {
+    if csv_path.is_dir() {
+        anyhow::bail!("Expected shift CSV file, found directory: {}", csv_path.display());
+    }
     let mut m = FolderMetrics::default();
-    let Ok(mut rdr) = csv::Reader::from_path(csv_path) else {
-        return m;
+    let mut err_msg: Option<String> = None;
+    let raw = fs::read(csv_path)?;
+    let text = match std::str::from_utf8(&raw) {
+        Ok(s) => std::borrow::Cow::Borrowed(s),
+        Err(_) => {
+            err_msg = Some(format!("Invalid UTF-8 in {}", csv_path.display()));
+            String::from_utf8_lossy(&raw)
+        }
     };
-    let headers = match rdr.headers() {
-        Ok(h) => h.clone(),
-        Err(_) => return m,
+    let mut rdr = csv::ReaderBuilder::new()
+        .flexible(true)
+        .has_headers(false)
+        .from_reader(text.as_bytes());
+    let mut iter = rdr.records();
+    let Some(hdr_res) = iter.next() else {
+        return Ok((m, err_msg));
     };
-    let idx_of = |name: &str| headers.iter().position(|h| h == name);
-    let i_verdict = idx_of("Verdict");
-    let i_pkts = idx_of("Total_Packets");
-    let i_liters = idx_of("Liters");
-    let i_val = idx_of("Value_Rs");
+    let Ok(hdr) = hdr_res else {
+        return Ok((m, Some(format!("Malformed CSV header in {}", csv_path.display()))));
+    };
+    if hdr.len() != CSV_HEADER.len() || !hdr.iter().zip(CSV_HEADER.iter()).all(|(a, &b)| a == b) {
+        return Ok((m, Some(format!("Unrecognized CSV header in {}", csv_path.display()))));
+    }
 
-    for rec in rdr.records().flatten() {
+    for (idx, rec_res) in iter.enumerate() {
+        let Ok(rec) = rec_res else {
+            err_msg.get_or_insert_with(|| format!("Malformed CSV row {} in {}", idx + 2, csv_path.display()));
+            continue;
+        };
+        if rec.len() != CSV_HEADER.len() {
+            err_msg.get_or_insert_with(|| format!("Truncated CSV row {} in {}", idx + 2, csv_path.display()));
+            continue;
+        }
         m.crate_count += 1;
-        if let Some(i) = i_verdict {
-            let vtext = rec.get(i).unwrap_or("");
-            match verdict_level_from_text(vtext) {
-                "pass" => m.passed_count += 1,
-                "defect" | "warn" => m.defect_count += 1,
-                _ => {
-                    if !is_recognized_verdict_text(vtext) {
-                        m.unrecognized_count += 1;
-                    }
+        let vtext = rec.get(3).unwrap_or("");
+        match verdict_level_from_text(vtext) {
+            "pass" => m.passed_count += 1,
+            "defect" | "warn" => m.defect_count += 1,
+            _ => {
+                if !is_recognized_verdict_text(vtext) {
+                    m.unrecognized_count += 1;
                 }
             }
         }
-        if let Some(i) = i_pkts
-            && let Ok(v) = rec.get(i).unwrap_or("0").parse::<f64>()
-        {
+        if let Ok(v) = rec.get(4).unwrap_or("0").parse::<f64>() {
             m.total_packets += v as i64;
         }
-        if let Some(i) = i_liters
-            && let Ok(v) = rec.get(i).unwrap_or("0").parse::<f64>()
-        {
+        if let Ok(v) = rec.get(5).unwrap_or("0").parse::<f64>() {
             m.total_liters += v;
         }
-        if let Some(i) = i_val
-            && let Ok(v) = rec.get(i).unwrap_or("0").parse::<f64>()
-        {
+        if let Ok(v) = rec.get(6).unwrap_or("0").parse::<f64>() {
             m.total_value_rs += v;
         }
     }
     m.total_liters = py_round(m.total_liters, 2);
     m.total_value_rs = py_round(m.total_value_rs, 2);
-    m
+    Ok((m, err_msg))
 }
 
 /// Idempotently backfill/repair hierarchical shift `audit_log.csv` files from
@@ -361,64 +490,29 @@ pub fn reconcile_db_to_shift_logs(
     db: &ProductionDB,
     shift_id: Option<i64>,
 ) -> Result<usize> {
-    let rows = db.iter_shift_crates_for_csv_export(shift_id)?;
-    if rows.is_empty() {
-        return Ok(0);
-    }
+    reconcile_db_to_shift_logs_scoped(logs_dir, db, shift_id.as_ref().map(std::slice::from_ref))
+}
 
-    let mut grouped: BTreeMap<PathBuf, Vec<(String, String, crate::db::CsvExportRow, ShiftInfo)>> =
-        BTreeMap::new();
-    for r in rows {
-        let Some(dt) = parse_timestamp(&r.created_at) else {
-            continue;
-        };
-        let ts_str = dt.format("%Y-%m-%d %H:%M:%S").to_string();
-        let info = classify_shift(dt);
-        let csv_path = logs_dir.join(shift_rel_dir(&info)).join("audit_log.csv");
-        grouped
-            .entry(csv_path)
-            .or_default()
-            .push((ts_str, r.crate_id.clone(), r, info));
-    }
-
+fn reconcile_single_csv_entries(
+    csv_path: &Path,
+    entries: Vec<(String, String, crate::db::CsvExportRow, ShiftInfo)>,
+) -> Result<usize> {
     let _guard = LOG_WRITE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let mut appended = 0usize;
-    for (csv_path, entries) in grouped {
-        if let Some(parent) = csv_path.parent() {
-            fs::create_dir_all(parent)?;
+    let (is_healthy, valid_rows) = inspect_existing_csv(csv_path)?;
+    let mut existing_keys: HashSet<(String, String)> = HashSet::with_capacity(valid_rows.len() + entries.len());
+    let mut merged_rows: Vec<Vec<String>> = Vec::with_capacity(valid_rows.len() + entries.len());
+    for row in valid_rows {
+        let ts = row.first().map(String::as_str).unwrap_or("").trim().to_string();
+        let cid = row.get(1).map(String::as_str).unwrap_or("").trim().to_string();
+        if !ts.is_empty() && !cid.is_empty() && existing_keys.insert((ts, cid)) {
+            merged_rows.push(row);
         }
-        let mut existing_keys: HashSet<(String, String)> = HashSet::new();
-        let file_exists_nonempty =
-            csv_path.exists() && fs::metadata(&csv_path).map(|m| m.len() > 0).unwrap_or(false);
-        if file_exists_nonempty && let Ok(mut rdr) = csv::Reader::from_path(&csv_path) {
-            let hdrs = rdr.headers().ok().cloned();
-            let i_ts = hdrs.as_ref().and_then(|h| h.iter().position(|c| c == "Timestamp"));
-            let i_cid = hdrs.as_ref().and_then(|h| h.iter().position(|c| c == "Crate_ID"));
-            for rec in rdr.records().flatten() {
-                if let (Some(ti), Some(ci)) = (i_ts, i_cid) {
-                    let ts = rec.get(ti).unwrap_or("").trim().to_string();
-                    let cid = rec.get(ci).unwrap_or("").trim().to_string();
-                    if !ts.is_empty() && !cid.is_empty() {
-                        existing_keys.insert((ts, cid));
-                    }
-                }
-            }
-        }
-        let missing: Vec<_> = entries
-            .into_iter()
-            .filter(|(ts, cid, _, _)| existing_keys.insert((ts.clone(), cid.clone())))
-            .collect();
-        if missing.is_empty() {
-            continue;
-        }
-        let write_header = !file_exists_nonempty;
-        let file = OpenOptions::new().create(true).append(true).open(&csv_path)?;
-        let mut wtr = csv::Writer::from_writer(file);
-        if write_header {
-            wtr.write_record(CSV_HEADER)?;
-        }
-        for (ts_str, cid, r, info) in missing {
-            wtr.write_record([
+    }
+
+    let mut added_for_file = 0usize;
+    for (ts_str, cid, r, info) in entries {
+        if existing_keys.insert((ts_str.trim().to_string(), cid.trim().to_string())) {
+            merged_rows.push(vec![
                 ts_str,
                 cid,
                 info.label,
@@ -427,11 +521,76 @@ pub fn reconcile_db_to_shift_logs(
                 r.total_liters.to_string(),
                 r.total_value_rs.to_string(),
                 r.breakdown_json,
-            ])?;
-            appended += 1;
+            ]);
+            added_for_file += 1;
         }
-        wtr.flush()?;
-        invalidate_csv_summary_cache(&csv_path);
+    }
+
+    if is_healthy && added_for_file == 0 {
+        return Ok(0);
+    }
+    let existed_nonempty =
+        csv_path.exists() && fs::metadata(csv_path).map(|m| m.len() > 0).unwrap_or(false);
+    if !is_healthy && existed_nonempty {
+        quarantine_corrupt_csv(csv_path);
+    }
+    atomic_write_csv(csv_path, &merged_rows)?;
+    Ok(added_for_file)
+}
+
+pub fn reconcile_db_to_shift_logs_scoped(
+    logs_dir: &Path,
+    db: &ProductionDB,
+    shift_ids: Option<&[i64]>,
+) -> Result<usize> {
+    let target_shifts: Vec<i64> = match shift_ids {
+        Some(ids) => ids.to_vec(),
+        None => db.list_shift_ids_with_crates()?,
+    };
+    if target_shifts.is_empty() {
+        return Ok(0);
+    }
+
+    let mut appended = 0usize;
+    let mut folder_errors: Vec<String> = Vec::new();
+    for sid in target_shifts {
+        let Some(max_id) = db.max_crate_rowid(Some(sid))? else {
+            continue;
+        };
+        let mut grouped: BTreeMap<PathBuf, Vec<(String, String, crate::db::CsvExportRow, ShiftInfo)>> =
+            BTreeMap::new();
+        let mut after_id = 0i64;
+        loop {
+            let page = db.fetch_crates_export_page(Some(sid), after_id, max_id, 4096)?;
+            if page.is_empty() {
+                break;
+            }
+            after_id = page.last().map(|(id, _)| *id).unwrap_or(max_id);
+            for (_, r) in page {
+                let Some(dt) = parse_timestamp(&r.created_at) else {
+                    continue;
+                };
+                let ts_str = dt.format("%Y-%m-%d %H:%M:%S").to_string();
+                let info = classify_shift(dt);
+                let csv_path = logs_dir.join(shift_rel_dir(&info)).join("audit_log.csv");
+                grouped
+                    .entry(csv_path)
+                    .or_default()
+                    .push((ts_str, r.crate_id.clone(), r, info));
+            }
+            if after_id >= max_id {
+                break;
+            }
+        }
+        for (csv_path, entries) in grouped {
+            match reconcile_single_csv_entries(&csv_path, entries) {
+                Ok(n) => appended += n,
+                Err(e) => folder_errors.push(format!("{}: {e}", csv_path.display())),
+            }
+        }
+    }
+    if !folder_errors.is_empty() {
+        anyhow::bail!("Failed to repair shift CSV(s): {}", folder_errors.join("; "));
     }
     Ok(appended)
 }
@@ -502,14 +661,39 @@ fn sorted_subdirs_desc(dir: &Path) -> Vec<(String, PathBuf)> {
     dirs
 }
 
-fn summarize_csv_cached(
+fn summarize_csv_checked_cached(
     csv_path: &Path,
     stats: &mut CsvSummaryLookupStats,
+    errors: &mut Vec<String>,
 ) -> Option<FolderMetrics> {
-    let fs_meta = fs::metadata(csv_path).ok()?;
+    if !csv_path.exists() && !csv_path.is_dir() {
+        return None;
+    }
+    if csv_path.is_dir() {
+        errors.push(format!("Expected CSV file, found directory: {}", csv_path.display()));
+        return None;
+    }
+    let fs_meta = match fs::metadata(csv_path) {
+        Ok(m) => m,
+        Err(e) => {
+            errors.push(format!("Unable to inspect {}: {e}", csv_path.display()));
+            return None;
+        }
+    };
     let Some(meta_key) = csv_file_meta(&fs_meta) else {
         stats.misses += 1;
-        return Some(summarize_csv(csv_path));
+        return match summarize_csv_checked(csv_path) {
+            Ok((m, maybe_err)) => {
+                if let Some(e) = maybe_err {
+                    errors.push(e);
+                }
+                Some(m)
+            }
+            Err(e) => {
+                errors.push(e.to_string());
+                None
+            }
+        };
     };
 
     {
@@ -523,7 +707,18 @@ fn summarize_csv_cached(
     }
 
     stats.misses += 1;
-    let metrics = summarize_csv(csv_path);
+    let (metrics, maybe_err) = match summarize_csv_checked(csv_path) {
+        Ok(v) => v,
+        Err(e) => {
+            errors.push(e.to_string());
+            return None;
+        }
+    };
+    if let Some(e) = maybe_err {
+        // Do not cache degraded/malformed CSV metrics so external repair picks up cleanly.
+        errors.push(e);
+        return Some(metrics);
+    }
 
     {
         let mut cache = CSV_SUMMARY_CACHE.lock().unwrap_or_else(|e| e.into_inner());
@@ -547,6 +742,7 @@ pub fn build_logs_hierarchy_with_stats(
     let mut months = Vec::new();
     let mut stats = CsvSummaryLookupStats::default();
     let mut live_paths = HashSet::new();
+    let mut errors = Vec::new();
 
     if logs_dir.exists() {
         for (month_name, month_dir) in sorted_subdirs_desc(logs_dir) {
@@ -557,7 +753,7 @@ pub fn build_logs_hierarchy_with_stats(
                     let mut shifts = Vec::new();
                     for defn in ALL_SHIFTS {
                         let csv_path = day_dir.join(defn.folder).join("audit_log.csv");
-                        let Some(metrics) = summarize_csv_cached(&csv_path, &mut stats) else {
+                        let Some(metrics) = summarize_csv_checked_cached(&csv_path, &mut stats, &mut errors) else {
                             continue;
                         };
                         live_paths.insert(csv_path);
@@ -615,10 +811,17 @@ pub fn build_logs_hierarchy_with_stats(
         stats.pruned = before - cache.len();
     }
 
+    let partial = !errors.is_empty();
+    let error_count = errors.len();
     (
         LogsHierarchy {
             current_shift: current,
             months,
+            partial,
+            degraded: partial,
+            error_count,
+            errors,
+            reconcile_error: None,
         },
         stats,
     )

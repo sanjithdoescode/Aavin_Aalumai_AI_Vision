@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use aavin_core::{BgrImage, evaluate_crate_fields};
@@ -27,7 +27,9 @@ fn decode_b64(s: &str) -> Vec<u8> {
 
 fn decode_f32_b64(s: &str) -> Vec<f32> {
     decode_b64(s)
-        .chunks_exact(4)
+        .as_chunks::<4>()
+        .0
+        .iter()
         .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
         .collect()
 }
@@ -305,7 +307,7 @@ fn golden_kalman_split_consensus_and_sequences() {
                 cy_norm: o.cy_norm,
                 conf_sum: o.conf_sum,
             })
-            .collect::<VecDeque<_>>();
+            .collect();
         let got = reg.compute_pass_consensus(&tr, "blue_500", c.error_correction);
         assert_eq!(got.dominant_id, c.expected.dominant_id, "consensus {} dom", c.name);
         assert_eq!(got.stabilized_pkts, c.expected.stabilized_pkts, "consensus {} stab", c.name);

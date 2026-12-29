@@ -368,12 +368,12 @@ class GstRTSPReader:
                 # Active Frame Watchdog: forces reconnect if frame stream stalls > 4 seconds
                 connected_at = time.monotonic()
 
-                def _watchdog(proc_target):
+                def _watchdog(proc_target, initial_connected_at=connected_at):
                     while self.running and proc_target.poll() is None:
                         time.sleep(1.0)
                         with self.lock:
                             last_t = self.last_frame_time
-                        if (time.monotonic() - max(last_t, connected_at)) > 4.0:
+                        if (time.monotonic() - max(last_t, initial_connected_at)) > 4.0:
                             record_gst_diagnostic("RTSP frame age stall (>4s) - watchdog initiating reconnect")
                             try:
                                 proc_target.terminate()

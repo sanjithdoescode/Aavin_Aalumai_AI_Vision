@@ -1,10 +1,13 @@
 use std::collections::{BTreeMap, VecDeque};
+use std::iter::FromIterator;
+use std::ops::{Deref, DerefMut};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 
 use aavin_core::{BgrImage, PACKET_VARIANT_IDS, expected_crate_pkts, resolve_crate_capacity};
 
-use crate::hungarian::linear_sum_assignment;
+use crate::hungarian::{HungarianWorkspace, try_linear_sum_assignment_with_scratch};
 use crate::kalman::KalmanBoxTracker;
 use crate::segment::SegmentedCrate;
 
@@ -110,16 +113,110 @@ impl MotionAxis {
     }
 }
 
-type ObsSyncSig = (i64, u64, u64, u64);
+static NEXT_OBS_BUFFER_ID: AtomicU64 = AtomicU64::new(1);
 
 #[inline]
-fn obs_sync_sig(obs: &RoiObservation) -> ObsSyncSig {
-    (
-        obs.raw_count,
-        obs.conf_sum.to_bits(),
-        obs.cx_norm.to_bits(),
-        obs.cy_norm.to_bits(),
-    )
+fn next_obs_buffer_id() -> u64 {
+    NEXT_OBS_BUFFER_ID.fetch_add(1, Ordering::Relaxed)
+}
+
+/// `VecDeque<RoiObservation>` wrapper that tracks every external or internal mutable access
+/// in O(1) via `(buffer_id, edit_gen)` so `RoiConsensusAccumulator` never serves stale results
+/// after same-length in-place edits, interior swaps, or variant-map updates.
+#[derive(Debug)]
+pub struct RoiObservationRing {
+    inner: VecDeque<RoiObservation>,
+    buffer_id: u64,
+    edit_gen: u64,
+}
+
+impl RoiObservationRing {
+    pub fn with_capacity(capacity: usize) -> Self {
+        Self {
+            inner: VecDeque::with_capacity(capacity),
+            buffer_id: next_obs_buffer_id(),
+            edit_gen: 0,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn sync_stamp(&self) -> (u64, u64) {
+        (self.buffer_id, self.edit_gen)
+    }
+}
+
+impl Default for RoiObservationRing {
+    fn default() -> Self {
+        Self {
+            inner: VecDeque::new(),
+            buffer_id: next_obs_buffer_id(),
+            edit_gen: 0,
+        }
+    }
+}
+
+impl Clone for RoiObservationRing {
+    fn clone(&self) -> Self {
+        // Assign a fresh `buffer_id` so mutations to one clone cannot collide with another.
+        Self {
+            inner: self.inner.clone(),
+            buffer_id: next_obs_buffer_id(),
+            edit_gen: 0,
+        }
+    }
+}
+
+impl Deref for RoiObservationRing {
+    type Target = VecDeque<RoiObservation>;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.inner
+    }
+}
+
+impl DerefMut for RoiObservationRing {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.edit_gen = self.edit_gen.wrapping_add(1);
+        &mut self.inner
+    }
+}
+
+impl From<VecDeque<RoiObservation>> for RoiObservationRing {
+    fn from(inner: VecDeque<RoiObservation>) -> Self {
+        Self {
+            inner,
+            buffer_id: next_obs_buffer_id(),
+            edit_gen: 0,
+        }
+    }
+}
+
+impl FromIterator<RoiObservation> for RoiObservationRing {
+    fn from_iter<T: IntoIterator<Item = RoiObservation>>(iter: T) -> Self {
+        Self::from(VecDeque::from_iter(iter))
+    }
+}
+
+impl<'a> IntoIterator for &'a RoiObservationRing {
+    type Item = &'a RoiObservation;
+    type IntoIter = std::collections::vec_deque::Iter<'a, RoiObservation>;
+
+    #[inline]
+    fn into_iter(self) -> Self::IntoIter {
+        self.inner.iter()
+    }
+}
+
+impl<'a> IntoIterator for &'a mut RoiObservationRing {
+    type Item = &'a mut RoiObservation;
+    type IntoIter = std::collections::vec_deque::IterMut<'a, RoiObservation>;
+
+    #[inline]
+    fn into_iter(self) -> Self::IntoIter {
+        self.deref_mut().iter_mut()
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -426,9 +523,7 @@ struct RoiConsensusAccumulator {
     next_seq: u64,
     evictions_since_resync: u32,
     synced_axis: MotionAxis,
-    synced_len: usize,
-    synced_front_sig: Option<ObsSyncSig>,
-    synced_back_sig: Option<ObsSyncSig>,
+    synced_stamp: (u64, u64),
 }
 
 impl RoiConsensusAccumulator {
@@ -440,40 +535,32 @@ impl RoiConsensusAccumulator {
             next_seq: 0,
             evictions_since_resync: 0,
             synced_axis: MotionAxis::Auto,
-            synced_len: 0,
-            synced_front_sig: None,
-            synced_back_sig: None,
+            synced_stamp: (0, 0),
         }
     }
 
-    fn clear(&mut self, axis: MotionAxis) {
+    fn clear(&mut self, axis: MotionAxis, ring: &RoiObservationRing) {
         self.all.clear();
         self.core.clear();
         self.extra_variants.clear();
         self.next_seq = 0;
         self.evictions_since_resync = 0;
         self.synced_axis = axis;
-        self.synced_len = 0;
-        self.synced_front_sig = None;
-        self.synced_back_sig = None;
+        self.synced_stamp = ring.sync_stamp();
     }
 
     #[inline]
-    fn is_synced(&self, obs: &VecDeque<RoiObservation>, axis: MotionAxis) -> bool {
-        self.synced_axis == axis
-            && self.synced_len == obs.len()
-            && self.synced_front_sig == obs.front().map(obs_sync_sig)
-            && self.synced_back_sig == obs.back().map(obs_sync_sig)
+    fn is_synced(&self, obs: &RoiObservationRing, axis: MotionAxis) -> bool {
+        self.synced_axis == axis && self.synced_stamp == obs.sync_stamp()
     }
 
-    fn update_sync_meta(&mut self, obs: &VecDeque<RoiObservation>, axis: MotionAxis) {
+    #[inline]
+    fn update_sync_meta(&mut self, obs: &RoiObservationRing, axis: MotionAxis) {
         self.synced_axis = axis;
-        self.synced_len = obs.len();
-        self.synced_front_sig = obs.front().map(obs_sync_sig);
-        self.synced_back_sig = obs.back().map(obs_sync_sig);
+        self.synced_stamp = obs.sync_stamp();
     }
 
-    fn from_observations(obs_deque: &VecDeque<RoiObservation>, axis: MotionAxis) -> Self {
+    fn from_observations(obs_deque: &RoiObservationRing, axis: MotionAxis) -> Self {
         let mut acc = Self::new();
         for (i, obs) in obs_deque.iter().enumerate() {
             let seq = i as u64;
@@ -489,7 +576,7 @@ impl RoiConsensusAccumulator {
 
     fn push_observation(
         &mut self,
-        obs_deque: &mut VecDeque<RoiObservation>,
+        obs_deque: &mut RoiObservationRing,
         new_obs: RoiObservation,
         axis: MotionAxis,
     ) {
@@ -498,7 +585,7 @@ impl RoiConsensusAccumulator {
         }
 
         if obs_deque.len() >= ROI_RING_CAPACITY
-            && let Some(evicted) = obs_deque.pop_front()
+            && let Some(evicted) = obs_deque.inner.pop_front()
         {
             let evicted_seq = self.next_seq.saturating_sub(ROI_RING_CAPACITY as u64);
             let base_seq = evicted_seq + 1;
@@ -508,7 +595,7 @@ impl RoiConsensusAccumulator {
             {
                 self.all.recompute_bucket_best_obs(
                     evicted.raw_count,
-                    obs_deque,
+                    &obs_deque.inner,
                     base_seq,
                     None,
                     &mut self.extra_variants,
@@ -522,7 +609,7 @@ impl RoiConsensusAccumulator {
             {
                 self.core.recompute_bucket_best_obs(
                     evicted.raw_count,
-                    obs_deque,
+                    &obs_deque.inner,
                     base_seq,
                     Some(axis),
                     &mut self.extra_variants,
@@ -539,7 +626,7 @@ impl RoiConsensusAccumulator {
             self.core
                 .add_observation(&new_obs, seq, &mut self.extra_variants);
         }
-        obs_deque.push_back(new_obs);
+        obs_deque.inner.push_back(new_obs);
 
         if self.evictions_since_resync >= FLOAT_RESYNC_INTERVAL {
             self.resync_float_sums(obs_deque, axis);
@@ -620,6 +707,8 @@ pub struct ExitRecord {
     pub snapshot_frame: Option<Arc<BgrImage>>,
 }
 
+pub type LockedAndDomHints = (Vec<[i32; 4]>, BTreeMap<(i32, i32), String>);
+
 #[derive(Debug, Clone)]
 pub struct CrateTrackRecord {
     pub track_id: i64,
@@ -631,14 +720,16 @@ pub struct CrateTrackRecord {
     pub variant_history: VecDeque<BTreeMap<String, f64>>,
     pub roi_history: VecDeque<i64>,
     pub roi_variant_history: VecDeque<BTreeMap<String, f64>>,
-    pub roi_observations: VecDeque<RoiObservation>,
+    pub roi_observations: RoiObservationRing,
     pub entry_center: Option<(f64, f64)>,
     pub frames_seen: i64,
     pub frames_in_roi: i64,
     pub consecutive_roi_frames: i64,
+    pub max_consecutive_roi_frames: i64,
     pub frames_since_seen: i64,
     pub in_roi: bool,
     pub entered_center_gate: bool,
+    pub is_stable_locked: bool,
     pub is_edge_clipped: bool,
     pub is_logged: bool,
     pub is_passed_locked: bool,
@@ -670,14 +761,16 @@ impl CrateTrackRecord {
             variant_history: VecDeque::with_capacity(15),
             roi_history: VecDeque::with_capacity(300),
             roi_variant_history: VecDeque::new(),
-            roi_observations: VecDeque::with_capacity(300),
+            roi_observations: RoiObservationRing::with_capacity(300),
             entry_center: Some(center),
             frames_seen: 1,
             frames_in_roi: 0,
             consecutive_roi_frames: 0,
+            max_consecutive_roi_frames: 0,
             frames_since_seen: 0,
             in_roi: false,
             entered_center_gate: false,
+            is_stable_locked: false,
             is_edge_clipped: false,
             is_logged: false,
             is_passed_locked: false,
@@ -710,7 +803,7 @@ fn median_f64(vals: &mut [f64]) -> f64 {
     if vals.is_empty() {
         return 0.0;
     }
-    vals.sort_by(|a, b| a.total_cmp(b));
+    vals.sort_unstable_by(|a, b| a.total_cmp(b));
     let n = vals.len();
     if n % 2 == 1 {
         vals[n / 2]
@@ -731,9 +824,23 @@ pub struct LoggedOccupancy {
     pub last_seen_step: u64,
     pub last_seen_at: Instant,
     pub entered_center_gate: bool,
+    pub is_stable_locked: bool,
     pub is_passed_locked: bool,
+    pub max_consecutive_roi_frames: i64,
     pub locked_result: Option<LockedResult>,
     pub was_stall: bool,
+}
+
+#[derive(Default)]
+struct RegulatorScratch {
+    track_ids: Vec<i64>,
+    track_boxes: Vec<([i32; 4], [i32; 4])>,
+    cost_mat: Vec<f64>,
+    pairs: Vec<(usize, usize)>,
+    crate_to_tid: Vec<Option<i64>>,
+    matched_cols: Vec<bool>,
+    hungarian: HungarianWorkspace,
+    ref_sort: Vec<f64>,
 }
 
 /// Exact port of `web_dashboard/app.py:CrateAccuracyRegulator`.
@@ -752,7 +859,9 @@ pub struct CrateAccuracyRegulator {
     ref_h_samples: VecDeque<f64>,
     pub ref_crate_w: Option<f64>,
     pub ref_crate_h: Option<f64>,
+    last_img_dims: Option<(usize, usize)>,
     roi_span_reject_streak: usize,
+    scratch: RegulatorScratch,
 }
 
 impl Default for CrateAccuracyRegulator {
@@ -778,7 +887,9 @@ impl CrateAccuracyRegulator {
             ref_h_samples: VecDeque::with_capacity(30),
             ref_crate_w: None,
             ref_crate_h: None,
+            last_img_dims: None,
             roi_span_reject_streak: 0,
+            scratch: RegulatorScratch::default(),
         }
     }
 
@@ -794,6 +905,7 @@ impl CrateAccuracyRegulator {
         self.ref_h_samples.clear();
         self.ref_crate_w = None;
         self.ref_crate_h = None;
+        self.last_img_dims = None;
         self.roi_span_reject_streak = 0;
     }
 
@@ -842,7 +954,9 @@ impl CrateAccuracyRegulator {
             last_seen_step,
             last_seen_at,
             entered_center_gate: tr.entered_center_gate,
+            is_stable_locked: tr.is_stable_locked,
             is_passed_locked: tr.is_passed_locked,
+            max_consecutive_roi_frames: tr.max_consecutive_roi_frames,
             locked_result: tr.locked_result.clone(),
             was_stall,
         }
@@ -853,18 +967,22 @@ impl CrateAccuracyRegulator {
     }
 
     pub fn get_predicted_crate_centers(&self) -> Vec<(i64, (f64, f64))> {
-        self.tracks
-            .iter()
-            .map(|(&tid, tr)| {
-                let c = if let Some(kf) = &tr.kf {
-                    let b = kf.get_bbox();
-                    ((b[0] + b[2]) as f64 / 2.0, (b[1] + b[3]) as f64 / 2.0)
-                } else {
-                    tr.center
-                };
-                (tid, c)
-            })
-            .collect()
+        let mut out = Vec::with_capacity(self.tracks.len());
+        self.fill_predicted_crate_centers(&mut out);
+        out
+    }
+
+    pub fn fill_predicted_crate_centers(&self, out: &mut Vec<(i64, (f64, f64))>) {
+        out.clear();
+        for (&tid, tr) in &self.tracks {
+            let c = if let Some(kf) = &tr.kf {
+                let b = kf.get_bbox();
+                ((b[0] + b[2]) as f64 / 2.0, (b[1] + b[3]) as f64 / 2.0)
+            } else {
+                tr.center
+            };
+            out.push((tid, c));
+        }
     }
 
     pub fn mark_logged(&mut self, track_id: Option<i64>) {
@@ -877,7 +995,7 @@ impl CrateAccuracyRegulator {
         }
     }
 
-    pub fn get_locked_and_dom_hints(&self) -> (Vec<[i32; 4]>, BTreeMap<(i32, i32), String>) {
+    pub fn get_locked_and_dom_hints(&self) -> LockedAndDomHints {
         let mut locked = Vec::new();
         let mut hints = BTreeMap::new();
         for tr in self.tracks.values() {
@@ -887,7 +1005,7 @@ impl CrateAccuracyRegulator {
             let b = tr.kf.as_ref().map(|k| k.get_bbox()).unwrap_or(tr.bbox);
             let cx = ((b[0] + b[2]) as f64 * 0.5) as i32;
             let cy = ((b[1] + b[3]) as f64 * 0.5) as i32;
-            if tr.is_passed_locked || tr.is_logged || tr.locked_result.is_some() {
+            if tr.is_passed_locked || tr.is_logged {
                 locked.push(b);
             }
             if let Some(lr) = &tr.locked_result
@@ -946,6 +1064,7 @@ impl CrateAccuracyRegulator {
             }
             if tr.is_passed_locked && tr.compensation_type == "TOLERANCE_PASS" {
                 tr.is_passed_locked = false;
+                tr.is_stable_locked = false;
                 tr.pass_confirm_frames = 0;
                 tr.locked_result = None;
             }
@@ -1366,7 +1485,9 @@ impl CrateAccuracyRegulator {
     pub fn is_track_qualified_for_exit(&self, track: &CrateTrackRecord, min_clean_frames: i64) -> bool {
         !track.is_logged
             && (track.entered_center_gate || track.is_passed_locked)
-            && (track.frames_in_roi >= min_clean_frames || track.is_passed_locked)
+            && (track.is_passed_locked
+                || (track.is_stable_locked
+                    && track.max_consecutive_roi_frames >= min_clean_frames))
             && track.locked_result.is_some()
     }
 
@@ -1490,6 +1611,9 @@ impl CrateAccuracyRegulator {
         belt_direction: &str,
         min_clean_frames: i64,
     ) -> Vec<ExitRecord> {
+        if img_w < 2 || img_h < 2 {
+            return Vec::new();
+        }
         let tids: Vec<i64> = self.tracks.keys().copied().collect();
         for tid in tids {
             let track = &self.tracks[&tid];
@@ -1559,13 +1683,53 @@ impl CrateAccuracyRegulator {
             return (in_band && !is_clipped && min_span_ok, is_clipped);
         }
 
-        let is_full_frame = is_explicit_box && bw >= 0.72 * fw && bh >= 0.72 * fh;
-        let in_band = cx >= 0.15 * fw && cx <= 0.85 * fw && cy >= 0.15 * fh && cy <= 0.85 * fh;
+        let is_full_frame = Self::is_full_frame_bbox(bbox, img_w, img_h, is_explicit_box);
         if is_full_frame {
+            let in_band = cx >= 0.15 * fw && cx <= 0.85 * fw && cy >= 0.15 * fh && cy <= 0.85 * fh;
             return (in_band, false);
         }
         let is_clipped = clipped_x || clipped_y;
-        (in_band && !is_clipped, is_clipped)
+        let in_band = cx >= roi_margin * fw
+            && cx <= (1.0 - roi_margin) * fw
+            && cy >= roi_margin * fh
+            && cy <= (1.0 - roi_margin) * fh;
+        let min_span_ok = is_explicit_box || (bw >= 0.25 * fw && bh >= 0.25 * fh);
+        (in_band && !is_clipped && min_span_ok, is_clipped)
+    }
+
+    fn is_full_frame_bbox(
+        bbox: [i32; 4],
+        img_w: usize,
+        img_h: usize,
+        is_explicit_box: bool,
+    ) -> bool {
+        if !is_explicit_box || img_w == 0 || img_h == 0 {
+            return false;
+        }
+        let bw = (bbox[2] - bbox[0]).max(1) as f64;
+        let bh = (bbox[3] - bbox[1]).max(1) as f64;
+        bw >= 0.72 * img_w as f64 && bh >= 0.72 * img_h as f64
+    }
+
+    fn is_in_physical_center_band(
+        &self,
+        cx: f64,
+        cy: f64,
+        bbox: [i32; 4],
+        is_explicit_box: bool,
+        img_w: usize,
+        img_h: usize,
+    ) -> bool {
+        let fw = img_w as f64;
+        let fh = img_h as f64;
+        if self.motion_axis == "horizontal" {
+            cx >= 0.26 * fw && cx <= 0.68 * fw
+        } else if self.motion_axis == "vertical" {
+            cy >= 0.26 * fh && cy <= 0.68 * fh
+        } else {
+            Self::is_full_frame_bbox(bbox, img_w, img_h, is_explicit_box)
+                || (cx >= 0.26 * fw && cx <= 0.68 * fw && cy >= 0.26 * fh && cy <= 0.68 * fh)
+        }
     }
 
     fn is_center_crate_rejected_only_by_ref(
@@ -1624,14 +1788,15 @@ impl CrateAccuracyRegulator {
     }
 
     pub fn compute_iou(a: [i32; 4], b: [i32; 4]) -> f64 {
-        let xa = a[0].max(b[0]);
-        let ya = a[1].max(b[1]);
-        let xb = a[2].min(b[2]);
-        let yb = a[3].min(b[3]);
-        let inter = (xb - xa).max(0) as i64 * (yb - ya).max(0) as i64;
-        let area_a = ((a[2] - a[0]) as i64 * (a[3] - a[1]) as i64).max(1);
-        let area_b = ((b[2] - b[0]) as i64 * (b[3] - b[1]) as i64).max(1);
-        inter as f64 / (area_a + area_b - inter) as f64
+        let xa = a[0].max(b[0]) as i64;
+        let ya = a[1].max(b[1]) as i64;
+        let xb = a[2].min(b[2]) as i64;
+        let yb = a[3].min(b[3]) as i64;
+        let inter = (xb - xa).max(0) * (yb - ya).max(0);
+        let area_a = ((a[2] as i64 - a[0] as i64).max(0) * (a[3] as i64 - a[1] as i64).max(0)).max(1);
+        let area_b = ((b[2] as i64 - b[0] as i64).max(0) * (b[3] as i64 - b[1] as i64).max(0)).max(1);
+        let union = (area_a + area_b - inter).max(1);
+        inter as f64 / union as f64
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1644,6 +1809,20 @@ impl CrateAccuracyRegulator {
         roi_margin: f64,
         error_correction_enabled: bool,
     ) -> (Vec<f64>, Vec<(f64, f64)>) {
+        if img_w < 2 || img_h < 2 {
+            return (Vec::new(), Vec::new());
+        }
+        if let Some((prev_w, prev_h)) = self.last_img_dims
+            && (prev_w, prev_h) != (img_w, img_h)
+        {
+            self.on_camera_reconnect_or_stall(prev_w, prev_h, "auto");
+            self.ref_w_samples.clear();
+            self.ref_h_samples.clear();
+            self.ref_crate_w = None;
+            self.ref_crate_h = None;
+            self.roi_span_reject_streak = 0;
+        }
+        self.last_img_dims = Some((img_w, img_h));
         if axis_hint == "horizontal" || axis_hint == "vertical" {
             self.motion_axis = axis_hint.to_string();
         }
@@ -1655,84 +1834,123 @@ impl CrateAccuracyRegulator {
                 && now_instant.duration_since(occ.last_seen_at).as_secs_f64() <= 15.0
         });
 
-        // Step 1: Kalman predict all active tracks
-        let track_ids: Vec<i64> = self.tracks.keys().copied().collect();
-        let mut predicted_boxes = BTreeMap::new();
-        for &tid in &track_ids {
-            let tr = self.tracks.get_mut(&tid).unwrap();
+        // Step 1: Kalman predict all active tracks into reusable contiguous scratch buffers.
+        self.scratch.track_ids.clear();
+        self.scratch.track_boxes.clear();
+        for (&tid, tr) in &mut self.tracks {
             let pred = if let Some(kf) = &mut tr.kf {
                 kf.predict()
             } else {
                 tr.bbox
             };
-            predicted_boxes.insert(tid, pred);
+            self.scratch.track_ids.push(tid);
+            self.scratch.track_boxes.push((pred, tr.bbox));
         }
 
-        // Step 2: Hungarian matching
-        let mut crate_to_tid = BTreeMap::new();
-        let mut matched_track_ids = std::collections::BTreeSet::new();
+        // Step 2: Exact Hungarian matching with zero per-frame matrix/map allocations.
+        let n_crates = segmented_crates.len();
+        let n_tracks = self.scratch.track_ids.len();
+        self.scratch.crate_to_tid.clear();
+        self.scratch.crate_to_tid.resize(n_crates, None);
+        self.scratch.matched_cols.clear();
+        self.scratch.matched_cols.resize(n_tracks, false);
 
-        if !segmented_crates.is_empty() && !track_ids.is_empty() {
-            let n_crates = segmented_crates.len();
-            let n_tracks = track_ids.len();
-            let mut cost_mat = vec![1e6f64; n_crates * n_tracks];
+        if n_crates > 0 && n_tracks > 0 {
+            self.scratch.cost_mat.clear();
+            self.scratch.cost_mat.resize(n_crates * n_tracks, 1e6);
 
             for (c_idx, cr) in segmented_crates.iter().enumerate() {
                 let c_box = cr.bbox;
                 let (cx, cy) = cr.center;
-                let c_diag = ((c_box[2] - c_box[0]) as f64)
-                    .hypot((c_box[3] - c_box[1]) as f64)
-                    .max(40.0);
+                if !cx.is_finite()
+                    || !cy.is_finite()
+                    || c_box[2] <= c_box[0]
+                    || c_box[3] <= c_box[1]
+                {
+                    continue;
+                }
+                let c_diag = ((c_box[2] as f64 - c_box[0] as f64)
+                    .hypot(c_box[3] as f64 - c_box[1] as f64))
+                .max(40.0);
+                if !c_diag.is_finite() {
+                    continue;
+                }
 
-                for (t_col, &tid) in track_ids.iter().enumerate() {
-                    let tr = &self.tracks[&tid];
-                    let pred_box = predicted_boxes[&tid];
-                    let pred_cx = (pred_box[0] + pred_box[2]) as f64 / 2.0;
-                    let pred_cy = (pred_box[1] + pred_box[3]) as f64 / 2.0;
+                let row_off = c_idx * n_tracks;
+                for (t_col, &(pred_box, tr_bbox)) in self.scratch.track_boxes.iter().enumerate() {
+                    let pred_cx = (pred_box[0] as f64 + pred_box[2] as f64) * 0.5;
+                    let pred_cy = (pred_box[1] as f64 + pred_box[3] as f64) * 0.5;
 
-                    let iou = Self::compute_iou(c_box, pred_box).max(Self::compute_iou(c_box, tr.bbox));
+                    let iou = Self::compute_iou(c_box, pred_box).max(Self::compute_iou(c_box, tr_bbox));
                     let dist = (cx - pred_cx).hypot(cy - pred_cy);
                     let norm_dist = dist / c_diag;
-                    if iou >= self.iou_thresh || norm_dist <= 0.45 {
-                        cost_mat[c_idx * n_tracks + t_col] = (1.0 - iou) + 0.5 * norm_dist.min(1.0);
+                    if iou.is_finite()
+                        && norm_dist.is_finite()
+                        && (iou >= self.iou_thresh || norm_dist <= 0.45)
+                    {
+                        let cost = (1.0 - iou) + 0.5 * norm_dist.min(1.0);
+                        if cost.is_finite() {
+                            self.scratch.cost_mat[row_off + t_col] = cost;
+                        }
                     }
                 }
             }
 
-            for (r, c) in linear_sum_assignment(n_crates, n_tracks, &cost_mat) {
-                if cost_mat[r * n_tracks + c] < 1e5 {
-                    let tid = track_ids[c];
-                    matched_track_ids.insert(tid);
-                    crate_to_tid.insert(r, tid);
+            if try_linear_sum_assignment_with_scratch(
+                n_crates,
+                n_tracks,
+                &self.scratch.cost_mat,
+                &mut self.scratch.hungarian,
+                &mut self.scratch.pairs,
+            )
+            .is_ok()
+            {
+                for &(r, c) in &self.scratch.pairs {
+                    if self.scratch.cost_mat[r * n_tracks + c] < 1e5 {
+                        self.scratch.matched_cols[c] = true;
+                        self.scratch.crate_to_tid[r] = Some(self.scratch.track_ids[c]);
+                    }
                 }
             }
         }
 
-        let mut displacements = Vec::new();
-        let mut vectors = Vec::new();
+        let mut displacements = Vec::with_capacity(n_crates);
+        let mut vectors = Vec::with_capacity(n_crates);
 
         for (c_idx, cr) in segmented_crates.iter_mut().enumerate() {
             let c_box = cr.bbox;
             let (cx, cy) = cr.center;
 
-            let tid = if let Some(&matched_tid) = crate_to_tid.get(&c_idx) {
+            let tid = if let Some(matched_tid) = self.scratch.crate_to_tid[c_idx] {
                 let tr = self.tracks.get_mut(&matched_tid).unwrap();
                 let gap = (tr.frames_since_seen + 1).max(1) as f64;
-                let raw_dx = (cx - tr.center.0) / gap;
-                let raw_dy = (cy - tr.center.1) / gap;
+                let raw_dx = if cx.is_finite() && tr.center.0.is_finite() {
+                    (cx - tr.center.0) / gap
+                } else {
+                    0.0
+                };
+                let raw_dy = if cy.is_finite() && tr.center.1.is_finite() {
+                    (cy - tr.center.1) / gap
+                } else {
+                    0.0
+                };
                 let disp = raw_dx.hypot(raw_dy);
-                displacements.push(disp);
-                vectors.push((raw_dx, raw_dy));
+                if disp.is_finite() {
+                    displacements.push(disp);
+                    vectors.push((raw_dx, raw_dy));
+                }
 
-                if let Some(kf) = &mut tr.kf {
-                    kf.update(c_box);
-                    tr.velocity = kf.velocity();
-                } else if tr.frames_seen >= 1 {
-                    let alpha = 0.45;
-                    tr.velocity = (
-                        alpha * raw_dx + (1.0 - alpha) * tr.velocity.0,
-                        alpha * raw_dy + (1.0 - alpha) * tr.velocity.1,
-                    );
+                if c_box[2] > c_box[0] && c_box[3] > c_box[1] {
+                    if let Some(kf) = &mut tr.kf {
+                        kf.update(c_box);
+                        tr.velocity = kf.velocity();
+                    } else if tr.frames_seen >= 1 {
+                        let alpha = 0.45;
+                        tr.velocity = (
+                            alpha * raw_dx + (1.0 - alpha) * tr.velocity.0,
+                            alpha * raw_dy + (1.0 - alpha) * tr.velocity.1,
+                        );
+                    }
                 }
 
                 if axis_hint == "auto" && disp >= 1.5 {
@@ -1796,13 +2014,14 @@ impl CrateAccuracyRegulator {
                 {
                     new_tr.is_logged = true;
                     new_tr.entered_center_gate = occ.entered_center_gate;
+                    new_tr.is_stable_locked = occ.is_stable_locked;
                     new_tr.is_passed_locked = occ.is_passed_locked;
+                    new_tr.max_consecutive_roi_frames = occ.max_consecutive_roi_frames;
                     new_tr.locked_result = occ.locked_result;
                     new_tr.entry_center = Some(occ.entry_center);
                     new_tr.velocity = occ.velocity;
                 }
                 self.tracks.insert(new_tid, new_tr);
-                matched_track_ids.insert(new_tid);
                 new_tid
             };
 
@@ -1816,13 +2035,17 @@ impl CrateAccuracyRegulator {
             );
 
             let raw_pkt_count = cr.total_optical_packets;
-            let weighted_variants: BTreeMap<String, f64> = if !cr.weighted_variants.is_empty() {
-                cr.weighted_variants.clone()
-            } else {
-                cr.variant_counts.iter().map(|(k, &v)| (k.clone(), v as f64)).collect()
-            };
+            let in_center_band_for_crate = self.is_in_physical_center_band(
+                cx,
+                cy,
+                roi_box,
+                cr.is_explicit_box,
+                img_w,
+                img_h,
+            );
 
-            // Pre-compute consensus if needed (borrow checker separation)
+            // Pre-compute consensus if needed (borrow checker separation).
+            // Once pass-locked with a locked_result, skip redundant weighted_variant clones.
             {
                 let current_axis = MotionAxis::from_str(&self.motion_axis);
                 let tr = self.tracks.get_mut(&tid).unwrap();
@@ -1831,11 +2054,25 @@ impl CrateAccuracyRegulator {
                 push_bounded(&mut tr.raw_history, raw_pkt_count, 15);
                 tr.raw_optical_packets = raw_pkt_count;
 
+                let is_locked_complete = tr.is_passed_locked && tr.locked_result.is_some();
                 if in_roi {
                     tr.frames_in_roi += 1;
                     tr.consecutive_roi_frames += 1;
-                    if !(tr.is_passed_locked && tr.locked_result.is_some()) {
-                        push_bounded(&mut tr.variant_history, weighted_variants.clone(), 15);
+                    tr.max_consecutive_roi_frames =
+                        tr.max_consecutive_roi_frames.max(tr.consecutive_roi_frames);
+                    if !is_locked_complete {
+                        let weighted_variants: BTreeMap<String, f64> =
+                            if !cr.weighted_variants.is_empty() {
+                                cr.weighted_variants.clone()
+                            } else {
+                                cr.variant_counts
+                                    .iter()
+                                    .map(|(k, &v)| (k.clone(), v as f64))
+                                    .collect()
+                            };
+                        if tr.roi_observations.is_empty() {
+                            push_bounded(&mut tr.variant_history, weighted_variants.clone(), 15);
+                        }
                         push_bounded(&mut tr.roi_history, raw_pkt_count, ROI_RING_CAPACITY);
                         let conf_sum = weighted_variants.values().sum();
                         let obs = RoiObservation {
@@ -1848,8 +2085,6 @@ impl CrateAccuracyRegulator {
                         };
                         tr.consensus_acc
                             .push_observation(&mut tr.roi_observations, obs, current_axis);
-                    } else {
-                        push_bounded(&mut tr.variant_history, weighted_variants, 15);
                     }
 
                     let bw_c = (roi_box[2] - roi_box[0]).max(1) as f64;
@@ -1879,33 +2114,45 @@ impl CrateAccuracyRegulator {
                         push_bounded(&mut self.ref_w_samples, bw_c, 30);
                         push_bounded(&mut self.ref_h_samples, bh_c, 30);
                         if self.ref_w_samples.len() >= 3 {
-                            let mut ws: Vec<f64> = self.ref_w_samples.iter().copied().collect();
-                            let mut hs: Vec<f64> = self.ref_h_samples.iter().copied().collect();
-                            self.ref_crate_w = Some(median_f64(&mut ws));
-                            self.ref_crate_h = Some(median_f64(&mut hs));
+                            self.scratch.ref_sort.clear();
+                            self.scratch
+                                .ref_sort
+                                .extend(self.ref_w_samples.iter().copied());
+                            self.ref_crate_w = Some(median_f64(&mut self.scratch.ref_sort));
+                            self.scratch.ref_sort.clear();
+                            self.scratch
+                                .ref_sort
+                                .extend(self.ref_h_samples.iter().copied());
+                            self.ref_crate_h = Some(median_f64(&mut self.scratch.ref_sort));
                         }
                     }
                     self.roi_span_reject_streak = 0;
                     // Only geometry may establish center-gate entry.
-                    let in_center_band = if self.motion_axis == "horizontal" {
-                        cx >= 0.26 * img_w as f64 && cx <= 0.68 * img_w as f64
-                    } else if self.motion_axis == "vertical" {
-                        cy >= 0.26 * img_h as f64 && cy <= 0.68 * img_h as f64
-                    } else {
-                        true
-                    };
-                    if in_center_band && tr.consecutive_roi_frames >= 3 {
+                    if in_center_band_for_crate && tr.consecutive_roi_frames >= 3 {
                         tr.entered_center_gate = true;
                     }
                 } else {
-                    push_bounded(&mut tr.variant_history, weighted_variants, 15);
+                    if !is_locked_complete && tr.roi_observations.is_empty() {
+                        let weighted_variants: BTreeMap<String, f64> =
+                            if !cr.weighted_variants.is_empty() {
+                                cr.weighted_variants.clone()
+                            } else {
+                                cr.variant_counts
+                                    .iter()
+                                    .map(|(k, &v)| (k.clone(), v as f64))
+                                    .collect()
+                            };
+                        push_bounded(&mut tr.variant_history, weighted_variants, 15);
+                    }
                     tr.consecutive_roi_frames = 0;
                     if !tr.entered_center_gate && !tr.is_passed_locked {
                         tr.frames_in_roi = 0;
+                        tr.max_consecutive_roi_frames = 0;
+                        tr.is_stable_locked = false;
                         tr.roi_history.clear();
                         tr.roi_variant_history.clear();
                         tr.roi_observations.clear();
-                        tr.consensus_acc.clear(current_axis);
+                        tr.consensus_acc.clear(current_axis, &tr.roi_observations);
                         tr.locked_result = None;
                         tr.pass_confirm_frames = 0;
                         tr.best_snapshot_frame = None;
@@ -1944,7 +2191,7 @@ impl CrateAccuracyRegulator {
             if is_passed_locked_with_result {
                 let is_strict_pass_lock = self.tracks[&tid].is_passed_locked;
                 let tr = self.tracks.get_mut(&tid).unwrap();
-                let lr = tr.locked_result.as_ref().unwrap().clone();
+                let lr = tr.locked_result.as_ref().unwrap();
                 if is_strict_pass_lock {
                     tr.raw_optical_packets = lr.raw_optical_packets;
                 }
@@ -1952,12 +2199,16 @@ impl CrateAccuracyRegulator {
                 tr.verified_packets = lr.verified_packets;
                 tr.expected_packets = lr.expected_packets;
                 tr.is_compensated = lr.is_compensated;
-                tr.compensation_type = lr.compensation_type;
-                tr.regulation_note = lr.regulation_note;
+                tr.compensation_type.clone_from(&lr.compensation_type);
+                tr.regulation_note.clone_from(&lr.regulation_note);
                 tr.regulation_confidence = lr.regulation_confidence;
                 cr.is_scanning = false;
-                cr.dominant_id = lr.dominant_id;
-                cr.variant_counts = lr.variant_counts;
+                if cr.dominant_id != lr.dominant_id {
+                    cr.dominant_id.clone_from(&lr.dominant_id);
+                }
+                if cr.variant_counts != lr.variant_counts {
+                    cr.variant_counts.clone_from(&lr.variant_counts);
+                }
             } else if has_roi_obs && (in_roi || !has_locked_result) {
                 let fallback_dom = if cr.dominant_id.is_empty() {
                     "blue_500"
@@ -2004,7 +2255,7 @@ impl CrateAccuracyRegulator {
                 }
 
                 let lock_ready = tr.entered_center_gate
-                    && (tr.consecutive_roi_frames >= 6 || tr.frames_in_roi >= 6);
+                    && (tr.consecutive_roi_frames >= 6 || tr.is_stable_locked);
                 let pass_lock_ready = in_roi
                     && tr.entered_center_gate
                     && consensus.dominant_id != "empty_crate"
@@ -2032,6 +2283,9 @@ impl CrateAccuracyRegulator {
                             variant_counts: consensus.variant_counts.clone(),
                         });
                     }
+                    if lock_ready {
+                        tr.is_stable_locked = true;
+                    }
                     if pass_lock_ready {
                         tr.is_passed_locked = true;
                     }
@@ -2051,7 +2305,7 @@ impl CrateAccuracyRegulator {
                 tr.regulation_note = lr.regulation_note;
                 tr.regulation_confidence = lr.regulation_confidence;
                 cr.is_scanning = false;
-                cr.dominant_id = lr.dominant_id;
+                cr.dominant_id.clone_from(&lr.dominant_id);
                 cr.variant_counts = lr.variant_counts;
             } else {
                 let tr = self.tracks.get_mut(&tid).unwrap();
@@ -2102,8 +2356,8 @@ impl CrateAccuracyRegulator {
             cr.verified_packets = tr.verified_packets;
             cr.expected_packets = tr.expected_packets;
             cr.is_compensated = tr.is_compensated;
-            cr.compensation_type = tr.compensation_type.clone();
-            cr.regulation_note = tr.regulation_note.clone();
+            cr.compensation_type.clone_from(&tr.compensation_type);
+            cr.regulation_note.clone_from(&tr.regulation_note);
             cr.regulation_confidence = tr.regulation_confidence;
             cr.frames_seen = tr.frames_seen;
             cr.frames_in_roi = tr.frames_in_roi;
@@ -2113,23 +2367,16 @@ impl CrateAccuracyRegulator {
             cr.is_passed_locked = tr.is_passed_locked;
             cr.velocity = tr.velocity;
 
-            if self.motion_axis == "horizontal" {
-                let in_band = cx >= 0.26 * img_w as f64 && cx <= 0.68 * img_w as f64;
-                let exiting_with_lock = !tr.in_roi && tr.entered_center_gate && tr.locked_result.is_some();
-                cr.in_center_gate = (in_band && tr.in_roi && tr.consecutive_roi_frames >= 3) || exiting_with_lock;
-            } else if self.motion_axis == "vertical" {
-                let in_band = cy >= 0.26 * img_h as f64 && cy <= 0.68 * img_h as f64;
-                let exiting_with_lock = !tr.in_roi && tr.entered_center_gate && tr.locked_result.is_some();
-                cr.in_center_gate = (in_band && tr.in_roi && tr.consecutive_roi_frames >= 3) || exiting_with_lock;
-            } else {
-                cr.in_center_gate = tr.in_roi && tr.consecutive_roi_frames >= 3;
-            }
+            let exiting_with_lock = !tr.in_roi && tr.entered_center_gate && tr.locked_result.is_some();
+            cr.in_center_gate =
+                (in_center_band_for_crate && tr.in_roi && tr.consecutive_roi_frames >= 3)
+                    || exiting_with_lock;
         }
 
-        // Age unmatched tracks and prune disappeared tracks
-        let all_tids: Vec<i64> = self.tracks.keys().copied().collect();
-        for tid in all_tids {
-            if !matched_track_ids.contains(&tid) {
+        // Age unmatched tracks and prune disappeared tracks using O(1) matched_cols flags.
+        for t_col in 0..n_tracks {
+            if !self.scratch.matched_cols[t_col] {
+                let tid = self.scratch.track_ids[t_col];
                 let mut should_delete = false;
                 let mut exit_to_add = None;
                 {
@@ -2139,10 +2386,13 @@ impl CrateAccuracyRegulator {
                     tr.consecutive_roi_frames = 0;
                     if !tr.entered_center_gate && !tr.is_passed_locked {
                         tr.frames_in_roi = 0;
+                        tr.max_consecutive_roi_frames = 0;
+                        tr.is_stable_locked = false;
                         tr.roi_history.clear();
                         tr.roi_variant_history.clear();
                         tr.roi_observations.clear();
-                        tr.consensus_acc.clear(MotionAxis::from_str(&self.motion_axis));
+                        tr.consensus_acc
+                            .clear(MotionAxis::from_str(&self.motion_axis), &tr.roi_observations);
                         tr.locked_result = None;
                         tr.pass_confirm_frames = 0;
                         tr.best_snapshot_frame = None;
@@ -2318,10 +2568,13 @@ mod tests {
         reg.tracks.insert(5, stale);
 
         let (locked, hints) = reg.get_locked_and_dom_hints();
-        assert_eq!(locked.len(), 3, "expected pass-locked, defect-locked, and logged tracks");
+        assert_eq!(locked.len(), 2, "expected only pass-locked and logged tracks in locked skip list");
         assert!(locked.contains(&[420, 200, 720, 500]));
-        assert!(locked.contains(&[440, 200, 740, 500]));
         assert!(locked.contains(&[460, 200, 760, 500]));
+        assert!(
+            !locked.contains(&[440, 200, 740, 500]),
+            "un-passed stabilized defect track must remain eligible for Pass-2 occlusion recovery"
+        );
         assert!(!locked.contains(&[400, 200, 700, 500]), "active un-locked track must remain eligible");
         assert!(!locked.contains(&[480, 200, 780, 500]), "stale track must be omitted");
 
@@ -2384,11 +2637,14 @@ mod tests {
             );
         }
 
-        // Frame 6 inside ROI center gate: locked_result stabilizes -> track is now exported.
+        // Frame 6 inside ROI center gate: consensus stabilizes, while remaining un-passed and
+        // therefore eligible for Pass-2 occlusion recovery (never exported as pass-locked).
         let mut crates = vec![make_defect_crate(460)];
         reg.update_and_regulate(&mut crates, 1280, 720, "horizontal", 0.20, true);
-        let (locked, _) = reg.get_locked_and_dom_hints();
-        assert_eq!(locked.len(), 1, "frame 6: stabilized locked-defect track must be exported");
+        let (locked, hints) = reg.get_locked_and_dom_hints();
+        assert!(reg.tracks[&1].is_stable_locked, "frame 6: defect track must lock consensus");
+        assert!(locked.is_empty(), "frame 6: un-passed defect track must stay eligible for Pass-2 recovery");
+        assert_eq!(hints.values().next().map(String::as_str), Some("blue_500"));
         assert!(!crates[0].is_passed_locked, "defect track should not be pass-locked");
     }
 }

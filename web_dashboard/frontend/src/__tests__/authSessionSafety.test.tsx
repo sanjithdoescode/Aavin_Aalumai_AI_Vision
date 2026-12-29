@@ -1,0 +1,281 @@
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
+import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
+import { App } from '../App';
+
+class MockEventSource {
+  static instances: MockEventSource[] = [];
+  onopen: ((ev: Event) => void) | null = null;
+  onerror: ((ev: Event) => void) | null = null;
+  addEventListener() {}
+  removeEventListener() {}
+  close() {}
+  constructor(_url: string) {
+    MockEventSource.instances.push(this);
+  }
+}
+
+function makeStats() {
+  return {
+    shift_start: '2026-12-28 06:00:00',
+    server_time: '2026-12-28 08:00:00',
+    total_crates: 1,
+    passed_crates: 1,
+    defect_crates: 0,
+    pass_rate_pct: 100,
+    total_packets: 24,
+    total_liters: 12,
+    total_value_rs: 624,
+    crate_variant_counts: {},
+    variant_counts: {},
+    model_mode: 'TensorRT FP16',
+    gpu_vram_mb: 1000,
+    gpu_total_mb: 8192,
+    gpu_name: 'RTX 4060',
+    camera_index: '0',
+    confidence_threshold: 0.4,
+    auto_log_enabled: true,
+    strict_counting: false,
+    error_correction_enabled: true,
+    effective_error_correction: true,
+    ready: true,
+    counting_active: true,
+    persistence_ok: true,
+    journal_blocked: false,
+    journal_paused: false,
+    pending_inspections: 0,
+    quarantined_outbox_count: 0,
+    unresolved_exits: 0,
+    app_version: '2.0.0',
+    current_frame: {
+      has_crate: false,
+      conveyor_state: 'MOVING',
+      pipeline_status: 'LIVE',
+      decode_mode: 'NVDEC',
+      fps: 30,
+      capture_fps: 30,
+      inference_fps: 30,
+      encode_fps: 30,
+      stream_fps: 25,
+      latency_ms: 10,
+      frame_age_ms: 10,
+      is_stalled: false,
+      stream_subscribers: 1,
+      breakdown: {},
+    },
+  };
+}
+
+function makeDiagnostics() {
+  return {
+    gstreamer_caps: { nvh265dec: true },
+    gstreamer_logs: ['pipeline active'],
+    gpu_vram_mb: 1200,
+    gpu_total_mb: 8192,
+    gpu_name: 'RTX 4060',
+    model_mode: 'TensorRT FP16',
+    camera_source: '0',
+    active_source_label: 'Camera 0',
+    pipeline_status: 'LIVE',
+    decode_mode: 'NVDEC',
+    stream_subscribers: 1,
+    app_version: '2.0.0',
+  };
+}
+
+describe('BUG-22 auth session and passive diagnostics safety', () => {
+  beforeEach(() => {
+    MockEventSource.instances = [];
+    vi.stubGlobal('EventSource', MockEventSource);
+    vi.stubGlobal('matchMedia', vi.fn().mockImplementation((query: string) => ({
+      matches: false,
+      media: query,
+      onchange: null,
+      addListener: vi.fn(),
+      removeListener: vi.fn(),
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+      dispatchEvent: vi.fn(),
+    })));
+    vi.stubGlobal('ResizeObserver', class {
+      observe() {}
+      unobserve() {}
+      disconnect() {}
+    });
+    Object.defineProperty(SVGElement.prototype, 'getTotalLength', {
+      configurable: true,
+      value: () => 100,
+    });
+    Object.defineProperty(SVGElement.prototype, 'getPointAtLength', {
+      configurable: true,
+      value: (len: number) => ({ x: 0, y: len }),
+    });
+  });
+
+  afterEach(() => {
+    cleanup();
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+    window.history.pushState(null, '', '/');
+  });
+
+  it('does not open login dialog on passive /settings diagnostics 401 or after clicking Lock', async () => {
+    let authed = false;
+    let diagCallsWhileLocked = 0;
+
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes('/api/auth/status')) {
+        return new Response(JSON.stringify({ authenticated: authed, auth_required: true }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      if (url.includes('/api/auth/login')) {
+        authed = true;
+        return new Response(JSON.stringify({ success: true, authenticated: true }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      if (url.includes('/api/auth/logout')) {
+        authed = false;
+        return new Response(JSON.stringify({ success: true, authenticated: false }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      if (url.includes('/api/v1/diagnostics')) {
+        if (!authed) {
+          diagCallsWhileLocked++;
+          return new Response(JSON.stringify({ success: false, error: 'Unauthorized' }), {
+            status: 401,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }
+        return new Response(JSON.stringify(makeDiagnostics()), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      if (url.includes('/api/crates') || url.includes('/api/alerts') || url.includes('/api/cameras')) {
+        return new Response(JSON.stringify([]), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      return new Response(JSON.stringify(makeStats()), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }));
+
+    window.history.pushState(null, '', '/settings');
+    await act(async () => {
+      render(<App />);
+    });
+    await screen.findByRole('heading', { name: /Pipeline diagnostics/i });
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 60));
+    });
+
+    // Passive 401 on initial /settings load must NOT open the Operator Sign-In modal.
+    expect(diagCallsWhileLocked).toBeGreaterThanOrEqual(1);
+    expect(screen.queryByRole('dialog')).toBeNull();
+    expect(screen.getByRole('button', { name: /Unlock operator controls/i })).toBeTruthy();
+
+    // Operator explicitly clicks Unlock and signs in.
+    fireEvent.click(screen.getByRole('button', { name: /Unlock operator controls/i }));
+    expect(screen.getByRole('dialog')).toBeTruthy();
+    fireEvent.change(screen.getByLabelText(/Operator Token/i), { target: { value: 'secret-token' } });
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: /^Unlock$/i }));
+      await new Promise((r) => setTimeout(r, 60));
+    });
+
+    expect(screen.queryByRole('dialog')).toBeNull();
+    expect(screen.getByRole('button', { name: /Lock operator session/i })).toBeTruthy();
+
+    // Locking the session while on /settings must clear diagnostics and NOT re-fetch 401 or reopen login!
+    const diagCallsBeforeLock = diagCallsWhileLocked;
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: /Lock operator session/i }));
+      await new Promise((r) => setTimeout(r, 60));
+    });
+
+    expect(screen.queryByRole('dialog')).toBeNull();
+    expect(screen.getByRole('button', { name: /Unlock operator controls/i })).toBeTruthy();
+    expect(diagCallsWhileLocked).toBe(diagCallsBeforeLock);
+
+    // A stale 401 arriving after a login must NOT reopen the modal.
+    fireEvent.click(screen.getByRole('button', { name: /Unlock operator controls/i }));
+    fireEvent.change(screen.getByLabelText(/Operator Token/i), { target: { value: 'secret-token' } });
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: /^Unlock$/i }));
+      await new Promise((r) => setTimeout(r, 40));
+    });
+    await act(async () => {
+      window.dispatchEvent(new CustomEvent('aavin-auth-required', { detail: { generation: 0 } }));
+    });
+    expect(screen.queryByRole('dialog')).toBeNull();
+    expect(screen.getByRole('button', { name: /Lock operator session/i })).toBeTruthy();
+  });
+
+  it('ignores stale /api/auth/status resolution that arrives after loginOperator completes', async () => {
+    let resolveAuthStatus!: (value: Response) => void;
+    const authStatusPromise = new Promise<Response>((resolve) => {
+      resolveAuthStatus = resolve;
+    });
+
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes('/api/auth/status')) {
+        return authStatusPromise;
+      }
+      if (url.includes('/api/auth/login')) {
+        return new Response(JSON.stringify({ success: true, authenticated: true }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      if (url.includes('/api/crates') || url.includes('/api/alerts') || url.includes('/api/cameras')) {
+        return new Response(JSON.stringify([]), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      return new Response(JSON.stringify(makeStats()), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }));
+
+    window.history.pushState(null, '', '/');
+    await act(async () => {
+      render(<App />);
+    });
+
+    // User unlocks before slow initial /api/auth/status returns
+    fireEvent.click(screen.getByRole('button', { name: /Unlock operator controls/i }));
+    fireEvent.change(screen.getByLabelText(/Operator Token/i), { target: { value: 'secret-token' } });
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: /^Unlock$/i }));
+      await new Promise((r) => setTimeout(r, 40));
+    });
+    expect(screen.getByRole('button', { name: /Lock operator session/i })).toBeTruthy();
+
+    // Now the stale initial status response resolves with authenticated=false
+    await act(async () => {
+      resolveAuthStatus(
+        new Response(JSON.stringify({ authenticated: false, auth_required: true }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        }),
+      );
+      await new Promise((r) => setTimeout(r, 40));
+    });
+
+    // Must remain authenticated (Lock button visible, modal closed)
+    expect(screen.getByRole('button', { name: /Lock operator session/i })).toBeTruthy();
+    expect(screen.queryByRole('dialog')).toBeNull();
+  });
+});

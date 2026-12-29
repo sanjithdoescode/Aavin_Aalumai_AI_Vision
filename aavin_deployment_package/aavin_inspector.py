@@ -12,6 +12,7 @@ from __future__ import annotations
 import argparse
 import csv
 from datetime import datetime
+import math
 from pathlib import Path
 import sys
 import time
@@ -48,18 +49,18 @@ CLASS_NAMES = [
     "Yellow_Packet",
 ]
 
-# Standard Crate Capacity Rules (12L standard)
+CRATE_CONTAINER_CLASSES = {"Blue_Crater", "Orange_Crater"}
+
+# Standard Crate Capacity Rules (12L standard; containers excluded)
 CRATE_RULES = {
     "Purple_Packet": 24,       # 24 * 0.5L = 12L
     "Purple_Packet_200": 60,   # 60 * 0.2L = 12L
     "Yellow_Packet": 24,       # 24 * 0.5L = 12L
     "Red_Packet_500": 24,      # 24 * 0.5L = 12L
     "Red_Packet": 12,          # 12 * 1.0L = 12L
-    "Blue_Crater": 1,
-    "Orange_Crater": 1,
 }
 
-# Color palette for visualization (BGR for OpenCV)
+    # Color palette for visualization (BGR for OpenCV)
 CLASS_COLORS = {
     "Blue_Crater": (255, 120, 0),       # Blue Container
     "Orange_Crater": (0, 140, 255),     # Orange Container
@@ -69,6 +70,32 @@ CLASS_COLORS = {
     "Red_Packet_500": (0, 140, 255),    # Red 500ml
     "Yellow_Packet": (20, 210, 240),    # Gold 500ml
 }
+
+
+def resolve_crate_capacity(dominant_sku: str, raw_count: int) -> Tuple[int, int, bool, str]:
+    """
+    Crate capacity resolver.
+    For 200ml packets (Purple_Packet_200), once detected (>0), automatically counts as 60 packets (standard multi-layer crate).
+    For all other SKUs, reports exact optical detections.
+    """
+    expected = CRATE_RULES.get(dominant_sku, 24)
+
+    # 200ml multi-layer stacking: automatically count as 60 packets once detected
+    if dominant_sku == "Purple_Packet_200":
+        expected = 60
+        if raw_count > 0:
+            is_comp = (raw_count != 60)
+            note = f"Layer Stack: {raw_count} visible -> 60 Packets (Full Crate)" if is_comp else "Exact 60 Packets (Full Crate)"
+            return 60, expected, is_comp, note
+        else:
+            return 0, expected, False, "Empty 200ml Crate (0 Packets)"
+
+    if raw_count == expected:
+        return raw_count, expected, False, f"Exact {expected} Packets"
+    elif raw_count > expected:
+        return raw_count, expected, False, f"Overfilled (+{raw_count - expected} extra pkts)"
+    else:
+        return raw_count, expected, False, f"Underfilled (-{expected - raw_count} missing pkts)"
 
 
 def bilinear_resize_half_pixel(src: np.ndarray, out_h: int, out_w: int) -> np.ndarray:
@@ -221,6 +248,63 @@ class AavinPacketDetector:
         return boxes_xyxy, kept_scores, kept_classes
 
 
+def _point_in_box(cx: float, cy: float, box: tuple[float, float, float, float], pad: float = 18.0) -> bool:
+    x1, y1, x2, y2 = box
+    return (x1 - pad) <= cx <= (x2 + pad) and (y1 - pad) <= cy <= (y2 + pad)
+
+
+def evaluate_crate_detections(
+    boxes: np.ndarray,
+    scores: np.ndarray,
+    classes: np.ndarray,
+    img_w: int,
+    img_h: int,
+) -> Tuple[dict[str, int], str, int, int, bool, str]:
+    """Evaluate packet counts excluding crate container classes and isolating the active crate."""
+    crate_boxes: list[tuple[float, float, float, float]] = []
+    packet_items: list[tuple[str, float, float]] = []
+
+    for box, _score, cls_id in zip(boxes, scores, classes):
+        vals = [float(v) for v in box]
+        if not all(math.isfinite(v) for v in vals):
+            continue
+        x1, y1, x2, y2 = vals
+        if x2 <= x1 or y2 <= y1:
+            continue
+        idx = int(cls_id)
+        cls_name = CLASS_NAMES[idx] if 0 <= idx < len(CLASS_NAMES) else f"ID_{idx}"
+        if cls_name in CRATE_CONTAINER_CLASSES:
+            crate_boxes.append((x1, y1, x2, y2))
+        else:
+            packet_items.append((cls_name, (x1 + x2) * 0.5, (y1 + y2) * 0.5))
+
+    counts: dict[str, int] = {}
+    if crate_boxes:
+        cx_mid, cy_mid = img_w * 0.5, img_h * 0.5
+        primary_crate = min(
+            crate_boxes,
+            key=lambda b: math.hypot(((b[0] + b[2]) * 0.5) - cx_mid, ((b[1] + b[3]) * 0.5) - cy_mid),
+        )
+        for cls_name, px, py in packet_items:
+            if _point_in_box(px, py, primary_crate):
+                counts[cls_name] = counts.get(cls_name, 0) + 1
+    else:
+        for cls_name, _px, _py in packet_items:
+            counts[cls_name] = counts.get(cls_name, 0) + 1
+
+    total_count = sum(counts.values())
+    if counts:
+        dominant_sku = max(counts.items(), key=lambda x: x[1])[0]
+        verified_count, expected, is_comp, note = resolve_crate_capacity(dominant_sku, total_count)
+    elif crate_boxes:
+        dominant_sku = "Empty_Crate"
+        verified_count, expected, is_comp, note = 0, 24, False, "Empty Crate (0 Packets)"
+    else:
+        dominant_sku = "Unknown"
+        verified_count, expected, is_comp, note = resolve_crate_capacity(dominant_sku, 0)
+    return counts, dominant_sku, verified_count, expected, is_comp, note
+
+
 def annotate_frame(
     cv_frame: np.ndarray,
     boxes: np.ndarray,
@@ -233,43 +317,48 @@ def annotate_frame(
 ) -> Tuple[np.ndarray, dict[str, int], str]:
     """Draw bounding boxes, counts, and crate verification banner."""
     h, w = cv_frame.shape[:2]
-    counts: dict[str, int] = {}
 
     for box, score, cls_id in zip(boxes, scores, classes):
-        cls_name = CLASS_NAMES[cls_id] if 0 <= cls_id < len(CLASS_NAMES) else f"ID_{cls_id}"
-        counts[cls_name] = counts.get(cls_name, 0) + 1
-        x1, y1, x2, y2 = [int(v) for v in box]
+        vals = [float(v) for v in box]
+        if not all(math.isfinite(v) for v in vals):
+            continue
+        x1, y1, x2, y2 = [int(round(v)) for v in vals]
+        if x2 <= x1 or y2 <= y1:
+            continue
+        sc = float(score)
+        if not math.isfinite(sc):
+            sc = 0.0
+        idx = int(cls_id)
+        cls_name = CLASS_NAMES[idx] if 0 <= idx < len(CLASS_NAMES) else f"ID_{idx}"
         color = CLASS_COLORS.get(cls_name, (0, 255, 0))
 
         # Box
         cv2.rectangle(cv_frame, (x1, y1), (x2, y2), color, 2)
 
         # Mini label
-        label = f"{cls_name.replace('_Packet', '')} {score:.2f}"
+        label = f"{cls_name.replace('_Packet', '')} {sc:.2f}"
         (tw, th), _ = cv2.getTextSize(label, cv2.FONT_HERSHEY_SIMPLEX, 0.45, 1)
-        cv2.rectangle(cv_frame, (x1, y1 - th - 6), (x1 + tw + 4, y1), color, -1)
-        cv2.putText(cv_frame, label, (x1 + 2, y1 - 4), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (255, 255, 255), 1, cv2.LINE_AA)
+        cv2.rectangle(cv_frame, (x1, max(0, y1 - th - 6)), (x1 + tw + 4, y1), color, -1)
+        cv2.putText(cv_frame, label, (x1 + 2, max(th + 2, y1 - 4)), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (255, 255, 255), 1, cv2.LINE_AA)
 
-    total_count = sum(counts.values())
+    counts, dominant_sku, verified_count, expected, _is_comp, note = evaluate_crate_detections(
+        boxes, scores, classes, w, h
+    )
 
-    # Determine dominant SKU and verify against crate rules
-    dominant_sku = max(counts.items(), key=lambda x: x[1])[0] if counts else "Unknown"
-    expected = CRATE_RULES.get(dominant_sku, 40)
-
-    if total_count == expected:
-        verdict = "PASSED"
+    if verified_count == expected:
+        verdict = f"PASSED ({verified_count}/{expected})"
         banner_bg = (20, 160, 20)  # Green
-    elif total_count < expected:
-        verdict = f"UNDERFILLED ({total_count}/{expected})"
+    elif verified_count < expected:
+        verdict = f"UNDERFILLED ({verified_count}/{expected})"
         banner_bg = (20, 20, 200)  # Red
     else:
-        verdict = f"OVERFILLED ({total_count}/{expected})"
+        verdict = f"OVERFILLED ({verified_count}/{expected})"
         banner_bg = (0, 140, 255)  # Orange
 
     # Header Banner
     cv2.rectangle(cv_frame, (0, 0), (w, 55), banner_bg, -1)
-    status_text = f"CRATE VERDICT: {verdict} | SKU: {dominant_sku} | Total: {total_count}"
-    cv2.putText(cv_frame, status_text, (15, 26), cv2.FONT_HERSHEY_SIMPLEX, 0.75, (255, 255, 255), 2, cv2.LINE_AA)
+    status_text = f"CRATE VERDICT: {verdict} | SKU: {dominant_sku} | {note}"
+    cv2.putText(cv_frame, status_text, (15, 26), cv2.FONT_HERSHEY_SIMPLEX, 0.65, (255, 255, 255), 2, cv2.LINE_AA)
 
     # Sub-text with breakdown and FPS/latency
     breakdown_text = "  |  ".join(f"{k}: {v}" for k, v in counts.items()) or "No packets detected"

@@ -44,6 +44,7 @@ impl Default for RtspConfig {
 
 /// Native in-process `gstreamer-rs` RTSP reader using `rtspsrc` (TCP + SHA-256 Digest)
 /// + `nvh265dec` / `nvh264dec` zero-copy `GstCudaMemory` output.
+///
 /// Features a 4 s frame-age watchdog, bounded 100-line diagnostic log ring, and 1.5 s reconnect.
 pub struct GstRTSPReader {
     rtsp_url: String,
@@ -85,7 +86,24 @@ pub fn select_rtsp_decoder(
 }
 
 impl GstRTSPReader {
-    pub fn start(rtsp_url: String, cfg: RtspConfig) -> Self {
+    pub fn start(rtsp_url: String, cfg: RtspConfig) -> Result<Self> {
+        Self::start_with_spawn_control(rtsp_url, cfg, false)
+    }
+
+    #[doc(hidden)]
+    pub fn start_with_spawn_failure_for_test(
+        rtsp_url: String,
+        cfg: RtspConfig,
+    ) -> Result<Self> {
+        Self::start_with_spawn_control(rtsp_url, cfg, true)
+    }
+
+    fn start_with_spawn_control(
+        rtsp_url: String,
+        cfg: RtspConfig,
+        fail_spawn: bool,
+    ) -> Result<Self> {
+        gst::init().context("gst::init failed")?;
         let caps = check_gstreamer_capabilities();
         let running = Arc::new(AtomicBool::new(true));
         let connected = Arc::new(AtomicBool::new(false));
@@ -108,6 +126,10 @@ impl GstRTSPReader {
         let r_mode = Arc::clone(&decode_mode);
         let r_slot = Arc::clone(&slot);
         let url_clone = rtsp_url.clone();
+
+        if fail_spawn {
+            anyhow::bail!("injected GstRTSPReader spawn failure");
+        }
 
         let worker = thread::Builder::new()
             .name("GstRTSPReader".to_string())
@@ -173,9 +195,9 @@ impl GstRTSPReader {
                     }
                 }
             })
-            .ok();
+            .context("failed to spawn GstRTSPReader thread")?;
 
-        Self {
+        Ok(Self {
             rtsp_url,
             running,
             connected,
@@ -184,8 +206,8 @@ impl GstRTSPReader {
             last_frame_ms_epoch,
             decode_mode,
             slot,
-            worker,
-        }
+            worker: Some(worker),
+        })
     }
 
     pub fn wait_for_frame(&self, last_id: u64, timeout: Duration) -> Option<CapturedVideoFrame> {
