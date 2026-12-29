@@ -2,6 +2,9 @@ name: GPU & Hardware Tests (Self-Hosted)
 
 on:
   workflow_dispatch:
+  push:
+    tags:
+      - "v*"
 
 permissions:
   contents: read
@@ -55,3 +58,32 @@ jobs:
             all --strict --no-batched-tta
           cargo run --manifest-path rust_backend/Cargo.toml --release --locked -p aavin-bench -- \
             all --strict --batched-tta
+
+      - name: Record hardware validation report
+        if: always()
+        run: |
+          python3 - <<'PY'
+          import datetime, json, os, pathlib
+          report = {
+              "timestamp_utc": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+              "git_ref": os.environ.get("GITHUB_REF"),
+              "git_sha": os.environ.get("GITHUB_SHA"),
+              "runner": os.environ.get("RUNNER_NAME"),
+              "job_status": "${{ job.status }}",
+              "fixtures": {
+                  "aavin_5mp_test_mkv_sha256": os.environ.get("AAVIN_5MP_TEST_MKV_SHA256"),
+                  "aavin_demo_clip_sha256": os.environ.get("AAVIN_DEMO_CLIP_SHA256"),
+              },
+          }
+          out = pathlib.Path(os.environ.get("RUNNER_TEMP", "/tmp")) / "hardware-validation-report.json"
+          out.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+          print(out.read_text(encoding="utf-8"))
+          PY
+
+      - name: Upload hardware validation report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: hardware-validation-report
+          path: ${{ runner.temp }}/hardware-validation-report.json
+          if-no-files-found: warn

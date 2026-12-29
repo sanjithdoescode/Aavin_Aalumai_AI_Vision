@@ -1,0 +1,38 @@
+Proprietary — Internal Deployment License
+
+Copyright (c) 2026 Department of Dairy Development, Government of Tamil Nadu / Aavin.
+All rights reserved.
+
+This software and its source code ("Aavin Aalumaai AI Vision") are developed
+exclusively for internal deployment, operation, and maintenance across Aavin
+milk processing dairies and packing plants under the authority of the Department
+of Dairy Development, Government of Tamil Nadu.
+
+1. Permitted Use
+   Authorized personnel, contractors, and systems operating on behalf of Aavin
+   or the Department of Dairy Development may install, build, test, and run
+   this software for internal dairy inspection, quality assurance, and
+   operational engineering.
+
+2. Restrictions
+   Except as expressly authorized in writing by the Department of Dairy
+   Development, Government of Tamil Nadu, no third party may:
+   - Redistribute, sublicense, sell, rent, or publish the software or any
+     derivative works;
+   - Remove or alter this notice or any proprietary markings.
+
+3. Model Weights & Datasets
+   Model weights (`sanjithkarthik/aavin-detr-nano-544`) and training/evaluation
+   datasets (`sanjithkarthik/aavin-detr-nano-544-dataset`) are hosted
+   separately on Hugging Face and remain subject to the terms stated in their
+   respective model and dataset cards (`AAVIN_TRAINED_MODEL_CORE/README.md`).
+
+4. Third-Party Components
+   Third-party libraries and dependencies referenced by `Cargo.lock`,
+   `requirements*.txt`, and `web_dashboard/frontend/package-lock.json` remain
+   governed by their respective open-source licenses.
+
+5. Disclaimer
+   This software is provided "as is", without warranty of any kind, express or
+   implied, including but not limited to the warranties of merchantability,
+   fitness for a particular purpose, and noninfringement.

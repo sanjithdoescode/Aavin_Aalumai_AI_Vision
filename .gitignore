@@ -37,6 +37,7 @@ onnxruntime_profile__*.json
 !.env.example
 *.env
 .aavin_api_token
+.aavin_data_dir.lock
 
 # Build / media outputs
 *.mp4
