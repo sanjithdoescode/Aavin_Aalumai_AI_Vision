@@ -286,18 +286,17 @@ left = np.tanh(left / peak * 0.9) * 0.88
 right = np.tanh(right / peak * 0.9) * 0.88
 
 stereo = np.stack([left, right], axis=1)
-wav_path = "/home/aavin/Downloads/Aavin-RFDETR/aavin_launch_video/public/audio/aavin_calm_soundtrack.wav"
+audio_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "public", "audio")
+os.makedirs(audio_dir, exist_ok=True)
+wav_path = os.path.join(audio_dir, "aavin_calm_soundtrack.wav")
+master_mp3 = os.path.join(audio_dir, "aavin_instrumental_soundtrack.mp3")
 wav.write(wav_path, sample_rate, (stereo * 32767).astype(np.int16))
 
-mp3_path = "/home/aavin/Downloads/Aavin-RFDETR/aavin_launch_video/public/audio/aavin_calm_soundtrack.mp3"
 subprocess.run([
     "ffmpeg", "-y", "-i", wav_path,
     "-codec:a", "libmp3lame", "-b:a", "320k",
-    mp3_path
+    master_mp3
 ], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+os.remove(wav_path)
 
-# Replace the master soundtrack file
-master_mp3 = "/home/aavin/Downloads/Aavin-RFDETR/aavin_launch_video/public/audio/aavin_instrumental_soundtrack.mp3"
-subprocess.run(["cp", mp3_path, master_mp3], check=True)
-
-print(f"Generated calm acoustic soundtrack successfully: {mp3_path} ({os.path.getsize(mp3_path)} bytes)")
+print(f"Generated calm acoustic soundtrack successfully: {master_mp3} ({os.path.getsize(master_mp3)} bytes)")

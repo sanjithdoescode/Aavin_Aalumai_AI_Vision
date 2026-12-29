@@ -13,7 +13,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.abspath(os.path.join(HERE, "..", ".."))
 OUT_PDF = os.path.join(ROOT, "Aavin_Aalumai_CCTV_Network_Spec.pdf")
 OUT_HTML = os.path.join(HERE, "spec.html")
-LOGO = os.path.join(ROOT, "aavin_aalumai_logo.jpg")
+LOGO = os.path.join(ROOT, "web_dashboard", "frontend", "src", "assets", "aavin_aalumai_logo.jpg")
 
 DOC_REF = "AA-CCTV-NET-001"
 REV = "1.0"
