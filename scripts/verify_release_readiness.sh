@@ -126,10 +126,9 @@ fi
 
 if [[ "$RUN_PYTHON" == true ]]; then
   run_step "python_ruff" "$RUFF_BIN" check --select E9,F63,F7,F82,B023 \
-    web_dashboard/*.py tests/*.py scripts/*.py \
-    Aavin_Vision_Portable/ aavin_deployment_package/
+    web_dashboard/*.py tests/*.py scripts/*.py
   run_step "python_compileall" "$PYTHON_BIN" -m compileall -q \
-    web_dashboard scripts tests Aavin_Vision_Portable aavin_deployment_package
+    web_dashboard scripts tests
   run_step "python_pytest" "$PYTHON_BIN" -m pytest -q tests/
 else
   record_check "python_ruff" "skipped" "0"
@@ -137,7 +136,47 @@ else
   record_check "python_pytest" "skipped" "0"
 fi
 
+ensure_frontend_dist() {
+  local frontend_dir="$ROOT_DIR/web_dashboard/frontend"
+  local dist_dir="$frontend_dir/dist"
+  local needs_build=0
+
+  if [[ ! -f "$dist_dir/index.html" || ! -f "$dist_dir/monitor.html" ]]; then
+    needs_build=1
+  else
+    local watch_paths=()
+    local candidate
+    for candidate in \
+      "$frontend_dir/src" \
+      "$frontend_dir/index.html" \
+      "$frontend_dir/monitor.html" \
+      "$frontend_dir/package.json" \
+      "$frontend_dir/package-lock.json" \
+      "$frontend_dir/vite.config.ts" \
+      "$frontend_dir/tsconfig.json"; do
+      if [[ -e "$candidate" ]]; then
+        watch_paths+=("$candidate")
+      fi
+    done
+    if [[ ${#watch_paths[@]} -gt 0 ]] && [[ -n "$(find "${watch_paths[@]}" -type f \( -newer "$dist_dir/index.html" -o -newer "$dist_dir/monitor.html" \) -print -quit 2>/dev/null)" ]]; then
+      needs_build=1
+    fi
+  fi
+
+  if [[ "$needs_build" -eq 1 ]]; then
+    if ! command -v npm >/dev/null 2>&1; then
+      echo "ERROR: web_dashboard/frontend/dist is missing or stale and npm is unavailable." >&2
+      return 1
+    fi
+    if [[ ! -d "$frontend_dir/node_modules" ]]; then
+      npm --prefix "$frontend_dir" ci
+    fi
+    npm --prefix "$frontend_dir" run build
+  fi
+}
+
 if [[ "$RUN_RUST" == true ]]; then
+  run_step "frontend_dist_sync" ensure_frontend_dist
   run_step "rust_clippy" cargo clippy --manifest-path rust_backend/Cargo.toml \
     --workspace --all-targets --locked -- -D warnings
   run_step "rust_core_track_store_server_tests" cargo test \
@@ -174,7 +213,7 @@ fi
 
 run_ops_checks() {
   shopt -s nullglob
-  local scripts=(*.sh scripts/*.sh Aavin_Vision_Portable/*.sh)
+  local scripts=(*.sh scripts/*.sh)
   local f
   for f in "${scripts[@]}"; do
     bash -n "$f"

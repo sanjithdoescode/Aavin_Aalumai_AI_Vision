@@ -31,8 +31,9 @@ goto RUN_GPU
 echo Starting Standalone ONNX Mode on Camera 0 (7-Class Final Model)...
 echo ===============================================================================
 set ONNX_FILE=D:\Aavin-RFDETR\AAVIN_TRAINED_MODEL_CORE\model\rfdetr-nano-544.onnx
+if not exist "%ONNX_FILE%" set ONNX_FILE=D:\Aavin-RFDETR\model\rfdetr-nano-544.onnx
 if not exist "%ONNX_FILE%" set ONNX_FILE=D:\Aavin-RFDETR\runs\rfdetr_nano_v2\exported_onnx\rfdetr-nano-544.onnx
-"D:\Aavin-RFDETR\.venv\Scripts\python.exe" "D:\Aavin-RFDETR\aavin_deployment_package\aavin_inspector.py" --model "%ONNX_FILE%" --source 0 --output-dir "D:\Aavin-RFDETR\aavin_deployment_package\inspection_results" --conf 0.40
+"D:\Aavin-RFDETR\.venv\Scripts\python.exe" "D:\Aavin-RFDETR\scripts\aavin_inspector.py" --model "%ONNX_FILE%" --source 0 --output-dir "D:\Aavin-RFDETR\inspection_results" --conf 0.40
 goto DONE
 
 :RUN_GPU
@@ -41,7 +42,7 @@ echo ===========================================================================
 set PTH_FILE=D:\Aavin-RFDETR\AAVIN_TRAINED_MODEL_CORE\model\checkpoint_best_total.pth
 if not exist "%PTH_FILE%" set PTH_FILE=D:\Aavin-RFDETR\runs\rfdetr_nano_v2\checkpoint_best_total.pth
 if not exist "%PTH_FILE%" set PTH_FILE=D:\Aavin-RFDETR\runs\rfdetr_nano_v2\checkpoint_best_ema.pth
-"D:\Aavin-RFDETR\.venv\Scripts\python.exe" "D:\Aavin-RFDETR\aavin_deployment_package\aavin_inspector.py" --model "%PTH_FILE%" --source 0 --output-dir "D:\Aavin-RFDETR\aavin_deployment_package\inspection_results" --conf 0.40
+"D:\Aavin-RFDETR\.venv\Scripts\python.exe" "D:\Aavin-RFDETR\scripts\aavin_inspector.py" --model "%PTH_FILE%" --source 0 --output-dir "D:\Aavin-RFDETR\inspection_results" --conf 0.40
 goto DONE
 
 :DONE

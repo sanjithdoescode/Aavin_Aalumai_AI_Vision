@@ -23,11 +23,11 @@ Write-Host "  [+] or [-]   : Adjust detection confidence threshold live (0.10 to
 Write-Host ""
 
 $pythonExe = "D:\Aavin-RFDETR\.venv\Scripts\python.exe"
-$scriptPath = "D:\Aavin-RFDETR\aavin_deployment_package\aavin_inspector.py"
-$outputDir = "D:\Aavin-RFDETR\aavin_deployment_package\inspection_results"
+$scriptPath = "D:\Aavin-RFDETR\scripts\aavin_inspector.py"
+$outputDir = "D:\Aavin-RFDETR\inspection_results"
 
 if ($choice -eq "2") {
-    $modelPath = "D:\Aavin-RFDETR\aavin_deployment_package\rfdetr-nano-544.onnx"
+    $modelPath = "D:\Aavin-RFDETR\model\rfdetr-nano-544.onnx"
     Write-Host "Starting Standalone ONNX Mode on Camera 0..." -ForegroundColor Cyan
 } else {
     $modelPath = "D:\Aavin-RFDETR\runs\rfdetr_nano_v1\checkpoint_best_total.pth"

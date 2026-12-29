@@ -136,7 +136,7 @@ if [ "$MODE" = "1" ]; then
     $PIP_CMD torch torchvision --index-url https://download.pytorch.org/whl/cu130
     
     echo -e "    ${BOLD}Installing ONNX Runtime GPU and Application Dependencies...${NC}"
-    $PIP_CMD "flask>=3.1.3" "flask-compress>=1.26" "gunicorn>=27.0.1" "opencv-python-headless>=4.8.0" "pillow>=13.0.0" "numpy>=1.24.0,<2.0.0" "scipy>=1.11.0" "supervision>=0.34.2" onnxruntime-gpu rfdetr
+    $PIP_CMD "opencv-python-headless>=4.8.0" "pillow>=13.0.0" "numpy>=1.24.0,<2.0.0" "scipy>=1.11.0" "supervision>=0.34.2" onnxruntime-gpu rfdetr
 else
     echo -e "    ${BOLD}Installing CPU-optimized PyTorch and ONNX Runtime...${NC}"
     $PIP_CMD torch torchvision --index-url https://download.pytorch.org/whl/cpu
@@ -148,7 +148,7 @@ fi
 # -----------------------------------------------------------------------------
 echo ""
 echo -e "${CYAN}[*] Validating System Shared Libraries...${NC}"
-# The Linux recorder and Gunicorn RTSP worker run with system GStreamer bindings.
+# The Linux recorder requires system GStreamer bindings.
 if ! /usr/bin/python3 -I -c 'import gi; gi.require_version("Gst", "1.0"); from gi.repository import Gst' >/dev/null 2>&1; then
     echo "[WARNING] RTSP capture and recording require python3-gi and gir1.2-gstreamer-1.0."
     if command -v apt-get >/dev/null && command -v sudo >/dev/null && sudo -n true 2>/dev/null; then
@@ -219,9 +219,7 @@ except Exception as e:
 # Step 6: Make All Launcher Scripts Executable
 # -----------------------------------------------------------------------------
 chmod +x "$SCRIPT_DIR"/launch_*.sh 2>/dev/null || true
-if [ -d "$SCRIPT_DIR/Aavin_Vision_Portable" ]; then
-    chmod +x "$SCRIPT_DIR"/Aavin_Vision_Portable/*.sh 2>/dev/null || true
-fi
+chmod +x "$SCRIPT_DIR"/scripts/*.sh 2>/dev/null || true
 
 echo ""
 echo -e "${GREEN}${BOLD}==============================================================================="

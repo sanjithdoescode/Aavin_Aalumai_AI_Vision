@@ -7,7 +7,6 @@ import os
 from pathlib import Path
 import subprocess
 import sys
-import tempfile
 import unittest
 from unittest import mock
 
@@ -15,8 +14,6 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 
 HELPER_MODULES = (
     "scripts/cctv_stream.py",
-    "Aavin_Vision_Portable/scripts/cctv_stream.py",
-    "aavin_deployment_package/cctv_stream.py",
 )
 
 
@@ -161,10 +158,10 @@ class TestRTSPCredentialMaskingAndStdinWorker(unittest.TestCase):
                 f"{rel_mod} leaked AAVIN_* env vars to child process",
             )
 
-    def test_deployment_aavin_inspector_open_camera_masks_stdout(self):
+    def test_scripts_aavin_inspector_open_camera_masks_stdout(self):
         marker = "aavin_inert_rtsp_marker_9f3c"
         env_marker = "aavin_env_inert_marker_7a2b"
-        deploy_dir = PROJECT_ROOT / "aavin_deployment_package"
+        scripts_dir = PROJECT_ROOT / "scripts"
 
         script = f"""
 import io, os, sys, types
@@ -178,7 +175,7 @@ pil_mod.Image = object
 sys.modules.setdefault("PIL", pil_mod)
 sys.modules.setdefault("numpy", types.ModuleType("numpy"))
 
-sys.path.insert(0, {str(deploy_dir)!r})
+sys.path.insert(0, {str(scripts_dir)!r})
 import cctv_stream
 received_urls = []
 class _StubReader:
@@ -194,8 +191,8 @@ with redirect_stdout(buf):
 out = buf.getvalue()
 assert {marker!r} not in out, f"Leaked custom marker: {{out}}"
 assert {env_marker!r} not in out, f"Leaked env marker: {{out}}"
-assert "rtsp://testuser:****@127.0.0.1:1/live" in out, f"Missing masked custom URL: {{out}}"
-assert "rtsp://envuser:****@127.0.0.1:1/live" in out, f"Missing masked env URL: {{out}}"
+assert "rtsp://" not in out, f"Unexpected raw RTSP URL on stdout: {{out}}"
+assert "[CCTV] Connecting to Hi-Focus RTSP stream" in out, f"Missing sanitized CCTV banner: {{out}}"
 assert received_urls == [
     "rtsp://testuser:{marker}@127.0.0.1:1/live",
     "rtsp://envuser:{env_marker}@127.0.0.1:1/live",
@@ -204,91 +201,12 @@ print("OK")
 """
         res = subprocess.run(
             [sys.executable, "-I", "-c", script],
-            cwd=str(deploy_dir),
+            cwd=str(scripts_dir),
             capture_output=True,
             text=True,
             timeout=20,
         )
         self.assertEqual(res.returncode, 0, f"STDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}")
-
-    def test_portable_dashboard_masks_rtsp_urls_across_logs_and_api(self):
-        marker = "aavin_inert_rtsp_marker_9f3c"
-        env_marker = "aavin_env_inert_marker_7a2b"
-        portable_web = PROJECT_ROOT / "Aavin_Vision_Portable" / "web_dashboard"
-
-        with tempfile.TemporaryDirectory() as tmpdir:
-            script = f"""
-import io, json, os, sys
-from contextlib import redirect_stdout
-os.environ["AAVIN_DATA_DIR"] = {tmpdir!r}
-os.environ["AAVIN_API_TOKEN"] = "portable-test-token"
-os.environ["AAVIN_CCTV_RTSP"] = "rtsp://envuser:{env_marker}@127.0.0.1:1/live"
-sys.path.insert(0, {str(portable_web)!r})
-
-log_buf = io.StringIO()
-with redirect_stdout(log_buf):
-    import app as papp
-    received_urls = []
-    class _StubReader:
-        def __init__(self, url):
-            received_urls.append(url)
-        def stop(self):
-            pass
-        def get_frame(self):
-            return None, 999.0, 0
-    papp.GstRTSPReader = _StubReader
-    papp.camera_stream.is_running = False
-
-    client = papp.app.test_client()
-    hdrs = {{"Authorization": "Bearer portable-test-token"}}
-
-    custom_rtsp = "rtsp://testuser:{marker}@127.0.0.1:1/live"
-    r_settings = client.post("/api/settings", headers=hdrs, json={{"camera_index": custom_rtsp}})
-    assert r_settings.status_code == 200, r_settings.get_data(as_text=True)
-    settings_json = r_settings.get_json()
-    stats_json = client.get("/api/stats").get_json()
-    telem_json = client.get("/api/telemetry").get_json()
-
-    r_cctv = client.post("/api/settings", headers=hdrs, json={{"camera_index": "cctv"}})
-    assert r_cctv.status_code == 200, r_cctv.get_data(as_text=True)
-    cctv_settings_json = r_cctv.get_json()
-    cctv_stats_json = client.get("/api/stats").get_json()
-
-logs = log_buf.getvalue()
-payloads = [
-    json.dumps(settings_json),
-    json.dumps(stats_json),
-    json.dumps(telem_json),
-    json.dumps(cctv_settings_json),
-    json.dumps(cctv_stats_json),
-    logs,
-]
-for idx, text in enumerate(payloads):
-    assert {marker!r} not in text, f"Custom marker leaked in surface {{idx}}: {{text}}"
-    assert {env_marker!r} not in text, f"Env marker leaked in surface {{idx}}: {{text}}"
-
-expected_masked = "rtsp://testuser:****@127.0.0.1:1/live"
-assert settings_json["settings"]["camera_index"] == expected_masked
-assert stats_json["camera_index"] == expected_masked
-assert telem_json["camera_index"] == expected_masked
-assert cctv_settings_json["settings"]["camera_index"] == "cctv"
-assert cctv_stats_json["camera_index"] == "cctv"
-assert received_urls == [custom_rtsp, "rtsp://envuser:{env_marker}@127.0.0.1:1/live"]
-print("OK")
-"""
-            try:
-                import flask  # noqa: F401
-            except ImportError:
-                self.skipTest("Flask not installed in current Python environment")
-
-            res = subprocess.run(
-                [sys.executable, "-c", script],
-                cwd=str(portable_web),
-                capture_output=True,
-                text=True,
-                timeout=30,
-            )
-            self.assertEqual(res.returncode, 0, f"STDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}")
 
 
 if __name__ == "__main__":

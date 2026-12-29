@@ -51,11 +51,8 @@ jobs:
 
       - name: Audit Python requirements
         # CVE-2026-137940 (Pillow ImageMath INT32_MIN / -1) has no upstream fix yet and ImageMath is unused.
-        # Audit each independent deployment requirements file separately so sub-package bounds do not clash.
         run: |
           uvx pip-audit -r requirements.txt -r requirements-dev.txt --ignore-vuln CVE-2026-137940
-          uvx pip-audit -r Aavin_Vision_Portable/requirements.txt --ignore-vuln CVE-2026-137940
-          uvx pip-audit -r aavin_deployment_package/requirements.txt --ignore-vuln CVE-2026-137940
 
   npm-audit:
     name: Frontend Dependency Audit (npm audit)
@@ -91,7 +88,7 @@ jobs:
 
       - name: Run Bandit (fail on high severity)
         run: |
-          uvx bandit -r web_dashboard scripts Aavin_Vision_Portable aavin_deployment_package -lll
+          uvx bandit -r web_dashboard scripts -lll
 
   secret-scan:
     name: Secret Scan (Gitleaks)

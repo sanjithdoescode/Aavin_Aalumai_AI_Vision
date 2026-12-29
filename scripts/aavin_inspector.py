@@ -547,7 +547,6 @@ def main() -> None:
     for cand in [
         root_dir / "AAVIN_TRAINED_MODEL_CORE" / "model" / "checkpoint_best_total.pth",
         root_dir / "AAVIN_TRAINED_MODEL_CORE" / "model" / "rfdetr-nano-544.onnx",
-        root_dir / "aavin_deployment_package" / "rfdetr-nano-544.onnx",
         Path(__file__).parent / "rfdetr-nano-544.onnx",
     ]:
         if cand.exists():
