@@ -1,0 +1,25 @@
+# Production Caddy v2 TLS Reverse-Proxy Configuration for Aavin Vision AI
+#
+# Prerequisites:
+# 1. Run `aavin-server` with `AAVIN_USE_SOCKET=1` and
+#    `AAVIN_SOCKET_PATH=/run/aavin-vision/gunicorn.sock`.
+# 2. Ensure the `caddy` service user belongs to the `aavin` group for socket access.
+# 3. Set `AAVIN_COOKIE_SECURE=1` in `/etc/aavin-vision/aavin-vision.env`.
+
+vision.aavin.local {
+	# Replace `tls internal` with your ACME email or corporate CA cert/key pair:
+	# tls /etc/ssl/certs/aavin-vision.crt /etc/ssl/private/aavin-vision.key
+	tls internal
+
+	header {
+		Strict-Transport-Security "max-age=31536000; includeSubDomains"
+	}
+
+	reverse_proxy unix//run/aavin-vision/gunicorn.sock {
+		# Preserve client Host header for CSRF same-origin enforcement
+		header_up Host {http.request.host}
+		header_up X-Forwarded-Proto {scheme}
+		# Disable response buffering for SSE (/api/v1/stream) & MJPEG (/video_feed)
+		flush_interval -1
+	}
+}
