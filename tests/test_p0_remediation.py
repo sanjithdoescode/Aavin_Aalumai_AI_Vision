@@ -403,6 +403,7 @@ def test_o07_and_r02_dry_run_honesty_and_unresolved_jsonl_backup_guard(tmp_path)
     dry_env = dict(
         env,
         AAVIN_RUST_BIN=str(fake_bin),
+        AAVIN_DIST_SRC=str(fake_dist),
         AAVIN_MODEL_PATH=str(fake_model),
     )
     r_dry = subprocess.run(

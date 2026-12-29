@@ -104,9 +104,20 @@ def test_o03_ops_checks_propagate_shell_yaml_tool_and_perm_failures(tmp_path: Pa
     assert dict((c["name"], c["status"]) for c in man_bad_sh["checks"])["ops_shell_and_json"] == "fail"
     bad_sh.unlink()
 
-    # 3. Missing shellcheck must fail when ops checks run
+    # 3. Missing shellcheck must fail when ops checks run (isolated PATH excludes /usr/bin)
+    no_sc_bin = tmp_path / "no_sc_bin"
+    no_sc_bin.mkdir()
+    for tool in (
+        "bash", "sh", "git", "mktemp", "rm", "cat", "date", "find",
+        "chmod", "mkdir", "cp", "mv", "ln", "ls", "dirname", "readlink",
+        "awk", "sed", "grep", "sort", "tr", "wc", "env",
+    ):
+        found = shutil.which(tool)
+        if found:
+            (no_sc_bin / tool).symlink_to(found)
+    assert shutil.which("shellcheck", path=f"{no_sc_bin}:{py_bin}") is None
     no_sc_env = {
-        "PATH": f"{py_bin}:/usr/bin:/bin",
+        "PATH": f"{no_sc_bin}:{py_bin}",
         "HOME": str(tmp_path),
         "TMPDIR": str(tmp_path),
     }
@@ -117,6 +128,7 @@ def test_o03_ops_checks_propagate_shell_yaml_tool_and_perm_failures(tmp_path: Pa
         tmp_path / "no_sc.json",
     )
     assert res_nosc.returncode != 0
+    assert "shellcheck is required" in res_nosc.stderr
     assert dict((c["name"], c["status"]) for c in man_nosc["checks"])["ops_shell_and_json"] == "fail"
 
     # 4. Broken workflow YAML must fail
