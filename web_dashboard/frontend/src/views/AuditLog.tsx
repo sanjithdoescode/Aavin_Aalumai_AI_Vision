@@ -6,7 +6,7 @@ import { DiscoverButton } from '@/components/block/discover-button';
 import { Button } from '@/components/motion/button/base';
 import { AnimatedCounter } from '@/components/ui/animated-counter';
 import { Folder } from '@/components/ui/folder-component';
-import { getJson } from '../lib/api';
+import { getAuthGeneration, getJson } from '../lib/api';
 import { count, currency, volume } from '../lib/format';
 import type {
   CrateRecord,
@@ -148,6 +148,7 @@ export function AuditLog({ crates, unavailable, loaded }: { crates: CrateRecord[
   const [hierarchy, setHierarchy] = useState<LogsHierarchy | null>(null);
   const [hierarchyLoading, setHierarchyLoading] = useState(true);
   const [hierarchyError, setHierarchyError] = useState('');
+  const [authRequired, setAuthRequired] = useState(false);
   const [monthId, setMonthId] = useState<string | null>(null);
   const [weekId, setWeekId] = useState<string | null>(null);
   const [dayId, setDayId] = useState<string | null>(null);
@@ -163,11 +164,15 @@ export function AuditLog({ crates, unavailable, loaded }: { crates: CrateRecord[
   const folderSeqRef = useRef(0);
   const initializedRef = useRef(false);
 
-  const fetchHierarchy = useCallback(async (jumpToCurrent = false) => {
+  const fetchHierarchy = useCallback(async (jumpToCurrent = false, { promptAuth = false } = {}) => {
     setHierarchyLoading(true);
     setHierarchyError('');
     try {
-      const data = await getJson<LogsHierarchy>('/api/logs/hierarchy', { cache: 'no-store' });
+      const data = await getJson<LogsHierarchy>('/api/logs/hierarchy', {
+        cache: 'no-store',
+        promptAuthOn401: promptAuth,
+      });
+      setAuthRequired(false);
       setHierarchy(data);
       if ((!initializedRef.current || jumpToCurrent) && data.months.length > 0) {
         initializedRef.current = true;
@@ -190,15 +195,37 @@ export function AuditLog({ crates, unavailable, loaded }: { crates: CrateRecord[
           }
         }
       }
-    } catch {
-      setHierarchyError('Shift folder hierarchy could not be loaded.');
+    } catch (err) {
+      const status = (err as { status?: number } | undefined)?.status;
+      if (status === 401) {
+        setAuthRequired(true);
+        setHierarchy(null);
+        setHierarchyError('Operator authentication required to view shift logs.');
+      } else {
+        setHierarchyError('Shift folder hierarchy could not be loaded.');
+      }
     } finally {
       setHierarchyLoading(false);
     }
   }, []);
 
   useEffect(() => {
-    void fetchHierarchy(false);
+    void fetchHierarchy(false, { promptAuth: false });
+    const onAuthChanged = (e: Event) => {
+      const detail = (e as CustomEvent<{ authenticated?: boolean }>).detail;
+      if (detail?.authenticated === false) {
+        setAuthRequired(true);
+        setHierarchy(null);
+        setSelectedShift(null);
+        setFolderState({ key: null, status: 'idle', rows: [], error: '' });
+        setHierarchyLoading(false);
+        setHierarchyError('Operator authentication required to view shift logs.');
+        return;
+      }
+      void fetchHierarchy(false, { promptAuth: false });
+    };
+    window.addEventListener('aavin-auth-changed', onAuthChanged);
+    return () => window.removeEventListener('aavin-auth-changed', onAuthChanged);
   }, [fetchHierarchy]);
 
   const activeShiftKey = selectedShift
@@ -231,6 +258,10 @@ export function AuditLog({ crates, unavailable, loaded }: { crates: CrateRecord[
       })
       .catch((err) => {
         if (controller.signal.aborted || folderSeqRef.current !== seq) return;
+        const status = (err as { status?: number } | undefined)?.status;
+        if (status === 401) {
+          setAuthRequired(true);
+        }
         const message = err instanceof Error && err.message
           ? err.message
           : 'Shift inspection records could not be loaded.';
@@ -308,7 +339,13 @@ export function AuditLog({ crates, unavailable, loaded }: { crates: CrateRecord[
       const endpoint = selectedShift
         ? `/api/logs/export?${new URLSearchParams(selectedShift).toString()}`
         : '/api/export_csv';
-      const response = await fetch(endpoint);
+      const response = await fetch(endpoint, { credentials: 'same-origin' });
+      if (response.status === 401) {
+        setAuthRequired(true);
+        window.dispatchEvent(new CustomEvent('aavin-auth-required', { detail: { generation: getAuthGeneration() } }));
+        setExportError('Operator authentication required to export shift CSV.');
+        return;
+      }
       if (response.status === 404) {
         setExportError('No audit records are available to export.');
         return;
@@ -358,7 +395,7 @@ export function AuditLog({ crates, unavailable, loaded }: { crates: CrateRecord[
               <Button
                 variant="secondary"
                 size="sm"
-                onClick={() => void fetchHierarchy(true)}
+                onClick={() => void fetchHierarchy(true, { promptAuth: true })}
                 disabled={hierarchyLoading}
               >
                 <RefreshCw aria-hidden="true" className={`size-4 ${hierarchyLoading ? 'animate-spin' : ''}`} />
@@ -431,7 +468,18 @@ export function AuditLog({ crates, unavailable, loaded }: { crates: CrateRecord[
             </p>
           )}
           {hierarchyError ? (
-            <p role="alert" className="text-sm font-medium text-rose-800">{hierarchyError}</p>
+            <div role="alert" className="flex flex-wrap items-center justify-between gap-3 text-sm font-medium text-rose-800">
+              <span>{hierarchyError}</span>
+              {authRequired && (
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  onClick={() => window.dispatchEvent(new CustomEvent('aavin-auth-required', { detail: { generation: getAuthGeneration() } }))}
+                >
+                  Unlock
+                </Button>
+              )}
+            </div>
           ) : hierarchyLoading && !hierarchy ? (
             <p role="status" className="text-sm text-slate-700">Loading shift folders…</p>
           ) : !hierarchy?.months.length ? (

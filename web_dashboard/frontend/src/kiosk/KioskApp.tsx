@@ -1,10 +1,11 @@
-import { memo, useEffect, useState } from 'react';
+import { memo, useEffect, useState, type FormEvent } from 'react';
 import {
   AlertOctagon, AlertTriangle, Camera, CameraOff, CheckCircle2, Droplets,
-  Gauge, Maximize, Minimize, Package, ScanLine, Wifi, WifiOff,
+  Gauge, KeyRound, LogOut, Maximize, Minimize, Package, ScanLine, Wifi, WifiOff,
 } from 'lucide-react';
 import logo from '../assets/aavin_aalumai_logo.jpg';
 import { AnimatedCounter } from '@/components/ui/animated-counter';
+import { getAuthStatus, loginOperator, logoutOperator } from '../lib/api';
 import {
   deriveConnectionInfo,
   isFrameAgeStale,
@@ -311,16 +312,71 @@ function selectKioskCameraTelemetry(stats: ProductionStats | null) {
 }
 
 export function KioskApp({ reloadPage }: { reloadPage?: () => void } = {}) {
-  const { statsStore, live, connected, streamError, receivedTick, reconnectCount } = useSSE({ monitor: true });
+  const { statsStore, live, connected, streamError, receivedTick, reconnectCount, authRequired, retry } = useSSE({ monitor: true });
+  const [authenticated, setAuthenticated] = useState(false);
+  const [kioskPublicReads, setKioskPublicReads] = useState(true);
+  const [tokenInput, setTokenInput] = useState('');
+  const [authError, setAuthError] = useState('');
+  const [authPending, setAuthPending] = useState(false);
+
+  useEffect(() => {
+    void getAuthStatus()
+      .then((res) => {
+        if (typeof res?.authenticated === 'boolean') {
+          setAuthenticated(res.authenticated);
+        }
+        if (typeof res?.kiosk_public_reads === 'boolean') {
+          setKioskPublicReads(res.kiosk_public_reads);
+        }
+      })
+      .catch(() => {});
+    const onAuthChanged = (e: Event) => {
+      const detail = (e as CustomEvent<{ authenticated?: boolean }>).detail;
+      if (typeof detail?.authenticated === 'boolean') {
+        setAuthenticated(detail.authenticated);
+      }
+    };
+    window.addEventListener('aavin-auth-changed', onAuthChanged);
+    return () => window.removeEventListener('aavin-auth-changed', onAuthChanged);
+  }, []);
+
+  const kioskLocked = (authRequired || !kioskPublicReads) && !authenticated;
   const cameraTelemetry = useStatsSelector(statsStore, selectKioskCameraTelemetry);
   const { unavailable: cameraRawUnavailable, stale: cameraStale, imageProps } = useCameraFeed(reconnectCount, {
     live,
     stalled: cameraTelemetry.stalled,
     pipelineStatus: cameraTelemetry.pipelineStatus,
+    enabled: !kioskLocked,
   });
   const cameraUnavailable = cameraRawUnavailable || cameraStale;
   useKioskAutoReload({ live, connected, streamError, reconnectCount, reloadPage });
   const [fullscreen, setFullscreen] = useState(false);
+
+  async function submitKioskToken(event: FormEvent) {
+    event.preventDefault();
+    if (!tokenInput.trim() || authPending) return;
+    setAuthPending(true);
+    setAuthError('');
+    try {
+      await loginOperator(tokenInput.trim());
+      setAuthenticated(true);
+      setTokenInput('');
+      retry();
+    } catch (error) {
+      setAuthError(error instanceof Error ? error.message : 'Authentication failed.');
+    } finally {
+      setAuthPending(false);
+    }
+  }
+
+  async function handleKioskLogout() {
+    try {
+      const res = await logoutOperator();
+      setAuthenticated(Boolean(res?.authenticated));
+    } catch {
+      // keep existing state if server unreachable
+    }
+  }
 
   useEffect(() => {
     const syncFullscreen = () => setFullscreen(Boolean(document.fullscreenElement));
@@ -353,6 +409,16 @@ export function KioskApp({ reloadPage }: { reloadPage?: () => void } = {}) {
           </div>
           <div className="flex items-center gap-2 sm:gap-3">
             <KioskConnectionBadge statsStore={statsStore} live={live} streamError={streamError} receivedTick={receivedTick} />
+            {!kioskPublicReads && authenticated && (
+              <button
+                type="button"
+                onClick={() => void handleKioskLogout()}
+                className="inline-flex h-10 select-none items-center justify-center gap-2 rounded-lg border border-slate-200 bg-white px-3 text-sm font-semibold text-slate-700 hover:bg-slate-50 sm:text-base"
+              >
+                <LogOut aria-hidden="true" className="size-4" />
+                Lock
+              </button>
+            )}
             {document.fullscreenEnabled && (
               <button
                 type="button"
@@ -368,6 +434,40 @@ export function KioskApp({ reloadPage }: { reloadPage?: () => void } = {}) {
       </header>
 
       <main className="mx-auto grid w-full max-w-[120rem] flex-1 grid-rows-[1fr_auto] gap-4 px-4 py-4 sm:px-6 lg:gap-5 lg:px-8 lg:py-5 lg:[@media(max-height:680px)]:gap-3 lg:[@media(max-height:680px)]:py-3">
+        {kioskLocked ? (
+          <section aria-labelledby="kiosk-auth-title" className="flex items-center justify-center py-8">
+            <form onSubmit={submitKioskToken} className="w-full max-w-md space-y-4 rounded-xl border border-sky-200 bg-white p-6 shadow-sm">
+              <div className="flex items-center gap-2 text-blue-800">
+                <KeyRound aria-hidden="true" className="size-5" />
+                <h2 id="kiosk-auth-title" className="text-lg font-bold text-slate-900">Kiosk Operator Sign-In</h2>
+              </div>
+              <p className="text-sm text-slate-600">
+                Telemetry and live conveyor video are protected on non-loopback interfaces. Enter the operator token to unlock this kiosk display.
+              </p>
+              <div>
+                <label htmlFor="kiosk-token-input" className="mb-1 block text-sm font-medium text-slate-700">Operator Token</label>
+                <input
+                  id="kiosk-token-input"
+                  type="password"
+                  autoComplete="current-password"
+                  value={tokenInput}
+                  onChange={(e) => setTokenInput(e.target.value)}
+                  className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm focus:border-blue-600 focus:outline-none"
+                  placeholder="Paste operator token"
+                />
+              </div>
+              {authError && <p role="alert" className="text-sm font-medium text-rose-700">{authError}</p>}
+              <button
+                type="submit"
+                disabled={authPending || !tokenInput.trim()}
+                className="inline-flex h-10 w-full items-center justify-center rounded-lg bg-blue-700 px-4 text-sm font-semibold text-white hover:bg-blue-800 disabled:opacity-55"
+              >
+                {authPending ? 'Verifying…' : 'Unlock Kiosk'}
+              </button>
+            </form>
+          </section>
+        ) : (
+        <>
         <div className="grid gap-4 lg:grid-cols-[minmax(0,3fr)_minmax(0,2fr)] lg:gap-5">
           <section aria-labelledby="camera-title" className="flex min-w-0 flex-col overflow-hidden rounded-xl border border-sky-100 bg-white shadow-xs">
             <div className="flex flex-wrap items-center justify-between gap-2 px-4 py-3 sm:px-5">
@@ -396,6 +496,8 @@ export function KioskApp({ reloadPage }: { reloadPage?: () => void } = {}) {
         </div>
 
         <KioskShiftTotals statsStore={statsStore} live={live} />
+        </>
+        )}
       </main>
 
       <footer className="border-t border-sky-100 bg-white">

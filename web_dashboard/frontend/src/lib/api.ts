@@ -48,7 +48,7 @@ export function postForm(url: string, body: FormData) {
 }
 
 export function getAuthStatus() {
-  return getJson<{ authenticated: boolean; auth_required: boolean }>('/api/auth/status', {
+  return getJson<{ authenticated: boolean; auth_required: boolean; kiosk_public_reads?: boolean }>('/api/auth/status', {
     cache: 'no-store',
     promptAuthOn401: false,
   });

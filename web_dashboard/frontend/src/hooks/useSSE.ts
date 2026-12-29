@@ -311,6 +311,7 @@ export function useSSE({ monitor = false }: { monitor?: boolean; showTelemetry?:
   const [connected, setConnected] = useState(false);
   const [tickExpired, setTickExpired] = useState(false);
   const [reconnectCount, setReconnectCount] = useState(0);
+  const [authRequired, setAuthRequired] = useState(false);
   const [errors, setErrors] = useState<Partial<Record<'stats' | 'crates' | 'alerts', boolean>>>({});
   const refresh = useRef<(part?: 'crates') => void | Promise<void>>(() => {});
 
@@ -327,6 +328,7 @@ export function useSSE({ monitor = false }: { monitor?: boolean; showTelemetry?:
     let hasReceivedTick = false;
     let hasStreamError = false;
     let isTickExpired = false;
+    let isAuthLocked = false;
     let crateEvents: CrateRecord[] = [];
     let alertEvents: AlertItem[] = [];
     const requestIds = { stats: 0, crates: 0, alerts: 0 };
@@ -355,6 +357,12 @@ export function useSSE({ monitor = false }: { monitor?: boolean; showTelemetry?:
         setTickExpired(next);
       }
     };
+    const updateAuthLocked = (next: boolean) => {
+      if (isAuthLocked !== next) {
+        isAuthLocked = next;
+        setAuthRequired(next);
+      }
+    };
 
     const clearTickTimer = () => {
       if (tickTimer !== undefined) {
@@ -368,8 +376,16 @@ export function useSSE({ monitor = false }: { monitor?: boolean; showTelemetry?:
         reconnectTimer = undefined;
       }
     };
+    const closeStream = () => {
+      clearTickTimer();
+      clearReconnectTimer();
+      if (es) {
+        es.close();
+        es = null;
+      }
+    };
     const scheduleReconnect = () => {
-      if (disposed || reconnectTimer !== undefined) return;
+      if (disposed || isAuthLocked || reconnectTimer !== undefined) return;
       const delay = SSE_RECONNECT_MIN_MS + Math.floor(Math.random() * SSE_RECONNECT_JITTER_MS);
       reconnectTimer = window.setTimeout(() => {
         reconnectTimer = undefined;
@@ -399,13 +415,27 @@ export function useSSE({ monitor = false }: { monitor?: boolean; showTelemetry?:
       const currentShift = shift;
       const isCurrent = () => !controller.signal.aborted && currentShift === shift && request === requestIds[part];
       try {
-        const data = await getJson<T>(path, { signal: controller.signal, cache: 'no-store' });
+        const data = await getJson<T>(path, {
+          signal: controller.signal,
+          cache: 'no-store',
+          promptAuthOn401: false,
+        });
         if (isCurrent()) {
+          updateAuthLocked(false);
           accept(data);
           setErrors((prev) => (prev[part] === false ? prev : { ...prev, [part]: false }));
         }
-      } catch {
-        if (isCurrent()) setErrors((prev) => (prev[part] === true ? prev : { ...prev, [part]: true }));
+      } catch (err) {
+        if (isCurrent()) {
+          const status = (err as { status?: number } | undefined)?.status;
+          if (status === 401) {
+            updateAuthLocked(true);
+            updateConnected(false);
+            updateReceivedTick(false);
+            closeStream();
+          }
+          setErrors((prev) => (prev[part] === true ? prev : { ...prev, [part]: true }));
+        }
       }
     }
 
@@ -428,11 +458,17 @@ export function useSSE({ monitor = false }: { monitor?: boolean; showTelemetry?:
     };
     refresh.current = (part) => {
       if (part === 'crates') return refreshCrates();
+      if (isAuthLocked) {
+        updateAuthLocked(false);
+      }
+      if (!es) {
+        connect();
+      }
       hydrate();
     };
 
     const connect = () => {
-      if (disposed) return;
+      if (disposed || isAuthLocked) return;
       if (reconnectTimer !== undefined) {
         window.clearTimeout(reconnectTimer);
         reconnectTimer = undefined;
@@ -521,13 +557,25 @@ export function useSSE({ monitor = false }: { monitor?: boolean; showTelemetry?:
     connect();
     hydrate();
 
+    const onAuthChanged = (e: Event) => {
+      if (disposed) return;
+      const detail = (e as CustomEvent<{ authenticated?: boolean }>).detail;
+      if (detail?.authenticated === true) {
+        updateAuthLocked(false);
+        updateStreamError(false);
+        if (!es) connect();
+        hydrate();
+      } else if (detail?.authenticated === false) {
+        hydrate();
+      }
+    };
+    window.addEventListener('aavin-auth-changed', onAuthChanged);
+
     return () => {
       disposed = true;
+      window.removeEventListener('aavin-auth-changed', onAuthChanged);
       refresh.current = () => {};
-      clearTickTimer();
-      clearReconnectTimer();
-      es?.close();
-      es = null;
+      closeStream();
       controller.abort();
     };
   }, [monitor, statsStore]);
@@ -544,6 +592,7 @@ export function useSSE({ monitor = false }: { monitor?: boolean; showTelemetry?:
     streamError,
     receivedTick,
     reconnectCount,
+    authRequired,
     refreshCrates: useCallback(() => refresh.current('crates'), []),
     retry: useCallback(() => refresh.current(), []),
   };

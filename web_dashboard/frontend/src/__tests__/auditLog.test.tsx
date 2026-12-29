@@ -270,4 +270,51 @@ describe('BUG-21 AuditLog historical selection safety', () => {
     });
     expect(screen.getByText(/truncated|latest 500 of 501/i)).toBeTruthy();
   });
+
+  it('shows Unlock CTA on /api/logs/hierarchy 401 and reloads after aavin-auth-changed', async () => {
+    let authed = false;
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes('/api/logs/hierarchy')) {
+        if (!authed) {
+          return new Response(JSON.stringify({ success: false, message: 'Operator authentication required' }), {
+            status: 401,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }
+        return new Response(JSON.stringify(makeHierarchy()), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      return new Response('', { status: 404 });
+    }));
+
+    const authEvents: Event[] = [];
+    const onAuthReq = (e: Event) => authEvents.push(e);
+    window.addEventListener('aavin-auth-required', onAuthReq);
+    try {
+      render(<AuditLog crates={[liveCrate]} unavailable={false} loaded={true} />);
+      await act(async () => {
+        for (let i = 0; i < 8; i++) await Promise.resolve();
+      });
+
+      expect(screen.getByText(/Operator authentication required to view shift logs/i)).toBeTruthy();
+      expect(authEvents).toHaveLength(0);
+
+      fireEvent.click(screen.getByRole('button', { name: /^Unlock$/i }));
+      expect(authEvents).toHaveLength(1);
+
+      authed = true;
+      await act(async () => {
+        window.dispatchEvent(new CustomEvent('aavin-auth-changed', { detail: { authenticated: true } }));
+        for (let i = 0; i < 8; i++) await Promise.resolve();
+      });
+
+      expect(screen.queryByText(/Operator authentication required to view shift logs/i)).toBeNull();
+      expect(screen.getByText(/December 2026/i)).toBeTruthy();
+    } finally {
+      window.removeEventListener('aavin-auth-required', onAuthReq);
+    }
+  });
 });

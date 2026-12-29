@@ -9,6 +9,7 @@ export interface CameraFeedOptions {
   live?: boolean;
   stalled?: boolean;
   pipelineStatus?: string;
+  enabled?: boolean;
 }
 
 /**
@@ -17,6 +18,7 @@ export interface CameraFeedOptions {
  * errors, telemetry stalls, visibility changes, and explicit recovery cache-busting.
  */
 export function useCameraFeed(reconnectKey = 0, options?: CameraFeedOptions) {
+  const enabled = options?.enabled ?? true;
   const [unavailable, setUnavailable] = useState(false);
   const [stale, setStale] = useState(false);
   const [loaded, setLoaded] = useState(false);
@@ -32,39 +34,48 @@ export function useCameraFeed(reconnectKey = 0, options?: CameraFeedOptions) {
   };
 
   useEffect(() => {
+    if (!enabled) {
+      setLoaded(false);
+      setUnavailable(false);
+      setStale(false);
+    }
+  }, [enabled]);
+
+  useEffect(() => {
     if (reconnectKey === lastReconnectKey.current) return;
     lastReconnectKey.current = reconnectKey;
-    if (reconnectKey > 0) {
+    if (reconnectKey > 0 && enabled) {
       bumpAttempt();
     }
-  }, [reconnectKey]);
+  }, [reconnectKey, enabled]);
 
   // First-image / attempt load deadline so initial hangs surface unavailable instead of silent green.
   useEffect(() => {
-    if (loaded) return;
+    if (!enabled || loaded) return;
     const deadline = window.setTimeout(() => {
       setStale(true);
       setUnavailable(true);
       bumpAttempt();
     }, INITIAL_LOAD_TIMEOUT_MS);
     return () => window.clearTimeout(deadline);
-  }, [loaded, attempt]);
+  }, [enabled, loaded, attempt]);
 
   useEffect(() => {
-    if (!unavailable) return;
+    if (!enabled || !unavailable) return;
     const timer = window.setTimeout(() => bumpAttempt(), RETRY_DELAY_MS);
     return () => window.clearTimeout(timer);
-  }, [unavailable, errorSeq]);
+  }, [enabled, unavailable, errorSeq]);
 
   // Guard against silent socket hangs when an MJPEG retry neither loads nor errors.
   useEffect(() => {
-    if (!unavailable) return;
+    if (!enabled || !unavailable) return;
     const watchdog = window.setTimeout(() => bumpAttempt(), STALLED_RETRY_MS);
     return () => window.clearTimeout(watchdog);
-  }, [unavailable, attempt]);
+  }, [enabled, unavailable, attempt]);
 
   // Track telemetry stall recovery: stay calm while healthy; mark stale & refresh on recovery.
   useEffect(() => {
+    if (!enabled) return;
     if (telemetryStalled) {
       wasTelemetryStalledRef.current = true;
       const t = window.setTimeout(() => {
@@ -84,9 +95,10 @@ export function useCameraFeed(reconnectKey = 0, options?: CameraFeedOptions) {
         bumpAttempt();
       }
     }
-  }, [telemetryStalled]);
+  }, [enabled, telemetryStalled]);
 
   useEffect(() => {
+    if (!enabled) return;
     const onVisible = () => {
       if (document.visibilityState === 'visible' && (unavailable || stale || !loaded)) {
         bumpAttempt();
@@ -94,13 +106,13 @@ export function useCameraFeed(reconnectKey = 0, options?: CameraFeedOptions) {
     };
     document.addEventListener('visibilitychange', onVisible);
     return () => document.removeEventListener('visibilitychange', onVisible);
-  }, [unavailable, stale, loaded]);
+  }, [enabled, unavailable, stale, loaded]);
 
   return {
     unavailable,
     stale: stale || unavailable,
     imageProps: {
-      src: attempt ? `/video_feed?retry=${attempt}` : '/video_feed',
+      src: enabled ? (attempt ? `/video_feed?retry=${attempt}` : '/video_feed') : undefined,
       onLoad: () => {
         setLoaded(true);
         setUnavailable(false);
