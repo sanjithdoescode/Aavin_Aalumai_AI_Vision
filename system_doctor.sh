@@ -92,12 +92,10 @@ fi
 echo ""
 echo -e "${BOLD}[2/8] Checking NVIDIA GPU Acceleration & Driver Status...${NC}"
 
-HAS_NVIDIA_GPU=false
 HAS_NVIDIA_SMI=false
 
 if command -v nvidia-smi >/dev/null 2>&1 && nvidia-smi >/dev/null 2>&1; then
     HAS_NVIDIA_SMI=true
-    HAS_NVIDIA_GPU=true
     GPU_NAME=$(nvidia-smi --query-gpu=name --format=csv,noheader | head -n 1)
     GPU_VRAM=$(nvidia-smi --query-gpu=memory.total --format=csv,noheader | head -n 1)
     DRIVER_VER=$(nvidia-smi --query-gpu=driver_version --format=csv,noheader | head -n 1)
@@ -106,7 +104,6 @@ if command -v nvidia-smi >/dev/null 2>&1 && nvidia-smi >/dev/null 2>&1; then
     check_pass "NVIDIA Driver: $DRIVER_VER (CUDA Driver: $CUDA_VER)"
 else
     if command -v lspci >/dev/null 2>&1 && lspci | grep -iE 'vga|3d' | grep -i nvidia >/dev/null 2>&1; then
-        HAS_NVIDIA_GPU=true
         check_warn "NVIDIA GPU found on PCIe bus, but driver is not active. Using CPU fallback."
     else
         check_pass "Standard CPU Mode Active (No discrete NVIDIA GPU detected)"

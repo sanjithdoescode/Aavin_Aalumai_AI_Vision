@@ -168,9 +168,10 @@ Hot-path constraints verified: zero blocking I/O in inference threads, bounded 2
 
 Execute **only during an authorized maintenance window**:
 
-1. **Pre-Cutover Backup (`H6`):** Stop active backend (`sudo systemctl stop aavin-vision.service`), then capture a verified manifest backup before copying artifacts:
+1. **Pre-Cutover Backup (`H6`):** Stop active backend (`sudo systemctl stop aavin-vision.service`), preview preflight with `--dry-run`, then capture and verify an offline SQLite backup pair (`aavin_production.db`, `pending_inspections.db`, and `backup_manifest.json`):
    ```bash
-   ./scripts/backup_and_cutover.sh
+   ./scripts/backup_and_cutover.sh --dry-run
+   ./scripts/backup_and_cutover.sh --backup
    ```
 2. **Build & Deploy Verified Artifacts:**
    ```bash
@@ -200,9 +201,9 @@ Execute **only during an authorized maintenance window**:
    ```bash
    sudo systemctl stop aavin-vision.service
    ```
-2. If database state requires restoration, restore strictly via verified manifest:
+2. If database state requires restoration, restore strictly via verified manifest with explicit confirmation (or `--recover-swap` if a previous restore was interrupted):
    ```bash
-   ./scripts/backup_and_cutover.sh --restore-backup backups/<timestamp>
+   ./scripts/backup_and_cutover.sh --restore-backup backups/<timestamp> --confirm-restore
    ```
    *(Pass `--force` only with explicit supervisor sign-off if intentionally discarding newer post-backup inspections.)*
 3. Switch temporarily to the verified Python rollback server while investigating:

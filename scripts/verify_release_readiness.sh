@@ -26,7 +26,7 @@ Options:
   --skip-python    Skip Python ruff, compileall, and pytest checks
   --skip-rust      Skip Rust clippy and CPU workspace tests
   --skip-frontend  Skip frontend npm build and vitest
-  --skip-ops       Skip shellcheck and metadata JSON/YAML checks
+  --skip-ops       Skip shellcheck, permission, and metadata JSON/YAML checks
   --output PATH    Write JSON evidence manifest to PATH (default: /tmp/aavin-release-evidence-<sha>.json)
   -h, --help       Show this help message
 EOF
@@ -71,7 +71,9 @@ if [[ -z "$OUTPUT_PATH" ]]; then
 fi
 
 RESULTS_TSV="$(mktemp /tmp/aavin-release-checks.XXXXXX)"
-trap 'rm -f "$RESULTS_TSV"' EXIT
+FRONTEND_META_JSON="$(mktemp /tmp/aavin-release-fe.XXXXXX)"
+STAGED_FE_DIR=""
+trap 'rm -f "$RESULTS_TSV" "$FRONTEND_META_JSON"; [[ -n "$STAGED_FE_DIR" ]] && rm -rf "$STAGED_FE_DIR"' EXIT
 
 OVERALL_STATUS="pass"
 
@@ -85,43 +87,78 @@ record_check() {
 run_step() {
   local name="$1"
   shift
-  local start_ts end_ts duration
+  local start_ts end_ts duration rc=0
   echo "=== [verify] $name ==="
   start_ts="$(date +%s)"
-  if "$@"; then
-    end_ts="$(date +%s)"
-    duration=$((end_ts - start_ts))
+  # Never invoke "$@" inside `if ...; then`: bash suppresses `set -e` inside
+  # `if` conditions across function calls. Run inside an explicit `set -euo pipefail` subshell.
+  set +e
+  (
+    set -euo pipefail
+    "$@"
+  )
+  rc=$?
+  set -e
+  end_ts="$(date +%s)"
+  duration=$((end_ts - start_ts))
+  if [[ "$rc" -eq 0 ]]; then
     record_check "$name" "pass" "$duration"
     echo "=== [PASS] $name (${duration}s) ==="
   else
-    end_ts="$(date +%s)"
-    duration=$((end_ts - start_ts))
     record_check "$name" "fail" "$duration"
     OVERALL_STATUS="fail"
     echo "=== [FAIL] $name (${duration}s) ===" >&2
   fi
 }
 
-# Resolve Python interpreter (prefer .venv_linux, then venv, then python3)
-PYTHON_BIN="python3"
-RUFF_BIN="ruff"
-if [[ -x "$ROOT_DIR/.venv_linux/bin/python" ]]; then
-  PYTHON_BIN="$ROOT_DIR/.venv_linux/bin/python"
-  if [[ -x "$ROOT_DIR/.venv_linux/bin/ruff" ]]; then
-    RUFF_BIN="$ROOT_DIR/.venv_linux/bin/ruff"
+# Resolve Python interpreter (prefer .venv_linux, .venv_ci, venv, active virtualenv, then PATH python3)
+PYTHON_BIN="$(command -v python3 || echo python3)"
+RUFF_BIN="$(command -v ruff || echo ruff)"
+for venv_dir in "$ROOT_DIR/.venv_linux" "$ROOT_DIR/.venv_ci" "$ROOT_DIR/venv" "${VIRTUAL_ENV:-}"; do
+  if [[ -n "$venv_dir" && -x "$venv_dir/bin/python" ]]; then
+    PYTHON_BIN="$venv_dir/bin/python"
+    if [[ -x "$venv_dir/bin/ruff" ]]; then
+      RUFF_BIN="$venv_dir/bin/ruff"
+    fi
+    break
   fi
-elif [[ -x "$ROOT_DIR/venv/bin/python" ]]; then
-  PYTHON_BIN="$ROOT_DIR/venv/bin/python"
-  if [[ -x "$ROOT_DIR/venv/bin/ruff" ]]; then
-    RUFF_BIN="$ROOT_DIR/venv/bin/ruff"
-  fi
-fi
+done
 
 # Export CUDA / cuDNN / TensorRT / ONNX Runtime library paths from the active venv when present
 SITE_PKGS="$("$PYTHON_BIN" -c 'import site; print(site.getsitepackages()[0])' 2>/dev/null || true)"
 if [[ -n "$SITE_PKGS" && -d "$SITE_PKGS" ]]; then
   LD_LIBS="$SITE_PKGS/nvidia/cu13/lib:$SITE_PKGS/nvidia/cudnn/lib:$SITE_PKGS/tensorrt_libs:$SITE_PKGS/onnxruntime/capi:$SITE_PKGS/nvidia/cusparselt/lib:$SITE_PKGS/nvidia/nccl/lib:/usr/lib/x86_64-linux-gnu"
   export LD_LIBRARY_PATH="$LD_LIBS:${LD_LIBRARY_PATH:-}"
+fi
+
+# Mirror EngineConfig::resolve_for_root precedence for models, batched TTA, and execution mode.
+PRIMARY_ONNX="${AAVIN_MODEL_PATH:-$ROOT_DIR/model/rfdetr-nano-544.onnx}"
+DYN_ONNX="${AAVIN_DYN_PASS2_ONNX:-$ROOT_DIR/model/dyn_test/rfdetr-nano-544-dyn.onnx}"
+
+parse_bool_env() {
+  local raw="${1:-}"
+  case "${raw,,}" in
+    1|true|yes|on) echo "true" ;;
+    0|false|no|off) echo "false" ;;
+    *) echo "" ;;
+  esac
+}
+
+BATCHED_TTA_PARSED="$(parse_bool_env "${AAVIN_BATCHED_TTA:-}")"
+if [[ -n "$BATCHED_TTA_PARSED" ]]; then
+  BATCHED_TTA_ACTIVE="$BATCHED_TTA_PARSED"
+elif [[ -f "$DYN_ONNX" ]]; then
+  BATCHED_TTA_ACTIVE=true
+else
+  BATCHED_TTA_ACTIVE=false
+fi
+
+if [[ "$(parse_bool_env "${AAVIN_NO_INFER:-0}")" == "true" ]]; then
+  EXECUTION_MODE="no_infer"
+elif [[ "$WITH_GPU" == true ]]; then
+  EXECUTION_MODE="gpu"
+else
+  EXECUTION_MODE="cpu_verify"
 fi
 
 if [[ "$RUN_PYTHON" == true ]]; then
@@ -139,33 +176,12 @@ fi
 ensure_frontend_dist() {
   local frontend_dir="$ROOT_DIR/web_dashboard/frontend"
   local dist_dir="$frontend_dir/dist"
-  local needs_build=0
 
+  # Never overwrite an already-present dist/ directory on a running host;
+  # only bootstrap dist/ if missing so Rust integration tests can locate assets.
   if [[ ! -f "$dist_dir/index.html" || ! -f "$dist_dir/monitor.html" ]]; then
-    needs_build=1
-  else
-    local watch_paths=()
-    local candidate
-    for candidate in \
-      "$frontend_dir/src" \
-      "$frontend_dir/index.html" \
-      "$frontend_dir/monitor.html" \
-      "$frontend_dir/package.json" \
-      "$frontend_dir/package-lock.json" \
-      "$frontend_dir/vite.config.ts" \
-      "$frontend_dir/tsconfig.json"; do
-      if [[ -e "$candidate" ]]; then
-        watch_paths+=("$candidate")
-      fi
-    done
-    if [[ ${#watch_paths[@]} -gt 0 ]] && [[ -n "$(find "${watch_paths[@]}" -type f \( -newer "$dist_dir/index.html" -o -newer "$dist_dir/monitor.html" \) -print -quit 2>/dev/null)" ]]; then
-      needs_build=1
-    fi
-  fi
-
-  if [[ "$needs_build" -eq 1 ]]; then
     if ! command -v npm >/dev/null 2>&1; then
-      echo "ERROR: web_dashboard/frontend/dist is missing or stale and npm is unavailable." >&2
+      echo "ERROR: web_dashboard/frontend/dist is missing and npm is unavailable." >&2
       return 1
     fi
     if [[ ! -d "$frontend_dir/node_modules" ]]; then
@@ -185,8 +201,7 @@ if [[ "$RUN_RUST" == true ]]; then
   run_step "rust_infer_lib_tests" cargo test \
     --manifest-path rust_backend/Cargo.toml --locked -p aavin-infer --lib
   run_step "rust_infer_audit_cpu_tests" cargo test \
-    --manifest-path rust_backend/Cargo.toml --locked -p aavin-infer --test audit_remediation -- \
-    --skip m5_invalid_cached_ptx_recovers_via_atomic_recompile_and_reuses_valid_cache
+    --manifest-path rust_backend/Cargo.toml --locked -p aavin-infer --test audit_remediation
   run_step "rust_video_lib_tests" cargo test \
     --manifest-path rust_backend/Cargo.toml --locked -p aavin-video --lib
   run_step "rust_video_cpu_tests" cargo test \
@@ -195,6 +210,7 @@ if [[ "$RUN_RUST" == true ]]; then
     --skip rtsp_reconnect_and_watchdog_stress \
     --skip video_file_5mp_nvdec_multi_loop_soak
 else
+  record_check "frontend_dist_sync" "skipped" "0"
   record_check "rust_clippy" "skipped" "0"
   record_check "rust_core_track_store_server_tests" "skipped" "0"
   record_check "rust_infer_lib_tests" "skipped" "0"
@@ -203,9 +219,86 @@ else
   record_check "rust_video_cpu_tests" "skipped" "0"
 fi
 
+run_frontend_build_and_record() {
+  local frontend_dir="$ROOT_DIR/web_dashboard/frontend"
+  local dist_dir="$frontend_dir/dist"
+  local target_dir="$frontend_dir"
+  local mode="direct"
+
+  if [[ -d "$dist_dir" ]]; then
+    # Live deployment safety: never overwrite existing dist/; stage a clean copy instead.
+    mode="staged"
+    target_dir="$STAGED_FE_DIR"
+    mkdir -p "$target_dir"
+    cp -r "$frontend_dir/src" "$target_dir/src"
+    if [[ -d "$frontend_dir/public" ]]; then
+      cp -r "$frontend_dir/public" "$target_dir/public"
+    fi
+    cp "$frontend_dir"/*.html "$frontend_dir"/*.json "$frontend_dir"/*.ts "$target_dir/" 2>/dev/null || true
+    if [[ -d "$frontend_dir/node_modules" ]]; then
+      ln -s "$frontend_dir/node_modules" "$target_dir/node_modules"
+    else
+      npm --prefix "$target_dir" ci
+    fi
+  elif [[ ! -d "$frontend_dir/node_modules" ]]; then
+    npm --prefix "$frontend_dir" ci
+  fi
+
+  npm --prefix "$target_dir" run build
+
+  "$PYTHON_BIN" - "$target_dir/dist" "$dist_dir" "$mode" "$FRONTEND_META_JSON" <<'PY'
+import hashlib, json, pathlib, sys
+
+built_dir = pathlib.Path(sys.argv[1])
+existing_dir = pathlib.Path(sys.argv[2])
+mode = sys.argv[3]
+meta_path = pathlib.Path(sys.argv[4])
+
+def manifest_for(root: pathlib.Path) -> tuple[dict[str, str], str] | None:
+    if not root.is_dir():
+        return None
+    files: dict[str, str] = {}
+    h_all = hashlib.sha256()
+    for p in sorted(root.rglob("*")):
+        if p.is_file():
+            rel = p.relative_to(root).as_posix()
+            digest = hashlib.sha256(p.read_bytes()).hexdigest()
+            files[rel] = digest
+            h_all.update(rel.encode("utf-8") + b"\0" + digest.encode("ascii") + b"\n")
+    return files, h_all.hexdigest()
+
+built_files, built_sha = manifest_for(built_dir)
+existing = manifest_for(existing_dir) if mode == "staged" else (built_files, built_sha)
+in_sync = bool(existing is not None and existing[0] == built_files)
+
+meta = {
+    "mode": mode,
+    "manifest_sha256": built_sha,
+    "file_count": len(built_files),
+    "in_sync_with_existing_dist": in_sync,
+}
+meta_path.write_text(json.dumps(meta), encoding="utf-8")
+PY
+
+  if [[ "${AAVIN_VERIFY_DIST_STRICT:-0}" == "1" && "$mode" == "staged" ]]; then
+    "$PYTHON_BIN" -c "import json, pathlib, sys; m=json.loads(pathlib.Path(sys.argv[1]).read_text()); sys.exit(0 if m['in_sync_with_existing_dist'] else 1)" "$FRONTEND_META_JSON"
+  fi
+}
+
+run_frontend_tests() {
+  local target_dir="$ROOT_DIR/web_dashboard/frontend"
+  if [[ -n "$STAGED_FE_DIR" && -d "$STAGED_FE_DIR" ]]; then
+    target_dir="$STAGED_FE_DIR"
+  fi
+  npm --prefix "$target_dir" test
+}
+
 if [[ "$RUN_FRONTEND" == true ]]; then
-  run_step "frontend_build" npm --prefix web_dashboard/frontend run build
-  run_step "frontend_test" npm --prefix web_dashboard/frontend test
+  if [[ -d "$ROOT_DIR/web_dashboard/frontend/dist" ]]; then
+    STAGED_FE_DIR="$(mktemp -d "${TMPDIR:-/tmp}/aavin-fe-stage.XXXXXX")"
+  fi
+  run_step "frontend_build" run_frontend_build_and_record
+  run_step "frontend_test" run_frontend_tests
 else
   record_check "frontend_build" "skipped" "0"
   record_check "frontend_test" "skipped" "0"
@@ -215,24 +308,64 @@ run_ops_checks() {
   shopt -s nullglob
   local scripts=(*.sh scripts/*.sh)
   local f
+  if [[ ${#scripts[@]} -eq 0 ]]; then
+    echo "ERROR: No shell scripts found to check." >&2
+    return 1
+  fi
   for f in "${scripts[@]}"; do
     bash -n "$f"
   done
-  if command -v shellcheck >/dev/null 2>&1; then
-    shellcheck -S error "${scripts[@]}"
-  else
-    echo "WARNING: shellcheck not installed; syntax-checked only" >&2
+  if ! command -v shellcheck >/dev/null 2>&1; then
+    echo "ERROR: shellcheck is required when ops checks are enabled (pass --skip-ops only for non-ops checks)." >&2
+    return 1
   fi
-  "$PYTHON_BIN" -c '
-import glob, json, pathlib
-for p in sorted(glob.glob("rust_backend/fixtures/*.json") + [
+  shellcheck -S error "${scripts[@]}"
+
+  "$PYTHON_BIN" - <<'PY'
+import glob, json, pathlib, sys
+try:
+    import yaml
+except ImportError as exc:
+    print(f"ERROR: PyYAML is required for YAML metadata/workflow validation: {exc}", file=sys.stderr)
+    sys.exit(1)
+
+json_targets = sorted(set(glob.glob("rust_backend/fixtures/*.json") + [
     "AAVIN_TRAINED_MODEL_CORE/metadata/model_metadata.json",
     "web_dashboard/frontend/package.json",
+    "web_dashboard/frontend/package-lock.json",
     "web_dashboard/frontend/tsconfig.json",
     "web_dashboard/frontend/components.json",
-]):
-    json.loads(pathlib.Path(p).read_text(encoding="utf-8"))
-'
+]))
+for p in json_targets:
+    path = pathlib.Path(p)
+    if not path.is_file():
+        print(f"ERROR: Missing required JSON file: {p}", file=sys.stderr)
+        sys.exit(1)
+    json.loads(path.read_text(encoding="utf-8"))
+
+yaml_targets = sorted(set(
+    glob.glob(".github/workflows/*.yml")
+    + glob.glob(".github/workflows/*.yaml")
+    + glob.glob("AAVIN_TRAINED_MODEL_CORE/**/*.yml", recursive=True)
+    + glob.glob("AAVIN_TRAINED_MODEL_CORE/**/*.yaml", recursive=True)
+))
+if not yaml_targets:
+    print("ERROR: No YAML files found to validate.", file=sys.stderr)
+    sys.exit(1)
+for p in yaml_targets:
+    data = yaml.safe_load(pathlib.Path(p).read_text(encoding="utf-8"))
+    if not data:
+        print(f"ERROR: Empty or null YAML document: {p}", file=sys.stderr)
+        sys.exit(1)
+PY
+
+  local bad_perms
+  bad_perms="$(find *.sh scripts AAVIN_TRAINED_MODEL_CORE rust_backend web_dashboard/frontend/src .github -perm -0002 2>/dev/null || true)"
+  if [[ -n "$bad_perms" ]]; then
+    echo "ERROR: World-writable (o+w) tracked directories or files found:" >&2
+    echo "$bad_perms" >&2
+    return 1
+  fi
 }
 
 if [[ "$RUN_OPS" == true ]]; then
@@ -241,12 +374,23 @@ else
   record_check "ops_shell_and_json" "skipped" "0"
 fi
 
+verify_gpu_models_present() {
+  if [[ ! -f "$PRIMARY_ONNX" ]]; then
+    echo "ERROR: Primary ONNX model missing at resolved path: $PRIMARY_ONNX" >&2
+    return 1
+  fi
+  if [[ "$BATCHED_TTA_ACTIVE" == true && ! -f "$DYN_ONNX" ]]; then
+    echo "ERROR: Batched TTA is enabled, but dynamic Pass-2 ONNX model is missing at: $DYN_ONNX" >&2
+    return 1
+  fi
+}
+
 if [[ "$WITH_GPU" == true ]]; then
+  run_step "gpu_model_preflight" verify_gpu_models_present
   run_step "gpu_infer_kernel_parity" cargo test \
     --manifest-path rust_backend/Cargo.toml --locked -p aavin-infer --test kernel_parity
-  run_step "gpu_infer_ptx_recovery" cargo test \
-    --manifest-path rust_backend/Cargo.toml --locked -p aavin-infer --test audit_remediation \
-    m5_invalid_cached_ptx_recovers_via_atomic_recompile_and_reuses_valid_cache
+  run_step "gpu_infer_hardware_tests" cargo test \
+    --manifest-path rust_backend/Cargo.toml --locked -p aavin-infer --test gpu_hardware_tests
   run_step "gpu_video_diagnostics" cargo test \
     --manifest-path rust_backend/Cargo.toml --locked -p aavin-video --test video_tests \
     diagnostics_masking_parsing_and_ring_bound
@@ -263,8 +407,9 @@ if [[ "$WITH_GPU" == true ]]; then
     --manifest-path rust_backend/Cargo.toml --release --locked -p aavin-bench -- \
     all --strict --batched-tta
 else
+  record_check "gpu_model_preflight" "skipped" "0"
   record_check "gpu_infer_kernel_parity" "skipped" "0"
-  record_check "gpu_infer_ptx_recovery" "skipped" "0"
+  record_check "gpu_infer_hardware_tests" "skipped" "0"
   record_check "gpu_video_diagnostics" "skipped" "0"
   record_check "gpu_video_rtsp_watchdog" "skipped" "0"
   record_check "gpu_video_5mp_nvdec_soak" "skipped" "0"
@@ -274,14 +419,29 @@ fi
 
 # Generate structured JSON evidence manifest
 "$PYTHON_BIN" - "$RESULTS_TSV" "$OUTPUT_PATH" \
-  "$GIT_SHA" "$GIT_BRANCH" "$GIT_TAG" "$GIT_DIRTY" "$WITH_GPU" "$OVERALL_STATUS" <<'PY'
+  "$GIT_SHA" "$GIT_BRANCH" "$GIT_TAG" "$GIT_DIRTY" "$WITH_GPU" "$OVERALL_STATUS" \
+  "$PRIMARY_ONNX" "$DYN_ONNX" "$BATCHED_TTA_ACTIVE" "$EXECUTION_MODE" "$FRONTEND_META_JSON" <<'PY'
 import datetime
 import hashlib
 import json
 import pathlib
 import sys
 
-results_tsv, output_path, git_sha, git_branch, git_tag, git_dirty, with_gpu, overall = sys.argv[1:9]
+(
+    results_tsv,
+    output_path,
+    git_sha,
+    git_branch,
+    git_tag,
+    git_dirty,
+    with_gpu,
+    overall,
+    primary_onnx,
+    dyn_onnx,
+    batched_tta_active,
+    execution_mode,
+    fe_meta_path,
+) = sys.argv[1:14]
 
 def sha256_file(path: pathlib.Path) -> str | None:
     if not path.is_file():
@@ -292,11 +452,12 @@ def sha256_file(path: pathlib.Path) -> str | None:
             h.update(chunk)
     return h.hexdigest()
 
-model_candidates = [
-    pathlib.Path("AAVIN_TRAINED_MODEL_CORE/model/rfdetr-nano-544.onnx"),
-    pathlib.Path("model/rfdetr-nano-544.onnx"),
-]
-model_path = next((p for p in model_candidates if p.is_file()), None)
+model_path = pathlib.Path(primary_onnx)
+dyn_path = pathlib.Path(dyn_onnx)
+fe_meta = None
+fe_file = pathlib.Path(fe_meta_path)
+if fe_file.is_file() and fe_file.read_text(encoding="utf-8").strip():
+    fe_meta = json.loads(fe_file.read_text(encoding="utf-8"))
 
 checks = []
 for line in pathlib.Path(results_tsv).read_text(encoding="utf-8").splitlines():
@@ -318,12 +479,17 @@ manifest = {
         "dirty": git_dirty == "true",
     },
     "with_gpu": with_gpu == "true",
+    "execution_mode": execution_mode,
+    "batched_tta_active": batched_tta_active == "true",
     "overall_status": overall,
     "artifacts": {
-        "onnx_model_path": str(model_path) if model_path else None,
-        "onnx_model_sha256": sha256_file(model_path) if model_path else None,
+        "onnx_model_path": str(model_path),
+        "onnx_model_sha256": sha256_file(model_path),
+        "dyn_pass2_onnx_path": str(dyn_path),
+        "dyn_pass2_onnx_sha256": sha256_file(dyn_path),
         "cargo_lock_sha256": sha256_file(pathlib.Path("rust_backend/Cargo.lock")),
         "frontend_lock_sha256": sha256_file(pathlib.Path("web_dashboard/frontend/package-lock.json")),
+        "frontend_dist": fe_meta,
         "requirements_sha256": sha256_file(pathlib.Path("requirements.txt")),
         "requirements_dev_sha256": sha256_file(pathlib.Path("requirements-dev.txt")),
     },

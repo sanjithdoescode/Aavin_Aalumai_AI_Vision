@@ -24,7 +24,7 @@ pass on the exact release commit:
      `python-sast`, `secret-scan`) and CodeQL reports no unresolved high-severity alerts.
 3. **GPU & Hardware Validation (`.github/workflows/gpu-hardware-tests.yml`)**
    - Runs on `[self-hosted, linux, gpu]` and passes:
-     - `aavin-infer`: `kernel_parity` and `m5_invalid_cached_ptx_recovers_via_atomic_recompile_and_reuses_valid_cache`
+     - `aavin-infer`: `kernel_parity` and `gpu_hardware_tests` (`m5_invalid_cached_ptx_recovers_via_atomic_recompile_and_reuses_valid_cache`, `perf04_scoped_bgr_upload_reuses_pass1_transfer_and_fences_dimension_change`, `perf05_bgr_upload_fault_fences_stale_handle_and_recovers_cleanly`)
      - `aavin-video`: `diagnostics_masking_parsing_and_ring_bound`, `rtsp_reconnect_and_watchdog_stress`, `video_file_5mp_nvdec_multi_loop_soak` (warm & cold GStreamer registry)
      - `aavin-bench`: `all --strict --no-batched-tta` and `all --strict --batched-tta`
    - Uploads the `hardware-validation-report` workflow artifact containing the
@@ -36,9 +36,11 @@ pass on the exact release commit:
 
 ## Skipped Tests & Exception Policy
 
-- Only the five hardware-dependent Rust tests explicitly skipped in
-  `.github/workflows/ci.yml` may be skipped in CPU-only CI, and **only** because
-  they are executed by `.github/workflows/gpu-hardware-tests.yml`.
+- Only the three hardware-dependent `aavin-video` tests explicitly skipped in
+  `.github/workflows/ci.yml` and the separate hardware-only integration targets
+  (`aavin-infer` `kernel_parity` + `gpu_hardware_tests`) may be deferred from CPU-only CI,
+  and **only** because they are executed strictly (with no silent skips) by
+  `.github/workflows/gpu-hardware-tests.yml`.
 - Any other temporary test skip or dependency advisory waiver (such as
   `CVE-2026-137940` in `.github/workflows/security.yml`) must include:
   - Scope and affected component

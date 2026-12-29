@@ -42,5 +42,23 @@ fn golden_capacity_resolution_240_cases() {
         assert_eq!(got.expected, c.expected, "case {idx} expected");
         assert_eq!(got.is_compensated, c.is_compensated, "case {idx} is_compensated");
         assert_eq!(got.note, c.note, "case {idx} note");
+
+        let raw_alias = match c.dominant_id.as_str() {
+            "blue_500" => Some("Purple_Packet"),
+            "blue_200" => Some("Purple_Packet_200"),
+            "red_1000" => Some("Red_Packet"),
+            "red_500" => Some("Red_Packet_500"),
+            "gold_500" => Some("Yellow_Packet"),
+            _ => None,
+        };
+        if let Some(alias) = raw_alias {
+            let got_alias = resolve_crate_capacity(
+                alias,
+                c.raw_count,
+                c.strict_mode,
+                c.error_correction,
+            );
+            assert_eq!(got_alias, got, "case {idx} raw alias {alias} parity");
+        }
     }
 }

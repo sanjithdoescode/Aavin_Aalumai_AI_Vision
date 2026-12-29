@@ -317,4 +317,48 @@ describe('BUG-21 AuditLog historical selection safety', () => {
       window.removeEventListener('aavin-auth-required', onAuthReq);
     }
   });
+
+  it('distinguishes 404 empty shift CSV from 503 database unavailability during export', async () => {
+    let exportStatus = 404;
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes('/api/logs/hierarchy')) {
+        return new Response(JSON.stringify(makeHierarchy()), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      if (url.includes('/api/export_csv')) {
+        return new Response(
+          exportStatus === 503 ? 'Audit database unavailable for CSV export.' : 'No audit logs available yet.',
+          { status: exportStatus },
+        );
+      }
+      return new Response('', { status: 404 });
+    }));
+
+    render(<AuditLog crates={[liveCrate]} unavailable={false} loaded={true} />);
+    await act(async () => {
+      for (let i = 0; i < 6; i++) await Promise.resolve();
+    });
+
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: /Recent crate inspections/i }));
+      for (let i = 0; i < 4; i++) await Promise.resolve();
+    });
+
+    exportStatus = 404;
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: /Export shift CSV/i }));
+      for (let i = 0; i < 4; i++) await Promise.resolve();
+    });
+    expect(screen.getByRole('alert').textContent).toContain('No audit records are available to export.');
+
+    exportStatus = 503;
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: /Export shift CSV/i }));
+      for (let i = 0; i < 4; i++) await Promise.resolve();
+    });
+    expect(screen.getByRole('alert').textContent).toContain('Audit database is temporarily unavailable. Try again.');
+  });
 });

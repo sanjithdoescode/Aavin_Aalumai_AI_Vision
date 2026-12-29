@@ -316,10 +316,18 @@ class ConveyorCrateTracker:
                 track.verified_packets = self._aggregate_packet_observations(track.packet_observations)
                 track.total_verified_count = sum(track.verified_packets.values())
                 if track.verified_packets:
-                    track.dominant_variant = max(track.verified_packets.items(), key=lambda x: x[1])[0]
+                    track.dominant_variant = min(track.verified_packets.items(), key=lambda x: (-x[1], x[0]))[0]
 
             # Determine Crate Quality Verdict
-            exp_count = self.CRATE_RULES.get(track.dominant_variant, 24)
+            canonical_rules = {
+                **self.CRATE_RULES,
+                "red_1000": 12,
+                "red_500": 24,
+                "blue_500": 24,
+                "gold_500": 24,
+                "blue_200": 60,
+            }
+            exp_count = canonical_rules.get(track.dominant_variant, 24)
             if track.total_verified_count == exp_count:
                 track.crate_verdict = f"PASSED ({track.total_verified_count}/{exp_count})"
             elif track.total_verified_count < exp_count:
@@ -337,7 +345,7 @@ class ConveyorCrateTracker:
 
                 # Calculate volume in Liters
                 vol_l = sum(
-                    (0.2 if "200" in name else (1.0 if "1L" in name or name == "Red_Packet" else 0.5)) * cnt
+                    (0.2 if "200" in name else (1.0 if "1L" in name or name in ("Red_Packet", "red_1000") else 0.5)) * cnt
                     for name, cnt in track.verified_packets.items()
                 )
                 self.lifetime_liters_counted += vol_l

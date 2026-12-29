@@ -6,7 +6,6 @@ edition.workspace = true
 [dependencies]
 aavin-core.workspace = true
 aavin-infer.workspace = true
-aavin-track.workspace = true
 ab_glyph.workspace = true
 anyhow.workspace = true
 bytes.workspace = true
@@ -18,7 +17,6 @@ gstreamer-video.workspace = true
 image.workspace = true
 imageproc.workspace = true
 libloading.workspace = true
-serde.workspace = true
 tokio = { workspace = true, features = ["sync"] }
 turbojpeg.workspace = true
 

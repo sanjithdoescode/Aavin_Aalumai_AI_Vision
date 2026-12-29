@@ -211,18 +211,38 @@ status = str(d.get("status", "err"))
 ready = d.get("ready")
 persist = d.get("persistence_ok")
 infer_ready = d.get("inference_ready")
+infer_provider = d.get("inference_provider")
+source_kind = d.get("source_kind")
+pipeline_status = d.get("pipeline_status")
 fid = d.get("source_frame_id")
 fid_out = str(int(fid)) if isinstance(fid, (int, float)) and not isinstance(fid, bool) else "none"
 
-active_stream = source in ("sim", "cctv") or source.startswith("file:")
+if source == "sim":
+    exp_kind, exp_pipe = "sim", "SIM"
+elif source == "cctv" or source.lower().startswith(("rtsp://", "rtsps://")):
+    exp_kind, exp_pipe = "cctv", "LIVE"
+elif source.startswith("file:"):
+    exp_kind, exp_pipe = "video", "REPLAY"
+else:
+    exp_kind, exp_pipe = "camera", "LIVE"
+
+active_stream = source in ("sim", "cctv") or source.startswith("file:") or source.lower().startswith(("rtsp://", "rtsps://"))
 require_infer = active_stream and os.environ.get("AAVIN_NO_INFER", "0") != "1"
+provider_ok = (
+    (isinstance(infer_provider, str) and bool(infer_provider.strip()) and infer_provider.lower() not in ("none", "disabled", "uninitialized"))
+    if require_infer
+    else True
+)
 healthy_ok = int(
     curl_rc == 0
     and parse_ok == 1
     and status == "ok"
-    and (True if "ready" not in d else (ready is True))
+    and (ready is True)
     and (persist is True)
-    and ((infer_ready is True) if (require_infer and "inference_ready" in d) else True)
+    and (source_kind == exp_kind)
+    and (pipeline_status == exp_pipe)
+    and ((infer_ready is True) if require_infer else True)
+    and provider_ok
 )
 
 row = [
@@ -303,13 +323,31 @@ if [[ "$DEGRADED_SAMPLES" -gt 0 ]]; then
     echo "[ERROR] Qualification failed: $DEGRADED_SAMPLES degraded/non-persistent/unready settled sample(s)" >&2
     exit 1
 fi
-if [[ "$SOURCE" == "sim" || "$SOURCE" == "cctv" || "$SOURCE" == file:* ]]; then
-    if [[ "$SAMPLES_SETTLED" -ge 2 ]]; then
-        if [[ "$FID_SAMPLES" -lt 2 || "$LAST_FID" -le "$FIRST_FID" ]]; then
-            echo "[ERROR] Qualification failed: source_frame_id did not advance across settled samples (first=${FIRST_FID:-none}, last=${LAST_FID:-none}, samples=$FID_SAMPLES)" >&2
-            exit 1
-        fi
+if [[ "$SOURCE" == "sim" || "$SOURCE" == "cctv" || "$SOURCE" == file:* || "$SOURCE" == rtsp://* || "$SOURCE" == rtsps://* ]]; then
+    if [[ "$SAMPLES_SETTLED" -lt 2 || "$FID_SAMPLES" -lt 2 || "$LAST_FID" -le "$FIRST_FID" ]]; then
+        echo "[ERROR] Qualification failed: active source did not advance across >=2 settled samples (settled=$SAMPLES_SETTLED, fid_samples=$FID_SAMPLES, first=${FIRST_FID:-none}, last=${LAST_FID:-none})" >&2
+        exit 1
     fi
+fi
+
+STOP_DEADLINE_SECS="${AAVIN_SHADOW_STOP_TIMEOUT_SECS:-10}"
+echo "[*] Requesting clean SIGTERM shutdown (budget=${STOP_DEADLINE_SECS}s)..."
+kill -TERM "$SRV_PID" 2>/dev/null || true
+STOP_DEADLINE=$(( $(date +%s) + STOP_DEADLINE_SECS ))
+while kill -0 "$SRV_PID" 2>/dev/null; do
+    if [[ $(date +%s) -ge "$STOP_DEADLINE" ]]; then
+        echo "[ERROR] Shadow server did not exit within ${STOP_DEADLINE_SECS}s on SIGTERM; sending SIGKILL" >&2
+        kill -KILL "$SRV_PID" 2>/dev/null || true
+        wait "$SRV_PID" 2>/dev/null || true
+        exit 1
+    fi
+    sleep 0.1
+done
+if ! wait "$SRV_PID"; then
+    STOP_RC=$?
+    echo "[ERROR] Shadow server exited non-zero on SIGTERM (exit=$STOP_RC)" >&2
+    tail -n 40 "$SRV_LOG" >&2
+    exit 1
 fi
 
 PASSED=1

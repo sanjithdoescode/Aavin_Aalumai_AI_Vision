@@ -39,14 +39,11 @@ fi
 echo ""
 echo -e "${CYAN}[*] Detecting Hardware & GPU Capabilities...${NC}"
 HAS_NVIDIA_SMI=false
-HAS_NVIDIA_HARDWARE=false
 GPU_NAME="Unknown"
-CUDA_VERSION="None"
 
 if command -v nvidia-smi >/dev/null 2>&1; then
     if nvidia-smi >/dev/null 2>&1; then
         HAS_NVIDIA_SMI=true
-        HAS_NVIDIA_HARDWARE=true
         GPU_NAME=$(nvidia-smi --query-gpu=name --format=csv,noheader | head -n 1)
         DRIVER_VER=$(nvidia-smi --query-gpu=driver_version --format=csv,noheader | head -n 1)
         echo -e "    ${GREEN}[OK] NVIDIA GPU Detected: ${BOLD}$GPU_NAME${NC}"
@@ -57,7 +54,6 @@ fi
 if [ "$HAS_NVIDIA_SMI" = false ]; then
     if command -v lspci >/dev/null 2>&1; then
         if lspci | grep -iE 'vga|3d' | grep -i nvidia >/dev/null 2>&1; then
-            HAS_NVIDIA_HARDWARE=true
             echo -e "    ${YELLOW}[!] NVIDIA Hardware detected in PCIe bus, but nvidia-smi is not active.${NC}"
             echo -e "    ${YELLOW}    Tip: If you want GPU acceleration, install the NVIDIA driver via:${NC}"
             echo -e "    ${YELLOW}    sudo ubuntu-drivers install && sudo reboot${NC}"
@@ -156,10 +152,7 @@ if ! /usr/bin/python3 -I -c 'import gi; gi.require_version("Gst", "1.0"); from g
     fi
 fi
 
-MISSING_LIBS=false
-
 if ! $PYTHON_BIN -c "import cv2; import PIL" >/dev/null 2>&1; then
-    MISSING_LIBS=true
     echo -e "    ${YELLOW}[!] OpenCV system graphics libraries (libGL/libglib) might be missing.${NC}"
     if command -v sudo >/dev/null 2>&1 && sudo -n true 2>/dev/null; then
         echo -e "    Installing libgl1 and libglib2.0-0 via apt..."

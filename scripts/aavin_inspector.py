@@ -60,6 +60,33 @@ CRATE_RULES = {
     "Red_Packet": 12,          # 12 * 1.0L = 12L
 }
 
+SKU_ALIASES = {
+    "Purple_Packet": "blue_500",
+    "Purple_Packet_200": "blue_200",
+    "Red_Packet": "red_1000",
+    "Red_Packet_500": "red_500",
+    "Yellow_Packet": "gold_500",
+}
+
+CANONICAL_CRATE_RULES = {
+    "blue_500": 24,
+    "blue_200": 60,
+    "red_1000": 12,
+    "red_500": 24,
+    "gold_500": 24,
+}
+
+
+def canonical_sku_id(sku: str) -> str:
+    """Normalize raw detector label or alias to canonical SKU id."""
+    return SKU_ALIASES.get(sku, sku)
+
+
+def expected_crate_pkts(dominant_sku: str) -> int:
+    """Return expected crate packet count matching aavin_core::expected_crate_pkts."""
+    canon = canonical_sku_id(dominant_sku)
+    return CANONICAL_CRATE_RULES.get(canon, CRATE_RULES.get(dominant_sku, 24))
+
 # Color palette for visualization (BGR for OpenCV)
 CLASS_COLORS = {
     "Blue_Crater": (255, 120, 0),       # Blue Container
@@ -72,30 +99,39 @@ CLASS_COLORS = {
 }
 
 
-def resolve_crate_capacity(dominant_sku: str, raw_count: int) -> Tuple[int, int, bool, str]:
+def resolve_crate_capacity(
+    dominant_sku: str,
+    raw_count: int,
+    strict_mode: bool = False,
+    error_correction: bool = False,
+) -> Tuple[int, int, bool, str]:
     """
-    Crate capacity resolver.
-    For 200ml packets (Purple_Packet_200), once detected (>0), automatically counts as 60 packets (standard multi-layer crate).
-    For all other SKUs, reports exact optical detections.
+    Crate capacity resolver synchronized with aavin_core::resolve_crate_capacity.
+    For 200ml packets (blue_200 / Purple_Packet_200), once detected (>0), counts as 60 packets.
+    For all other SKUs, returns exact optical counts unless non-strict ±1 correction is enabled.
     """
-    expected = CRATE_RULES.get(dominant_sku, 24)
+    canon = canonical_sku_id(dominant_sku)
+    expected = expected_crate_pkts(canon)
 
     # 200ml multi-layer stacking: automatically count as 60 packets once detected
-    if dominant_sku == "Purple_Packet_200":
-        expected = 60
+    if canon == "blue_200":
         if raw_count > 0:
             is_comp = (raw_count != 60)
-            note = f"Layer Stack: {raw_count} visible -> 60 Packets (Full Crate)" if is_comp else "Exact 60 Packets (Full Crate)"
+            note = (
+                f"Layer Stack: {raw_count} visible -> 60 Packets (Full Crate)"
+                if is_comp
+                else "Exact 60 Packets (Full Crate)"
+            )
             return 60, expected, is_comp, note
-        else:
-            return 0, expected, False, "Empty 200ml Crate (0 Packets)"
+        return 0, expected, False, "Empty 200ml Crate (0 Packets)"
 
     if raw_count == expected:
-        return raw_count, expected, False, f"Exact {expected} Packets"
-    elif raw_count > expected:
+        return raw_count, expected, False, f"Exact {expected} Packets (Direct Optical)"
+    if error_correction and (not strict_mode) and raw_count > 0 and abs(raw_count - expected) == 1:
+        return expected, expected, True, f"±1 Precision Pass: {raw_count} optical -> {expected} Packets"
+    if raw_count > expected:
         return raw_count, expected, False, f"Overfilled (+{raw_count - expected} extra pkts)"
-    else:
-        return raw_count, expected, False, f"Underfilled (-{expected - raw_count} missing pkts)"
+    return raw_count, expected, False, f"Underfilled (-{expected - raw_count} missing pkts)"
 
 
 def bilinear_resize_half_pixel(src: np.ndarray, out_h: int, out_w: int) -> np.ndarray:
@@ -296,7 +332,7 @@ def evaluate_crate_detections(
 
     total_count = sum(counts.values())
     if counts:
-        dominant_sku = max(counts.items(), key=lambda x: x[1])[0]
+        dominant_sku = min(counts.items(), key=lambda x: (-x[1], x[0]))[0]
         verified_count, expected, is_comp, note = resolve_crate_capacity(dominant_sku, total_count)
     elif crate_boxes:
         dominant_sku = "Empty_Crate"
@@ -380,10 +416,32 @@ def annotate_frame(
     return cv_frame, counts, verdict
 
 
+def format_camera_source_for_display(source: str | int) -> str:
+    """Mask embedded credentials, queries, and fragments before printing stream sources."""
+    src_str = str(source).strip()
+    if "://" not in src_str:
+        return src_str
+    try:
+        from cctv_stream import mask_rtsp_url
+    except ImportError:
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        from cctv_stream import mask_rtsp_url
+    return mask_rtsp_url(src_str)
+
+
+def _is_stream_source(source: str) -> bool:
+    s = source.strip().lower()
+    return (
+        s.isdigit()
+        or s in ("cctv", "rtsp", "network", "hipc")
+        or s.startswith(("rtsp://", "rtsps://", "http://", "https://"))
+    )
+
+
 def open_camera(source: str | int):
     """Open camera source with GStreamer RTSP optimization for CCTV or standard VideoCapture."""
     str_src = str(source).strip()
-    if str_src.lower() in ("cctv", "rtsp", "network", "hipc") or str_src.startswith("rtsp://"):
+    if str_src.lower() in ("cctv", "rtsp", "network", "hipc") or str_src.lower().startswith(("rtsp://", "rtsps://")):
         try:
             from cctv_stream import GstRTSPReader, DEFAULT_CCTV_RTSP
         except ImportError:
@@ -408,136 +466,143 @@ def run_inspection(args: argparse.Namespace) -> None:
     out_dir = Path(args.output_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    # Initialize CSV log
+    # Initialize CSV log with guaranteed resource cleanup on every exit path
     csv_log_path = out_dir / "crate_audit_log.csv"
     write_header = not csv_log_path.exists()
-    csv_file = open(csv_log_path, mode="a", newline="", encoding="utf-8")
-    csv_writer = csv.writer(csv_file)
-    if write_header:
-        csv_writer.writerow(["Timestamp", "Source", "Verdict", "Total_Packets", "Breakdown"])
-
     source = str(args.source)
+    safe_source = format_camera_source_for_display(source)
 
-    # Camera / RTSP mode
-    if source.isdigit() or source.lower() in ("cctv", "rtsp", "network", "hipc") or source.startswith("rtsp://") or source.startswith("http://"):
-        cam_id = int(source) if source.isdigit() else source
-        cap = open_camera(cam_id)
-        if not cap.isOpened():
-            print(f"Error: Could not open video/camera source: {source}")
-            return
+    with open(csv_log_path, mode="a", newline="", encoding="utf-8") as csv_file:
+        csv_writer = csv.writer(csv_file)
+        if write_header:
+            csv_writer.writerow(["Timestamp", "Source", "Verdict", "Total_Packets", "Breakdown"])
 
-        print(f"\n[LIVE WEBCAM MODE ACTIVE]")
-        print("  Controls:")
-        print("    'q' : Quit")
-        print("    's' : Save snapshot to inspection_results/")
-        print("    'c' : Switch camera (toggles between Camera 0 and 1)")
-        print("    '+' or ']' : Increase confidence (+0.05)")
-        print("    '-' or '[' : Decrease confidence (-0.05)")
-        print("=" * 60)
+        # Camera / RTSP mode
+        if _is_stream_source(source):
+            cam_id = int(source) if source.isdigit() else source
+            cap = open_camera(cam_id)
+            gui_opened = False
+            try:
+                if not cap.isOpened():
+                    print(f"Error: Could not open video/camera source: {safe_source}")
+                    return
 
-        prev_time = time.perf_counter()
-        fps = 0.0
+                print(f"\n[LIVE WEBCAM MODE ACTIVE]")
+                print("  Controls:")
+                print("    'q' : Quit")
+                print("    's' : Save snapshot to inspection_results/")
+                print("    'c' : Switch camera (toggles between Camera 0 and 1)")
+                print("    '+' or ']' : Increase confidence (+0.05)")
+                print("    '-' or '[' : Decrease confidence (-0.05)")
+                print("=" * 60)
 
-        while True:
-            ret, frame = cap.read()
-            if not ret:
-                print("Warning: Failed to grab frame from camera.")
-                time.sleep(0.1)
-                continue
+                prev_time = time.perf_counter()
+                fps = 0.0
 
-            t0 = time.perf_counter()
-            frame_rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-            boxes, scores, classes = detector.infer(frame_rgb)
-            latency_ms = (time.perf_counter() - t0) * 1000.0
+                while True:
+                    ret, frame = cap.read()
+                    if not ret:
+                        print("Warning: Failed to grab frame from camera.")
+                        time.sleep(0.1)
+                        continue
 
-            curr_time = time.perf_counter()
-            fps = 0.9 * fps + 0.1 * (1.0 / max(curr_time - prev_time, 1e-5)) if fps > 0 else (1.0 / max(curr_time - prev_time, 1e-5))
-            prev_time = curr_time
+                    t0 = time.perf_counter()
+                    frame_rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+                    boxes, scores, classes = detector.infer(frame_rgb)
+                    latency_ms = (time.perf_counter() - t0) * 1000.0
 
-            annotated, counts, verdict = annotate_frame(
-                frame,
-                boxes,
-                scores,
-                classes,
-                fps=fps,
-                latency_ms=latency_ms,
-                current_conf=detector.conf_thresh,
-            )
+                    curr_time = time.perf_counter()
+                    fps = 0.9 * fps + 0.1 * (1.0 / max(curr_time - prev_time, 1e-5)) if fps > 0 else (1.0 / max(curr_time - prev_time, 1e-5))
+                    prev_time = curr_time
 
-            cv2.imshow("Aavin Packet Conveyor Inspector (Live)", annotated)
-            key = cv2.waitKey(1) & 0xFF
+                    annotated, counts, verdict = annotate_frame(
+                        frame,
+                        boxes,
+                        scores,
+                        classes,
+                        fps=fps,
+                        latency_ms=latency_ms,
+                        current_conf=detector.conf_thresh,
+                    )
 
-            if key == ord("q") or key == 27:  # 'q' or Esc
-                break
-            elif key == ord("s"):
-                ts = datetime.now().strftime("%Y%m%d_%H%M%S")
-                save_path = out_dir / f"live_crate_snap_{ts}.jpg"
-                cv2.imwrite(str(save_path), annotated)
-                total = sum(counts.values())
-                csv_writer.writerow([ts, save_path.name, verdict, total, str(counts)])
-                csv_file.flush()
-                print(f"[SNAPSHOT] Saved -> {save_path.name} | Verdict: {verdict} | Total: {total}")
-            elif key == ord("c") and isinstance(cam_id, int):
-                # Switch camera between 0 and 1
-                new_id = 1 if cam_id == 0 else 0
-                print(f"Switching from Camera {cam_id} to Camera {new_id}...")
-                cap.release()
-                new_cap = open_camera(new_id)
-                if new_cap.isOpened():
-                    cam_id = new_id
-                    cap = new_cap
-                    print(f"Switched successfully to Camera {cam_id}.")
-                else:
-                    print(f"Camera {new_id} not available, keeping Camera {cam_id}.")
-                    cap = open_camera(cam_id)
-            elif key in (ord("+"), ord("="), ord("]")):
-                detector.conf_thresh = min(0.95, round(detector.conf_thresh + 0.05, 2))
-                print(f"Confidence threshold increased to: {detector.conf_thresh:.2f}")
-            elif key in (ord("-"), ord("_"), ord("[")):
-                detector.conf_thresh = max(0.10, round(detector.conf_thresh - 0.05, 2))
-                print(f"Confidence threshold decreased to: {detector.conf_thresh:.2f}")
+                    cv2.imshow("Aavin Packet Conveyor Inspector (Live)", annotated)
+                    gui_opened = True
+                    key = cv2.waitKey(1) & 0xFF
 
-        cap.release()
-        cv2.destroyAllWindows()
+                    if key == ord("q") or key == 27:  # 'q' or Esc
+                        break
+                    elif key == ord("s"):
+                        ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+                        save_path = out_dir / f"live_crate_snap_{ts}.jpg"
+                        cv2.imwrite(str(save_path), annotated)
+                        total = sum(counts.values())
+                        csv_writer.writerow([ts, save_path.name, verdict, total, str(counts)])
+                        csv_file.flush()
+                        print(f"[SNAPSHOT] Saved -> {save_path.name} | Verdict: {verdict} | Total: {total}")
+                    elif key == ord("c") and isinstance(cam_id, int):
+                        # Switch camera between 0 and 1
+                        new_id = 1 if cam_id == 0 else 0
+                        print(f"Switching from Camera {cam_id} to Camera {new_id}...")
+                        cap.release()
+                        new_cap = open_camera(new_id)
+                        if new_cap.isOpened():
+                            cam_id = new_id
+                            cap = new_cap
+                            print(f"Switched successfully to Camera {cam_id}.")
+                        else:
+                            new_cap.release()
+                            print(f"Camera {new_id} not available, keeping Camera {cam_id}.")
+                            cap = open_camera(cam_id)
+                    elif key in (ord("+"), ord("="), ord("]")):
+                        detector.conf_thresh = min(0.95, round(detector.conf_thresh + 0.05, 2))
+                        print(f"Confidence threshold increased to: {detector.conf_thresh:.2f}")
+                    elif key in (ord("-"), ord("_"), ord("[")):
+                        detector.conf_thresh = max(0.10, round(detector.conf_thresh - 0.05, 2))
+                        print(f"Confidence threshold decreased to: {detector.conf_thresh:.2f}")
+            finally:
+                try:
+                    cap.release()
+                finally:
+                    if gui_opened:
+                        cv2.destroyAllWindows()
 
-    # Image file or Folder mode
-    else:
-        src_path = Path(source)
-        if src_path.is_file():
-            img_list = [src_path]
-        elif src_path.is_dir():
-            img_list = sorted([p for p in src_path.iterdir() if p.suffix.lower() in {".jpg", ".jpeg", ".png", ".bmp"}])
+        # Image file or Folder mode
         else:
-            print(f"Error: Source not found: {source}")
-            return
+            src_path = Path(source)
+            if src_path.is_file():
+                img_list = [src_path]
+            elif src_path.is_dir():
+                img_list = sorted([p for p in src_path.iterdir() if p.suffix.lower() in {".jpg", ".jpeg", ".png", ".bmp"}])
+            else:
+                print(f"Error: Source not found: {safe_source}")
+                return
 
-        print(f"\nProcessing {len(img_list)} images from {src_path}...")
-        for idx, img_p in enumerate(img_list, start=1):
-            t0 = time.perf_counter()
-            with Image.open(img_p) as pil_img:
-                boxes, scores, classes = detector.infer(pil_img)
+            print(f"\nProcessing {len(img_list)} images from {src_path}...")
+            for idx, img_p in enumerate(img_list, start=1):
+                t0 = time.perf_counter()
+                with Image.open(img_p) as pil_img:
+                    boxes, scores, classes = detector.infer(pil_img)
 
-            cv_frame = cv2.imread(str(img_p))
-            if cv_frame is None:
-                continue
+                cv_frame = cv2.imread(str(img_p))
+                if cv_frame is None:
+                    continue
 
-            annotated, counts, verdict = annotate_frame(cv_frame, boxes, scores, classes, image_name=img_p.name)
-            t_ms = (time.perf_counter() - t0) * 1000.0
+                annotated, counts, verdict = annotate_frame(cv_frame, boxes, scores, classes, image_name=img_p.name)
+                t_ms = (time.perf_counter() - t0) * 1000.0
 
-            out_name = f"inspected_{img_p.name}"
-            out_file = out_dir / out_name
-            cv2.imwrite(str(out_file), annotated)
+                out_name = f"inspected_{img_p.name}"
+                out_file = out_dir / out_name
+                cv2.imwrite(str(out_file), annotated)
 
-            ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-            total = sum(counts.values())
-            breakdown_str = ", ".join(f"{k}: {v}" for k, v in counts.items()) or "None"
-            csv_writer.writerow([ts, img_p.name, verdict, total, breakdown_str])
-            csv_file.flush()
+                ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                total = sum(counts.values())
+                breakdown_str = ", ".join(f"{k}: {v}" for k, v in counts.items()) or "None"
+                csv_writer.writerow([ts, img_p.name, verdict, total, breakdown_str])
+                csv_file.flush()
 
-            status_symbol = "[OK]" if "PASSED" in verdict else "[WARN]"
-            print(f"[{idx}/{len(img_list)}] {status_symbol} {img_p.name}: {total} packets ({breakdown_str}) -> {verdict} ({t_ms:.1f}ms)")
+                status_symbol = "[OK]" if "PASSED" in verdict else "[WARN]"
+                print(f"[{idx}/{len(img_list)}] {status_symbol} {img_p.name}: {total} packets ({breakdown_str}) -> {verdict} ({t_ms:.1f}ms)")
 
-    csv_file.close()
     print(f"\nInspection results and audit log saved to: {out_dir}")
 
 

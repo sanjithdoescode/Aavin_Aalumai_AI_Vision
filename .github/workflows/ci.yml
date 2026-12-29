@@ -144,8 +144,8 @@ jobs:
             -p aavin-server \
             --all-targets
           cargo test --manifest-path rust_backend/Cargo.toml --locked -p aavin-infer --lib
-          cargo test --manifest-path rust_backend/Cargo.toml --locked -p aavin-infer --test audit_remediation -- \
-            --skip m5_invalid_cached_ptx_recovers_via_atomic_recompile_and_reuses_valid_cache
+          cargo test --manifest-path rust_backend/Cargo.toml --locked -p aavin-infer --test audit_remediation
+          cargo test --manifest-path rust_backend/Cargo.toml --locked -p aavin-bench
           cargo test --manifest-path rust_backend/Cargo.toml --locked -p aavin-video --lib
           cargo test --manifest-path rust_backend/Cargo.toml --locked -p aavin-video --test video_tests -- \
             --skip diagnostics_masking_parsing_and_ring_bound \
@@ -234,10 +234,16 @@ jobs:
               print(f"Valid JSON: {p}")
           '
           uvx --with pyyaml python -c '
-          import pathlib, yaml
-          data = yaml.safe_load(pathlib.Path("AAVIN_TRAINED_MODEL_CORE/metadata/class_labels.yaml").read_text(encoding="utf-8"))
-          assert data, "Empty class_labels.yaml"
-          print("Valid YAML: AAVIN_TRAINED_MODEL_CORE/metadata/class_labels.yaml")
+          import glob, pathlib, yaml
+          targets = sorted(set(
+              ["AAVIN_TRAINED_MODEL_CORE/metadata/class_labels.yaml"]
+              + glob.glob(".github/workflows/*.yml")
+              + glob.glob(".github/workflows/*.yaml")
+          ))
+          for p in targets:
+              data = yaml.safe_load(pathlib.Path(p).read_text(encoding="utf-8"))
+              assert data, f"Empty YAML: {p}"
+              print(f"Valid YAML: {p}")
           '
 
   ci-gate:
