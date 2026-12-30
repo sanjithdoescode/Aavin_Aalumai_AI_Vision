@@ -156,7 +156,14 @@ pub fn cluster_packets(
     require_min_cluster: bool,
 ) -> Vec<SegmentedCrate> {
     let mut ws = SegmentationWorkspace::default();
-    cluster_packets_with_scratch(packets, img_w, img_h, hud_height, require_min_cluster, &mut ws)
+    cluster_packets_with_scratch(
+        packets,
+        img_w,
+        img_h,
+        hud_height,
+        require_min_cluster,
+        &mut ws,
+    )
 }
 
 pub fn cluster_packets_with_scratch(
@@ -253,13 +260,38 @@ pub fn cluster_packets_with_scratch(
             continue;
         }
         let comp_pkts: Vec<PacketDet> = comp.iter().map(|&idx| packets[idx].clone()).collect();
-        let bx1 = (comp_pkts.iter().map(|p| p.bbox[0]).fold(f32::INFINITY, f32::min) as i32 - pad_x).max(0);
-        let by1 = (comp_pkts.iter().map(|p| p.bbox[1]).fold(f32::INFINITY, f32::min) as i32 - pad_y).max(0);
-        let bx2 = (comp_pkts.iter().map(|p| p.bbox[2]).fold(f32::NEG_INFINITY, f32::max) as i32 + pad_x)
+        let bx1 = (comp_pkts
+            .iter()
+            .map(|p| p.bbox[0])
+            .fold(f32::INFINITY, f32::min) as i32
+            - pad_x)
+            .max(0);
+        let by1 = (comp_pkts
+            .iter()
+            .map(|p| p.bbox[1])
+            .fold(f32::INFINITY, f32::min) as i32
+            - pad_y)
+            .max(0);
+        let bx2 = (comp_pkts
+            .iter()
+            .map(|p| p.bbox[2])
+            .fold(f32::NEG_INFINITY, f32::max) as i32
+            + pad_x)
             .min(img_w as i32);
-        let by2 = (comp_pkts.iter().map(|p| p.bbox[3]).fold(f32::NEG_INFINITY, f32::max) as i32 + pad_y)
+        let by2 = (comp_pkts
+            .iter()
+            .map(|p| p.bbox[3])
+            .fold(f32::NEG_INFINITY, f32::max) as i32
+            + pad_y)
             .min(img_h as i32);
-        out.push(build_crate_dict([bx1, by1, bx2, by2], comp_pkts, img_w, img_h, hud_height, false));
+        out.push(build_crate_dict(
+            [bx1, by1, bx2, by2],
+            comp_pkts,
+            img_w,
+            img_h,
+            hud_height,
+            false,
+        ));
     }
     out
 }
@@ -432,7 +464,8 @@ fn find_split_coord_with_scratch(
                 let sm_int = &ws.conv_int[s0..s1];
                 let sm_grad = &ws.conv_grad[s0..s1];
                 let mean = sm_int.iter().sum::<f32>() / sm_int.len() as f32;
-                let var = sm_int.iter().map(|v| (v - mean) * (v - mean)).sum::<f32>() / sm_int.len() as f32;
+                let var = sm_int.iter().map(|v| (v - mean) * (v - mean)).sum::<f32>()
+                    / sm_int.len() as f32;
                 if var.sqrt() > 2.0 {
                     let max_i = sm_int.iter().copied().fold(f32::NEG_INFINITY, f32::max);
                     let min_i = sm_int.iter().copied().fold(f32::INFINITY, f32::min);
@@ -614,8 +647,22 @@ fn split_oversized_crate_with_scratch(
     } else {
         ([bx1, by1, bx2, sc], [bx1, sc, bx2, by2])
     };
-    let c_a = build_crate_dict(box_a, left_owned, img_w, img_h, hud_height, crate_rec.is_explicit_box);
-    let c_b = build_crate_dict(box_b, right_owned, img_w, img_h, hud_height, crate_rec.is_explicit_box);
+    let c_a = build_crate_dict(
+        box_a,
+        left_owned,
+        img_w,
+        img_h,
+        hud_height,
+        crate_rec.is_explicit_box,
+    );
+    let c_b = build_crate_dict(
+        box_b,
+        right_owned,
+        img_w,
+        img_h,
+        hud_height,
+        crate_rec.is_explicit_box,
+    );
 
     let mut out = Vec::new();
     for sub in [c_a, c_b] {
@@ -769,7 +816,10 @@ pub fn segment_crates_and_packets_with_workspace(
             }
             if let Some(idx) = best_idx {
                 let [bx1, by1, bx2, by2] = rects[idx].raw_bbox;
-                if is_crate_sized_packet_box(p.bbox, [bx1 as f32, by1 as f32, bx2 as f32, by2 as f32]) {
+                if is_crate_sized_packet_box(
+                    p.bbox,
+                    [bx1 as f32, by1 as f32, bx2 as f32, by2 as f32],
+                ) {
                     continue;
                 }
                 rects[idx].packets.push(p);
@@ -780,7 +830,14 @@ pub fn segment_crates_and_packets_with_workspace(
 
         for cr in &mut rects {
             let pkts = std::mem::take(&mut cr.packets);
-            crates_data.push(build_crate_dict(cr.raw_bbox, pkts, img_w, img_h, hud_height, true));
+            crates_data.push(build_crate_dict(
+                cr.raw_bbox,
+                pkts,
+                img_w,
+                img_h,
+                hud_height,
+                true,
+            ));
         }
         ws.raw_packets = raw_packets;
         ws.rects = rects;

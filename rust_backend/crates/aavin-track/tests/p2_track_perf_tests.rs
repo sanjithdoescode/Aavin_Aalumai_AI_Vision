@@ -113,10 +113,31 @@ fn perf06_steady_dense_tracking_minimizes_heap_allocations_with_exact_results() 
     m_classes.push(1);
     let mut ws = SegmentationWorkspace::default();
     let baseline_seg = segment_crates_and_packets(
-        &m_boxes, &m_scores, &m_classes, 1280, 720, 56, "horizontal", Some(320.0), Some(300.0), Some(&bgr), None,
+        &m_boxes,
+        &m_scores,
+        &m_classes,
+        1280,
+        720,
+        56,
+        "horizontal",
+        Some(320.0),
+        Some(300.0),
+        Some(&bgr),
+        None,
     );
     let ws_seg = segment_crates_and_packets_with_workspace(
-        &m_boxes, &m_scores, &m_classes, 1280, 720, 56, "horizontal", Some(320.0), Some(300.0), Some(&bgr), None, &mut ws,
+        &m_boxes,
+        &m_scores,
+        &m_classes,
+        1280,
+        720,
+        56,
+        "horizontal",
+        Some(320.0),
+        Some(300.0),
+        Some(&bgr),
+        None,
+        &mut ws,
     );
     assert_eq!(baseline_seg.len(), ws_seg.len());
     for (a, b) in baseline_seg.iter().zip(ws_seg.iter()) {
@@ -127,10 +148,8 @@ fn perf06_steady_dense_tracking_minimizes_heap_allocations_with_exact_results() 
 
     // Verify Hungarian workspace matches try_linear_sum_assignment bit-for-bit with 0 steady allocs.
     let costs = vec![
-        0.1, 0.9, 1e6, 0.8, 0.4, 0.2, 0.7, 0.5,
-        0.6, 0.2, 0.9, 1e6, 0.3, 0.7, 0.2, 0.8,
-        1e6, 0.5, 0.3, 0.4, 0.9, 0.1, 0.8, 0.2,
-        0.4, 0.8, 0.6, 0.1, 0.2, 0.5, 0.3, 0.9,
+        0.1, 0.9, 1e6, 0.8, 0.4, 0.2, 0.7, 0.5, 0.6, 0.2, 0.9, 1e6, 0.3, 0.7, 0.2, 0.8, 1e6, 0.5,
+        0.3, 0.4, 0.9, 0.1, 0.8, 0.2, 0.4, 0.8, 0.6, 0.1, 0.2, 0.5, 0.3, 0.9,
     ];
     let exact_pairs = try_linear_sum_assignment(4, 8, &costs).unwrap();
     let mut h_ws = HungarianWorkspace::default();
@@ -141,21 +160,54 @@ fn perf06_steady_dense_tracking_minimizes_heap_allocations_with_exact_results() 
     COUNTING.store(true, Ordering::SeqCst);
     try_linear_sum_assignment_with_scratch(4, 8, &costs, &mut h_ws, &mut pairs).unwrap();
     COUNTING.store(false, Ordering::SeqCst);
-    assert_eq!(ALLOC_COUNT.load(Ordering::SeqCst), 0, "HungarianWorkspace must allocate 0 blocks in steady state");
+    assert_eq!(
+        ALLOC_COUNT.load(Ordering::SeqCst),
+        0,
+        "HungarianWorkspace must allocate 0 blocks in steady state"
+    );
 
     // Verify Tier-2 visual split helper matches baseline find_split_coord identically.
-    let split_x = find_split_coord([200, 150, 900, 450], &[], "horizontal", Some(&bgr), None, Some(320.0));
+    let split_x = find_split_coord(
+        [200, 150, 900, 450],
+        &[],
+        "horizontal",
+        Some(&bgr),
+        None,
+        Some(320.0),
+    );
     assert!(split_x.is_some());
 
     // Verify visual split + segmentation workspace never allocates a 2D cw*ch grayscale image buffer.
     let _ = segment_crates_and_packets_with_workspace(
-        &m_boxes, &m_scores, &m_classes, 1280, 720, 56, "horizontal", Some(320.0), Some(300.0), Some(&bgr), None, &mut ws,
+        &m_boxes,
+        &m_scores,
+        &m_classes,
+        1280,
+        720,
+        56,
+        "horizontal",
+        Some(320.0),
+        Some(300.0),
+        Some(&bgr),
+        None,
+        &mut ws,
     );
     ALLOC_COUNT.store(0, Ordering::SeqCst);
     MAX_ALLOC_BYTES.store(0, Ordering::SeqCst);
     COUNTING.store(true, Ordering::SeqCst);
     let _ws_split = segment_crates_and_packets_with_workspace(
-        &m_boxes, &m_scores, &m_classes, 1280, 720, 56, "horizontal", Some(320.0), Some(300.0), Some(&bgr), None, &mut ws,
+        &m_boxes,
+        &m_scores,
+        &m_classes,
+        1280,
+        720,
+        56,
+        "horizontal",
+        Some(320.0),
+        Some(300.0),
+        Some(&bgr),
+        None,
+        &mut ws,
     );
     COUNTING.store(false, Ordering::SeqCst);
     assert!(
@@ -169,20 +221,44 @@ fn perf06_steady_dense_tracking_minimizes_heap_allocations_with_exact_results() 
     for f in 0..10 {
         let (boxes, scores, classes) = build_dense_scene(4, 60, f, false);
         let mut crates = segment_crates_and_packets_with_workspace(
-            &boxes, &scores, &classes, 1280, 720, 56, "horizontal", None, None, Some(&bgr), None, &mut ws,
+            &boxes,
+            &scores,
+            &classes,
+            1280,
+            720,
+            56,
+            "horizontal",
+            None,
+            None,
+            Some(&bgr),
+            None,
+            &mut ws,
         );
         let _ = reg_unlocked.update_and_regulate(&mut crates, 1280, 720, "horizontal", 0.20, true);
     }
     let (u_boxes, u_scores, u_classes) = build_dense_scene(4, 60, 11, false);
     let mut u_crates = segment_crates_and_packets_with_workspace(
-        &u_boxes, &u_scores, &u_classes, 1280, 720, 56, "horizontal", None, None, Some(&bgr), None, &mut ws,
+        &u_boxes,
+        &u_scores,
+        &u_classes,
+        1280,
+        720,
+        56,
+        "horizontal",
+        None,
+        None,
+        Some(&bgr),
+        None,
+        &mut ws,
     );
     ALLOC_COUNT.store(0, Ordering::SeqCst);
     COUNTING.store(true, Ordering::SeqCst);
     let _ = reg_unlocked.update_and_regulate(&mut u_crates, 1280, 720, "horizontal", 0.20, true);
     COUNTING.store(false, Ordering::SeqCst);
     let unlocked_allocs = ALLOC_COUNT.load(Ordering::SeqCst);
-    println!("steady-state unlocked update_and_regulate heap allocs (4 tracks, 60 pkts): {unlocked_allocs}");
+    println!(
+        "steady-state unlocked update_and_regulate heap allocs (4 tracks, 60 pkts): {unlocked_allocs}"
+    );
     assert!(
         unlocked_allocs <= 88,
         "expected <= 88 unlocked heap allocations after scratch reuse (baseline was 106), got {unlocked_allocs}"
@@ -193,20 +269,44 @@ fn perf06_steady_dense_tracking_minimizes_heap_allocations_with_exact_results() 
     for f in 0..10 {
         let (boxes, scores, classes) = build_dense_scene(4, 96, f, true);
         let mut crates = segment_crates_and_packets_with_workspace(
-            &boxes, &scores, &classes, 1280, 720, 56, "horizontal", None, None, Some(&bgr), None, &mut ws,
+            &boxes,
+            &scores,
+            &classes,
+            1280,
+            720,
+            56,
+            "horizontal",
+            None,
+            None,
+            Some(&bgr),
+            None,
+            &mut ws,
         );
         let _ = reg_locked.update_and_regulate(&mut crates, 1280, 720, "horizontal", 0.20, true);
     }
     let (l_boxes, l_scores, l_classes) = build_dense_scene(4, 96, 11, true);
     let mut l_crates = segment_crates_and_packets_with_workspace(
-        &l_boxes, &l_scores, &l_classes, 1280, 720, 56, "horizontal", None, None, Some(&bgr), None, &mut ws,
+        &l_boxes,
+        &l_scores,
+        &l_classes,
+        1280,
+        720,
+        56,
+        "horizontal",
+        None,
+        None,
+        Some(&bgr),
+        None,
+        &mut ws,
     );
     ALLOC_COUNT.store(0, Ordering::SeqCst);
     COUNTING.store(true, Ordering::SeqCst);
     let _ = reg_locked.update_and_regulate(&mut l_crates, 1280, 720, "horizontal", 0.20, true);
     COUNTING.store(false, Ordering::SeqCst);
     let locked_allocs = ALLOC_COUNT.load(Ordering::SeqCst);
-    println!("steady-state pass-locked update_and_regulate heap allocs (4 tracks, 96 pkts): {locked_allocs}");
+    println!(
+        "steady-state pass-locked update_and_regulate heap allocs (4 tracks, 96 pkts): {locked_allocs}"
+    );
     let locked_summary: Vec<_> = l_crates
         .iter()
         .map(|c| {
@@ -240,8 +340,7 @@ fn bench_perf06_dense_tracking_matrix() {
             let mut total_ns = 0u128;
             let iters = 200usize;
             for f in 0..(iters + 10) {
-                let (boxes, scores, classes) =
-                    build_dense_scene(n_crates, n_pkts, f, f % 2 == 0);
+                let (boxes, scores, classes) = build_dense_scene(n_crates, n_pkts, f, f % 2 == 0);
                 let pred: Vec<(i64, (f64, f64))> = reg
                     .tracks
                     .iter()

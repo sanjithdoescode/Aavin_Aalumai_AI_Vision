@@ -19,6 +19,8 @@ const READER_POOL_SIZE: usize = 4;
 
 #[derive(Debug, Clone)]
 pub struct CsvExportRow {
+    pub raw_optical_packets: i64,
+    pub is_compensated: bool,
     pub created_at: String,
     pub crate_id: String,
     pub verdict: String,
@@ -377,7 +379,12 @@ impl ProductionDB {
         })
     }
 
-    fn insert_crate_tx(tx: &rusqlite::Transaction<'_>, shift_id: i64, cr: &CrateRecord, observed: chrono::DateTime<Local>) -> Result<()> {
+    fn insert_crate_tx(
+        tx: &rusqlite::Transaction<'_>,
+        shift_id: i64,
+        cr: &CrateRecord,
+        observed: chrono::DateTime<Local>,
+    ) -> Result<()> {
         let now_str = observed.format("%Y-%m-%d %H:%M:%S").to_string();
         tx.execute(
             "INSERT INTO crates (
@@ -472,7 +479,14 @@ impl ProductionDB {
         tx.execute(
             "INSERT INTO alerts (shift_id, created_at, timestamp_str, message, level, crate_id)
              VALUES (?, ?, ?, ?, ?, ?)",
-            params![shift_id, created_at, alert.timestamp, alert.message, alert.level, alert.crate_id],
+            params![
+                shift_id,
+                created_at,
+                alert.timestamp,
+                alert.message,
+                alert.level,
+                alert.crate_id
+            ],
         )?;
         Ok(())
     }
@@ -544,7 +558,8 @@ impl ProductionDB {
 
     pub fn get_recent_crates(&self, shift_id: i64, limit: usize) -> Result<Vec<CrateRecord>> {
         let conn = self.readers.acquire()?;
-        let mut stmt = conn.prepare("SELECT * FROM crates WHERE shift_id = ? ORDER BY id DESC LIMIT ?")?;
+        let mut stmt =
+            conn.prepare("SELECT * FROM crates WHERE shift_id = ? ORDER BY id DESC LIMIT ?")?;
         let rows = stmt.query_map(params![shift_id, limit as i64], Self::map_crate_row)?;
         let mut out = Vec::new();
         for r in rows {
@@ -563,7 +578,8 @@ impl ProductionDB {
                     "SELECT crate_id FROM crates WHERE crate_id IN ({placeholders}) GROUP BY crate_id HAVING COUNT(*) > 1"
                 );
                 let mut dstmt = conn.prepare(&sql)?;
-                let drows = dstmt.query_map(params_from_iter(chunk.iter()), |r| r.get::<_, String>(0))?;
+                let drows =
+                    dstmt.query_map(params_from_iter(chunk.iter()), |r| r.get::<_, String>(0))?;
                 for d in drows {
                     dup_ids.insert(d?);
                 }
@@ -626,8 +642,11 @@ impl ProductionDB {
 
         let conn = self.readers.acquire()?;
         for chunk in unique_ids.chunks(400) {
-            let placeholders = std::iter::repeat_n("?", chunk.len()).collect::<Vec<_>>().join(",");
-            let sql = format!("SELECT * FROM crates WHERE crate_id IN ({placeholders}) ORDER BY id ASC");
+            let placeholders = std::iter::repeat_n("?", chunk.len())
+                .collect::<Vec<_>>()
+                .join(",");
+            let sql =
+                format!("SELECT * FROM crates WHERE crate_id IN ({placeholders}) ORDER BY id ASC");
             let mut stmt = conn.prepare(&sql)?;
             let rows = stmt.query_map(params_from_iter(chunk.iter()), |r| {
                 let db_id: i64 = r.get("id")?;
@@ -686,7 +705,8 @@ impl ProductionDB {
         };
         let mut out = Vec::new();
         if let Some(sid) = shift_id {
-            let mut stmt = conn.prepare("SELECT * FROM crates WHERE shift_id = ? ORDER BY id ASC")?;
+            let mut stmt =
+                conn.prepare("SELECT * FROM crates WHERE shift_id = ? ORDER BY id ASC")?;
             for r in stmt.query_map(params![sid], map_row)? {
                 out.push(r?);
             }
@@ -715,7 +735,8 @@ impl ProductionDB {
 
     pub fn list_shift_ids_with_crates(&self) -> Result<Vec<i64>> {
         let conn = self.readers.acquire()?;
-        let mut stmt = conn.prepare("SELECT DISTINCT shift_id FROM crates ORDER BY shift_id ASC")?;
+        let mut stmt =
+            conn.prepare("SELECT DISTINCT shift_id FROM crates ORDER BY shift_id ASC")?;
         let mut out = Vec::new();
         for r in stmt.query_map([], |row| row.get(0))? {
             out.push(r?);
@@ -738,6 +759,8 @@ impl ProductionDB {
             Ok((
                 r.get(0)?,
                 CsvExportRow {
+                    raw_optical_packets: r.get(8)?,
+                    is_compensated: r.get(9)?,
                     created_at: r.get(1)?,
                     crate_id: r.get(2)?,
                     verdict: r.get(3)?,
@@ -752,7 +775,7 @@ impl ProductionDB {
         let mut out = Vec::new();
         if let Some(sid) = shift_id {
             let mut stmt = conn.prepare(
-                "SELECT id, created_at, crate_id, verdict, verified_packets, total_liters, total_value_rs, breakdown_json
+                "SELECT id, created_at, crate_id, verdict, verified_packets, total_liters, total_value_rs, breakdown_json, raw_optical_packets, is_compensated
                  FROM crates WHERE shift_id = ? AND id > ? AND id <= ? ORDER BY id ASC LIMIT ?",
             )?;
             for r in stmt.query_map(params![sid, after_id, max_id, lim], map_row)? {
@@ -760,7 +783,7 @@ impl ProductionDB {
             }
         } else {
             let mut stmt = conn.prepare(
-                "SELECT id, created_at, crate_id, verdict, verified_packets, total_liters, total_value_rs, breakdown_json
+                "SELECT id, created_at, crate_id, verdict, verified_packets, total_liters, total_value_rs, breakdown_json, raw_optical_packets, is_compensated
                  FROM crates WHERE id > ? AND id <= ? ORDER BY id ASC LIMIT ?",
             )?;
             for r in stmt.query_map(params![after_id, max_id, lim], map_row)? {
@@ -770,7 +793,10 @@ impl ProductionDB {
         Ok(out)
     }
 
-    pub fn iter_shift_crates_for_csv_export(&self, shift_id: Option<i64>) -> Result<Vec<CsvExportRow>> {
+    pub fn iter_shift_crates_for_csv_export(
+        &self,
+        shift_id: Option<i64>,
+    ) -> Result<Vec<CsvExportRow>> {
         let Some(max_id) = self.max_crate_rowid(shift_id)? else {
             return Ok(Vec::new());
         };
@@ -825,7 +851,11 @@ impl ProductionDB {
     pub fn get_setting(&self, key: &str) -> Result<Option<String>> {
         let conn = self.readers.acquire()?;
         Ok(conn
-            .query_row("SELECT value FROM app_settings WHERE key = ?", params![key], |r| r.get(0))
+            .query_row(
+                "SELECT value FROM app_settings WHERE key = ?",
+                params![key],
+                |r| r.get(0),
+            )
             .optional()?)
     }
 
@@ -881,10 +911,7 @@ mod tests {
 
     #[test]
     fn writer_and_reader_pool_pragmas_and_busy_timeout_propagation() {
-        let dir = std::env::temp_dir().join(format!(
-            "aavin_db_pragmas_{}",
-            std::process::id()
-        ));
+        let dir = std::env::temp_dir().join(format!("aavin_db_pragmas_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let db = ProductionDB::open(dir.join("prod.db")).unwrap();
@@ -910,7 +937,10 @@ mod tests {
         let query_only: i64 = held_reader
             .pragma_query_value(None, "query_only", |r| r.get(0))
             .unwrap();
-        assert_eq!(query_only, 1, "pooled readers must enforce PRAGMA query_only=ON");
+        assert_eq!(
+            query_only, 1,
+            "pooled readers must enforce PRAGMA query_only=ON"
+        );
         assert!(
             held_reader
                 .execute(
@@ -959,7 +989,10 @@ mod tests {
                 "INSERT INTO app_settings (key, value, updated_at) VALUES ('k2', 'v2', 'now')",
                 [],
             );
-            assert!(err.is_err(), "writer must fail immediately past shutdown safety margin");
+            assert!(
+                err.is_err(),
+                "writer must fail immediately past shutdown safety margin"
+            );
         }
         assert!(
             t1.elapsed() < Duration::from_millis(150),
@@ -984,4 +1017,3 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
-

@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::path::{Component, Path, PathBuf};
 use std::sync::{LazyLock, Mutex};
@@ -30,6 +30,8 @@ static LOG_WRITE_LOCK: Mutex<()> = Mutex::new(());
 struct CsvFileMeta {
     modified: SystemTime,
     size: u64,
+    inode: u64,
+    changed: (i64, i64),
 }
 
 #[derive(Debug, Clone)]
@@ -49,7 +51,10 @@ static CSV_SUMMARY_CACHE: LazyLock<Mutex<HashMap<PathBuf, CachedCsvSummary>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
 fn csv_file_meta(meta: &fs::Metadata) -> Option<CsvFileMeta> {
+    use std::os::unix::fs::MetadataExt;
     Some(CsvFileMeta {
+        inode: meta.ino(),
+        changed: (meta.ctime(), meta.ctime_nsec()),
         modified: meta.modified().ok()?,
         size: meta.len(),
     })
@@ -73,7 +78,10 @@ pub fn csv_summary_cache_entry_count_for_dir(logs_dir: &Path) -> usize {
         return 0;
     }
     let cache = CSV_SUMMARY_CACHE.lock().unwrap_or_else(|e| e.into_inner());
-    cache.keys().filter(|path| path.starts_with(logs_dir)).count()
+    cache
+        .keys()
+        .filter(|path| path.starts_with(logs_dir))
+        .count()
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -127,7 +135,12 @@ pub fn shift_rel_dir(info: &ShiftInfo) -> PathBuf {
 
 /// Exact port of `web_dashboard/shift_logs.py:classify_shift`.
 pub fn classify_shift(dt: NaiveDateTime) -> ShiftInfo {
-    let hour = dt.time().format("%H").to_string().parse::<u32>().unwrap_or(0);
+    let hour = dt
+        .time()
+        .format("%H")
+        .to_string()
+        .parse::<u32>()
+        .unwrap_or(0);
     let (defn, shift_date) = if (9..14).contains(&hour) {
         (MORNING_SHIFT, dt.date())
     } else if (14..21).contains(&hour) {
@@ -190,7 +203,11 @@ pub fn parse_breakdown(raw: &str) -> BTreeMap<String, i64> {
     {
         return obj
             .iter()
-            .filter_map(|(k, v)| v.as_i64().or_else(|| v.as_f64().map(|f| f as i64)).map(|n| (k.clone(), n)))
+            .filter_map(|(k, v)| {
+                v.as_i64()
+                    .or_else(|| v.as_f64().map(|f| f as i64))
+                    .map(|n| (k.clone(), n))
+            })
             .collect();
     }
     // Legacy Python dict literal fallback: replace single quotes safely when valid dict shape
@@ -201,7 +218,11 @@ pub fn parse_breakdown(raw: &str) -> BTreeMap<String, i64> {
         {
             return obj
                 .iter()
-                .filter_map(|(k, v)| v.as_i64().or_else(|| v.as_f64().map(|f| f as i64)).map(|n| (k.clone(), n)))
+                .filter_map(|(k, v)| {
+                    v.as_i64()
+                        .or_else(|| v.as_f64().map(|f| f as i64))
+                        .map(|n| (k.clone(), n))
+                })
                 .collect();
         }
     }
@@ -217,9 +238,7 @@ pub fn verdict_level_from_text(verdict: &str) -> &'static str {
         || upper.starts_with("DEFECT")
     {
         "defect"
-    } else if upper.starts_with("EMPTY")
-        || upper.starts_with("MIXED")
-        || upper.starts_with("WARN")
+    } else if upper.starts_with("EMPTY") || upper.starts_with("MIXED") || upper.starts_with("WARN")
     {
         "warn"
     } else {
@@ -260,8 +279,15 @@ pub fn resolve_shift_csv_path(
         return None;
     }
     let root = fs::canonicalize(logs_dir).ok()?;
-    let rel = PathBuf::from(month).join(week).join(day).join(shift).join("audit_log.csv");
-    if rel.components().any(|c| matches!(c, Component::ParentDir | Component::RootDir)) {
+    let rel = PathBuf::from(month)
+        .join(week)
+        .join(day)
+        .join(shift)
+        .join("audit_log.csv");
+    if rel
+        .components()
+        .any(|c| matches!(c, Component::ParentDir | Component::RootDir))
+    {
         return None;
     }
     let candidate = root.join(rel);
@@ -272,61 +298,61 @@ pub fn resolve_shift_csv_path(
     Some(resolved)
 }
 
-fn inspect_existing_csv(csv_path: &Path) -> Result<(bool, Vec<Vec<String>>)> {
-    if !csv_path.exists() {
-        return Ok((true, Vec::new()));
-    }
-    if csv_path.is_dir() {
-        anyhow::bail!("Expected shift CSV file, found directory: {}", csv_path.display());
-    }
-    let raw = fs::read(csv_path)?;
-    if raw.is_empty() {
-        return Ok((true, Vec::new()));
-    }
-    let ends_with_nl = raw.ends_with(b"\n");
-    let (utf8_ok, text) = match std::str::from_utf8(&raw) {
-        Ok(s) => (true, std::borrow::Cow::Borrowed(s)),
-        Err(_) => (false, String::from_utf8_lossy(&raw)),
-    };
-    let mut rdr = csv::ReaderBuilder::new()
-        .flexible(true)
-        .has_headers(false)
-        .from_reader(text.as_bytes());
-    let mut iter = rdr.records();
-    let Some(first_res) = iter.next() else {
-        return Ok((utf8_ok && ends_with_nl, Vec::new()));
-    };
-    let Ok(first) = first_res else {
-        return Ok((false, Vec::new()));
-    };
-    let header_ok = first.len() == CSV_HEADER.len()
-        && first.iter().zip(CSV_HEADER.iter()).all(|(a, &b)| a == b);
-    if !header_ok {
-        return Ok((false, Vec::new()));
-    }
-    let mut all_rows_ok = true;
-    let mut valid_rows = Vec::new();
-    for rec_res in iter {
-        match rec_res {
-            Ok(rec)
-                if rec.len() == CSV_HEADER.len()
-                    && !rec.get(0).unwrap_or("").trim().is_empty()
-                    && !rec.get(1).unwrap_or("").trim().is_empty() =>
-            {
-                valid_rows.push(rec.iter().map(str::to_string).collect());
-            }
-            _ => {
-                all_rows_ok = false;
-            }
-        }
-    }
-    Ok((utf8_ok && ends_with_nl && all_rows_ok, valid_rows))
+// Single writer. Keep the last validated file identity, never a copy of a shift.
+static LAST_APPEND: Mutex<Option<(PathBuf, CsvFileMeta)>> = Mutex::new(None);
+
+fn checkpoint(path: &Path) {
+    let meta = fs::metadata(path).ok().and_then(|m| csv_file_meta(&m));
+    *LAST_APPEND.lock().unwrap_or_else(|e| e.into_inner()) = meta.map(|m| (path.to_owned(), m));
 }
 
-fn quarantine_corrupt_csv(csv_path: &Path) {
-    if !csv_path.is_file() {
-        return;
+fn visit_csv(path: &Path, mut accept: impl FnMut(Vec<String>) -> Result<()>) -> Result<bool> {
+    use std::io::{Read, Seek, SeekFrom};
+    if !path.try_exists()? {
+        return Ok(true);
     }
+    let mut file = fs::File::open(path)?;
+    anyhow::ensure!(file.metadata()?.is_file(), "expected a regular CSV");
+    if file.metadata()?.len() == 0 {
+        return Ok(true);
+    }
+    file.seek(SeekFrom::End(-1))?;
+    let mut last = [0];
+    file.read_exact(&mut last)?;
+    file.rewind()?;
+    let mut healthy = last[0] == b'\n';
+    let mut reader = csv::ReaderBuilder::new()
+        .flexible(true)
+        .has_headers(false)
+        .from_reader(file);
+    for (index, result) in reader.records().enumerate() {
+        let record = match result {
+            Ok(row) => row,
+            Err(error) if error.is_io_error() => return Err(error.into()),
+            Err(_) => {
+                healthy = false;
+                continue;
+            }
+        };
+        if index == 0 {
+            if record.iter().eq(CSV_HEADER) {
+                continue;
+            }
+            healthy = false;
+        }
+        if record.len() != CSV_HEADER.len()
+            || parse_timestamp(&record[0]).is_none()
+            || record[1].trim().is_empty()
+        {
+            healthy = false;
+            continue;
+        }
+        accept(record.iter().map(String::from).collect())?;
+    }
+    Ok(healthy)
+}
+
+fn quarantine_corrupt_csv(csv_path: &Path) -> Result<()> {
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos())
@@ -335,20 +361,24 @@ fn quarantine_corrupt_csv(csv_path: &Path) {
         "audit_log.csv.corrupt-{}-{nanos}",
         std::process::id()
     ));
-    let _ = fs::copy(csv_path, backup);
+    let mut dest = fs::File::create_new(&backup)?;
+    std::io::copy(&mut fs::File::open(csv_path)?, &mut dest)?;
+    dest.sync_all()?;
+    fs::File::open(csv_path.parent().unwrap())?.sync_all()?;
+    Ok(())
 }
 
-fn atomic_write_csv(csv_path: &Path, rows: &[Vec<String>]) -> Result<()> {
+fn atomic_write_csv(
+    csv_path: &Path,
+    rows: impl IntoIterator<Item = Result<Vec<String>>>,
+) -> Result<()> {
     let parent = csv_path.parent().unwrap_or_else(|| Path::new("."));
     fs::create_dir_all(parent)?;
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
-    let tmp_path = parent.join(format!(
-        ".tmp_audit_{}_{nanos}.csv",
-        std::process::id()
-    ));
+    let tmp_path = parent.join(format!(".tmp_audit_{}_{nanos}.csv", std::process::id()));
     let tmp_file = OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -357,7 +387,7 @@ fn atomic_write_csv(csv_path: &Path, rows: &[Vec<String>]) -> Result<()> {
         let mut wtr = csv::WriterBuilder::new().from_writer(tmp_file);
         wtr.write_record(CSV_HEADER)?;
         for row in rows {
-            wtr.write_record(row)?;
+            wtr.write_record(row?)?;
         }
         let mut inner = wtr.into_inner()?;
         std::io::Write::flush(&mut inner)?;
@@ -372,11 +402,29 @@ fn atomic_write_csv(csv_path: &Path, rows: &[Vec<String>]) -> Result<()> {
         let _ = fs::remove_file(&tmp_path);
         return Err(e.into());
     }
-    if let Ok(dir_handle) = fs::File::open(parent) {
-        let _ = dir_handle.sync_all();
-    }
+    fs::File::open(parent)?.sync_all()?;
+    checkpoint(csv_path);
     invalidate_csv_summary_cache(csv_path);
     Ok(())
+}
+
+// Keep the public eight-column CSV stable. This rebuildable, per-folder index
+// is shared with web_dashboard/shift_logs.py and never contributes to totals.
+const COUNT_INDEX: &str = "audit_counts_v1.db";
+const SAVE_COUNTS: &str = "INSERT INTO counts_v1 VALUES(?,?,?,?,?,?,?)
+    ON CONFLICT(ts,cid) DO UPDATE SET packets=excluded.packets, verdict=excluded.verdict,
+    optical=excluded.optical, compensated=excluded.compensated,
+    db_id=COALESCE(excluded.db_id,counts_v1.db_id)";
+
+fn count_index(path: &Path) -> Result<rusqlite::Connection> {
+    fs::create_dir_all(path.parent().unwrap())?;
+    let conn = rusqlite::Connection::open(path.with_file_name(COUNT_INDEX))?;
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS counts_v1(
+        ts TEXT,cid TEXT,packets INTEGER,verdict TEXT,optical INTEGER,compensated INTEGER,
+        db_id INTEGER, PRIMARY KEY(ts,cid))",
+    )?;
+    Ok(conn)
 }
 
 pub fn append_crate_to_shift_log(
@@ -397,13 +445,34 @@ pub fn append_crate_to_shift_log(
         serde_json::to_string(&rec.breakdown)?,
     ];
     let _guard = LOG_WRITE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let nonempty = csv_path.exists() && fs::metadata(&csv_path).map(|m| m.len() > 0).unwrap_or(false);
-    if nonempty {
-        let (is_healthy, mut valid_rows) = inspect_existing_csv(&csv_path)?;
-        if !is_healthy {
-            quarantine_corrupt_csv(&csv_path);
-            valid_rows.push(new_row);
-            atomic_write_csv(&csv_path, &valid_rows)?;
+    // Write metadata first. An interrupted append cannot expose a phantom
+    // inspection, because only CSV records are enumerated by readers.
+    count_index(&csv_path)?.execute(
+        SAVE_COUNTS,
+        rusqlite::params![
+            new_row[0],
+            rec.crate_id,
+            rec.total_packets,
+            rec.verdict,
+            rec.raw_optical_packets,
+            rec.is_compensated,
+            rec.db_row_id
+        ],
+    )?;
+    if csv_path.try_exists()? && fs::metadata(&csv_path)?.len() > 0 {
+        let known = LAST_APPEND.lock().unwrap_or_else(|e| e.into_inner()).take();
+        let meta = fs::metadata(&csv_path)?;
+        if !known.is_some_and(|(path, old)| path == csv_path && Some(old) == csv_file_meta(&meta))
+            && !visit_csv(&csv_path, |_| Ok(()))?
+        {
+            quarantine_corrupt_csv(&csv_path)?;
+            let mut rows = Vec::new();
+            visit_csv(&csv_path, |row| {
+                rows.push(Ok(row));
+                Ok(())
+            })?;
+            rows.push(Ok(new_row));
+            atomic_write_csv(&csv_path, rows)?;
             return Ok(csv_path);
         }
         let file = OpenOptions::new().append(true).open(&csv_path)?;
@@ -412,16 +481,27 @@ pub fn append_crate_to_shift_log(
         let mut inner = wtr.into_inner()?;
         std::io::Write::flush(&mut inner)?;
         inner.sync_data()?;
+        checkpoint(&csv_path);
         invalidate_csv_summary_cache(&csv_path);
         return Ok(csv_path);
     }
-    atomic_write_csv(&csv_path, &[new_row])?;
+    atomic_write_csv(&csv_path, [Ok(new_row)])?;
     Ok(csv_path)
+}
+
+fn csv_numbers(packets: &str, liters: &str, value: &str) -> Option<(i64, f64, f64)> {
+    let p = packets.parse::<i64>().ok()?;
+    let l = liters.parse::<f64>().ok()?;
+    let v = value.parse::<f64>().ok()?;
+    (p >= 0 && l.is_finite() && v.is_finite() && l >= 0. && v >= 0.).then_some((p, l, v))
 }
 
 fn summarize_csv_checked(csv_path: &Path) -> Result<(FolderMetrics, Option<String>)> {
     if csv_path.is_dir() {
-        anyhow::bail!("Expected shift CSV file, found directory: {}", csv_path.display());
+        anyhow::bail!(
+            "Expected shift CSV file, found directory: {}",
+            csv_path.display()
+        );
     }
     let mut m = FolderMetrics::default();
     let mut err_msg: Option<String> = None;
@@ -442,21 +522,46 @@ fn summarize_csv_checked(csv_path: &Path) -> Result<(FolderMetrics, Option<Strin
         return Ok((m, err_msg));
     };
     let Ok(hdr) = hdr_res else {
-        return Ok((m, Some(format!("Malformed CSV header in {}", csv_path.display()))));
+        return Ok((
+            m,
+            Some(format!("Malformed CSV header in {}", csv_path.display())),
+        ));
     };
     if hdr.len() != CSV_HEADER.len() || !hdr.iter().zip(CSV_HEADER.iter()).all(|(a, &b)| a == b) {
-        return Ok((m, Some(format!("Unrecognized CSV header in {}", csv_path.display()))));
+        return Ok((
+            m,
+            Some(format!("Unrecognized CSV header in {}", csv_path.display())),
+        ));
     }
 
     for (idx, rec_res) in iter.enumerate() {
         let Ok(rec) = rec_res else {
-            err_msg.get_or_insert_with(|| format!("Malformed CSV row {} in {}", idx + 2, csv_path.display()));
+            err_msg.get_or_insert_with(|| {
+                format!("Malformed CSV row {} in {}", idx + 2, csv_path.display())
+            });
             continue;
         };
         if rec.len() != CSV_HEADER.len() {
-            err_msg.get_or_insert_with(|| format!("Truncated CSV row {} in {}", idx + 2, csv_path.display()));
+            err_msg.get_or_insert_with(|| {
+                format!("Truncated CSV row {} in {}", idx + 2, csv_path.display())
+            });
             continue;
         }
+        let Some((p, l, v)) = csv_numbers(&rec[4], &rec[5], &rec[6]) else {
+            err_msg.get_or_insert_with(|| format!("Invalid quantities at row {}", idx + 2));
+            continue;
+        };
+        let Some(total) = m.total_packets.checked_add(p) else {
+            err_msg.get_or_insert_with(|| "Packet total overflow".to_string());
+            continue;
+        };
+        if !(m.total_liters + l).is_finite() || !(m.total_value_rs + v).is_finite() {
+            err_msg.get_or_insert_with(|| "Shift totals overflow".to_string());
+            continue;
+        }
+        m.total_packets = total;
+        m.total_liters += l;
+        m.total_value_rs += v;
         m.crate_count += 1;
         let vtext = rec.get(3).unwrap_or("");
         match verdict_level_from_text(vtext) {
@@ -467,15 +572,6 @@ fn summarize_csv_checked(csv_path: &Path) -> Result<(FolderMetrics, Option<Strin
                     m.unrecognized_count += 1;
                 }
             }
-        }
-        if let Ok(v) = rec.get(4).unwrap_or("0").parse::<f64>() {
-            m.total_packets += v as i64;
-        }
-        if let Ok(v) = rec.get(5).unwrap_or("0").parse::<f64>() {
-            m.total_liters += v;
-        }
-        if let Ok(v) = rec.get(6).unwrap_or("0").parse::<f64>() {
-            m.total_value_rs += v;
         }
     }
     m.total_liters = py_round(m.total_liters, 2);
@@ -493,49 +589,89 @@ pub fn reconcile_db_to_shift_logs(
     reconcile_db_to_shift_logs_scoped(logs_dir, db, shift_id.as_ref().map(std::slice::from_ref))
 }
 
-fn reconcile_single_csv_entries(
-    csv_path: &Path,
-    entries: Vec<(String, String, crate::db::CsvExportRow, ShiftInfo)>,
-) -> Result<usize> {
+fn reconcile_folder(index: &rusqlite::Connection, path: &Path) -> Result<usize> {
+    use rusqlite::params;
     let _guard = LOG_WRITE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let (is_healthy, valid_rows) = inspect_existing_csv(csv_path)?;
-    let mut existing_keys: HashSet<(String, String)> = HashSet::with_capacity(valid_rows.len() + entries.len());
-    let mut merged_rows: Vec<Vec<String>> = Vec::with_capacity(valid_rows.len() + entries.len());
-    for row in valid_rows {
-        let ts = row.first().map(String::as_str).unwrap_or("").trim().to_string();
-        let cid = row.get(1).map(String::as_str).unwrap_or("").trim().to_string();
-        if !ts.is_empty() && !cid.is_empty() && existing_keys.insert((ts, cid)) {
-            merged_rows.push(row);
+    let folder = path.to_string_lossy();
+    {
+        let mut counts = count_index(path)?;
+        let tx = counts.transaction()?;
+        let mut select = index.prepare(
+            "SELECT ts,cid,packets,verdict,optical,compensated,db_id FROM metadata WHERE folder=?",
+        )?;
+        let mut cursor = select.query([&folder])?;
+        let mut save = tx.prepare(SAVE_COUNTS)?;
+        while let Some(row) = cursor.next()? {
+            save.execute(rusqlite::params![
+                row.get_ref(0)?,
+                row.get_ref(1)?,
+                row.get_ref(2)?,
+                row.get_ref(3)?,
+                row.get_ref(4)?,
+                row.get_ref(5)?,
+                row.get_ref(6)?
+            ])?;
         }
+        drop(save);
+        tx.commit()?;
     }
-
-    let mut added_for_file = 0usize;
-    for (ts_str, cid, r, info) in entries {
-        if existing_keys.insert((ts_str.trim().to_string(), cid.trim().to_string())) {
-            merged_rows.push(vec![
-                ts_str,
-                cid,
-                info.label,
-                r.verdict,
-                r.verified_packets.to_string(),
-                r.total_liters.to_string(),
-                r.total_value_rs.to_string(),
-                r.breakdown_json,
-            ]);
-            added_for_file += 1;
+    let mut changed = false;
+    let mut prev = String::new();
+    let mut insert = index.prepare(
+        "INSERT INTO rows VALUES(?1,?2,?3,?4,0,1)
+        ON CONFLICT(folder,ts,cid) DO UPDATE SET seen=seen+1",
+    )?;
+    let healthy = visit_csv(path, |row| {
+        if row[0] < prev {
+            changed = true;
         }
+        prev.clone_from(&row[0]);
+        insert.execute(params![
+            folder,
+            row[0],
+            row[1],
+            serde_json::to_string(&row)?
+        ])?;
+        Ok(())
+    })?;
+    // Compare normalized business fields while streaming the existing file.
+    let duplicate: bool = index.query_row(
+        "SELECT EXISTS(SELECT 1 FROM rows WHERE folder=? AND seen>1)",
+        [&folder],
+        |r| r.get(0),
+    )?;
+    let added: usize = index.query_row(
+        "SELECT count(*) FROM rows WHERE folder=? AND seen=0",
+        [&folder],
+        |r| r.get(0),
+    )?;
+    if healthy && !changed && !duplicate {
+        let mut lookup =
+            index.prepare("SELECT payload FROM rows WHERE folder=? AND ts=? AND cid=?")?;
+        visit_csv(path, |row| {
+            let encoded: String =
+                lookup.query_row(params![folder, row[0], row[1]], |r| r.get(0))?;
+            let expected: Vec<String> = serde_json::from_str(&encoded)?;
+            changed |= row[..4] != expected[..4]
+                || row[4] != expected[4]
+                || row[5..7]
+                    .iter()
+                    .zip(&expected[5..7])
+                    .any(|(a, b)| a.parse::<f64>().ok() != b.parse::<f64>().ok())
+                || parse_breakdown(&row[7]) != parse_breakdown(&expected[7]);
+            Ok(())
+        })?;
     }
-
-    if is_healthy && added_for_file == 0 {
+    if healthy && !changed && !duplicate && added == 0 {
         return Ok(0);
     }
-    let existed_nonempty =
-        csv_path.exists() && fs::metadata(csv_path).map(|m| m.len() > 0).unwrap_or(false);
-    if !is_healthy && existed_nonempty {
-        quarantine_corrupt_csv(csv_path);
+    if (!healthy || changed || duplicate) && path.try_exists()? {
+        quarantine_corrupt_csv(path)?;
     }
-    atomic_write_csv(csv_path, &merged_rows)?;
-    Ok(added_for_file)
+    let mut output = index.prepare("SELECT payload FROM rows WHERE folder=? ORDER BY ts,rowid")?;
+    let rows = output.query_map([&folder], |r| r.get::<_, String>(0))?;
+    atomic_write_csv(path, rows.map(|r| Ok(serde_json::from_str(&r?)?)))?;
+    Ok(added)
 }
 
 pub fn reconcile_db_to_shift_logs_scoped(
@@ -543,56 +679,85 @@ pub fn reconcile_db_to_shift_logs_scoped(
     db: &ProductionDB,
     shift_ids: Option<&[i64]>,
 ) -> Result<usize> {
-    let target_shifts: Vec<i64> = match shift_ids {
+    // SQLite's empty filename creates a private temporary, disk-backed database.
+    let index = rusqlite::Connection::open("")?;
+    index.execute_batch(
+        "PRAGMA cache_size=-2048; PRAGMA journal_mode=OFF;
+        CREATE TABLE rows(folder TEXT,ts TEXT,cid TEXT,payload TEXT,authority INTEGER,seen INTEGER,
+        UNIQUE(folder,ts,cid));
+        CREATE TABLE metadata(folder,ts,cid,packets,verdict,optical,compensated,db_id);
+        CREATE INDEX metadata_folder ON metadata(folder); BEGIN",
+    )?;
+    let shifts = match shift_ids {
         Some(ids) => ids.to_vec(),
         None => db.list_shift_ids_with_crates()?,
     };
-    if target_shifts.is_empty() {
-        return Ok(0);
-    }
-
-    let mut appended = 0usize;
-    let mut folder_errors: Vec<String> = Vec::new();
-    for sid in target_shifts {
+    let mut folders = std::collections::BTreeSet::new();
+    let mut insert = index.prepare("INSERT OR IGNORE INTO rows VALUES(?,?,?,?,1,0)")?;
+    let mut metadata = index.prepare("INSERT INTO metadata VALUES(?,?,?,?,?,?,?,?)")?;
+    for sid in shifts {
         let Some(max_id) = db.max_crate_rowid(Some(sid))? else {
             continue;
         };
-        let mut grouped: BTreeMap<PathBuf, Vec<(String, String, crate::db::CsvExportRow, ShiftInfo)>> =
-            BTreeMap::new();
-        let mut after_id = 0i64;
-        loop {
-            let page = db.fetch_crates_export_page(Some(sid), after_id, max_id, 4096)?;
+        let mut after = 0;
+        while after < max_id {
+            let page = db.fetch_crates_export_page(Some(sid), after, max_id, 512)?;
             if page.is_empty() {
                 break;
             }
-            after_id = page.last().map(|(id, _)| *id).unwrap_or(max_id);
-            for (_, r) in page {
+            for (id, r) in page {
+                after = id;
                 let Some(dt) = parse_timestamp(&r.created_at) else {
-                    continue;
+                    anyhow::bail!("invalid crate timestamp at row {id}")
                 };
-                let ts_str = dt.format("%Y-%m-%d %H:%M:%S").to_string();
                 let info = classify_shift(dt);
-                let csv_path = logs_dir.join(shift_rel_dir(&info)).join("audit_log.csv");
-                grouped
-                    .entry(csv_path)
-                    .or_default()
-                    .push((ts_str, r.crate_id.clone(), r, info));
-            }
-            if after_id >= max_id {
-                break;
-            }
-        }
-        for (csv_path, entries) in grouped {
-            match reconcile_single_csv_entries(&csv_path, entries) {
-                Ok(n) => appended += n,
-                Err(e) => folder_errors.push(format!("{}: {e}", csv_path.display())),
+                let path = logs_dir.join(shift_rel_dir(&info)).join("audit_log.csv");
+                let row = [
+                    dt.format("%Y-%m-%d %H:%M:%S").to_string(),
+                    r.crate_id,
+                    info.label,
+                    r.verdict,
+                    r.verified_packets.to_string(),
+                    r.total_liters.to_string(),
+                    r.total_value_rs.to_string(),
+                    r.breakdown_json,
+                ];
+                let inserted = insert.execute(rusqlite::params![
+                    path.to_string_lossy(),
+                    row[0],
+                    row[1],
+                    serde_json::to_string(&row)?
+                ])?;
+                if inserted > 0 {
+                    metadata.execute(rusqlite::params![
+                        path.to_string_lossy(),
+                        row[0],
+                        row[1],
+                        r.verified_packets,
+                        row[3],
+                        r.raw_optical_packets,
+                        r.is_compensated,
+                        id
+                    ])?;
+                }
+                folders.insert(path);
             }
         }
     }
-    if !folder_errors.is_empty() {
-        anyhow::bail!("Failed to repair shift CSV(s): {}", folder_errors.join("; "));
+    let mut added = 0;
+    let mut errors = Vec::new();
+    for path in folders {
+        match reconcile_folder(&index, &path) {
+            Ok(n) => added += n,
+            Err(e) => errors.push(format!("{}: {e}", path.display())),
+        }
     }
-    Ok(appended)
+    anyhow::ensure!(
+        errors.is_empty(),
+        "Failed to repair shift CSV(s): {}",
+        errors.join("; ")
+    );
+    Ok(added)
 }
 
 fn sum_metrics<'a>(iter: impl Iterator<Item = &'a FolderMetrics>) -> FolderMetrics {
@@ -670,7 +835,10 @@ fn summarize_csv_checked_cached(
         return None;
     }
     if csv_path.is_dir() {
-        errors.push(format!("Expected CSV file, found directory: {}", csv_path.display()));
+        errors.push(format!(
+            "Expected CSV file, found directory: {}",
+            csv_path.display()
+        ));
         return None;
     }
     let fs_meta = match fs::metadata(csv_path) {
@@ -753,7 +921,9 @@ pub fn build_logs_hierarchy_with_stats(
                     let mut shifts = Vec::new();
                     for defn in ALL_SHIFTS {
                         let csv_path = day_dir.join(defn.folder).join("audit_log.csv");
-                        let Some(metrics) = summarize_csv_checked_cached(&csv_path, &mut stats, &mut errors) else {
+                        let Some(metrics) =
+                            summarize_csv_checked_cached(&csv_path, &mut stats, &mut errors)
+                        else {
                             continue;
                         };
                         live_paths.insert(csv_path);
@@ -869,7 +1039,10 @@ fn match_db_candidate<'a>(
             }
             (None, Some(kdt)) => {
                 let cand_shift = classify_shift(kdt);
-                (cand_shift.day == day && cand_shift.folder == shift, i64::MAX)
+                (
+                    cand_shift.day == day && cand_shift.folder == shift,
+                    i64::MAX,
+                )
             }
             _ => (false, i64::MAX),
         };
@@ -923,47 +1096,62 @@ pub fn read_shift_folder_records(
     let i_val = idx_of("Value_Rs");
     let i_bd = idx_of("Breakdown");
 
-    let mut rows: Vec<csv::StringRecord> = if limit > 0 {
-        let mut ring = VecDeque::with_capacity(limit);
-        for rec in rdr.records().flatten() {
-            if ring.len() == limit {
-                ring.pop_front();
-            }
-            ring.push_back(rec);
+    let mut newest = BTreeMap::new();
+    for (index, row) in rdr.records().flatten().enumerate() {
+        if csv_numbers(row.get(i_pkts?)?, row.get(i_liters?)?, row.get(i_val?)?).is_none() {
+            continue;
         }
-        ring.into_iter().collect()
-    } else {
-        rdr.records().flatten().collect()
-    };
-    rows.reverse();
+        newest.insert((parse_timestamp(row.get(i_ts?)?), index), row);
+        if limit > 0 && newest.len() > limit {
+            newest.pop_first();
+        }
+    }
+    let rows: Vec<_> = newest.into_values().rev().collect();
 
     let crate_ids: Vec<String> = rows
         .iter()
-        .filter_map(|r| i_cid.and_then(|i| r.get(i)).filter(|s| !s.is_empty()).map(str::to_string))
+        .filter_map(|r| {
+            i_cid
+                .and_then(|i| r.get(i))
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        })
         .collect();
     let db_by_id = db
         .and_then(|d| d.get_crates_by_ids_grouped(&crate_ids).ok())
         .unwrap_or_default();
     let mut used_db_ids = HashSet::new();
 
+    let counts = rusqlite::Connection::open_with_flags(
+        csv_path.with_file_name(COUNT_INDEX),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .ok();
     let mut out = Vec::with_capacity(rows.len());
     for row in rows {
         let cid = i_cid.and_then(|i| row.get(i)).unwrap_or("").to_string();
         let ts_raw = i_ts.and_then(|i| row.get(i)).unwrap_or("");
         let dt = parse_timestamp(ts_raw);
         let verdict = i_verdict.and_then(|i| row.get(i)).unwrap_or("").to_string();
-        let packets = i_pkts
-            .and_then(|i| row.get(i))
-            .and_then(|s| s.parse::<f64>().ok())
-            .unwrap_or(0.0) as i64;
+        let packets = row.get(i_pkts?)?.parse::<i64>().ok()?;
 
         if let Some(candidates) = db_by_id.get(&cid)
-            && let Some(rec) =
-                match_db_candidate(candidates, &mut used_db_ids, dt, day, shift, packets, &verdict)
+            && let Some(rec) = match_db_candidate(
+                candidates,
+                &mut used_db_ids,
+                dt,
+                day,
+                shift,
+                packets,
+                &verdict,
+            )
         {
             out.push(rec.clone());
             continue;
         }
+        let facts:Option<(i64,bool,Option<i64>)>=counts.as_ref().and_then(|conn|
+            conn.query_row("SELECT optical,compensated,db_id FROM counts_v1 WHERE ts=? AND cid=? AND packets=? AND verdict=? AND optical>=0 AND compensated IN (0,1)",
+            rusqlite::params![ts_raw,cid,packets,verdict],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).ok());
         let bd_raw = i_bd.and_then(|i| row.get(i)).unwrap_or("");
         let breakdown = parse_breakdown(bd_raw);
         let dominant_id = breakdown
@@ -1007,20 +1195,27 @@ pub fn read_shift_folder_records(
                 String::new()
             },
             crate_id: cid,
-            timestamp: dt.map(|d| d.format("%H:%M:%S").to_string()).unwrap_or_else(|| ts_raw.to_string()),
+            timestamp: dt
+                .map(|d| d.format("%H:%M:%S").to_string())
+                .unwrap_or_else(|| ts_raw.to_string()),
             dominant_id,
-            raw_optical_packets: packets,
+            raw_optical_packets: facts.map_or(-1, |f| f.0),
             verified_packets: packets,
             total_packets: packets,
-            is_compensated: false,
-            overlap_note: String::new(),
+            is_compensated: facts.is_some_and(|f| f.1),
+            overlap_note: if facts.is_some() {
+                "Recovered from shift count index."
+            } else {
+                "Legacy CSV. Optical count and compensation unavailable."
+            }
+            .into(),
             expected_packets,
             total_liters: liters,
             total_value_rs: val,
             verdict_level: verdict_level_from_text(&verdict).to_string(),
             verdict,
             breakdown,
-            db_row_id: None,
+            db_row_id: facts.and_then(|f| f.2),
             id_ambiguous: None,
         });
     }

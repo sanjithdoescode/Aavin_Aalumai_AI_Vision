@@ -118,13 +118,8 @@ pub const VARIANTS: [VariantSpec; 7] = [
     },
 ];
 
-pub const PACKET_VARIANT_IDS: [&str; 5] = [
-    "blue_500",
-    "blue_200",
-    "red_1000",
-    "red_500",
-    "gold_500",
-];
+pub const PACKET_VARIANT_IDS: [&str; 5] =
+    ["blue_500", "blue_200", "red_1000", "red_500", "gold_500"];
 
 #[inline]
 pub fn is_crate_class(class_id: i32) -> bool {
@@ -252,7 +247,8 @@ pub fn resolve_crate_capacity(
             is_compensated: false,
             note: format!("Exact {expected} Packets (Direct Optical)"),
         }
-    } else if error_correction && !strict_mode && raw_count > 0 && (raw_count - expected).abs() == 1 {
+    } else if error_correction && !strict_mode && raw_count > 0 && (raw_count - expected).abs() == 1
+    {
         CapacityResolution {
             verified: expected,
             expected,
@@ -311,7 +307,11 @@ impl BgrImage {
 
     pub fn from_raw(width: usize, height: usize, data: Vec<u8>) -> Option<Self> {
         if data.len() == width.checked_mul(height)?.checked_mul(3)? {
-            Some(Self { width, height, data })
+            Some(Self {
+                width,
+                height,
+                data,
+            })
         } else {
             None
         }
@@ -441,14 +441,18 @@ pub fn evaluate_crate_fields(
         } else if verified_packets < expected_packets {
             let shortage = expected_packets - verified_packets;
             (
-                format!("UNDERFILLED ({verified_packets}/{expected_packets}) - Missing {shortage} Pkts"),
+                format!(
+                    "UNDERFILLED ({verified_packets}/{expected_packets}) - Missing {shortage} Pkts"
+                ),
                 "defect",
                 [20, 20, 220],
             )
         } else {
             let excess = verified_packets - expected_packets;
             (
-                format!("OVERFILLED ({verified_packets}/{expected_packets}) - Excess +{excess} Pkts"),
+                format!(
+                    "OVERFILLED ({verified_packets}/{expected_packets}) - Excess +{excess} Pkts"
+                ),
                 "warn",
                 [0, 140, 255],
             )

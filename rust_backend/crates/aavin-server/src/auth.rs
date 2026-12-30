@@ -28,7 +28,10 @@ impl OperatorAuth {
             env_tok.trim().to_string()
         } else {
             let token_path = data_dir.join(".aavin_api_token");
-            anyhow::ensure!(!token_path.is_symlink(), "operator token must not be a symlink");
+            anyhow::ensure!(
+                !token_path.is_symlink(),
+                "operator token must not be a symlink"
+            );
             if let Ok(existing) = fs::read_to_string(&token_path)
                 && !existing.trim().is_empty()
             {
@@ -71,9 +74,13 @@ impl OperatorAuth {
     }
 
     pub fn is_token_header_authorized(&self, headers: &HeaderMap) -> bool {
-        if let Some(auth_val) = headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()) {
+        if let Some(auth_val) = headers
+            .get(header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+        {
             let trimmed = auth_val.trim();
-            if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("bearer ")
+            if trimmed.len() >= 7
+                && trimmed[..7].eq_ignore_ascii_case("bearer ")
                 && self.verify_token(&trimmed[7..])
             {
                 return true;

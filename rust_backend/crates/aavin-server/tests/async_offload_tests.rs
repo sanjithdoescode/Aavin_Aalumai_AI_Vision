@@ -6,9 +6,7 @@ use std::time::{Duration, Instant};
 
 use aavin_core::BgrImage;
 use aavin_server::telemetry::GpuSample;
-use aavin_server::{
-    AppState, PipelineCmd, ServerConfig, SseEvent, build_router, spawn_gpu_poller,
-};
+use aavin_server::{AppState, PipelineCmd, ServerConfig, SseEvent, build_router, spawn_gpu_poller};
 use aavin_video::{DEFAULT_JPEG_QUALITY, MjpegEncoder};
 use crossbeam_channel::bounded;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -132,7 +130,11 @@ async fn response_parity_path_traversal_and_cancelled_upload_cleanup() {
     let token = state.api_token().to_string();
 
     // Create a valid snapshot and a symlink escape snapshot
-    std::fs::write(state.cfg.snapshot_dir.join("crate1.jpg"), b"\xff\xd8\xff\xd9").unwrap();
+    std::fs::write(
+        state.cfg.snapshot_dir.join("crate1.jpg"),
+        b"\xff\xd8\xff\xd9",
+    )
+    .unwrap();
     symlink(&secret, state.cfg.snapshot_dir.join("escape.jpg")).unwrap();
 
     // Create a valid shift CSV and a symlink escape shift CSV
@@ -144,7 +146,11 @@ async fn response_parity_path_traversal_and_cancelled_upload_cleanup() {
         .join("2026-12-24")
         .join("Morning");
     std::fs::create_dir_all(&shift_dir).unwrap();
-    std::fs::write(shift_dir.join("audit_log.csv"), b"Timestamp,Crate_ID\n10:00,CR-1\n").unwrap();
+    std::fs::write(
+        shift_dir.join("audit_log.csv"),
+        b"Timestamp,Crate_ID\n10:00,CR-1\n",
+    )
+    .unwrap();
 
     let bad_shift_dir = state
         .cfg
@@ -172,12 +178,18 @@ async fn response_parity_path_traversal_and_cancelled_upload_cleanup() {
     // 1. Static & snapshot parity + Cache-Control headers
     let (h, b) = http_get(port, "/").await;
     assert!(h.starts_with("HTTP/1.1 200 OK"), "{h}");
-    assert!(h.to_ascii_lowercase().contains("cache-control: no-cache"), "{h}");
+    assert!(
+        h.to_ascii_lowercase().contains("cache-control: no-cache"),
+        "{h}"
+    );
     assert_eq!(b, b"<html>index</html>");
 
     let (h, b) = http_get(port, "/monitor").await;
     assert!(h.starts_with("HTTP/1.1 200 OK"), "{h}");
-    assert!(h.to_ascii_lowercase().contains("cache-control: no-cache"), "{h}");
+    assert!(
+        h.to_ascii_lowercase().contains("cache-control: no-cache"),
+        "{h}"
+    );
     assert_eq!(b, b"<html>monitor</html>");
 
     let (h, b) = http_get(port, "/assets/app.js").await;
@@ -209,11 +221,19 @@ async fn response_parity_path_traversal_and_cancelled_upload_cleanup() {
 
     let (h, b) = http_get(port, "/dashboard/live").await;
     assert!(h.starts_with("HTTP/1.1 200 OK"), "{h}");
-    assert!(h.to_ascii_lowercase().contains("cache-control: no-cache"), "{h}");
+    assert!(
+        h.to_ascii_lowercase().contains("cache-control: no-cache"),
+        "{h}"
+    );
     assert_eq!(b, b"<html>index</html>");
 
     // 2. Path traversal and symlink escape rejection (authenticated for gated export routes)
-    for bad_public in ["/assets/escape.js", "/assets/..%2Findex.html", "/snapshots/escape.jpg", "/snapshots/..%2Foutside_secret.txt"] {
+    for bad_public in [
+        "/assets/escape.js",
+        "/assets/..%2Findex.html",
+        "/snapshots/escape.jpg",
+        "/snapshots/..%2Foutside_secret.txt",
+    ] {
         let (h, _) = http_get(port, bad_public).await;
         assert!(
             h.starts_with("HTTP/1.1 404"),
@@ -249,10 +269,7 @@ async fn response_parity_path_traversal_and_cancelled_upload_cleanup() {
             .contains("content-type: text/csv; charset=utf-8"),
         "{h}"
     );
-    assert!(
-        h.contains("aavin_audit_2026-12-24_Morning.csv"),
-        "{h}"
-    );
+    assert!(h.contains("aavin_audit_2026-12-24_Morning.csv"), "{h}");
     assert!(String::from_utf8_lossy(&b).contains("CR-1"));
 
     // 3. Outbox quarantine list + acknowledge_unresolved (including add_alert)
@@ -284,14 +301,10 @@ async fn response_parity_path_traversal_and_cancelled_upload_cleanup() {
     let (_, alerts_body) = http_get(port, "/api/alerts").await;
     let alerts: serde_json::Value = serde_json::from_slice(&alerts_body).unwrap();
     assert!(
-        alerts
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|a| a["message"]
-                .as_str()
-                .unwrap_or("")
-                .contains("CR-OFFLOAD-Q1")),
+        alerts.as_array().unwrap().iter().any(|a| a["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("CR-OFFLOAD-Q1")),
         "expected acknowledgement alert to be recorded"
     );
 
@@ -487,7 +500,8 @@ async fn single_threaded_runtime_stays_responsive_under_blocking_sqlite_and_nvml
     // - /healthz & /api/outbox/quarantine run offloaded via spawn_blocking
     let h_health = tokio::spawn(http_get(port, "/healthz"));
     let tok1 = token.clone();
-    let h_quar = tokio::spawn(async move { http_get_auth(port, "/api/outbox/quarantine", &tok1).await });
+    let h_quar =
+        tokio::spawn(async move { http_get_auth(port, "/api/outbox/quarantine", &tok1).await });
     let tok2 = token.clone();
     let h_resolve = tokio::spawn(async move {
         http_post_json_auth(
@@ -499,7 +513,8 @@ async fn single_threaded_runtime_stays_responsive_under_blocking_sqlite_and_nvml
         .await
     });
     let tok3 = token.clone();
-    let h_diag = tokio::spawn(async move { http_get_auth(port, "/api/v1/diagnostics", &tok3).await });
+    let h_diag =
+        tokio::spawn(async move { http_get_auth(port, "/api/v1/diagnostics", &tok3).await });
 
     // Give the blocking requests a moment to enter spawn_blocking and block on SQLite / NVML
     tokio::time::sleep(Duration::from_millis(40)).await;
@@ -513,7 +528,10 @@ async fn single_threaded_runtime_stays_responsive_under_blocking_sqlite_and_nvml
         max_stats_ms = max_stats_ms.max(elapsed_ms);
         assert!(h.starts_with("HTTP/1.1 200 OK"), "{h}");
         let stats: serde_json::Value = serde_json::from_slice(&b).unwrap();
-        assert!(stats["gpu_total_mb"].as_i64().unwrap() > 0);
+        assert_eq!(
+            stats["gpu_total_mb"].as_i64().unwrap() > 0,
+            stats["gpu_age_ms"].is_number()
+        );
     }
 
     // Receive an SSE tick without stalling

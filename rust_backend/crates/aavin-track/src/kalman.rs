@@ -87,10 +87,26 @@ impl KalmanBoxTracker {
 
     #[inline]
     pub fn get_bbox(&self) -> [i32; 4] {
-        let cx = if self.x[0].is_finite() { self.x[0].clamp(-1e6, 1e6) } else { 0.0 };
-        let cy = if self.x[1].is_finite() { self.x[1].clamp(-1e6, 1e6) } else { 0.0 };
-        let w = if self.x[2].is_finite() { self.x[2].clamp(2.0, 1e6) } else { 10.0 };
-        let h = if self.x[3].is_finite() { self.x[3].clamp(2.0, 1e6) } else { 10.0 };
+        let cx = if self.x[0].is_finite() {
+            self.x[0].clamp(-1e6, 1e6)
+        } else {
+            0.0
+        };
+        let cy = if self.x[1].is_finite() {
+            self.x[1].clamp(-1e6, 1e6)
+        } else {
+            0.0
+        };
+        let w = if self.x[2].is_finite() {
+            self.x[2].clamp(2.0, 1e6)
+        } else {
+            10.0
+        };
+        let h = if self.x[3].is_finite() {
+            self.x[3].clamp(2.0, 1e6)
+        } else {
+            10.0
+        };
         let x1 = (cx - w / 2.0) as i32;
         let y1 = (cy - h / 2.0) as i32;
         let x2 = ((cx + w / 2.0) as i32).max(x1.saturating_add(1));

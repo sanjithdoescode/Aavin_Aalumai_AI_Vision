@@ -38,9 +38,16 @@ fn golden_capacity_resolution_240_cases() {
             c.strict_mode,
             c.error_correction,
         );
-        assert_eq!(got.verified, c.verified, "case {idx} verified ({})", c.dominant_id);
+        assert_eq!(
+            got.verified, c.verified,
+            "case {idx} verified ({})",
+            c.dominant_id
+        );
         assert_eq!(got.expected, c.expected, "case {idx} expected");
-        assert_eq!(got.is_compensated, c.is_compensated, "case {idx} is_compensated");
+        assert_eq!(
+            got.is_compensated, c.is_compensated,
+            "case {idx} is_compensated"
+        );
         assert_eq!(got.note, c.note, "case {idx} note");
 
         let raw_alias = match c.dominant_id.as_str() {
@@ -52,12 +59,8 @@ fn golden_capacity_resolution_240_cases() {
             _ => None,
         };
         if let Some(alias) = raw_alias {
-            let got_alias = resolve_crate_capacity(
-                alias,
-                c.raw_count,
-                c.strict_mode,
-                c.error_correction,
-            );
+            let got_alias =
+                resolve_crate_capacity(alias, c.raw_count, c.strict_mode, c.error_correction);
             assert_eq!(got_alias, got, "case {idx} raw alias {alias} parity");
         }
     }

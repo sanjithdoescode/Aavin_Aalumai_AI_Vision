@@ -4,14 +4,17 @@ use std::fs;
 use std::io::ErrorKind;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime};
 
 use aavin_core::BgrImage;
 use crossbeam_channel::{RecvTimeoutError, Sender, bounded};
-use fast_image_resize::{PixelType, Resizer, images::{Image as FirImage, ImageRef as FirImageRef}};
+use fast_image_resize::{
+    PixelType, Resizer,
+    images::{Image as FirImage, ImageRef as FirImageRef},
+};
 
 const PRUNER_CHANNEL_CAPACITY: usize = 256;
 const DEFAULT_RECONCILE_INTERVAL: Duration = Duration::from_secs(300);
@@ -53,8 +56,7 @@ pub fn encode_snapshot_and_thumb(
     let snap_jpeg = comp_snap.compress_to_vec(full_img)?;
 
     let th_w = 160u32;
-    let th_h =
-        ((frame.height as f64 * (th_w as f64 / frame.width.max(1) as f64)) as u32).max(1);
+    let th_h = ((frame.height as f64 * (th_w as f64 / frame.width.max(1) as f64)) as u32).max(1);
     let src_img = FirImageRef::new(
         frame.width as u32,
         frame.height as u32,
@@ -95,7 +97,8 @@ impl SnapshotEncoder {
 }
 
 /// Create reusable `(full_quality_92, thumb_quality_80)` TurboJPEG compressors.
-pub fn new_snapshot_compressors() -> anyhow::Result<(turbojpeg::Compressor, turbojpeg::Compressor)> {
+pub fn new_snapshot_compressors() -> anyhow::Result<(turbojpeg::Compressor, turbojpeg::Compressor)>
+{
     let mut comp_snap = turbojpeg::Compressor::new()?;
     comp_snap.set_quality(92)?;
     let mut comp_thumb = turbojpeg::Compressor::new()?;
@@ -171,7 +174,10 @@ impl SnapshotIndex {
             self.by_time.remove(&(old_mtime, Arc::clone(&key)));
             self.total_bytes = self.total_bytes.saturating_sub(old_size);
         } else {
-            self.by_pair.entry(pair_key).or_default().push(Arc::clone(&key));
+            self.by_pair
+                .entry(pair_key)
+                .or_default()
+                .push(Arc::clone(&key));
         }
         self.by_time.insert((mtime, key));
         self.total_bytes = self.total_bytes.saturating_add(size);
@@ -607,7 +613,14 @@ impl AsyncSnapshotWriter {
         max_bytes: u64,
         reconcile_interval: Duration,
     ) -> anyhow::Result<Self> {
-        Self::start_with_spawn_control(snapshot_dir, max_age, max_bytes, reconcile_interval, false, false)
+        Self::start_with_spawn_control(
+            snapshot_dir,
+            max_age,
+            max_bytes,
+            reconcile_interval,
+            false,
+            false,
+        )
     }
 
     #[doc(hidden)]
@@ -841,12 +854,7 @@ impl AsyncSnapshotWriter {
         {
             self.tx.lock().unwrap_or_else(|e| e.into_inner()).take();
         }
-        Self::wait_and_join(
-            &self.writer_done,
-            &self.handle,
-            deadline,
-            "SnapshotWriter",
-        )?;
+        Self::wait_and_join(&self.writer_done, &self.handle, deadline, "SnapshotWriter")?;
         Self::wait_and_join(
             &self.pruner_done,
             &self.pruner_handle,
@@ -1172,8 +1180,14 @@ mod tests {
         for i in 0..16 {
             assert!(dir.join(format!("crate_CR-BATCH-{i:04}.jpg")).is_file());
             assert!(dir.join(format!("thumb_CR-BATCH-{i:04}.jpg")).is_file());
-            assert!(!dir.join(format!("crate_CR-BATCH-{i:04}.jpg.partial")).exists());
-            assert!(!dir.join(format!("thumb_CR-BATCH-{i:04}.jpg.partial")).exists());
+            assert!(
+                !dir.join(format!("crate_CR-BATCH-{i:04}.jpg.partial"))
+                    .exists()
+            );
+            assert!(
+                !dir.join(format!("thumb_CR-BATCH-{i:04}.jpg.partial"))
+                    .exists()
+            );
         }
 
         drop(writer);

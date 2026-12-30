@@ -29,6 +29,10 @@ def _make_ops_fixture_repo(tmp_path: Path) -> tuple[Path, Path]:
 
     shutil.copy2(PROJECT_ROOT / "scripts" / "verify_release_readiness.sh", repo / "scripts" / "verify_release_readiness.sh")
     os.chmod(repo / "scripts" / "verify_release_readiness.sh", 0o755)
+    shutil.copy2(PROJECT_ROOT / "scripts/benchmark_evidence.py", repo / "scripts")
+    (repo / "aavin_launch_video").mkdir()
+    for filename in ("package.json", "package-lock.json", "tsconfig.json"):
+        (repo / "aavin_launch_video" / filename).write_text("{}\n", encoding="utf-8")
     (repo / "ok.sh").write_text("#!/usr/bin/env bash\nset -euo pipefail\necho ok\n", encoding="utf-8")
     os.chmod(repo / "ok.sh", 0o755)
 
@@ -80,15 +84,18 @@ def test_o03_ops_checks_propagate_shell_yaml_tool_and_perm_failures(tmp_path: Pa
         "TMPDIR": str(tmp_path),
     }
 
-    # 1. Clean repo passes
+    # 1. The clean ops step passes but skipped software checks prevent qualification
     res, man = _run_verifier(
         repo,
         ["--skip-python", "--skip-rust", "--skip-frontend"],
         base_env,
         tmp_path / "clean.json",
     )
-    assert res.returncode == 0, res.stderr
-    assert man["overall_status"] == "pass"
+    assert res.returncode == 2, res.stderr
+    assert man["overall_status"] == "incomplete"
+    assert man["release_eligible"] is False
+    assert "rust_bench_tests" in man["incomplete_checks"]
+    assert "ops_shell_and_json" not in man["incomplete_checks"]
 
     # 2. Broken shell script must fail step & overall status despite ok.sh existing
     bad_sh = repo / "bad.sh"
@@ -164,9 +171,14 @@ def test_o04_model_precedence_and_gpu_preflight_enforcement(tmp_path: Path):
     custom_model.write_bytes(b"primary-onnx-bytes")
     custom_dyn.write_bytes(b"dyn-onnx-bytes")
 
-    # Stub cargo so --with-gpu only exercises model preflight logic safely.
+    # Simulate a failing release storage test without touching hardware.
     cargo_stub = bin_dir / "cargo"
-    cargo_stub.write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
+    cargo_stub.write_text(
+        '#!/usr/bin/env bash\n'
+        'if [[ "$*" == *"--release"* && "$*" == *"--test staging_and_lock_tests"* ]]; then exit 1; fi\n'
+        'exit 0\n',
+        encoding="utf-8",
+    )
     cargo_stub.chmod(0o755)
 
     py_bin = Path(sys.executable).parent
@@ -184,7 +196,14 @@ def test_o04_model_precedence_and_gpu_preflight_enforcement(tmp_path: Path):
         env,
         tmp_path / "gpu_ok.json",
     )
-    assert res.returncode == 0, res.stderr
+    # The storage failure and the two missing benchmark reports are independent.
+    assert res.returncode == 1, res.stderr
+    assert man["overall_status"] == "fail"
+    assert "storage_admission" in man["required_checks"]
+    assert "storage_admission" in man["incomplete_checks"]
+    assert {c["name"]: c["status"] for c in man["checks"]}["storage_admission"] == "fail"
+    assert len(man["evidence_errors"]) == 2
+    assert {c["name"]: c["status"] for c in man["checks"]}["gpu_model_preflight"] == "pass"
     assert man["artifacts"]["onnx_model_path"] == str(custom_model)
     assert man["artifacts"]["onnx_model_sha256"] == hashlib.sha256(b"primary-onnx-bytes").hexdigest()
     assert man["artifacts"]["dyn_pass2_onnx_path"] == str(custom_dyn)
@@ -199,7 +218,10 @@ def test_o04_model_precedence_and_gpu_preflight_enforcement(tmp_path: Path):
         env_nobatch,
         tmp_path / "cpu_nobatch.json",
     )
-    assert res_nb.returncode == 0
+    assert res_nb.returncode == 2
+    assert man_nb["overall_status"] == "incomplete"
+    assert not man_nb["release_eligible"]
+    assert "storage_admission" not in man_nb["required_checks"]
     assert man_nb["batched_tta_active"] is False
 
     # Missing primary ONNX MUST fail gpu_model_preflight when --with-gpu is passed

@@ -1,6 +1,6 @@
 #!/bin/bash
 # Aavin Aalumai Launch Video - 1-Click GPU Renderer
-# Renders 90-second 1080p 60 FPS Apple-style launch video using local NVIDIA RTX GPU
+# Render the registered launch composition with optional hardware acceleration.
 
 set -e
 
@@ -9,8 +9,8 @@ VIDEO_DIR="$DIR/aavin_launch_video"
 
 echo "=========================================================="
 echo "  AAVIN AALUMAI (EMS) — PRODUCT LAUNCH VIDEO RENDERER"
-echo "  Hardware Acceleration: NVIDIA NVENC (RTX 3050)"
-echo "  Target: 1080p @ 60 FPS (40 Seconds / 2,400 Frames)"
+echo "  Requesting hardware acceleration when supported"
+node "$VIDEO_DIR/check-composition.mjs"
 echo "=========================================================="
 
 cd "$VIDEO_DIR"
@@ -21,12 +21,12 @@ mkdir -p out
 echo ""
 echo "[1/2] Verifying audio soundtrack..."
 if [ ! -f "public/audio/aavin_instrumental_soundtrack.mp3" ]; then
-    echo "Synthesizing 90-second master soundtrack..."
+    echo "Synthesizing the master soundtrack..."
     "$DIR/.venv_linux/bin/python" generate_soundtrack.py
 fi
 
 echo ""
-echo "[2/2] Rendering Master Video via Remotion (GPU NVENC)..."
+echo "[2/2] Rendering master video via Remotion..."
 npx remotion render src/index.ts AavinAalumaiLaunch out/Aavin_Aalumai_Launch_Master.mp4 \
     --hardware-acceleration=if-possible \
     --concurrency=6

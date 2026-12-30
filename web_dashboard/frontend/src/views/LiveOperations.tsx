@@ -265,7 +265,7 @@ const LiveVerdictPanel = memo(function LiveVerdictPanel({
       <p role="status" className="mt-3 wrap-break-word text-2xl font-bold leading-tight tracking-tight xl:text-3xl">{verdictText}</p>
       <dl className="mt-5 grid grid-cols-2 gap-3">
         <div className="min-w-0 rounded-lg border border-current/15 bg-white/70 p-3">
-          <dt className="text-sm font-semibold">{data.errorCorrection ? 'Verified pouches' : 'Optical pouches'}</dt>
+          <dt className="text-sm font-semibold">Verified pouches</dt>
           <dd className="mt-1 text-2xl font-bold">
             {hasInspection && (data.verified_packets ?? data.total_packets) != null
               ? <AnimatedCounter value={(data.verified_packets ?? data.total_packets)!} grouping="indian" />
@@ -278,7 +278,7 @@ const LiveVerdictPanel = memo(function LiveVerdictPanel({
           </dd>
           {hasInspection && data.raw_optical_packets !== data.verified_packets && (
             <dd className="mt-1 text-xs font-semibold opacity-80">
-              Pure Vision: {data.raw_optical_packets} pkts
+              Optical pouches: {data.raw_optical_packets ?? "Unavailable"}
             </dd>
           )}
         </div>

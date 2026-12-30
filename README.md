@@ -137,7 +137,7 @@ Each crate passing through the virtual conveyor gate is evaluated against these 
 - **OS:** Ubuntu 20.04 / 22.04 / 24.04 LTS (primary production target) or Windows 10/11
 - **Python:** 3.11 (managed automatically on Linux via `uv` in `./install_dependencies.sh`)
 - **Node.js & npm:** Required to build the React + Vite frontend (`web_dashboard/frontend/`)
-- **Rust toolchain (optional, recommended on Linux):** Rust edition 2024 (`cargo`, `rustc`) to compile `aavin-server` (`rust_backend/`). Without it, `launch_dashboard.sh` falls back to the legacy Python Gunicorn server.
+- **Dashboard backend** requires a Rust `aavin-server` executable. Build from the locked Rust 2024 workspace or supply a compatible executable with `AAVIN_RUST_BIN`. Standalone Python utilities run separately.
 - **NVIDIA GPU (optional, recommended):** CUDA-capable GPU with current drivers for real-time FP16/TensorRT inference. Rust inference requires CUDA. CPU-only ONNX Runtime is available through the Python backend.
 - **System libraries (Linux):**
   - OpenCV / GUI: `libgl1`, `libglib2.0-0`, `libsm6`, `libxext6`, `libxrender-dev`
@@ -221,7 +221,7 @@ hf download sanjithkarthik/aavin-detr-nano-544-dataset \
 
 ### 3. Install Python dependencies
 
-Run the automated installer. It creates `.venv_linux/` with Python 3.11 (via `uv`), detects NVIDIA GPUs, installs PyTorch (CUDA or CPU), ONNX Runtime, OpenCV, Flask, Gunicorn, and `rfdetr`, and runs a quick self-test.
+Run the automated installer. It creates `.venv_linux/` with Python 3.11 (via `uv`), detects NVIDIA GPUs, installs PyTorch (CUDA or CPU), ONNX Runtime, headless OpenCV, and `rfdetr`, and runs a quick self-test.
 
 ```bash
 ./install_dependencies.sh
@@ -240,17 +240,17 @@ cd ../..
 
 This outputs the production bundle to `web_dashboard/frontend/dist/`, serving both `/` (operator dashboard) and `/monitor` (overhead kiosk). For active frontend development, run `npm run dev` alongside the backend on port `5000`.
 
-### 5. Build the Rust backend (recommended)
+### 5. Build or provision the Rust dashboard backend
 
-`launch_dashboard.sh` uses the compiled Rust binary (`rust_backend/target/release/aavin-server`) by default when present:
+The launcher requires the built frontend and an executable server. Build from the repository root with the following command.
 
 ```bash
-cd rust_backend
-cargo build --release --bin aavin-server
-cd ..
+cargo build --manifest-path rust_backend/Cargo.toml --locked --release --bin aavin-server
 ```
 
-Note: `rust_backend/.cargo/config.toml` sets `target-cpu=native`, so build on the target machine (or override `RUSTFLAGS` when cross-compiling). If you skip this step, `launch_dashboard.sh` automatically falls back to the legacy Python Gunicorn server.
+The launcher defaults to `rust_backend/target/release/aavin-server`. Set `AAVIN_RUST_BIN` for a separately provisioned executable. If either frontend page is absent, rebuild both with the npm commands above. Python dependencies support tools and inference libraries only.
+
+Rust uses the selected target’s portable baseline from either directory. For local profiling only, opt into `RUSTFLAGS="-C target-cpu=native"`. Clear that setting before building deployment artifacts.
 
 ### 6. Run diagnostics (optional)
 
@@ -289,7 +289,7 @@ The repository root does not include an automated `install_dependencies.bat`. To
    py -3.11 -m venv .venv
    .venv\Scripts\activate
    pip install --upgrade pip
-   pip install torch torchvision opencv-python pillow numpy<2.0 onnxruntime rfdetr
+   pip install torch torchvision opencv-python pillow "numpy<2.0" onnxruntime rfdetr
    ```
 
    For NVIDIA GPU acceleration, install the CUDA-enabled PyTorch wheel and `onnxruntime-gpu` instead of the CPU packages.
@@ -327,7 +327,8 @@ Features:
 Lightweight OpenCV desktop utility for quick camera or sample image checks:
 
 - Linux: `./launch_webcam_test.sh`
-- Windows: `launch_webcam_test.bat`
+- Windows: `launch_webcam_test.bat` or `launch_webcam_test.ps1`. Both use PowerShell and the project’s `.venv` interpreter.
+- Linux live preview requires a display. Run `AAVIN_OPENCV_PROFILE=desktop ./install_dependencies.sh` to create `.venv_desktop` before using `launch_webcam_test.sh`. Use image or directory inputs in the headless environment.
 
 Keyboard controls:
 
@@ -415,13 +416,15 @@ The regular GPU run reports frame differences and fails on changed logged crates
 | `AAVIN_CAMERA_SOURCE` | `cctv` (in launcher) / `-1` (binary default) | Initial camera source (`cctv`, webcam index, or path) |
 | `AAVIN_NO_BROWSER` | `0` | Set `1` to skip auto-opening the browser on launch |
 | `AAVIN_NO_INFER` | `0` | Set `1` to disable inference (UI/API testing) |
-| `AAVIN_BATCHED_TTA` | `0` | Set `1` to enable batched pass-2 dynamic model |
-| `AAVIN_MAX_FPS` | Unset | Optional frame rate cap |
+| `AAVIN_BATCHED_TTA` | Auto | Uses the resolved dynamic ONNX file when present. Set `0` to disable or `1` to request batching. CLI `--batched-tta` and `--no-batched-tta` override the environment. |
+| `AAVIN_DYN_PASS2_ONNX` | `model/dyn_test/rfdetr-nano-544-dyn.onnx` | Dynamic Pass-2 model. Use `aavin-bench --json-report PATH` to record requested and actual mode and active model hashes. |
+| `AAVIN_CUDA_DEVICE_ID` | `0` | Only logical device zero is supported. Avoid CUDA ordinal remapping. GPU telemetry is unknown when NVML cannot unambiguously identify a single device. |
+| `AAVIN_MAX_FPS` | Unset | Positive, finite capture-loop limit. Real inputs are polled at up to the selected rate (0.1–1000 Hz). Decoder ingestion runs independently. Simulation is paced at 1–60 Hz. |
 | `AAVIN_JPEG_QUALITY` | `82` | Preview JPEG quality |
 | `AAVIN_COOKIE_SECURE` | `0` | Set `1` behind HTTPS/TLS reverse proxy (`deploy/nginx-aavin-vision.conf` or `deploy/Caddyfile`) |
 | `AAVIN_KIOSK_PUBLIC_READS` | Auto (`1` on loopback TCP, `0` on Unix socket or non-loopback host) | Set `1` only to opt in to unauthenticated kiosk reads (`/api/stats`, `/api/crates`, `/api/alerts`, `/api/v1/stream`, `/video_feed`) on non-loopback/socket listeners |
 
-CLI flags accepted by `aavin-server`: `--host`, `--port`, `--socket [path]`, `--source`, `--no-infer`, `--batched-tta`, `--max-fps`.
+CLI flags accepted by `aavin-server`: `--host`, `--port`, `--socket [path]`, `--source`, `--no-infer`, `--batched-tta`, `--no-batched-tta`, `--max-fps`.
 
 Operational endpoints: `/livez`, `/readyz`, `/healthz`, and Prometheus `/metrics` (operator-authenticated).
 
@@ -436,19 +439,19 @@ Ensure the dataset is downloaded into `dataset/` before running training or eval
 ```bash
 ./.venv_linux/bin/python scripts/train_rfdetr_nano_v2.py \
     --epochs 30 \
-    --batch-size 8 \
-    --img-size 544 \
-    --device cuda
+    --batch-size 8
 ```
 
-Checkpoints and metrics are written to `runs/rfdetr_nano_v2/`.
+The script configures the Nano model and requires CUDA. Checkpoints and metrics are written to `runs/rfdetr_nano_v2/`. Supply `--resume PATH` for an existing run.
 
 ### Evaluate on Test Split
+
+Evaluation uses the project’s `dataset/` YOLO directory. Choose `--split test`, `val` or `all`. If the selected checkpoint is absent the evaluator tries the sibling `checkpoint_best_ema.pth`.
 
 ```bash
 ./.venv_linux/bin/python scripts/evaluate_rfdetr.py \
     --checkpoint runs/rfdetr_nano_v2/checkpoint_best_total.pth \
-    --data dataset/data.yaml
+    --split test
 ```
 
 ### Export Checkpoint to ONNX

@@ -264,7 +264,9 @@ impl JpegStreamHub {
         captured_at: Instant,
     ) -> bool {
         if self.active_session.load(Ordering::Acquire) != session_id || self.is_closed() {
-            self.atomics.superseded_drops.fetch_add(1, Ordering::Relaxed);
+            self.atomics
+                .superseded_drops
+                .fetch_add(1, Ordering::Relaxed);
             return false;
         }
         let (raw_jpeg, multipart_chunk) = build_multipart_frame(jpeg_bytes);
@@ -300,7 +302,9 @@ impl JpegStreamHub {
         captured_at: Instant,
     ) -> bool {
         if self.active_session.load(Ordering::Acquire) != session_id || self.is_closed() {
-            self.atomics.superseded_drops.fetch_add(1, Ordering::Relaxed);
+            self.atomics
+                .superseded_drops
+                .fetch_add(1, Ordering::Relaxed);
             return false;
         }
         let jpeg_len = raw_jpeg.len();
@@ -345,8 +349,12 @@ impl JpegStreamHub {
                 .saturating_duration_since(captured_at)
                 .as_micros()
                 .min(u128::from(u64::MAX)) as u64;
-            self.atomics.published_frames.fetch_add(1, Ordering::Relaxed);
-            self.atomics.last_jpeg_bytes.store(jpeg_len, Ordering::Relaxed);
+            self.atomics
+                .published_frames
+                .fetch_add(1, Ordering::Relaxed);
+            self.atomics
+                .last_jpeg_bytes
+                .store(jpeg_len, Ordering::Relaxed);
             self.atomics
                 .total_jpeg_bytes
                 .fetch_add(jpeg_len as u64, Ordering::Relaxed);
@@ -354,7 +362,9 @@ impl JpegStreamHub {
                 .last_publish_age_us
                 .store(age_us, Ordering::Relaxed);
         } else {
-            self.atomics.superseded_drops.fetch_add(1, Ordering::Relaxed);
+            self.atomics
+                .superseded_drops
+                .fetch_add(1, Ordering::Relaxed);
         }
         accepted
     }
@@ -483,9 +493,8 @@ impl MjpegEncoder {
                             return;
                         }
                         if let Err(e) = c.set_subsamp(turbojpeg::Subsamp::Sub2x2) {
-                            let _ = init_tx.send(Err(anyhow::anyhow!(
-                                "turbojpeg set_subsamp failed: {e}"
-                            )));
+                            let _ = init_tx
+                                .send(Err(anyhow::anyhow!("turbojpeg set_subsamp failed: {e}")));
                             return;
                         }
                         let _ = init_tx.send(Ok(()));
@@ -540,10 +549,8 @@ impl MjpegEncoder {
                     let t_enc = Instant::now();
                     let publish_ok = match compressor.compress_to_slice(img, &mut scratch) {
                         Ok(jpeg_len) => {
-                            let encode_us = t_enc
-                                .elapsed()
-                                .as_micros()
-                                .min(u128::from(u64::MAX)) as u64;
+                            let encode_us =
+                                t_enc.elapsed().as_micros().min(u128::from(u64::MAX)) as u64;
                             r_metrics.encoded_frames.fetch_add(1, Ordering::Relaxed);
                             r_metrics.last_encode_us.store(encode_us, Ordering::Relaxed);
                             r_hub.publish_slice_for_session(
@@ -556,10 +563,8 @@ impl MjpegEncoder {
                         }
                         Err(slice_err) => match compressor.compress_to_owned(img) {
                             Ok(owned) => {
-                                let encode_us = t_enc
-                                    .elapsed()
-                                    .as_micros()
-                                    .min(u128::from(u64::MAX)) as u64;
+                                let encode_us =
+                                    t_enc.elapsed().as_micros().min(u128::from(u64::MAX)) as u64;
                                 r_metrics.encoded_frames.fetch_add(1, Ordering::Relaxed);
                                 r_metrics.last_encode_us.store(encode_us, Ordering::Relaxed);
                                 r_hub.publish_slice_for_session(
@@ -596,7 +601,9 @@ impl MjpegEncoder {
             Err(e) => {
                 running.store(false, Ordering::Release);
                 let _ = worker.join();
-                return Err(anyhow::anyhow!("MjpegEncoder exited during initialization: {e}"));
+                return Err(anyhow::anyhow!(
+                    "MjpegEncoder exited during initialization: {e}"
+                ));
             }
         }
 

@@ -37,6 +37,7 @@ def test_bug06_restore_safety_gates_and_crash_recoverable_swap(tmp_path):
         "variant_counts": dict(def_cv),
     }
     rec = {
+        "total_packets": 12, "is_compensated": False, "overlap_note": "",
         "crate_id": "CR-BUG06-BASE",
         "timestamp": "10:00:00",
         "dominant_id": "red_1000",

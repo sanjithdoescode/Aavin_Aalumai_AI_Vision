@@ -21,11 +21,13 @@ pub struct DataDirLock {
 impl DataDirLock {
     pub fn acquire(data_dir: &Path) -> Result<Self> {
         std::fs::create_dir_all(data_dir).with_context(|| {
-            format!("create data_dir before acquiring lock: {}", data_dir.display())
+            format!(
+                "create data_dir before acquiring lock: {}",
+                data_dir.display()
+            )
         })?;
-        let canonical = std::fs::canonicalize(data_dir).with_context(|| {
-            format!("canonicalize data_dir for lock: {}", data_dir.display())
-        })?;
+        let canonical = std::fs::canonicalize(data_dir)
+            .with_context(|| format!("canonicalize data_dir for lock: {}", data_dir.display()))?;
         let lock_path = canonical.join(DATA_DIR_LOCK_FILENAME);
         let file = OpenOptions::new()
             .create(true)
@@ -46,9 +48,7 @@ impl DataDirLock {
                     canonical.display()
                 );
             }
-            return Err(err).with_context(|| {
-                format!("acquire flock on {}", lock_path.display())
-            });
+            return Err(err).with_context(|| format!("acquire flock on {}", lock_path.display()));
         }
 
         // Record owning PID for operator diagnostics without changing lock state.

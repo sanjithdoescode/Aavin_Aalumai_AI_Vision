@@ -94,9 +94,7 @@ impl GlyphCache {
     ) -> &CachedGlyph {
         if !self.entries.contains_key(&key) {
             self.rasterizations += 1;
-            let glyph = key
-                .glyph_id
-                .with_scale_and_position(scale, point(0.0, 0.0));
+            let glyph = key.glyph_id.with_scale_and_position(scale, point(0.0, 0.0));
             let cached = if let Some(outlined) = font.outline_glyph(glyph) {
                 let bounds = outlined.px_bounds();
                 let width = bounds.width().ceil().max(0.0) as u32;
@@ -254,11 +252,17 @@ impl HudRenderer {
                     (gx, h.saturating_sub(4) as f32),
                     bgr_px([100, 116, 139]),
                 );
-                draw_thick_rect(&mut img, rx1, hud_h as i32 + 6, rx2, hi - 6, [71, 85, 105], 1);
+                draw_thick_rect(
+                    &mut img,
+                    rx1,
+                    hud_h as i32 + 6,
+                    rx2,
+                    hi - 6,
+                    [71, 85, 105],
+                    1,
+                );
             } else {
-                let gy = input
-                    .gate_y
-                    .clamp(hud_h as f32, h.saturating_sub(1) as f32);
+                let gy = input.gate_y.clamp(hud_h as f32, h.saturating_sub(1) as f32);
                 draw_line_segment_mut(
                     &mut img,
                     (10.0, gy),
@@ -280,7 +284,9 @@ impl HudRenderer {
                 [148, 163, 184],
             );
         } else {
-            let gy = input.gate_y.clamp(hud_h as f32 + 12.0, h.saturating_sub(1) as f32) as i32;
+            let gy = input
+                .gate_y
+                .clamp(hud_h as f32 + 12.0, h.saturating_sub(1) as f32) as i32;
             self.draw_text_with_cache(
                 &mut cache,
                 frame,
@@ -311,7 +317,16 @@ impl HudRenderer {
                     let ch = (by2 - by1).max(0);
                     let blen = 24.min(cw / 4).min(ch / 4);
                     if blen > 0 {
-                        draw_corner_brackets(&mut img, bx1, by1, bx2, by2, blen, [255, 255, 255], 4);
+                        draw_corner_brackets(
+                            &mut img,
+                            bx1,
+                            by1,
+                            bx2,
+                            by2,
+                            blen,
+                            [255, 255, 255],
+                            4,
+                        );
                     }
                 }
             }
@@ -375,10 +390,8 @@ impl HudRenderer {
                     let tag = p_info.name.split_whitespace().next().unwrap_or("Pkt");
                     with_hud_text_scratch(
                         |s| {
-                            let _ = std::fmt::Write::write_fmt(
-                                s,
-                                format_args!("{tag} {:.2}", p.score),
-                            );
+                            let _ =
+                                std::fmt::Write::write_fmt(s, format_args!("{tag} {:.2}", p.score));
                         },
                         |p_txt| {
                             let (tw, th) = self.measure_text(false, 10.8, p_txt);
@@ -487,7 +500,8 @@ impl HudRenderer {
 
         with_hud_text_scratch(
             |s| {
-                let _ = std::fmt::Write::write_fmt(s, format_args!("AAVIN VISION: {}", input.verdict));
+                let _ =
+                    std::fmt::Write::write_fmt(s, format_args!("AAVIN VISION: {}", input.verdict));
             },
             |title| {
                 self.draw_text_with_cache(
@@ -538,7 +552,8 @@ impl HudRenderer {
 
         with_hud_text_scratch(
             |s| {
-                let _ = std::fmt::Write::write_fmt(s, format_args!("BELT: {}", input.conveyor_state));
+                let _ =
+                    std::fmt::Write::write_fmt(s, format_args!("BELT: {}", input.conveyor_state));
             },
             |belt_lbl| {
                 self.draw_text_with_cache(
@@ -679,7 +694,8 @@ impl HudRenderer {
                             frame.data[idx + 1] = color_bgr[1];
                             frame.data[idx + 2] = color_bgr[2];
                         } else {
-                            frame.data[idx] = blend_channel_u8(color_bgr[0], frame.data[idx], alpha);
+                            frame.data[idx] =
+                                blend_channel_u8(color_bgr[0], frame.data[idx], alpha);
                             frame.data[idx + 1] =
                                 blend_channel_u8(color_bgr[1], frame.data[idx + 1], alpha);
                             frame.data[idx + 2] =
@@ -695,8 +711,12 @@ impl HudRenderer {
 }
 
 fn make_bgr_canvas(frame: &mut BgrImage) -> ImageBuffer<Rgb<u8>, &mut [u8]> {
-    ImageBuffer::from_raw(frame.width as u32, frame.height as u32, frame.data.as_mut_slice())
-        .expect("BgrImage buffer length matches width * height * 3")
+    ImageBuffer::from_raw(
+        frame.width as u32,
+        frame.height as u32,
+        frame.data.as_mut_slice(),
+    )
+    .expect("BgrImage buffer length matches width * height * 3")
 }
 
 fn with_hud_text_scratch<R>(fill: impl FnOnce(&mut String), use_text: impl FnOnce(&str) -> R) -> R {
@@ -801,17 +821,73 @@ fn draw_corner_brackets(
 ) {
     let h = thickness / 2;
     // Top-left
-    fill_rect_clamped(img, x1 - h, y1 - h, x1 + blen, y1 - h + thickness, color_bgr);
-    fill_rect_clamped(img, x1 - h, y1 - h, x1 - h + thickness, y1 + blen, color_bgr);
+    fill_rect_clamped(
+        img,
+        x1 - h,
+        y1 - h,
+        x1 + blen,
+        y1 - h + thickness,
+        color_bgr,
+    );
+    fill_rect_clamped(
+        img,
+        x1 - h,
+        y1 - h,
+        x1 - h + thickness,
+        y1 + blen,
+        color_bgr,
+    );
     // Top-right
-    fill_rect_clamped(img, x2 - blen, y1 - h, x2 + h, y1 - h + thickness, color_bgr);
-    fill_rect_clamped(img, x2 - h, y1 - h, x2 - h + thickness, y1 + blen, color_bgr);
+    fill_rect_clamped(
+        img,
+        x2 - blen,
+        y1 - h,
+        x2 + h,
+        y1 - h + thickness,
+        color_bgr,
+    );
+    fill_rect_clamped(
+        img,
+        x2 - h,
+        y1 - h,
+        x2 - h + thickness,
+        y1 + blen,
+        color_bgr,
+    );
     // Bottom-left
-    fill_rect_clamped(img, x1 - h, y2 - h, x1 + blen, y2 - h + thickness, color_bgr);
-    fill_rect_clamped(img, x1 - h, y2 - blen, x1 - h + thickness, y2 + h, color_bgr);
+    fill_rect_clamped(
+        img,
+        x1 - h,
+        y2 - h,
+        x1 + blen,
+        y2 - h + thickness,
+        color_bgr,
+    );
+    fill_rect_clamped(
+        img,
+        x1 - h,
+        y2 - blen,
+        x1 - h + thickness,
+        y2 + h,
+        color_bgr,
+    );
     // Bottom-right
-    fill_rect_clamped(img, x2 - blen, y2 - h, x2 + h, y2 - h + thickness, color_bgr);
-    fill_rect_clamped(img, x2 - h, y2 - blen, x2 - h + thickness, y2 + h, color_bgr);
+    fill_rect_clamped(
+        img,
+        x2 - blen,
+        y2 - h,
+        x2 + h,
+        y2 - h + thickness,
+        color_bgr,
+    );
+    fill_rect_clamped(
+        img,
+        x2 - h,
+        y2 - blen,
+        x2 - h + thickness,
+        y2 + h,
+        color_bgr,
+    );
 }
 
 #[cfg(test)]
@@ -829,7 +905,9 @@ mod tests {
                     data: Vec::with_capacity(256 * 3),
                 };
                 for v in 0u8..=255 {
-                    frame.data.extend_from_slice(&[v, v.wrapping_add(37), 255 - v]);
+                    frame
+                        .data
+                        .extend_from_slice(&[v, v.wrapping_add(37), 255 - v]);
                 }
                 let orig = frame.data.clone();
                 let color = [c, c.wrapping_mul(3), 255 - c];
@@ -949,7 +1027,10 @@ mod tests {
         for _ in 0..5 {
             let mut frame = BgrImage::new(1280, 720, 40);
             hud.draw(&mut frame, &input);
-            assert_eq!(frame.data, warmup.data, "cached HUD output must be deterministic");
+            assert_eq!(
+                frame.data, warmup.data,
+                "cached HUD output must be deterministic"
+            );
         }
         let (entries_after_repeat, rasters_after_repeat) = hud.glyph_cache_stats();
         assert_eq!(
@@ -968,8 +1049,26 @@ mod tests {
         let mut frame = BgrImage::new(320, 120, 0);
         let mut cache = hud.glyph_cache.lock().unwrap();
         let text = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789!@#$%^&*()";
-        hud.draw_text_with_cache(&mut cache, &mut frame, false, 12.0, 4, 30, text, [255, 255, 255]);
-        hud.draw_text_with_cache(&mut cache, &mut frame, true, 16.5, 4, 60, text, [255, 255, 255]);
+        hud.draw_text_with_cache(
+            &mut cache,
+            &mut frame,
+            false,
+            12.0,
+            4,
+            30,
+            text,
+            [255, 255, 255],
+        );
+        hud.draw_text_with_cache(
+            &mut cache,
+            &mut frame,
+            true,
+            16.5,
+            4,
+            60,
+            text,
+            [255, 255, 255],
+        );
         assert!(
             cache.entries.len() <= 32,
             "glyph cache exceeded configured bound: {}",

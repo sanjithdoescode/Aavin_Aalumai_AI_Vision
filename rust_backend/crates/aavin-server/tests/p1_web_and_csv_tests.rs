@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use aavin_core::BgrImage;
-use aavin_server::{build_router, AppState, PipelineCmd, ServerConfig};
+use aavin_server::{AppState, PipelineCmd, ServerConfig, build_router};
 use aavin_video::{DEFAULT_JPEG_QUALITY, MjpegEncoder};
 use crossbeam_channel::bounded;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -59,9 +59,13 @@ async fn bug17_logs_hierarchy_surfaces_degraded_status_when_reconcile_or_csv_fai
         let _ = axum::serve(listener, app).await;
     });
 
-    let mut unauth_sock = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    let mut unauth_sock = tokio::net::TcpStream::connect(("127.0.0.1", port))
+        .await
+        .unwrap();
     unauth_sock
-        .write_all(b"GET /api/logs/hierarchy HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+        .write_all(
+            b"GET /api/logs/hierarchy HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        )
         .await
         .unwrap();
     let mut unauth_buf = Vec::new();
@@ -71,7 +75,9 @@ async fn bug17_logs_hierarchy_surfaces_degraded_status_when_reconcile_or_csv_fai
         "expected 401 for unauthenticated /api/logs/hierarchy"
     );
 
-    let mut sock = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    let mut sock = tokio::net::TcpStream::connect(("127.0.0.1", port))
+        .await
+        .unwrap();
     sock.write_all(
         format!(
             "GET /api/logs/hierarchy HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {token}\r\nConnection: close\r\n\r\n"
@@ -85,8 +91,14 @@ async fn bug17_logs_hierarchy_surfaces_degraded_status_when_reconcile_or_csv_fai
     let split = buf.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
     let json: serde_json::Value = serde_json::from_slice(&buf[split + 4..]).unwrap();
 
-    assert_eq!(json["degraded"], true, "hierarchy must flag degraded=true when CSV/reconcile fails");
-    assert_eq!(json["partial"], true, "hierarchy must flag partial=true when CSV/reconcile fails");
+    assert_eq!(
+        json["degraded"], true,
+        "hierarchy must flag degraded=true when CSV/reconcile fails"
+    );
+    assert_eq!(
+        json["partial"], true,
+        "hierarchy must flag partial=true when CSV/reconcile fails"
+    );
 
     srv.abort();
     drop(encoder);
@@ -112,22 +124,29 @@ async fn bug20_video_feed_closes_after_idle_timeout_without_new_frames() {
         let _ = axum::serve(listener, app).await;
     });
 
-    let mut sock = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    let mut sock = tokio::net::TcpStream::connect(("127.0.0.1", port))
+        .await
+        .unwrap();
     sock.write_all(b"GET /video_feed HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
         .await
         .unwrap();
 
     let mut buf = Vec::new();
     let read_res = tokio::time::timeout(Duration::from_secs(2), sock.read_to_end(&mut buf)).await;
-    assert!(read_res.is_ok(), "video_feed must close cleanly after mjpeg_idle_timeout elapses");
+    assert!(
+        read_res.is_ok(),
+        "video_feed must close cleanly after mjpeg_idle_timeout elapses"
+    );
     let body = String::from_utf8_lossy(&buf);
-    assert!(body.contains("Content-Type: image/jpeg"), "must have received at least the initial JPEG frame");
+    assert!(
+        body.contains("Content-Type: image/jpeg"),
+        "must have received at least the initial JPEG frame"
+    );
 
     srv.abort();
     drop(encoder);
     let _ = fs::remove_dir_all(&data_dir);
 }
-
 
 mod r03_csv_export_tests {
     use std::path::PathBuf;

@@ -16,7 +16,9 @@ use aavin_store::{
     append_crate_to_shift_log, classify_shift_now, reconcile_db_to_shift_logs,
     reconcile_db_to_shift_logs_scoped, sync_dir_best_effort,
 };
-use aavin_video::{JpegStreamHub, check_gstreamer_capabilities, get_gst_diagnostics, mask_rtsp_url};
+use aavin_video::{
+    JpegStreamHub, check_gstreamer_capabilities, get_gst_diagnostics, mask_rtsp_url,
+};
 use anyhow::Result;
 use chrono::Local;
 use crossbeam_channel::{Receiver, Sender, bounded, select};
@@ -88,11 +90,7 @@ enum AlertCmd {
 }
 /// Bounded in-memory staging channel capacity between `VisionPipeline` and `InspectionWriter`.
 ///
-/// Crash-window trade-off: Exits accepted into this channel are compressed and persisted to
-/// `pending_inspections.db` asynchronously by `InspectionWriter`. An abrupt process kill
-/// (`SIGKILL`) or sudden power loss before the worker flushes the channel can lose exits
-/// staged in the last few milliseconds. Graceful shutdown (`SIGINT`/`SIGTERM`) drains the
-/// entire staging channel into `pending_inspections.db` before exiting.
+/// The raw record is committed independently before publishing an admission.
 pub const STAGING_CAPACITY: usize = 32;
 /// Bounded micro-batch size drained per iteration by `InspectionWriter`.
 pub const PERSISTENCE_DRAIN_BATCH_SIZE: usize = 16;
@@ -338,7 +336,11 @@ struct QuiesceGuard<'a>(&'a AppState);
 
 impl Drop for QuiesceGuard<'_> {
     fn drop(&mut self) {
-        let mut qs = self.0.quiesce_state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut qs = self
+            .0
+            .quiesce_state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         qs.requested = false;
         qs.paused_generation = None;
         self.0.quiesce_cv.notify_all();
@@ -366,7 +368,11 @@ struct ReplayReserveGuard<'a>(&'a AppState, bool);
 impl Drop for ReplayReserveGuard<'_> {
     fn drop(&mut self) {
         if self.1 {
-            let _cap = self.0.capacity_lock.lock().unwrap_or_else(|e| e.into_inner());
+            let _cap = self
+                .0
+                .capacity_lock
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             let prev = self.0.replay_reserved.load(Ordering::Acquire);
             self.0
                 .replay_reserved
@@ -387,7 +393,11 @@ impl ManualReservationGuard<'_> {
     fn commit(mut self) {
         self.resolved = true;
         self.slot.resolve(ManualSlotOutcome::Committed);
-        let _admit = self.state.admission.lock().unwrap_or_else(|e| e.into_inner());
+        let _admit = self
+            .state
+            .admission
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let mut rt = self.state.runtime.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(cur) = rt.inflight_manual.get(&self.key)
             && Arc::ptr_eq(cur, &self.slot)
@@ -396,14 +406,20 @@ impl ManualReservationGuard<'_> {
         }
         if self.state.shift_epoch.load(Ordering::Acquire) == self.key.0 {
             AppState::record_logged_track(&mut rt, self.key.1, self.key.2);
-            self.state.committed_marks_seq.fetch_add(1, Ordering::AcqRel);
+            self.state
+                .committed_marks_seq
+                .fetch_add(1, Ordering::AcqRel);
         }
     }
 
     fn stale(mut self) {
         self.resolved = true;
         self.slot.resolve(ManualSlotOutcome::StaleEpoch);
-        let _admit = self.state.admission.lock().unwrap_or_else(|e| e.into_inner());
+        let _admit = self
+            .state
+            .admission
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let mut rt = self.state.runtime.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(cur) = rt.inflight_manual.get(&self.key)
             && Arc::ptr_eq(cur, &self.slot)
@@ -419,7 +435,11 @@ impl Drop for ManualReservationGuard<'_> {
             return;
         }
         self.slot.resolve(ManualSlotOutcome::Failed);
-        let _admit = self.state.admission.lock().unwrap_or_else(|e| e.into_inner());
+        let _admit = self
+            .state
+            .admission
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let mut rt = self.state.runtime.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(cur) = rt.inflight_manual.get(&self.key)
             && Arc::ptr_eq(cur, &self.slot)
@@ -432,8 +452,7 @@ impl Drop for ManualReservationGuard<'_> {
             && !rt.current_frame.is_stalled
         {
             rt.current_frame.inspection_ready = self.prev_inspection_ready
-                && (rt.source_logging_eligible
-                    || self.state.effective_allow_replay_persistence());
+                && (rt.source_logging_eligible || self.state.effective_allow_replay_persistence());
         }
     }
 }
@@ -443,8 +462,10 @@ pub struct AppState {
     _data_lock: DataDirLock,
     pub db: ProductionDB,
     pub outbox: InspectionOutbox,
+    admissions: crate::admission::Journal,
     // Admission serializes in-memory eligibility checks, logged_tracks reservation,
-    // and shift_epoch updates. It is ALWAYS released before any disk, SQLite, or CSV I/O.
+    // and shift_epoch updates. Automatic exits also sync their journal here.
+    // Snapshot encoding, SQLite and CSV writes run outside this lock.
     admission: Mutex<()>,
     capacity_lock: Mutex<()>,
     reset_lock: Mutex<()>,
@@ -522,6 +543,10 @@ impl AppState {
         std::fs::create_dir_all(&cfg.logs_dir)?;
 
         let data_lock = DataDirLock::acquire(&cfg.data_dir)?;
+        anyhow::ensure!(
+            !cfg.data_dir.join(".restore_swap_plan.json").exists(),
+            "Incomplete restore. Recover the swap before starting."
+        );
         let shutdown_ctrl = ShutdownControl::new();
         let db = ProductionDB::open_with_shutdown(&cfg.db_path, Arc::clone(&shutdown_ctrl))?;
         let outbox =
@@ -542,6 +567,7 @@ impl AppState {
                 outbox.unresolved_count()
             );
         }
+        let admissions = crate::admission::Journal::recover(&cfg.data_dir, &outbox, &db)?;
         let mut startup_csv_reconcile_failed = false;
         if let Err(e) = reconcile_db_to_shift_logs(&cfg.logs_dir, &db, None) {
             startup_csv_reconcile_failed = true;
@@ -674,7 +700,9 @@ impl AppState {
                             created_at,
                             alert,
                         } => {
-                            if let Err(e) = db_for_alerts.insert_alert_at(shift_id, &created_at, &alert) {
+                            if let Err(e) =
+                                db_for_alerts.insert_alert_at(shift_id, &created_at, &alert)
+                            {
                                 eprintln!("[DB Alert Note]: {e}");
                             }
                         }
@@ -690,14 +718,18 @@ impl AppState {
                                         alert,
                                     } => {
                                         if alert_ctrl
-                                            .remaining_sql_budget(DEFAULT_SHUTDOWN_SQL_SAFETY_MARGIN)
+                                            .remaining_sql_budget(
+                                                DEFAULT_SHUTDOWN_SQL_SAFETY_MARGIN,
+                                            )
                                             .is_zero()
                                         {
                                             break;
                                         }
-                                        if let Err(e) =
-                                            db_for_alerts.insert_alert_at(shift_id, &created_at, &alert)
-                                        {
+                                        if let Err(e) = db_for_alerts.insert_alert_at(
+                                            shift_id,
+                                            &created_at,
+                                            &alert,
+                                        ) {
                                             eprintln!("[DB Alert Note]: {e}");
                                             if alert_ctrl.is_shutting_down() {
                                                 break;
@@ -718,6 +750,7 @@ impl AppState {
 
         Ok(Arc::new(Self {
             outbox,
+            admissions,
             _data_lock: data_lock,
             shutdown_ctrl,
             admission: Mutex::new(()),
@@ -813,10 +846,7 @@ impl AppState {
         let expires_at = std::time::Instant::now() + ttl;
         let cancel_flag = Arc::new(AtomicBool::new(false));
         {
-            let mut tokens = self
-                .switch_tokens
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
+            let mut tokens = self.switch_tokens.lock().unwrap_or_else(|e| e.into_inner());
             tokens.retain(|&g, _| g.saturating_add(64) >= next_gen);
             tokens.insert(next_gen, Arc::clone(&cancel_flag));
         }
@@ -996,7 +1026,7 @@ impl AppState {
             }
         }
         self.wake_persistence_worker();
-        let _ = self.shutdown_tx.send(true);
+        self.shutdown_tx.send_replace(true);
         self.jpeg_hub.close();
         let _ = self.cmd_tx.try_send(PipelineCmd::Shutdown);
     }
@@ -1028,10 +1058,26 @@ impl AppState {
             .requested
     }
 
+    pub(crate) fn advance_session(&self, rt: &mut RuntimeState) -> u64 {
+        rt.source_session_id = rt.source_session_id.wrapping_add(1).max(1);
+        self.jpeg_hub.set_active_session(rt.source_session_id);
+        rt.source_frame_id = None;
+        rt.captured_at = None;
+        rt.active_track_id = None;
+        rt.active_track_logged = false;
+        rt.source_session_id
+    }
+
     pub fn notify_pipeline_exited(&self) {
-        let mut qs = self.quiesce_state.lock().unwrap_or_else(|e| e.into_inner());
-        qs.paused_generation = None;
+        if let Ok(mut qs) = self.quiesce_state.try_lock() {
+            qs.paused_generation = None;
+        }
         self.quiesce_cv.notify_all();
+    }
+
+    /// Cumulative file and directory I/O time for successful automatic admissions.
+    pub fn admission_write_time(&self) -> Duration {
+        self.admissions.write_time()
     }
 
     /// Reconcile committed `(session_id, track_id)` marks onto the pipeline tracker
@@ -1048,7 +1094,11 @@ impl AppState {
             .collect()
     }
 
-    pub fn replay_unresolved_entry(&self, crate_id: &str, repaired_json: Option<&str>) -> Result<()> {
+    pub fn replay_unresolved_entry(
+        &self,
+        crate_id: &str,
+        repaired_json: Option<&str>,
+    ) -> Result<()> {
         let reserve_guard = {
             let _admit = self.admission.lock().unwrap_or_else(|e| e.into_inner());
             let _cap = self.capacity_lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -1172,13 +1222,17 @@ impl AppState {
                     created_at,
                     alert: alert.clone(),
                 }),
-                None => Err(crossbeam_channel::TrySendError::Disconnected(AlertCmd::Shutdown)),
+                None => Err(crossbeam_channel::TrySendError::Disconnected(
+                    AlertCmd::Shutdown,
+                )),
             }
         };
         if let Err(crossbeam_channel::TrySendError::Full(_)) = enqueued {
             let dropped = self.alert_dropped.fetch_add(1, Ordering::Relaxed) + 1;
             if dropped == 1 || dropped.is_multiple_of(50) {
-                eprintln!("[DB Alert Note]: operational alert writer queue full (dropped={dropped})");
+                eprintln!(
+                    "[DB Alert Note]: operational alert writer queue full (dropped={dropped})"
+                );
             }
         }
         if let Ok(json) = serde_json::to_string(&alert) {
@@ -1207,7 +1261,11 @@ impl AppState {
     }
 
     pub fn shutdown_alert_writer(&self, timeout: Duration) {
-        let tx_opt = self.alert_tx.lock().unwrap_or_else(|e| e.into_inner()).take();
+        let tx_opt = self
+            .alert_tx
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
         if let Some(tx) = tx_opt {
             let _ = tx.send_timeout(AlertCmd::Shutdown, timeout.min(Duration::from_millis(100)));
         }
@@ -1253,7 +1311,11 @@ impl AppState {
     fn drain_all_for_reset(&self) -> std::result::Result<(), ResetShiftError> {
         if self.worker_active.load(Ordering::Acquire) {
             let (tx, rx) = bounded(1);
-            if self.worker_cmd_tx.send(WorkerCmd::DrainAll { reply: tx }).is_ok() {
+            if self
+                .worker_cmd_tx
+                .send(WorkerCmd::DrainAll { reply: tx })
+                .is_ok()
+            {
                 match rx.recv_timeout(Duration::from_secs(5)) {
                     Ok(res) => return res,
                     Err(crossbeam_channel::RecvTimeoutError::Timeout) => {
@@ -1293,8 +1355,9 @@ impl AppState {
         }
         while self.staging_depth() > 0 || self.outbox.depth() > 0 {
             if self.staging_depth() > 0 && self.outbox.depth() < OUTBOX_CAPACITY {
-                self.flush_staging_impl(encoder, false)
-                    .map_err(|e| ResetShiftError::Busy(format!("Waiting for staging flush: {e}")))?;
+                self.flush_staging_impl(encoder, false).map_err(|e| {
+                    ResetShiftError::Busy(format!("Waiting for staging flush: {e}"))
+                })?;
             }
             if self.outbox.depth() > 0 {
                 let (drained, quarantined) = self
@@ -1306,8 +1369,9 @@ impl AppState {
                     break;
                 }
             } else if self.staging_depth() > 0 {
-                self.flush_staging_impl(encoder, true)
-                    .map_err(|e| ResetShiftError::Busy(format!("Waiting for staging flush: {e}")))?;
+                self.flush_staging_impl(encoder, true).map_err(|e| {
+                    ResetShiftError::Busy(format!("Waiting for staging flush: {e}"))
+                })?;
             }
         }
         Ok(())
@@ -1408,7 +1472,7 @@ impl AppState {
                 rt.alerts.clear();
                 rt.consecutive_db_failures = 0;
                 rt.last_persist_error = None;
-                rt.source_session_id = rt.source_session_id.saturating_add(1);
+                self.advance_session(&mut rt);
                 rt.active_track_id = None;
                 rt.active_track_logged = false;
                 rt.logged_tracks.clear();
@@ -1420,7 +1484,11 @@ impl AppState {
         let _ = self.sse_tx.send(SseEvent::Reset);
         drop(_transition_guard);
         drop(_quiesce_guard);
-        self.add_alert("Shift statistics have been reset.".to_string(), "info", None);
+        self.add_alert(
+            "Shift statistics have been reset.".to_string(),
+            "info",
+            None,
+        );
         Ok(())
     }
 
@@ -1441,7 +1509,9 @@ impl AppState {
         }
     }
 
-    pub fn trigger_manual_inspection(&self) -> std::result::Result<CrateRecord, ManualTriggerError> {
+    pub fn trigger_manual_inspection(
+        &self,
+    ) -> std::result::Result<CrateRecord, ManualTriggerError> {
         // Phase 1: Brief admission lock for in-memory eligibility checks and in-flight reservation.
         let (
             expected_epoch,
@@ -1480,7 +1550,9 @@ impl AppState {
             if let Some(tid) = rt.active_track_id
                 && (rt.active_track_logged
                     || rt.logged_tracks.contains(&(rt.source_session_id, tid))
-                    || rt.inflight_manual.contains_key(&(epoch, rt.source_session_id, tid)))
+                    || rt
+                        .inflight_manual
+                        .contains_key(&(epoch, rt.source_session_id, tid)))
             {
                 return Err(ManualTriggerError::AlreadyLogged);
             }
@@ -1500,7 +1572,9 @@ impl AppState {
             }
             if rt.active_track_id.is_none()
                 || !rt.current_frame.inspection_ready
-                || rt.captured_at.is_some_and(|t| t.elapsed().as_millis() > 2500)
+                || rt
+                    .captured_at
+                    .is_some_and(|t| t.elapsed().as_millis() > 2500)
             {
                 return Err(ManualTriggerError::StaleFrame(
                     "Waiting for a stable crate in the inspection gate".into(),
@@ -1794,7 +1868,11 @@ impl AppState {
         fallback_shared: Option<&Arc<BgrImage>>,
     ) -> FrozenExit {
         let now_dt = Local::now();
-        let shift_id = self.runtime.lock().unwrap_or_else(|e| e.into_inner()).shift_id;
+        let shift_id = self
+            .runtime
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .shift_id;
         let crate_id = generate_unique_crate_id(now_dt, Some(ex.track_id));
         // Move owned Arc<BgrImage> without copying the 2.76 MB BGR buffer.
         let fallback_frame = ex
@@ -1813,9 +1891,7 @@ impl AppState {
         }
     }
 
-    /// Stage an exited crate onto the bounded in-memory staging queue for off-thread JPEG
-    /// compression and `InspectionOutbox` persistence. Performs zero SQLite calls,
-    /// zero `sync_all` calls, and zero JPEG compression on the calling vision thread.
+    /// Persist raw evidence before marking an exit logged. JPEG work stays off-thread.
     pub(crate) fn stage_frozen_exit(&self, frozen: &FrozenExit) -> Result<AdmissionOutcome> {
         let rec = Self::build_crate_record_from_frozen(frozen, frozen.fallback_frame.is_some());
         let _admit = self.admission.lock().unwrap_or_else(|e| e.into_inner());
@@ -1854,7 +1930,7 @@ impl AppState {
 
         {
             let _cap = self.capacity_lock.lock().unwrap_or_else(|e| e.into_inner());
-            let mut sq = self.staging.lock().unwrap_or_else(|e| e.into_inner());
+            let sq = self.staging.lock().unwrap_or_else(|e| e.into_inner());
             let staged_total = sq.items.len().saturating_add(sq.inflight_count);
             let reserved = self.replay_reserved.load(Ordering::Acquire);
             if self
@@ -1865,17 +1941,38 @@ impl AppState {
                 >= OUTBOX_CAPACITY
             {
                 self.journal_blocked.store(true, Ordering::Release);
-                self.staging_backpressure_events.fetch_add(1, Ordering::Relaxed);
+                self.staging_backpressure_events
+                    .fetch_add(1, Ordering::Relaxed);
                 anyhow::bail!("inspection journal full");
             }
             if staged_total >= STAGING_CAPACITY {
                 self.journal_blocked.store(true, Ordering::Release);
-                self.staging_backpressure_events.fetch_add(1, Ordering::Relaxed);
+                self.staging_backpressure_events
+                    .fetch_add(1, Ordering::Relaxed);
                 anyhow::bail!("staging channel full");
             }
+            // Admission is serialized. Never hold queue or capacity locks over fsync.
+            drop(sq);
+            drop(_cap);
+            if self.admissions.depth() >= STAGING_CAPACITY {
+                self.journal_blocked.store(true, Ordering::Release);
+                anyhow::bail!("admission journal full");
+            }
+            if let Err(err) = self.admissions.persist(
+                staged.shift_id,
+                staged.observed,
+                &staged.record,
+                staged.frame.as_deref(),
+            ) {
+                self.journal_blocked.store(true, Ordering::Release);
+                return Err(err);
+            }
+            let mut sq = self.staging.lock().unwrap_or_else(|e| e.into_inner());
             sq.items.push_back(StagingItem::Raw(staged));
-            self.staging_pending
-                .store(sq.items.len().saturating_add(sq.inflight_count), Ordering::Release);
+            self.staging_pending.store(
+                sq.items.len().saturating_add(sq.inflight_count),
+                Ordering::Release,
+            );
         }
 
         {
@@ -1887,14 +1984,12 @@ impl AppState {
         Ok(AdmissionOutcome::Admitted(Box::new(rec)))
     }
 
-    fn write_unresolved_records_batch(
-        &self,
-        entries: &[UnresolvedFallbackEntry],
-    ) -> Result<()> {
+    fn write_unresolved_records_batch(&self, entries: &[UnresolvedFallbackEntry]) -> Result<()> {
         if entries.is_empty() {
             return Ok(());
         }
-        self.shutdown_admission_failed.store(true, Ordering::Release);
+        self.shutdown_admission_failed
+            .store(true, Ordering::Release);
         self.journal_blocked.store(true, Ordering::Release);
 
         // Step 1: Write & fsync the independent emergency JSONL journal FIRST so
@@ -1933,28 +2028,35 @@ impl AppState {
         // Step 2: Best-effort batch insert into SQLite unresolved_exits only when SQL budget
         // allows (bounded by shutdown_ctrl's busy_handler to <= 250ms).
         let sql_budget = self.remaining_sql_shutdown_budget();
-        let db_res = if !self.shutdown_ctrl.is_shutting_down() || sql_budget >= Duration::from_millis(25) {
-            self.outbox.record_unresolved_exits_batch(entries).map(|_| ())
-        } else {
-            Err(anyhow::anyhow!(
-                "skipped unresolved_exits SQLite write near stop deadline; preserved in unresolved_exits.jsonl"
-            ))
-        };
+        let db_res =
+            if !self.shutdown_ctrl.is_shutting_down() || sql_budget >= Duration::from_millis(25) {
+                self.outbox
+                    .record_unresolved_exits_batch(entries)
+                    .map(|_| ())
+            } else {
+                Err(anyhow::anyhow!(
+                    "skipped unresolved_exits SQLite write near stop deadline"
+                ))
+            };
         if let Err(ref e) = db_res {
             eprintln!("[CRITICAL] Failed writing unresolved_exits DB table: {e:#}");
         }
 
+        let outcome = match (jsonl_res.is_ok(), db_res.is_ok()) {
+            (true, true) => "stored for manual review in file and database",
+            (true, false) => "stored for manual review in file only",
+            (false, true) => "stored for manual review in database only",
+            (false, false) => "NOT confirmed saved. Immediate manual accounting required",
+        };
         for entry in entries {
             self.add_alert(
-                format!("Unresolved exit {} stored for manual review", entry.crate_id),
+                format!("Unresolved exit {} {outcome}", entry.crate_id),
                 "defect",
                 Some(&entry.crate_id),
             );
         }
 
-        jsonl_res?;
-        let _ = db_res;
-        Ok(())
+        jsonl_res.or(db_res)
     }
 
     fn write_unresolved_record(
@@ -2003,7 +2105,13 @@ impl AppState {
 
     pub fn record_unresolved_shutdown_exit(&self, frozen: &FrozenExit, reason: &str) {
         let rec = Self::build_crate_record_from_frozen(frozen, false);
-        self.write_unresolved_record(&frozen.crate_id, frozen.shift_id, frozen.observed, &rec, reason);
+        self.write_unresolved_record(
+            &frozen.crate_id,
+            frozen.shift_id,
+            frozen.observed,
+            &rec,
+            reason,
+        );
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2080,7 +2188,9 @@ impl AppState {
             if result.is_err() {
                 for prefix in ["crate", "thumb"] {
                     let _ = std::fs::remove_file(
-                        self.cfg.snapshot_dir.join(format!("{prefix}_{crate_id}.jpg")),
+                        self.cfg
+                            .snapshot_dir
+                            .join(format!("{prefix}_{crate_id}.jpg")),
                     );
                 }
             }
@@ -2105,9 +2215,7 @@ impl AppState {
                 }
             }
         };
-        if should_reconcile
-            && let Err(e) = self.reconcile_shift_logs_if_needed()
-        {
+        if should_reconcile && let Err(e) = self.reconcile_shift_logs_if_needed() {
             eprintln!("[Shift CSV Reconcile Note]: {e}");
         }
         Ok(match result? {
@@ -2174,7 +2282,10 @@ impl AppState {
             *encoder = SnapshotEncoder::new().ok();
         }
         let Some(enc) = encoder.as_mut() else {
-            return Err(Box::new((staged, anyhow::anyhow!("JPEG compressor unavailable"))));
+            return Err(Box::new((
+                staged,
+                anyhow::anyhow!("JPEG compressor unavailable"),
+            )));
         };
         match enc.encode(bgr) {
             Ok((snap_jpeg, thumb_jpeg)) => Ok(PendingOutboxEntry {
@@ -2207,8 +2318,10 @@ impl AppState {
             sq.items.push_front(StagingItem::Compressed(entry));
         }
         sq.inflight_count = sq.inflight_count.saturating_sub(inflight_release);
-        self.staging_pending
-            .store(sq.items.len().saturating_add(sq.inflight_count), Ordering::Release);
+        self.staging_pending.store(
+            sq.items.len().saturating_add(sq.inflight_count),
+            Ordering::Release,
+        );
     }
 
     fn flush_staging_impl(
@@ -2233,8 +2346,10 @@ impl AppState {
             }
             let drained: VecDeque<StagingItem> = std::mem::take(&mut sq.items);
             sq.inflight_count = sq.inflight_count.saturating_add(drained.len());
-            self.staging_pending
-                .store(sq.items.len().saturating_add(sq.inflight_count), Ordering::Release);
+            self.staging_pending.store(
+                sq.items.len().saturating_add(sq.inflight_count),
+                Ordering::Release,
+            );
             drained
         };
         let total_taken = taken.len();
@@ -2260,15 +2375,17 @@ impl AppState {
             };
             match item {
                 StagingItem::Compressed(entry) => to_push.push(entry),
-                StagingItem::Raw(staged) => match Self::compress_staged_exit_recoverable(staged, encoder) {
-                    Ok(entry) => to_push.push(entry),
-                    Err(err_box) => {
-                        let (raw_back, e) = *err_box;
-                        taken.push_front(StagingItem::Raw(raw_back));
-                        compress_err = Some(e);
-                        break;
+                StagingItem::Raw(staged) => {
+                    match Self::compress_staged_exit_recoverable(staged, encoder) {
+                        Ok(entry) => to_push.push(entry),
+                        Err(err_box) => {
+                            let (raw_back, e) = *err_box;
+                            taken.push_front(StagingItem::Raw(raw_back));
+                            compress_err = Some(e);
+                            break;
+                        }
                     }
-                },
+                }
             }
         }
 
@@ -2279,22 +2396,30 @@ impl AppState {
             let mut remaining = taken;
             let mut accounting_done = false;
             let mut rem_holder = Some(&mut remaining);
-            let push_res = self.outbox.push_entries_batch_with(&to_push, |apply_depth| {
-                let _cap = self.capacity_lock.lock().unwrap_or_else(|e| e.into_inner());
-                apply_depth();
-                let mut sq = self.staging.lock().unwrap_or_else(|e| e.into_inner());
-                if let Some(rem) = rem_holder.take() {
-                    for item in rem.drain(..).rev() {
-                        sq.items.push_front(item);
+            let push_res = self
+                .outbox
+                .push_entries_batch_with(&to_push, |apply_depth| {
+                    let _cap = self.capacity_lock.lock().unwrap_or_else(|e| e.into_inner());
+                    apply_depth();
+                    let mut sq = self.staging.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some(rem) = rem_holder.take() {
+                        for item in rem.drain(..).rev() {
+                            sq.items.push_front(item);
+                        }
                     }
-                }
-                sq.inflight_count = sq.inflight_count.saturating_sub(push_len + rem_len);
-                self.staging_pending
-                    .store(sq.items.len().saturating_add(sq.inflight_count), Ordering::Release);
-                accounting_done = true;
-            });
+                    sq.inflight_count = sq.inflight_count.saturating_sub(push_len + rem_len);
+                    self.staging_pending.store(
+                        sq.items.len().saturating_add(sq.inflight_count),
+                        Ordering::Release,
+                    );
+                    accounting_done = true;
+                });
             match push_res {
                 Ok(pushed) => {
+                    let ids: Vec<_> = to_push.iter().map(|e| e.record.crate_id.as_str()).collect();
+                    self.admissions
+                        .acknowledge_batch(&ids)
+                        .map_err(StagingFlushErr::Outbox)?;
                     pushed_total = pushed;
                     self.on_outbox_push_success();
                 }
@@ -2338,7 +2463,10 @@ impl AppState {
                         && (!self.shutdown_ctrl.is_shutting_down()
                             || self.remaining_sql_shutdown_budget() >= Duration::from_millis(25))
                     {
-                        match self.drain_batch_progress_direct(PERSISTENCE_DRAIN_BATCH_SIZE, Some(encoder)) {
+                        match self.drain_batch_progress_direct(
+                            PERSISTENCE_DRAIN_BATCH_SIZE,
+                            Some(encoder),
+                        ) {
                             Ok((c, q)) if c > 0 || q > 0 => continue,
                             Ok(_) => {}
                             Err(drain_err) => {
@@ -2399,25 +2527,36 @@ impl AppState {
                             };
                             if let Ok(entry) = fallback_entry {
                                 let single = [entry];
-                                let res = self.outbox.push_entries_batch_with(&single, |apply_depth| {
-                                    let _cap =
-                                        self.capacity_lock.lock().unwrap_or_else(|e| e.into_inner());
-                                    apply_depth();
-                                    let mut sq =
-                                        self.staging.lock().unwrap_or_else(|e| e.into_inner());
-                                    sq.inflight_count = sq.inflight_count.saturating_sub(1);
-                                    self.staging_pending.store(
-                                        sq.items.len().saturating_add(sq.inflight_count),
-                                        Ordering::Release,
-                                    );
-                                });
+                                let res =
+                                    self.outbox.push_entries_batch_with(&single, |apply_depth| {
+                                        let _cap = self
+                                            .capacity_lock
+                                            .lock()
+                                            .unwrap_or_else(|e| e.into_inner());
+                                        apply_depth();
+                                        let mut sq =
+                                            self.staging.lock().unwrap_or_else(|e| e.into_inner());
+                                        sq.inflight_count = sq.inflight_count.saturating_sub(1);
+                                        self.staging_pending.store(
+                                            sq.items.len().saturating_add(sq.inflight_count),
+                                            Ordering::Release,
+                                        );
+                                    });
                                 match res {
                                     Ok(_) => {
+                                        self.admissions.acknowledge_batch(&[single[0]
+                                            .record
+                                            .crate_id
+                                            .as_str()])?;
                                         self.on_outbox_push_success();
                                         continue;
                                     }
                                     Err(push_err) => {
-                                        self.restore_staging_front(single.into(), VecDeque::new(), 1);
+                                        self.restore_staging_front(
+                                            single.into(),
+                                            VecDeque::new(),
+                                            1,
+                                        );
                                         last_err = Some(push_err);
                                         break;
                                     }
@@ -2459,11 +2598,12 @@ impl AppState {
                     }
                 })
                 .collect();
-            let final_msg = if let Err(fb_err) = self.write_unresolved_records_batch(&fallback_entries) {
-                format!("{msg}; emergency fallback write also failed: {fb_err:#}")
-            } else {
-                msg
-            };
+            let final_msg =
+                if let Err(fb_err) = self.write_unresolved_records_batch(&fallback_entries) {
+                    format!("{msg}; emergency fallback write also failed: {fb_err:#}")
+                } else {
+                    msg
+                };
             *self
                 .shutdown_flush_error
                 .lock()
@@ -2623,7 +2763,11 @@ impl AppState {
                 .map(|item| item.record.crate_id.clone())
                 .collect();
             let existing = self.db.get_crates_by_ids(&all_ids)?;
-            let current_shift = self.runtime.lock().unwrap_or_else(|e| e.into_inner()).shift_id;
+            let current_shift = self
+                .runtime
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .shift_id;
 
             let mut to_process: Vec<PendingOutboxEntry> = Vec::with_capacity(items.len());
             let mut snapshot_items: Vec<SnapshotBatchItem> = Vec::new();
@@ -2714,12 +2858,15 @@ impl AppState {
                 self.update_journal_flags_after_ack();
             }
 
-            (committed_ids.len(), quarantined_count, any_csv_ok, first_err.or(shift_err))
+            (
+                committed_ids.len(),
+                quarantined_count,
+                any_csv_ok,
+                first_err.or(shift_err),
+            )
         };
 
-        if should_reconcile
-            && let Err(e) = self.reconcile_shift_logs_if_needed()
-        {
+        if should_reconcile && let Err(e) = self.reconcile_shift_logs_if_needed() {
             eprintln!("[Shift CSV Reconcile Note]: {e}");
         }
 
@@ -2846,7 +2993,9 @@ impl AppState {
                     let _ = reply.send(Err(anyhow::anyhow!("shutting down")));
                 }
                 WorkerCmd::DrainAll { reply } => {
-                    let _ = reply.send(Err(ResetShiftError::Busy("Server shutting down".to_string())));
+                    let _ = reply.send(Err(ResetShiftError::Busy(
+                        "Server shutting down".to_string(),
+                    )));
                 }
             }
         }
@@ -2858,7 +3007,10 @@ impl AppState {
     }
 
     fn commit_record(
-        &self, rec: CrateRecord, now_dt: chrono::DateTime<Local>, track_session_key: Option<(u64, i64)>,
+        &self,
+        rec: CrateRecord,
+        now_dt: chrono::DateTime<Local>,
+        track_session_key: Option<(u64, i64)>,
     ) -> Result<(Option<CrateRecord>, bool)> {
         let crate_id = &rec.crate_id;
         let verdict = &rec.verdict;
@@ -2908,10 +3060,14 @@ impl AppState {
             (rt.shift_id, totals, booth)
         };
 
-        if let Err(e) =
-            self.db
-                .persist_inspection_at(shift_id, &rec, &totals, &booth_next, alert.as_ref(), now_dt)
-        {
+        if let Err(e) = self.db.persist_inspection_at(
+            shift_id,
+            &rec,
+            &totals,
+            &booth_next,
+            alert.as_ref(),
+            now_dt,
+        ) {
             let mut rt = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
             rt.audit_errors += 1;
             rt.consecutive_db_failures += 1;
@@ -2948,16 +3104,17 @@ impl AppState {
             }
         }
 
-        let csv_append_ok = match append_crate_to_shift_log(&self.cfg.logs_dir, now_dt.naive_local(), &rec) {
-            Ok(_) => true,
-            Err(e) => {
-                self.mark_csv_reconcile_shift(shift_id);
-                let mut rt = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
-                rt.audit_errors += 1;
-                eprintln!("[Shift CSV Log Note]: {e}");
-                false
-            }
-        };
+        let csv_append_ok =
+            match append_crate_to_shift_log(&self.cfg.logs_dir, now_dt.naive_local(), &rec) {
+                Ok(_) => true,
+                Err(e) => {
+                    self.mark_csv_reconcile_shift(shift_id);
+                    let mut rt = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
+                    rt.audit_errors += 1;
+                    eprintln!("[Shift CSV Log Note]: {e}");
+                    false
+                }
+            };
 
         if let Ok(json) = serde_json::to_string(&rec) {
             let _ = self.sse_tx.send(SseEvent::crate_event(json));
@@ -2992,32 +3149,22 @@ impl AppState {
             py_round(t.elapsed().as_secs_f64() * 1e3, 1)
         });
         frame.frame_age_ms = age_ms;
-        let is_active_status = matches!(
-            frame.pipeline_status.as_str(),
-            "LIVE" | "SIM" | "REPLAY"
-        );
+        let is_active_status = matches!(frame.pipeline_status.as_str(), "LIVE" | "SIM" | "REPLAY");
         if is_active_status && age_ms > 5000.0 {
             frame.is_stalled = true;
         }
         frame.logging_eligible = rt.source_logging_eligible || allow_replay;
         frame.stream_subscribers = subs;
         frame.encode_fps = py_round(enc_fps, 1);
-        frame.stream_fps = if subs > 0 {
-            py_round(enc_fps, 1)
-        } else {
-            0.0
-        };
+        frame.stream_fps = if subs > 0 { py_round(enc_fps, 1) } else { 0.0 };
         let journal_paused = total_pending >= OUTBOX_CAPACITY || journal_blocked;
         let persistence_ok = rt.consecutive_db_failures < 3
             && !journal_blocked
             && !worker_failed
             && quarantined_cnt == 0
             && unresolved_cnt == 0;
-        let infer_ok = self.cfg.no_infer
-            || matches!(
-                rt.inference_provider.as_str(),
-                "TensorRtFp16" | "Cuda"
-            );
+        let infer_ok =
+            self.cfg.no_infer || matches!(rt.inference_provider.as_str(), "TensorRtFp16" | "Cuda");
         let counting_active = !shutting_down
             && !pipeline_exited
             && infer_ok
@@ -3028,11 +3175,15 @@ impl AppState {
             && !frame.is_stalled
             && age_ms <= 5000.0;
         let pass_rate = if rt.total_crates > 0 {
-            py_round((rt.passed_crates as f64 / rt.total_crates as f64) * 100.0, 1)
+            py_round(
+                (rt.passed_crates as f64 / rt.total_crates as f64) * 100.0,
+                1,
+            )
         } else {
             100.0
         };
         ProductionStats {
+            shift_id: rt.shift_id,
             shift_start: rt.shift_start.clone(),
             server_time: Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
             current_shift: classify_shift_now(),
@@ -3047,6 +3198,9 @@ impl AppState {
             variant_counts: rt.variant_counts.clone(),
             current_frame: frame,
             model_mode: rt.model_mode.clone(),
+            gpu_stale: gpu.stale(),
+            gpu_age_ms: gpu.age_ms(),
+            gpu_last_probe_ok: gpu.last_probe_ok,
             gpu_vram_mb: gpu.used_mb,
             gpu_total_mb: gpu.total_mb,
             gpu_name: gpu.name,
@@ -3080,7 +3234,10 @@ impl AppState {
         })
     }
 
-    fn build_health_payload_with_quarantine<F>(&self, list_quarantined: F) -> (bool, serde_json::Value)
+    fn build_health_payload_with_quarantine<F>(
+        &self,
+        list_quarantined: F,
+    ) -> (bool, serde_json::Value)
     where
         F: FnOnce() -> serde_json::Value,
     {
@@ -3110,10 +3267,7 @@ impl AppState {
             let rt = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
             let pipeline_status = rt.current_frame.pipeline_status.clone();
             let infer_ok = self.cfg.no_infer
-                || matches!(
-                    rt.inference_provider.as_str(),
-                    "TensorRtFp16" | "Cuda"
-                );
+                || matches!(rt.inference_provider.as_str(), "TensorRtFp16" | "Cuda");
             let persistence_ok = rt.consecutive_db_failures < 3
                 && !journal_blocked
                 && !worker_failed
@@ -3182,6 +3336,9 @@ impl AppState {
                 "active_source": mask_rtsp_url(&rt.active_source_label),
                 "app_version": APP_VERSION,
             });
+            payload["gpu_age_ms"] = gpu.age_ms().into();
+            payload["gpu_last_probe_ok"] = gpu.last_probe_ok.into();
+            payload["gpu_stale"] = gpu.stale().into();
             payload["pending_inspections"] = total_pending.into();
             payload["staging_queue_depth"] = staging_depth.into();
             payload["staging_capacity"] = STAGING_CAPACITY.into();
@@ -3189,7 +3346,8 @@ impl AppState {
             payload["staging_retries"] = self.staging_retries().into();
             payload["journal_capacity"] = OUTBOX_CAPACITY.into();
             payload["journal_warning"] = (total_pending >= OUTBOX_WARN_THRESHOLD).into();
-            payload["journal_paused"] = (total_pending >= OUTBOX_CAPACITY || journal_blocked).into();
+            payload["journal_paused"] =
+                (total_pending >= OUTBOX_CAPACITY || journal_blocked).into();
             payload["journal_blocked"] = journal_blocked.into();
             payload["quarantined_outbox_count"] = quarantined_cnt.into();
             payload["unresolved_exits"] = unresolved_cnt.into();
@@ -3216,34 +3374,34 @@ impl AppState {
         (healthy, payload)
     }
 
-fn sanitize_quarantine_summary_json(val: serde_json::Value) -> serde_json::Value {
-    match val {
-        serde_json::Value::Array(items) => serde_json::Value::Array(
-            items
-                .into_iter()
-                .take(25)
-                .filter_map(|item| {
-                    let obj = item.as_object()?;
-                    let mut clean = serde_json::Map::new();
-                    if let Some(id) = obj.get("id") {
-                        clean.insert("id".to_string(), id.clone());
-                    }
-                    if let Some(cid) = obj.get("crate_id") {
-                        clean.insert("crate_id".to_string(), cid.clone());
-                    }
-                    if let Some(qat) = obj.get("quarantined_at") {
-                        clean.insert("quarantined_at".to_string(), qat.clone());
-                    }
-                    if let Some(age) = obj.get("age_seconds") {
-                        clean.insert("age_seconds".to_string(), age.clone());
-                    }
-                    Some(serde_json::Value::Object(clean))
-                })
-                .collect(),
-        ),
-        _ => serde_json::json!([]),
+    fn sanitize_quarantine_summary_json(val: serde_json::Value) -> serde_json::Value {
+        match val {
+            serde_json::Value::Array(items) => serde_json::Value::Array(
+                items
+                    .into_iter()
+                    .take(25)
+                    .filter_map(|item| {
+                        let obj = item.as_object()?;
+                        let mut clean = serde_json::Map::new();
+                        if let Some(id) = obj.get("id") {
+                            clean.insert("id".to_string(), id.clone());
+                        }
+                        if let Some(cid) = obj.get("crate_id") {
+                            clean.insert("crate_id".to_string(), cid.clone());
+                        }
+                        if let Some(qat) = obj.get("quarantined_at") {
+                            clean.insert("quarantined_at".to_string(), qat.clone());
+                        }
+                        if let Some(age) = obj.get("age_seconds") {
+                            clean.insert("age_seconds".to_string(), age.clone());
+                        }
+                        Some(serde_json::Value::Object(clean))
+                    })
+                    .collect(),
+            ),
+            _ => serde_json::json!([]),
+        }
     }
-}
 
     pub fn build_diagnostics_payload(&self) -> DiagnosticsData {
         let gpu = self.gpu.sample(true);
@@ -3259,6 +3417,9 @@ fn sanitize_quarantine_summary_json(val: serde_json::Value) -> serde_json::Value
         DiagnosticsData {
             gstreamer_caps: check_gstreamer_capabilities(),
             gstreamer_logs: get_gst_diagnostics(),
+            gpu_stale: gpu.stale(),
+            gpu_age_ms: gpu.age_ms(),
+            gpu_last_probe_ok: gpu.last_probe_ok,
             gpu_vram_mb: gpu.used_mb,
             gpu_total_mb: gpu.total_mb,
             gpu_name: gpu.name,
@@ -3337,6 +3498,17 @@ fn sanitize_quarantine_summary_json(val: serde_json::Value) -> serde_json::Value
 
         let _ = writeln!(
             out,
+            "# HELP aavin_admission_write_seconds_total Time spent on file and directory I/O for successful automatic admissions."
+        );
+        let _ = writeln!(out, "# TYPE aavin_admission_write_seconds_total counter");
+        let _ = writeln!(
+            out,
+            "aavin_admission_write_seconds_total {:.9}",
+            self.admission_write_time().as_secs_f64()
+        );
+
+        let _ = writeln!(
+            out,
             "# HELP aavin_inference_duration_seconds Cumulative inference latency distribution in seconds."
         );
         let _ = writeln!(out, "# TYPE aavin_inference_duration_seconds histogram");
@@ -3409,7 +3581,10 @@ fn sanitize_quarantine_summary_json(val: serde_json::Value) -> serde_json::Value
             "# HELP aavin_pipeline_processed_frames_total Total frames processed by the vision pipeline."
         );
         let _ = writeln!(out, "# TYPE aavin_pipeline_processed_frames_total counter");
-        let _ = writeln!(out, "aavin_pipeline_processed_frames_total {processed_frames}");
+        let _ = writeln!(
+            out,
+            "aavin_pipeline_processed_frames_total {processed_frames}"
+        );
 
         let _ = writeln!(
             out,
@@ -3437,20 +3612,31 @@ fn sanitize_quarantine_summary_json(val: serde_json::Value) -> serde_json::Value
             "# HELP aavin_mjpeg_published_frames_total Total MJPEG frames published to subscribers."
         );
         let _ = writeln!(out, "# TYPE aavin_mjpeg_published_frames_total counter");
-        let _ = writeln!(out, "aavin_mjpeg_published_frames_total {}", mjpeg.published_frames);
+        let _ = writeln!(
+            out,
+            "aavin_mjpeg_published_frames_total {}",
+            mjpeg.published_frames
+        );
 
         let _ = writeln!(
             out,
             "# HELP aavin_mjpeg_encoded_frames_total Total frames compressed by TurboJPEG encoder."
         );
         let _ = writeln!(out, "# TYPE aavin_mjpeg_encoded_frames_total counter");
-        let _ = writeln!(out, "aavin_mjpeg_encoded_frames_total {}", mjpeg.encoded_frames);
+        let _ = writeln!(
+            out,
+            "aavin_mjpeg_encoded_frames_total {}",
+            mjpeg.encoded_frames
+        );
 
         let _ = writeln!(
             out,
             "# HELP aavin_mjpeg_dropped_mailbox_frames_total Total frames dropped in MJPEG drop-oldest mailbox."
         );
-        let _ = writeln!(out, "# TYPE aavin_mjpeg_dropped_mailbox_frames_total counter");
+        let _ = writeln!(
+            out,
+            "# TYPE aavin_mjpeg_dropped_mailbox_frames_total counter"
+        );
         let _ = writeln!(
             out,
             "aavin_mjpeg_dropped_mailbox_frames_total {}",
@@ -3462,14 +3648,22 @@ fn sanitize_quarantine_summary_json(val: serde_json::Value) -> serde_json::Value
             "# HELP aavin_mjpeg_superseded_drops_total Total MJPEG frames dropped due to superseded session or closed hub."
         );
         let _ = writeln!(out, "# TYPE aavin_mjpeg_superseded_drops_total counter");
-        let _ = writeln!(out, "aavin_mjpeg_superseded_drops_total {}", mjpeg.superseded_drops);
+        let _ = writeln!(
+            out,
+            "aavin_mjpeg_superseded_drops_total {}",
+            mjpeg.superseded_drops
+        );
 
         let _ = writeln!(
             out,
             "# HELP aavin_mjpeg_encode_errors_total Total TurboJPEG encode errors."
         );
         let _ = writeln!(out, "# TYPE aavin_mjpeg_encode_errors_total counter");
-        let _ = writeln!(out, "aavin_mjpeg_encode_errors_total {}", mjpeg.encode_errors);
+        let _ = writeln!(
+            out,
+            "aavin_mjpeg_encode_errors_total {}",
+            mjpeg.encode_errors
+        );
 
         let _ = writeln!(
             out,
@@ -3483,14 +3677,22 @@ fn sanitize_quarantine_summary_json(val: serde_json::Value) -> serde_json::Value
             "# HELP aavin_mjpeg_last_frame_bytes Size in bytes of the most recently published JPEG frame."
         );
         let _ = writeln!(out, "# TYPE aavin_mjpeg_last_frame_bytes gauge");
-        let _ = writeln!(out, "aavin_mjpeg_last_frame_bytes {}", mjpeg.last_jpeg_bytes);
+        let _ = writeln!(
+            out,
+            "aavin_mjpeg_last_frame_bytes {}",
+            mjpeg.last_jpeg_bytes
+        );
 
         let _ = writeln!(
             out,
             "# HELP aavin_mjpeg_encoded_bytes_total Cumulative published JPEG payload bytes."
         );
         let _ = writeln!(out, "# TYPE aavin_mjpeg_encoded_bytes_total counter");
-        let _ = writeln!(out, "aavin_mjpeg_encoded_bytes_total {}", mjpeg.total_jpeg_bytes);
+        let _ = writeln!(
+            out,
+            "aavin_mjpeg_encoded_bytes_total {}",
+            mjpeg.total_jpeg_bytes
+        );
 
         let _ = writeln!(
             out,
@@ -3505,25 +3707,44 @@ fn sanitize_quarantine_summary_json(val: serde_json::Value) -> serde_json::Value
 
         let _ = writeln!(
             out,
-            "# HELP aavin_gpu_memory_used_bytes NVML reported GPU memory currently in use in bytes."
+            "# HELP aavin_gpu_sample_stale One when the GPU sample is unavailable, older than 15 seconds or the probe failed.\n# TYPE aavin_gpu_sample_stale gauge\naavin_gpu_sample_stale {}",
+            u8::from(gpu.stale())
         );
-        let _ = writeln!(out, "# TYPE aavin_gpu_memory_used_bytes gauge");
         let _ = writeln!(
             out,
-            "aavin_gpu_memory_used_bytes{{gpu=\"{gpu_label}\"}} {}",
-            gpu.used_mb.max(0).saturating_mul(1024 * 1024)
+            "# HELP aavin_gpu_last_probe_ok One when the latest NVML probe succeeded.\n# TYPE aavin_gpu_last_probe_ok gauge\naavin_gpu_last_probe_ok {}",
+            u8::from(gpu.last_probe_ok)
         );
+        if let Some(ms) = gpu.age_ms() {
+            let _ = writeln!(
+                out,
+                "# HELP aavin_gpu_sample_age_seconds Seconds since the last successful GPU sample.\n# TYPE aavin_gpu_sample_age_seconds gauge\naavin_gpu_sample_age_seconds {}",
+                ms as f64 / 1000.0
+            );
+        }
+        if !gpu.stale() {
+            let _ = writeln!(
+                out,
+                "# HELP aavin_gpu_memory_used_bytes NVML reported GPU memory currently in use in bytes."
+            );
+            let _ = writeln!(out, "# TYPE aavin_gpu_memory_used_bytes gauge");
+            let _ = writeln!(
+                out,
+                "aavin_gpu_memory_used_bytes{{gpu=\"{gpu_label}\"}} {}",
+                gpu.used_mb.max(0).saturating_mul(1024 * 1024)
+            );
 
-        let _ = writeln!(
-            out,
-            "# HELP aavin_gpu_memory_total_bytes NVML reported total GPU memory in bytes."
-        );
-        let _ = writeln!(out, "# TYPE aavin_gpu_memory_total_bytes gauge");
-        let _ = writeln!(
-            out,
-            "aavin_gpu_memory_total_bytes{{gpu=\"{gpu_label}\"}} {}",
-            gpu.total_mb.max(0).saturating_mul(1024 * 1024)
-        );
+            let _ = writeln!(
+                out,
+                "# HELP aavin_gpu_memory_total_bytes NVML reported total GPU memory in bytes."
+            );
+            let _ = writeln!(out, "# TYPE aavin_gpu_memory_total_bytes gauge");
+            let _ = writeln!(
+                out,
+                "aavin_gpu_memory_total_bytes{{gpu=\"{gpu_label}\"}} {}",
+                gpu.total_mb.max(0).saturating_mul(1024 * 1024)
+            );
+        }
 
         let _ = writeln!(
             out,
