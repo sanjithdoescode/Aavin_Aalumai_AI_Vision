@@ -206,10 +206,16 @@ async fn prometheus_metrics_gated_and_exposes_valid_text_exposition() {
     let mut help_families = std::collections::HashSet::new();
     let mut type_families = std::collections::HashSet::new();
     for line in text.lines() {
-        assert!(!line.is_empty(), "unexpected blank line in Prometheus exposition");
+        assert!(
+            !line.is_empty(),
+            "unexpected blank line in Prometheus exposition"
+        );
         if let Some(rest) = line.strip_prefix("# HELP ") {
             let name = rest.split_whitespace().next().unwrap();
-            assert!(help_families.insert(name.to_string()), "duplicate HELP for {name}");
+            assert!(
+                help_families.insert(name.to_string()),
+                "duplicate HELP for {name}"
+            );
         } else if let Some(rest) = line.strip_prefix("# TYPE ") {
             let mut parts = rest.split_whitespace();
             let name = parts.next().unwrap();
@@ -218,7 +224,10 @@ async fn prometheus_metrics_gated_and_exposes_valid_text_exposition() {
                 matches!(kind, "counter" | "gauge" | "histogram" | "summary"),
                 "invalid Prometheus type {kind} for {name}"
             );
-            assert!(type_families.insert(name.to_string()), "duplicate TYPE for {name}");
+            assert!(
+                type_families.insert(name.to_string()),
+                "duplicate TYPE for {name}"
+            );
         } else {
             assert!(!line.starts_with('#'), "unexpected comment line: {line}");
             let (metric_part, val_part) = line.rsplit_once(' ').expect("metric value pair");
@@ -226,33 +235,79 @@ async fn prometheus_metrics_gated_and_exposes_valid_text_exposition() {
             let parsed: f64 = val_part.parse().unwrap_or_else(|_| {
                 panic!("non-numeric metric value in line: {line}");
             });
-            assert!(parsed.is_finite(), "non-finite metric value in line: {line}");
+            assert!(
+                parsed.is_finite(),
+                "non-finite metric value in line: {line}"
+            );
         }
     }
     assert_eq!(help_families, type_families);
 
     // Verify expected metric values
-    assert!(text.contains("aavin_inference_duration_seconds_bucket{le=\"0.025\"} 2\n"), "{text}");
-    assert!(text.contains("aavin_inference_duration_seconds_bucket{le=\"+Inf\"} 2\n"), "{text}");
-    assert!(text.contains("aavin_inference_duration_seconds_count 2\n"), "{text}");
-    assert!(text.contains("aavin_stage_latency_ms{stage=\"inference\",quantile=\"0.95\"}"), "{text}");
-    assert!(text.contains("aavin_pipeline_capture_fps 25.00\n"), "{text}");
-    assert!(text.contains("aavin_pipeline_inference_fps 24.80\n"), "{text}");
-    assert!(text.contains("aavin_pipeline_processed_frames_total 42\n"), "{text}");
-    assert!(text.contains("aavin_pipeline_dropped_frames_total 3\n"), "{text}");
-    assert!(text.contains("aavin_mjpeg_encoded_frames_total 1\n"), "{text}");
-    assert!(text.contains("aavin_mjpeg_encode_errors_total 0\n"), "{text}");
-    assert!(text.contains("aavin_mjpeg_dropped_mailbox_frames_total 0\n"), "{text}");
     assert!(
-        text.contains("aavin_gpu_memory_used_bytes{gpu=\"NVIDIA \\\"RTX\\\" 4060\\nTest\"} 1610612736\n"),
+        text.contains("aavin_inference_duration_seconds_bucket{le=\"0.025\"} 2\n"),
         "{text}"
     );
     assert!(
-        text.contains("aavin_gpu_memory_total_bytes{gpu=\"NVIDIA \\\"RTX\\\" 4060\\nTest\"} 8589934592\n"),
+        text.contains("aavin_inference_duration_seconds_bucket{le=\"+Inf\"} 2\n"),
         "{text}"
     );
-    assert!(text.contains("aavin_outbox_pending_inspections 1\n"), "{text}");
-    assert!(text.contains("aavin_outbox_quarantined_total 1\n"), "{text}");
+    assert!(
+        text.contains("aavin_inference_duration_seconds_count 2\n"),
+        "{text}"
+    );
+    assert!(
+        text.contains("aavin_stage_latency_ms{stage=\"inference\",quantile=\"0.95\"}"),
+        "{text}"
+    );
+    assert!(
+        text.contains("aavin_pipeline_capture_fps 25.00\n"),
+        "{text}"
+    );
+    assert!(
+        text.contains("aavin_pipeline_inference_fps 24.80\n"),
+        "{text}"
+    );
+    assert!(
+        text.contains("aavin_pipeline_processed_frames_total 42\n"),
+        "{text}"
+    );
+    assert!(
+        text.contains("aavin_pipeline_dropped_frames_total 3\n"),
+        "{text}"
+    );
+    assert!(
+        text.contains("aavin_mjpeg_encoded_frames_total 1\n"),
+        "{text}"
+    );
+    assert!(
+        text.contains("aavin_mjpeg_encode_errors_total 0\n"),
+        "{text}"
+    );
+    assert!(
+        text.contains("aavin_mjpeg_dropped_mailbox_frames_total 0\n"),
+        "{text}"
+    );
+    assert!(
+        text.contains(
+            "aavin_gpu_memory_used_bytes{gpu=\"NVIDIA \\\"RTX\\\" 4060\\nTest\"} 1610612736\n"
+        ),
+        "{text}"
+    );
+    assert!(
+        text.contains(
+            "aavin_gpu_memory_total_bytes{gpu=\"NVIDIA \\\"RTX\\\" 4060\\nTest\"} 8589934592\n"
+        ),
+        "{text}"
+    );
+    assert!(
+        text.contains("aavin_outbox_pending_inspections 1\n"),
+        "{text}"
+    );
+    assert!(
+        text.contains("aavin_outbox_quarantined_total 1\n"),
+        "{text}"
+    );
     assert!(text.contains("aavin_sse_subscribers 1\n"), "{text}");
     assert!(text.contains("aavin_mjpeg_subscribers 1\n"), "{text}");
     assert!(text.contains("aavin_shift_crates_total 12\n"), "{text}");

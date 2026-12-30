@@ -89,7 +89,10 @@ fn row_opt_blob(row: &rusqlite::Row<'_>, col: &str) -> Result<Option<Vec<u8>>> {
     match row.get_ref(col)? {
         ValueRef::Null => Ok(None),
         ValueRef::Blob(bytes) => Ok(Some(bytes.to_vec())),
-        other => anyhow::bail!("expected BLOB/NULL column {col}, got {:?}", other.data_type()),
+        other => anyhow::bail!(
+            "expected BLOB/NULL column {col}, got {:?}",
+            other.data_type()
+        ),
     }
 }
 
@@ -204,7 +207,13 @@ pub struct FallbackReconcileSummary {
     pub corrupt: usize,
 }
 
-type FrameColumns<'a> = (usize, usize, Option<&'a [u8]>, Option<&'a [u8]>, Option<&'a [u8]>);
+type FrameColumns<'a> = (
+    usize,
+    usize,
+    Option<&'a [u8]>,
+    Option<&'a [u8]>,
+    Option<&'a [u8]>,
+);
 
 pub struct InspectionOutbox {
     conn: Mutex<Connection>,
@@ -815,17 +824,8 @@ impl InspectionOutbox {
                 ) in to_quarantine
                 {
                     inserted += ins.execute(params![
-                        crate_id,
-                        shift_id,
-                        observed,
-                        raw_record,
-                        width,
-                        height,
-                        bgr,
-                        snap_jpeg,
-                        thumb_jpeg,
-                        reason,
-                        now_str,
+                        crate_id, shift_id, observed, raw_record, width, height, bgr, snap_jpeg,
+                        thumb_jpeg, reason, now_str,
                     ])?;
                     deleted += del.execute(params![row_id])?;
                 }
@@ -1190,7 +1190,11 @@ impl InspectionOutbox {
                 }
                 Err(err) => {
                     corrupt_count += 1;
-                    let cid = format!("CORRUPT-FALLBACK-L{}-{:08x}", idx + 1, fnv1a64(trimmed.as_bytes()));
+                    let cid = format!(
+                        "CORRUPT-FALLBACK-L{}-{:08x}",
+                        idx + 1,
+                        fnv1a64(trimmed.as_bytes())
+                    );
                     if !deduped.contains_key(&cid) {
                         let now = Local::now();
                         let placeholder = CrateRecord {
@@ -1221,7 +1225,10 @@ impl InspectionOutbox {
                                 crate_id: cid,
                                 shift_id: 1,
                                 observed: now,
-                                reason: format!("Malformed unresolved_exits.jsonl line {}: {err}", idx + 1),
+                                reason: format!(
+                                    "Malformed unresolved_exits.jsonl line {}: {err}",
+                                    idx + 1
+                                ),
                                 record: placeholder,
                             },
                         );
@@ -1559,9 +1566,8 @@ mod tests {
         let batch: Vec<PendingOutboxEntry> = (0..16)
             .map(|i| sample_entry(&format!("CR-BATCH-{i:04}")))
             .collect();
-        let (pushed, batch_push_sqls) = with_sql_trace(&outbox, || {
-            outbox.push_entries_batch(&batch).unwrap()
-        });
+        let (pushed, batch_push_sqls) =
+            with_sql_trace(&outbox, || outbox.push_entries_batch(&batch).unwrap());
         assert_eq!(pushed, 16);
         assert_eq!(outbox.depth(), 16);
         assert!(
@@ -1592,9 +1598,8 @@ mod tests {
         );
 
         let ids: Vec<String> = fetched.iter().map(|e| e.record.crate_id.clone()).collect();
-        let (acked, batch_ack_sqls) = with_sql_trace(&outbox, || {
-            outbox.acknowledge_batch(&ids).unwrap()
-        });
+        let (acked, batch_ack_sqls) =
+            with_sql_trace(&outbox, || outbox.acknowledge_batch(&ids).unwrap());
         assert_eq!(acked, 16);
         assert_eq!(outbox.depth(), 0);
         assert!(
@@ -1624,9 +1629,11 @@ mod tests {
                 )
                 .unwrap();
         });
-        assert!(misc_sqls
-            .iter()
-            .all(|s| !s.to_ascii_lowercase().contains("count(*)")));
+        assert!(
+            misc_sqls
+                .iter()
+                .all(|s| !s.to_ascii_lowercase().contains("count(*)"))
+        );
         assert_eq!(outbox.unresolved_count(), 1);
 
         // Inject 2 malformed rows interleaved with 2 valid rows and verify batch quarantine.
@@ -1642,7 +1649,10 @@ mod tests {
             conn.execute(
                 "INSERT INTO pending(id, crate_id, shift_id, observed, record, width, height, bgr)
                  VALUES (2, 'CR-GOOD-01', 1, ?, ?, 0, 0, NULL)",
-                params![&now, serde_json::to_string(&sample_record("CR-GOOD-01")).unwrap()],
+                params![
+                    &now,
+                    serde_json::to_string(&sample_record("CR-GOOD-01")).unwrap()
+                ],
             )
             .unwrap();
             conn.execute(
@@ -1654,7 +1664,10 @@ mod tests {
             conn.execute(
                 "INSERT INTO pending(id, crate_id, shift_id, observed, record, width, height, bgr)
                  VALUES (4, 'CR-GOOD-02', 1, ?, ?, 0, 0, NULL)",
-                params![&now, serde_json::to_string(&sample_record("CR-GOOD-02")).unwrap()],
+                params![
+                    &now,
+                    serde_json::to_string(&sample_record("CR-GOOD-02")).unwrap()
+                ],
             )
             .unwrap();
         }
@@ -1668,9 +1681,11 @@ mod tests {
         let (valid, q_sqls) = with_sql_trace(&reopened, || {
             reopened.next_valid_entries_or_quarantine(2).unwrap()
         });
-        assert!(q_sqls
-            .iter()
-            .all(|s| !s.to_ascii_lowercase().contains("count(*)")));
+        assert!(
+            q_sqls
+                .iter()
+                .all(|s| !s.to_ascii_lowercase().contains("count(*)"))
+        );
         assert_eq!(valid.len(), 2);
         assert_eq!(valid[0].record.crate_id, "CR-GOOD-01");
         assert_eq!(valid[1].record.crate_id, "CR-GOOD-02");
@@ -1685,9 +1700,11 @@ mod tests {
                 .acknowledge_unresolved_quarantined("CR-BAD-02", "operator reviewed")
                 .unwrap();
         });
-        assert!(replay_sqls
-            .iter()
-            .all(|s| !s.to_ascii_lowercase().contains("count(*)")));
+        assert!(
+            replay_sqls
+                .iter()
+                .all(|s| !s.to_ascii_lowercase().contains("count(*)"))
+        );
         assert_eq!(reopened.depth(), 3);
         assert_eq!(reopened.quarantined_count(), 0);
 

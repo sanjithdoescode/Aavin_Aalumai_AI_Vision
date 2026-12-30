@@ -124,9 +124,7 @@ pub async fn coordinate_shutdown(
         let snap_rem = stop_deadline
             .saturating_duration_since(Instant::now())
             .saturating_sub(Duration::from_millis(300));
-        shutdown_state
-            .snapshot_writer
-            .shutdown_and_join(snap_rem)?;
+        shutdown_state.snapshot_writer.shutdown_and_join(snap_rem)?;
         let flush_res = shutdown_state.final_shutdown_flush();
         let alert_wait = stop_deadline
             .saturating_duration_since(Instant::now())
@@ -155,10 +153,7 @@ pub async fn coordinate_shutdown(
         Err(()) => anyhow::bail!("server stop deadline exceeded"),
     }
 
-    if state
-        .shutdown_admission_failed
-        .load(Ordering::Acquire)
-    {
+    if state.shutdown_admission_failed.load(Ordering::Acquire) {
         anyhow::bail!(
             "Server exiting with unresolved shutdown inspection exits recorded in unresolved_exits"
         );

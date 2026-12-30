@@ -38,8 +38,16 @@ fn temp_data_dir(tag: &str) -> PathBuf {
 fn ensure_dummy_dist(root: &Path) -> PathBuf {
     let dist = root.join("dist");
     std::fs::create_dir_all(&dist).unwrap();
-    std::fs::write(dist.join("index.html"), "<html><head></head><body>ok</body></html>").unwrap();
-    std::fs::write(dist.join("monitor.html"), "<html><head></head><body>ok</body></html>").unwrap();
+    std::fs::write(
+        dist.join("index.html"),
+        "<html><head></head><body>ok</body></html>",
+    )
+    .unwrap();
+    std::fs::write(
+        dist.join("monitor.html"),
+        "<html><head></head><body>ok</body></html>",
+    )
+    .unwrap();
     dist
 }
 
@@ -360,7 +368,10 @@ async fn r01_r02_fresh_process_shutdown_under_lock_and_recovery() {
 
         // Verify unresolved_exits.jsonl is ALREADY durably present while locker STILL holds the DB lock (>10s)!
         let jsonl_path = data_dir.join("unresolved_exits.jsonl");
-        assert!(jsonl_path.is_file(), "unresolved_exits.jsonl missing after shutdown");
+        assert!(
+            jsonl_path.is_file(),
+            "unresolved_exits.jsonl missing after shutdown"
+        );
         let lines: Vec<String> = std::fs::read_to_string(&jsonl_path)
             .unwrap()
             .lines()
@@ -586,7 +597,11 @@ fn r02_reconcile_deduplicates_across_committed_pending_and_corrupt_jsonl() {
             serde_json::json!({"crate_id": rec_new.crate_id, "shift_id": shift_id, "observed": obs, "reason": "new_dup", "record": rec_new}).to_string(),
             "{truncated_corrupt_line".to_string(),
         ];
-        std::fs::write(data_dir.join("unresolved_exits.jsonl"), lines.join("\n") + "\n").unwrap();
+        std::fs::write(
+            data_dir.join("unresolved_exits.jsonl"),
+            lines.join("\n") + "\n",
+        )
+        .unwrap();
         enc.stop();
     }
 
@@ -609,7 +624,9 @@ fn r02_reconcile_deduplicates_across_committed_pending_and_corrupt_jsonl() {
     assert!(
         InspectionOutbox::open(&data_dir)
             .unwrap()
-            .reconcile_unresolved_jsonl(&data_dir.join("unresolved_exits.jsonl"), |_| Ok(HashSet::new()))
+            .reconcile_unresolved_jsonl(&data_dir.join("unresolved_exits.jsonl"), |_| Ok(
+                HashSet::new()
+            ))
             .is_err()
     );
 

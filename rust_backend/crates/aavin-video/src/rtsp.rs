@@ -9,9 +9,7 @@ use gstreamer::prelude::*;
 use gstreamer_app as gst_app;
 use gstreamer_video as gst_video;
 
-use crate::diagnostics::{
-    check_gstreamer_capabilities, mask_rtsp_url, record_gst_diagnostic,
-};
+use crate::diagnostics::{check_gstreamer_capabilities, mask_rtsp_url, record_gst_diagnostic};
 use crate::source::{CapturedVideoFrame, FramePayload, LatestFrameSlot};
 
 #[derive(Debug, Clone)]
@@ -91,10 +89,7 @@ impl GstRTSPReader {
     }
 
     #[doc(hidden)]
-    pub fn start_with_spawn_failure_for_test(
-        rtsp_url: String,
-        cfg: RtspConfig,
-    ) -> Result<Self> {
+    pub fn start_with_spawn_failure_for_test(rtsp_url: String, cfg: RtspConfig) -> Result<Self> {
         Self::start_with_spawn_control(rtsp_url, cfg, true)
     }
 
@@ -224,7 +219,11 @@ impl GstRTSPReader {
         let conn = self.connected.load(Ordering::Acquire) && age_ms < 2500.0;
         RtspTelemetry {
             connected: conn,
-            decode_mode: self.decode_mode.lock().unwrap_or_else(|e| e.into_inner()).clone(),
+            decode_mode: self
+                .decode_mode
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone(),
             frame_id: self.frame_id.load(Ordering::Acquire),
             frame_age_ms: age_ms,
             reconnect_count: self.reconnect_count.load(Ordering::Acquire),
@@ -289,7 +288,9 @@ fn run_rtsp_session(
         .context("gst parse RTSP pipeline")?
         .downcast::<gst::Pipeline>()
         .map_err(|_| anyhow::anyhow!("parsed element is not a Pipeline"))?;
-    pipeline.by_name("camera").context("missing RTSP source")?
+    pipeline
+        .by_name("camera")
+        .context("missing RTSP source")?
         .set_property("location", rtsp_url);
     let appsink = pipeline
         .by_name("sink")
@@ -316,9 +317,7 @@ fn run_rtsp_session(
         ]) {
             match msg.view() {
                 gst::MessageView::Error(err) => {
-                    record_gst_diagnostic(format!(
-                        "[gst-error] {:?}", err.error().domain()
-                    ));
+                    record_gst_diagnostic(format!("[gst-error] {:?}", err.error().domain()));
                     let _ = pipeline.set_state(gst::State::Null);
                     return Ok(produced);
                 }

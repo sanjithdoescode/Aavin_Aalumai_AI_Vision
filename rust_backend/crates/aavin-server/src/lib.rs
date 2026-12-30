@@ -11,8 +11,7 @@ pub use auth::OperatorAuth;
 pub use config::ServerConfig;
 pub use pipeline::{
     VisionPipeline, compute_gate_coords, flush_auto_log_exits, flush_auto_log_exits_with_dir,
-    step_tracking_for_frame,
-    step_tracking_for_frame_with_gray_slice,
+    step_tracking_for_frame, step_tracking_for_frame_with_gray_slice,
     step_tracking_for_frame_with_workspace,
 };
 pub use routes::build_router;

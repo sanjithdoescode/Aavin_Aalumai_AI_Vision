@@ -41,7 +41,10 @@ async fn security_headers_middleware(req: Request, next: Next) -> Response {
         header::X_CONTENT_TYPE_OPTIONS,
         HeaderValue::from_static("nosniff"),
     );
-    headers.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("SAMEORIGIN"));
+    headers.insert(
+        header::X_FRAME_OPTIONS,
+        HeaderValue::from_static("SAMEORIGIN"),
+    );
     headers.insert(
         header::REFERRER_POLICY,
         HeaderValue::from_static("strict-origin-when-cross-origin"),
@@ -281,13 +284,20 @@ fn require_operator_write_auth(state: &AppState, headers: &HeaderMap) -> Result<
 #[derive(Clone)]
 pub struct LoginPeer(String);
 
-impl axum::extract::connect_info::Connected<axum::serve::IncomingStream<'_, tokio::net::TcpListener>> for LoginPeer {
+impl
+    axum::extract::connect_info::Connected<axum::serve::IncomingStream<'_, tokio::net::TcpListener>>
+    for LoginPeer
+{
     fn connect_info(stream: axum::serve::IncomingStream<'_, tokio::net::TcpListener>) -> Self {
         Self(stream.remote_addr().ip().to_string())
     }
 }
 
-impl axum::extract::connect_info::Connected<axum::serve::IncomingStream<'_, tokio::net::UnixListener>> for LoginPeer {
+impl
+    axum::extract::connect_info::Connected<
+        axum::serve::IncomingStream<'_, tokio::net::UnixListener>,
+    > for LoginPeer
+{
     fn connect_info(_: axum::serve::IncomingStream<'_, tokio::net::UnixListener>) -> Self {
         Self("unix".into())
     }
@@ -328,7 +338,10 @@ async fn auth_login(
     if let Err(resp) = enforce_csrf_for_browser_write(&state, &headers, false) {
         return resp;
     }
-    let key = peer.map_or_else(|| "direct".to_string(), |axum::Extension(axum::extract::ConnectInfo(LoginPeer(ip)))| ip);
+    let key = peer.map_or_else(
+        || "direct".to_string(),
+        |axum::Extension(axum::extract::ConnectInfo(LoginPeer(ip)))| ip,
+    );
     if let Err(retry_secs) = state.auth.check_rate_limit(&key) {
         let mut resp = (
             StatusCode::TOO_MANY_REQUESTS,
@@ -409,10 +422,7 @@ async fn safe_join(root: &Path, raw_rel: &str) -> Option<PathBuf> {
         return None;
     }
     let rel = Path::new(raw_rel);
-    if rel
-        .components()
-        .any(|c| !matches!(c, Component::Normal(_)))
-    {
+    if rel.components().any(|c| !matches!(c, Component::Normal(_))) {
         return None;
     }
     let root_canon = tokio::fs::canonicalize(root).await.ok()?;
@@ -462,7 +472,10 @@ async fn serve_file_with_cache(path: PathBuf, cache_control: &'static str) -> Re
     if let Ok(len) = HeaderValue::from_str(&meta.len().to_string()) {
         headers.insert(header::CONTENT_LENGTH, len);
     }
-    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static(cache_control));
+    headers.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static(cache_control),
+    );
     (StatusCode::OK, headers, stream_open_file_body(file, ())).into_response()
 }
 
@@ -480,7 +493,11 @@ async fn serve_monitor(State(state): State<Arc<AppState>>) -> Response {
     if is_file_async(&p).await {
         serve_file_with_cache(p, "no-cache, no-store, must-revalidate").await
     } else {
-        (StatusCode::NOT_FOUND, "frontend dist monitor.html not found").into_response()
+        (
+            StatusCode::NOT_FOUND,
+            "frontend dist monitor.html not found",
+        )
+            .into_response()
     }
 }
 
@@ -587,10 +604,7 @@ async fn video_feed(State(state): State<Arc<AppState>>, headers: HeaderMap) -> R
     (StatusCode::OK, headers, Body::from_stream(stream)).into_response()
 }
 
-async fn sse_stream(
-    State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
-) -> Response {
+async fn sse_stream(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
     if let Err(resp) = require_kiosk_read_auth(&state, &headers) {
         return resp;
     }
@@ -641,7 +655,11 @@ async fn sse_stream(
     );
 
     let mut resp = Sse::new(body_stream)
-        .keep_alive(KeepAlive::new().interval(Duration::from_secs(15)).text("ping"))
+        .keep_alive(
+            KeepAlive::new()
+                .interval(Duration::from_secs(15))
+                .text("ping"),
+        )
         .into_response();
     let h = resp.headers_mut();
     h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
@@ -1136,9 +1154,13 @@ async fn upload_video(
     }
     // Serialize quota accounting and publish, without queuing extra request bodies.
     let Ok(upload_guard) = state.upload_lock.try_lock() else {
-        return (StatusCode::CONFLICT, axum::Json(serde_json::json!({
-            "success": false, "message": "Another upload is in progress"
-        }))).into_response();
+        return (
+            StatusCode::CONFLICT,
+            axum::Json(serde_json::json!({
+                "success": false, "message": "Another upload is in progress"
+            })),
+        )
+            .into_response();
     };
     let mut saved_name: Option<String> = None;
     let total_deadline = tokio::time::Instant::now() + state.cfg.upload_total_timeout;
@@ -1195,7 +1217,10 @@ async fn upload_video(
             .and_then(|e| e.to_str())
             .map(|s| s.to_ascii_lowercase())
             .unwrap_or_default();
-        if !matches!(ext.as_str(), "mp4" | "avi" | "mov" | "mkv" | "webm" | "ts" | "m4v") {
+        if !matches!(
+            ext.as_str(),
+            "mp4" | "avi" | "mov" | "mkv" | "webm" | "ts" | "m4v"
+        ) {
             return (
                 StatusCode::BAD_REQUEST,
                 axum::Json(serde_json::json!({
@@ -1296,7 +1321,10 @@ async fn upload_video(
                         )
                             .into_response();
                     }
-                    if total as u64 > available || base_dir_used.saturating_add(total as u64) > state.cfg.max_upload_dir_bytes {
+                    if total as u64 > available
+                        || base_dir_used.saturating_add(total as u64)
+                            > state.cfg.max_upload_dir_bytes
+                    {
                         drop(file);
                         let _ = tokio::fs::remove_file(&tmp).await;
                         partial.disarm();
@@ -1525,7 +1553,8 @@ async fn trigger_crate(State(state): State<Arc<AppState>>, headers: HeaderMap) -
     if let Err(resp) = require_operator_write_auth(&state, &headers) {
         return resp;
     }
-    let Ok(result) = tokio::task::spawn_blocking(move || state.trigger_manual_inspection()).await else {
+    let Ok(result) = tokio::task::spawn_blocking(move || state.trigger_manual_inspection()).await
+    else {
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     };
     match result {
@@ -1677,10 +1706,8 @@ async fn update_settings(
     if !pairs_owned.is_empty() {
         let db = state.db.clone();
         let persist_res = tokio::task::spawn_blocking(move || {
-            let refs: Vec<(&str, &str)> = pairs_owned
-                .iter()
-                .map(|(k, v)| (*k, v.as_str()))
-                .collect();
+            let refs: Vec<(&str, &str)> =
+                pairs_owned.iter().map(|(k, v)| (*k, v.as_str())).collect();
             db.set_settings_batch(&refs)
         })
         .await;
@@ -1827,7 +1854,9 @@ async fn resolve_quarantined_outbox(
         let Some(record_json) = body.0.record_json else {
             return (
                 StatusCode::BAD_REQUEST,
-                axum::Json(serde_json::json!({"success": false, "message": "record_json required"})),
+                axum::Json(
+                    serde_json::json!({"success": false, "message": "record_json required"}),
+                ),
             )
                 .into_response();
         };
@@ -1840,9 +1869,10 @@ async fn resolve_quarantined_outbox(
             return StatusCode::INTERNAL_SERVER_ERROR.into_response();
         };
         return match res {
-            Ok(()) => {
-                axum::Json(serde_json::json!({"success": true, "action": "replayed", "crate_id": crate_id})).into_response()
-            }
+            Ok(()) => axum::Json(
+                serde_json::json!({"success": true, "action": "replayed", "crate_id": crate_id}),
+            )
+            .into_response(),
             Err(e) => {
                 let msg = e.to_string();
                 let status = if msg.contains("inspection journal full") {
@@ -1984,7 +2014,10 @@ async fn logs_hierarchy(State(state): State<Arc<AppState>>, headers: HeaderMap) 
         return resp;
     }
     match tokio::task::spawn_blocking(move || {
-        let reconcile_err = state.reconcile_shift_logs_if_needed().err().map(|e| e.to_string());
+        let reconcile_err = state
+            .reconcile_shift_logs_if_needed()
+            .err()
+            .map(|e| e.to_string());
         let mut tree = build_logs_hierarchy(&state.cfg.logs_dir, Local::now().naive_local());
         if let Some(err) = reconcile_err {
             eprintln!("[Logs Hierarchy CSV Reconcile Note]: {err}");
@@ -1992,7 +2025,8 @@ async fn logs_hierarchy(State(state): State<Arc<AppState>>, headers: HeaderMap) 
             tree.partial = true;
             tree.error_count += 1;
             tree.reconcile_error = Some(err.clone());
-            tree.errors.push(format!("Shift CSV reconcile failed: {err}"));
+            tree.errors
+                .push(format!("Shift CSV reconcile failed: {err}"));
         }
         if tree.degraded || tree.partial {
             state.mark_csv_reconcile_needed();
@@ -2037,7 +2071,15 @@ async fn logs_records(
     let logs_dir = state.cfg.logs_dir.clone();
     let db = state.db.clone();
     let res = match tokio::task::spawn_blocking(move || {
-        read_shift_folder_records(&logs_dir, &q.month, &q.week, &q.day, &q.shift, Some(&db), limit)
+        read_shift_folder_records(
+            &logs_dir,
+            &q.month,
+            &q.week,
+            &q.day,
+            &q.shift,
+            Some(&db),
+            limit,
+        )
     })
     .await
     {
@@ -2129,17 +2171,17 @@ async fn export_csv(State(state): State<Arc<AppState>>, headers: HeaderMap) -> R
         .unwrap_or_else(|e| e.into_inner())
         .shift_id;
     let db = state.db.clone();
-    let max_id =
-        match tokio::task::spawn_blocking(move || db.max_crate_rowid(Some(shift_id))).await {
-            Ok(Ok(max_id)) => max_id,
-            Ok(Err(_)) | Err(_) => {
-                return (
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "Audit database unavailable for CSV export.",
-                )
-                    .into_response();
-            }
-        };
+    let max_id = match tokio::task::spawn_blocking(move || db.max_crate_rowid(Some(shift_id))).await
+    {
+        Ok(Ok(max_id)) => max_id,
+        Ok(Err(_)) | Err(_) => {
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Audit database unavailable for CSV export.",
+            )
+                .into_response();
+        }
+    };
 
     let filename = format!("aavin_audit_{}.csv", Local::now().format("%Y%m%d"));
     let Some(max_id) = max_id else {
@@ -2177,7 +2219,8 @@ async fn export_csv(State(state): State<Arc<AppState>>, headers: HeaderMap) -> R
         while after_id < max_id && !tx.is_closed() {
             let db_page = stream_db.clone();
             let page_res = tokio::task::spawn_blocking(move || {
-                let page = db_page.fetch_crates_export_page(Some(shift_id), after_id, max_id, 256)?;
+                let page =
+                    db_page.fetch_crates_export_page(Some(shift_id), after_id, max_id, 256)?;
                 if page.is_empty() {
                     return Ok::<(i64, Option<Vec<u8>>), anyhow::Error>((max_id, None));
                 }

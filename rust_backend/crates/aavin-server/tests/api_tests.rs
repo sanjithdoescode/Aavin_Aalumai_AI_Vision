@@ -105,7 +105,10 @@ async fn full_react_api_contract_sse_mjpeg_and_unix_socket() {
     let data_dir = temp_data_dir("api");
     let dist = real_frontend_dist();
     assert!(dist.join("index.html").is_file(), "dist/index.html missing");
-    assert!(dist.join("monitor.html").is_file(), "dist/monitor.html missing");
+    assert!(
+        dist.join("monitor.html").is_file(),
+        "dist/monitor.html missing"
+    );
     let asset_name = find_first_asset(&dist);
 
     let mut cfg = ServerConfig::for_test(data_dir.clone(), dist);
@@ -151,7 +154,10 @@ async fn full_react_api_contract_sse_mjpeg_and_unix_socket() {
     // 1. Static SPA, monitor, immutable assets, and removed legacy endpoints -> 404
     let (h, b) = http_get(port, "/").await;
     assert!(h.starts_with("HTTP/1.1 200 OK"), "{h}");
-    assert!(h.to_ascii_lowercase().contains("cache-control: no-cache"), "{h}");
+    assert!(
+        h.to_ascii_lowercase().contains("cache-control: no-cache"),
+        "{h}"
+    );
     assert!(!b.is_empty());
 
     let (h, _) = http_get(port, "/monitor").await;
@@ -186,11 +192,17 @@ async fn full_react_api_contract_sse_mjpeg_and_unix_socket() {
     // 2. /livez, /healthz, /api/v1/diagnostics (requires auth), /api/stats, /api/cameras
     let (lh1, lb1) = http_get(port, "/livez").await;
     assert!(lh1.starts_with("HTTP/1.1 200 OK"), "{lh1}");
-    assert!(lh1.to_ascii_lowercase().contains("cache-control: no-store"), "{lh1}");
+    assert!(
+        lh1.to_ascii_lowercase().contains("cache-control: no-store"),
+        "{lh1}"
+    );
     let live1: serde_json::Value = serde_json::from_slice(&lb1).unwrap();
     assert_eq!(live1["live"], true);
     let boot_id_1 = live1["boot_id"].as_str().expect("livez boot_id string");
-    assert!(boot_id_1.len() >= 16, "expected >=16-char boot_id, got {boot_id_1}");
+    assert!(
+        boot_id_1.len() >= 16,
+        "expected >=16-char boot_id, got {boot_id_1}"
+    );
 
     let (lh2, lb2) = http_get(port, "/livez").await;
     assert!(lh2.starts_with("HTTP/1.1 200 OK"), "{lh2}");
@@ -246,7 +258,11 @@ async fn full_react_api_contract_sse_mjpeg_and_unix_socket() {
     assert_eq!(set_resp["settings"]["error_correction_enabled"], false);
     assert_eq!(set_resp["settings"]["roi_margin"], 0.35);
     assert_eq!(
-        state.db.get_setting("error_correction_enabled").unwrap().as_deref(),
+        state
+            .db
+            .get_setting("error_correction_enabled")
+            .unwrap()
+            .as_deref(),
         Some("0")
     );
 
@@ -279,7 +295,9 @@ async fn full_react_api_contract_sse_mjpeg_and_unix_socket() {
         rt.current_frame.total_value_rs = 616.0;
         rt.current_frame.verdict = "UNDERFILLED (22/24) - Missing 2 Pkts".to_string();
         rt.current_frame.verdict_level = "defect".to_string();
-        rt.current_frame.breakdown.insert("gold_500".to_string(), 22);
+        rt.current_frame
+            .breakdown
+            .insert("gold_500".to_string(), 22);
     }
 
     let (h, b) = http_post_json_auth(port, "/api/trigger_crate", "{}", &token).await;
@@ -304,7 +322,10 @@ async fn full_react_api_contract_sse_mjpeg_and_unix_socket() {
             assert!(sh.contains("max-age=86400"), "{sh}");
             break;
         }
-        assert!(Instant::now() < deadline, "snapshot JPEG never written: {snap_url}");
+        assert!(
+            Instant::now() < deadline,
+            "snapshot JPEG never written: {snap_url}"
+        );
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     let (h, _) = http_get(port, "/snapshots/..%2F..%2Fetc%2Fpasswd").await;
@@ -329,7 +350,9 @@ async fn full_react_api_contract_sse_mjpeg_and_unix_socket() {
     let tree: serde_json::Value = serde_json::from_slice(&b).unwrap();
     let m = tree["months"][0]["id"].as_str().unwrap();
     let w = tree["months"][0]["weeks"][0]["id"].as_str().unwrap();
-    let d = tree["months"][0]["weeks"][0]["days"][0]["id"].as_str().unwrap();
+    let d = tree["months"][0]["weeks"][0]["days"][0]["id"]
+        .as_str()
+        .unwrap();
     let s = tree["months"][0]["weeks"][0]["days"][0]["shifts"][0]["id"]
         .as_str()
         .unwrap();
@@ -393,19 +416,30 @@ async fn full_react_api_contract_sse_mjpeg_and_unix_socket() {
     let mut total_read = 0usize;
     let m_deadline = Instant::now() + Duration::from_secs(2);
     while Instant::now() < m_deadline && total_read < mjpeg_buf.len() {
-        if let Ok(Ok(nr)) = tokio::time::timeout(Duration::from_millis(200), mjpeg_sock.read(&mut mjpeg_buf[total_read..])).await {
+        if let Ok(Ok(nr)) = tokio::time::timeout(
+            Duration::from_millis(200),
+            mjpeg_sock.read(&mut mjpeg_buf[total_read..]),
+        )
+        .await
+        {
             if nr == 0 {
                 break;
             }
             total_read += nr;
-            if mjpeg_buf[..total_read].windows(2).any(|w| w == [0xFF, 0xD9]) {
+            if mjpeg_buf[..total_read]
+                .windows(2)
+                .any(|w| w == [0xFF, 0xD9])
+            {
                 break;
             }
         }
     }
     let m_slice = &mjpeg_buf[..total_read];
     let m_str = String::from_utf8_lossy(m_slice);
-    assert!(m_str.contains("multipart/x-mixed-replace; boundary=frame"), "{m_str}");
+    assert!(
+        m_str.contains("multipart/x-mixed-replace; boundary=frame"),
+        "{m_str}"
+    );
     assert!(m_str.contains("--frame"), "{m_str}");
     assert!(m_slice.windows(2).any(|w| w == [0xFF, 0xD8]));
     assert!(m_slice.windows(2).any(|w| w == [0xFF, 0xD9]));
@@ -483,10 +517,7 @@ async fn full_react_api_contract_sse_mjpeg_and_unix_socket() {
         s.flush().await.unwrap();
         let mut resp_buf = Vec::new();
         s.read_to_end(&mut resp_buf).await.unwrap();
-        let split = resp_buf
-            .windows(4)
-            .position(|w| w == b"\r\n\r\n")
-            .unwrap();
+        let split = resp_buf.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
         (
             String::from_utf8_lossy(&resp_buf[..split]).to_string(),
             resp_buf[split + 4..].to_vec(),
@@ -639,7 +670,10 @@ fn video_feed_16_concurrent_subscribers_zero_blocking_pool_tasks() {
                     text.contains("multipart/x-mixed-replace; boundary=frame"),
                     "{text}"
                 );
-                assert!(text.contains("--frame\r\nContent-Type: image/jpeg"), "{text}");
+                assert!(
+                    text.contains("--frame\r\nContent-Type: image/jpeg"),
+                    "{text}"
+                );
                 assert!(slice.windows(2).any(|w| w == [0xFF, 0xD8]));
                 assert!(slice.windows(2).any(|w| w == [0xFF, 0xD9]));
                 drop(sock);
@@ -1081,4 +1115,3 @@ async fn bench_logs_hierarchy_dirty_gated_vs_unconditional_reconcile() {
         let _ = std::fs::remove_dir_all(&data_dir);
     }
 }
-

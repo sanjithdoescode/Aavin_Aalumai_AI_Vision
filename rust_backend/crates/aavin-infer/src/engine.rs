@@ -4,7 +4,9 @@ use std::sync::{Arc, OnceLock};
 use aavin_core::{BgrImage, is_crate_class};
 use aavin_track::{Detections, postprocess_detections};
 use anyhow::{Context, Result, bail};
-use cudarc::driver::{CudaContext, CudaSlice, CudaStream, DevicePtr, LaunchConfig, PinnedHostSlice, PushKernelArg};
+use cudarc::driver::{
+    CudaContext, CudaSlice, CudaStream, DevicePtr, LaunchConfig, PinnedHostSlice, PushKernelArg,
+};
 use ort::environment::Environment;
 use ort::ep;
 use ort::memory::{AllocationDevice, Allocator, AllocatorType, MemoryInfo, MemoryType};
@@ -228,10 +230,13 @@ impl EngineConfig {
             .map(PathBuf::from)
             .unwrap_or_else(|| project_root.join("model/dyn_test/trt_cache"));
 
-        let batched_tta = batched_tta_override.unwrap_or_else(|| match std::env::var("AAVIN_BATCHED_TTA") {
-            Ok(v) => aavin_core::parse_env_bool(&v).unwrap_or_else(|| default_dyn_onnx.exists()),
-            Err(_) => default_dyn_onnx.exists(),
-        });
+        let batched_tta =
+            batched_tta_override.unwrap_or_else(|| match std::env::var("AAVIN_BATCHED_TTA") {
+                Ok(v) => {
+                    aavin_core::parse_env_bool(&v).unwrap_or_else(|| default_dyn_onnx.exists())
+                }
+                Err(_) => default_dyn_onnx.exists(),
+            });
         let (dyn_pass2_onnx, dyn_pass2_cache_dir) = if batched_tta {
             (Some(default_dyn_onnx), Some(default_dyn_cache))
         } else {
@@ -356,7 +361,12 @@ pub fn decode_raw_slice(
     }
 }
 
-pub fn filter_raw_packet_detections(raw: Detections, orig_w: f32, orig_h: f32, conf_thresh: f32) -> Detections {
+pub fn filter_raw_packet_detections(
+    raw: Detections,
+    orig_w: f32,
+    orig_h: f32,
+    conf_thresh: f32,
+) -> Detections {
     let max_area = 0.35 * (orig_w * orig_h).max(1.0);
     let mut boxes = Vec::new();
     let mut scores = Vec::new();
@@ -382,12 +392,25 @@ pub fn filter_raw_packet_detections(raw: Detections, orig_w: f32, orig_h: f32, c
     }
 }
 
-pub fn postprocess_with_thresholds(raw: Detections, orig_w: usize, orig_h: usize, conf_thresh: f32) -> Detections {
+pub fn postprocess_with_thresholds(
+    raw: Detections,
+    orig_w: usize,
+    orig_h: usize,
+    conf_thresh: f32,
+) -> Detections {
     if raw.is_empty() {
         return raw;
     }
     let crate_thresh = conf_thresh.min((conf_thresh * 0.72).max(0.28));
-    postprocess_detections(&raw.boxes, &raw.scores, &raw.classes, orig_w, orig_h, conf_thresh, crate_thresh)
+    postprocess_detections(
+        &raw.boxes,
+        &raw.scores,
+        &raw.classes,
+        orig_w,
+        orig_h,
+        conf_thresh,
+        crate_thresh,
+    )
 }
 
 fn create_trt_session(
@@ -434,7 +457,8 @@ fn create_trt_session(
         Ok(session) => Ok((session, ActiveProvider::TensorRtFp16)),
         Err(trt_error) => {
             eprintln!("TensorRT session failed, attempting CUDA EP: {trt_error}");
-            let session = build(vec![cuda]).context("CUDA execution provider required for device I/O")?;
+            let session =
+                build(vec![cuda]).context("CUDA execution provider required for device I/O")?;
             Ok((session, ActiveProvider::Cuda))
         }
     }
@@ -453,16 +477,21 @@ struct BoundIo {
 impl BoundIo {
     fn run(&mut self, session: &mut Session, opts: &RunOptions, stream: &CudaStream) -> Result<()> {
         let result = (|| -> Result<()> {
-            let _outputs = session.run_binding_with_options(&self.binding, opts)
+            let _outputs = session
+                .run_binding_with_options(&self.binding, opts)
                 .map_err(|e| anyhow::anyhow!("ORT binding failed: {e}"))?;
             // The binding owns both CUDA tensors. Their shapes exactly match
             // the pinned destinations allocated in new().
             unsafe {
                 cudarc::driver::result::memcpy_dtoh_async(
-                    self.dets_host.as_mut_slice()?, self.dets_ptr, stream.cu_stream(),
+                    self.dets_host.as_mut_slice()?,
+                    self.dets_ptr,
+                    stream.cu_stream(),
                 )?;
                 cudarc::driver::result::memcpy_dtoh_async(
-                    self.labels_host.as_mut_slice()?, self.labels_ptr, stream.cu_stream(),
+                    self.labels_host.as_mut_slice()?,
+                    self.labels_ptr,
+                    stream.cu_stream(),
                 )?;
             }
             Ok(())
@@ -483,7 +512,12 @@ impl BoundIo {
         }
     }
 
-    fn new(ctx: &Arc<CudaContext>, session: &Session, cuda_alloc: &Allocator, batch: usize) -> Result<Self> {
+    fn new(
+        ctx: &Arc<CudaContext>,
+        session: &Session,
+        cuda_alloc: &Allocator,
+        batch: usize,
+    ) -> Result<Self> {
         let mut input = Tensor::<f32>::new(cuda_alloc, [batch, 3, MODEL_IN_H, MODEL_IN_W])
             .map_err(|e| anyhow::anyhow!("alloc CUDA input batch={batch}: {e}"))?;
         let input_ptr = input.data_ptr_mut() as usize as u64;
@@ -818,7 +852,11 @@ impl InferenceEngine {
         self.ensure_host_bgr_upload(needed)?;
         let staged = self.host_bgr_upload.as_mut().unwrap();
         staged.as_mut_slice()?[..needed].copy_from_slice(&frame.data);
-        let (ptr, _guard) = self.dev_bgr_stage.as_ref().unwrap().device_ptr(&self.stream);
+        let (ptr, _guard) = self
+            .dev_bgr_stage
+            .as_ref()
+            .unwrap()
+            .device_ptr(&self.stream);
         unsafe {
             cudarc::driver::result::memcpy_htod_async(
                 ptr,
@@ -861,11 +899,19 @@ impl InferenceEngine {
                 .as_ref()
                 .is_some_and(|b| b.len() >= needed)
         {
-            let (ptr, _guard) = self.dev_bgr_stage.as_ref().unwrap().device_ptr(&self.stream);
+            let (ptr, _guard) = self
+                .dev_bgr_stage
+                .as_ref()
+                .unwrap()
+                .device_ptr(&self.stream);
             return Ok((ptr, req));
         }
         let handle = self.begin_bgr_frame(frame)?;
-        let (ptr, _guard) = self.dev_bgr_stage.as_ref().unwrap().device_ptr(&self.stream);
+        let (ptr, _guard) = self
+            .dev_bgr_stage
+            .as_ref()
+            .unwrap()
+            .device_ptr(&self.stream);
         Ok((ptr, handle))
     }
 
@@ -919,7 +965,10 @@ impl InferenceEngine {
         flip_mode: i32,
         allow_area: bool,
     ) -> Result<()> {
-        anyhow::ensure!(src_w > 0 && src_h > 0 && crop_w > 0 && crop_h > 0, "invalid BGR crop dimensions");
+        anyhow::ensure!(
+            src_w > 0 && src_h > 0 && crop_w > 0 && crop_h > 0,
+            "invalid BGR crop dimensions"
+        );
         let use_area = allow_area && crop_w > MODEL_IN_W as i32 && crop_h > MODEL_IN_H as i32;
         let func = if use_area {
             &self.kernels.bgr_crop_resize_area_nchw_norm
@@ -964,7 +1013,10 @@ impl InferenceEngine {
         flip_mode: i32,
         allow_area: bool,
     ) -> Result<()> {
-        anyhow::ensure!(src_w >= 2 && src_h >= 2 && crop_w > 0 && crop_h > 0, "invalid NV12 crop dimensions");
+        anyhow::ensure!(
+            src_w >= 2 && src_h >= 2 && crop_w > 0 && crop_h > 0,
+            "invalid NV12 crop dimensions"
+        );
         let use_area = allow_area && crop_w > MODEL_IN_W as i32 && crop_h > MODEL_IN_H as i32;
         let func = if use_area {
             &self.kernels.nv12_crop_area_nchw_norm
@@ -1013,7 +1065,10 @@ impl InferenceEngine {
     }
 
     fn decode_pass2_b2_pair(&self, conf_thresh: f32) -> Result<(Detections, Detections)> {
-        let io2 = self.pass2_io_b2.as_ref().context("batched pass2 io not loaded")?;
+        let io2 = self
+            .pass2_io_b2
+            .as_ref()
+            .context("batched pass2 io not loaded")?;
         let d_stride = NUM_QUERIES * 4;
         let l_stride = NUM_QUERIES * NUM_CLASSES_TOTAL;
         let orig = filter_raw_packet_detections(
@@ -1058,16 +1113,7 @@ impl InferenceEngine {
     ) -> Result<Detections> {
         let out_ptr = self.pass1_io.input_ptr;
         if let Err(err) = self.launch_bgr_crop_kernel(
-            src_ptr,
-            out_ptr,
-            src_w,
-            src_h,
-            crop_x1,
-            crop_y1,
-            crop_w,
-            crop_h,
-            flip_mode,
-            true,
+            src_ptr, out_ptr, src_w, src_h, crop_x1, crop_y1, crop_w, crop_h, flip_mode, true,
         ) {
             self.active_bgr_upload = None;
             let _ = self.synchronize_stream();
@@ -1113,7 +1159,15 @@ impl InferenceEngine {
         crop_h: i32,
         conf_thresh: f32,
     ) -> Result<Detections> {
-        self.predict_bgr_crop_with_upload(frame, None, crop_x1, crop_y1, crop_w, crop_h, conf_thresh)
+        self.predict_bgr_crop_with_upload(
+            frame,
+            None,
+            crop_x1,
+            crop_y1,
+            crop_w,
+            crop_h,
+            conf_thresh,
+        )
     }
 
     /// Run Pass-2 H-flip crop prediction directly on GPU after crop resizing,
@@ -1286,7 +1340,10 @@ impl InferenceEngine {
         .inspect_err(|_| {
             self.active_bgr_upload = None;
         })?;
-        Ok((postprocess_with_thresholds(raw, frame.width, frame.height, conf_thresh), handle))
+        Ok((
+            postprocess_with_thresholds(raw, frame.width, frame.height, conf_thresh),
+            handle,
+        ))
     }
 
     pub fn predict_bgr(&mut self, frame: &BgrImage, conf_thresh: f32) -> Result<Detections> {
@@ -1467,20 +1524,8 @@ impl InferenceEngine {
                     }
                 } else {
                     eng.launch_nv12_crop_kernel(
-                        y_ptr,
-                        y_stride,
-                        uv_ptr,
-                        uv_stride,
-                        out_ptr,
-                        src_w,
-                        src_h,
-                        0,
-                        0,
-                        src_w,
-                        src_h,
-                        color,
-                        0,
-                        false,
+                        y_ptr, y_stride, uv_ptr, uv_stride, out_ptr, src_w, src_h, 0, 0, src_w,
+                        src_h, color, 0, false,
                     )?;
                     if readback.readback_work_bgr {
                         let needed = out_w
@@ -1631,7 +1676,10 @@ impl InferenceEngine {
                 Some(WorkBgrState::OnDevice { width, height })
                     if (width, height) == (dst_w, dst_h) =>
                 {
-                    let buf = self.dev_bgr_out.as_ref().context("missing work BGR buffer")?;
+                    let buf = self
+                        .dev_bgr_out
+                        .as_ref()
+                        .context("missing work BGR buffer")?;
                     anyhow::ensure!(buf.len() >= needed, "work BGR buffer smaller than expected");
                     let (ptr, _guard) = buf.device_ptr(&self.stream);
                     ptr
@@ -1639,20 +1687,8 @@ impl InferenceEngine {
                 _ => {
                     let ptr = self.ensure_dev_bgr_out(needed)?;
                     self.launch_nv12_to_bgr_u8(
-                        y_ptr,
-                        y_stride,
-                        uv_ptr,
-                        uv_stride,
-                        ptr,
-                        src_w,
-                        src_h,
-                        0,
-                        0,
-                        src_w,
-                        src_h,
-                        dst_w,
-                        dst_h,
-                        color,
+                        y_ptr, y_stride, uv_ptr, uv_stride, ptr, src_w, src_h, 0, 0, src_w, src_h,
+                        dst_w, dst_h, color,
                     )?;
                     ptr
                 }
@@ -1741,7 +1777,10 @@ impl InferenceEngine {
             }
             WorkBgrState::OnDevice { .. } => {
                 let out_ptr = {
-                    let buf = self.dev_bgr_out.as_ref().context("missing work BGR buffer")?;
+                    let buf = self
+                        .dev_bgr_out
+                        .as_ref()
+                        .context("missing work BGR buffer")?;
                     anyhow::ensure!(buf.len() >= needed, "work BGR buffer smaller than expected");
                     let (ptr, _guard) = buf.device_ptr(&self.stream);
                     ptr
@@ -1803,20 +1842,8 @@ impl InferenceEngine {
     ) -> Result<Detections> {
         let out_ptr = self.pass1_io.input_ptr;
         if let Err(err) = self.launch_nv12_crop_kernel(
-            y_ptr,
-            y_stride,
-            uv_ptr,
-            uv_stride,
-            out_ptr,
-            src_w,
-            src_h,
-            crop_x1,
-            crop_y1,
-            crop_w,
-            crop_h,
-            color,
-            0,
-            true,
+            y_ptr, y_stride, uv_ptr, uv_stride, out_ptr, src_w, src_h, crop_x1, crop_y1, crop_w,
+            crop_h, color, 0, true,
         ) {
             let _ = self.synchronize_stream();
             return Err(err);
@@ -1846,20 +1873,8 @@ impl InferenceEngine {
     ) -> Result<Detections> {
         let out_ptr = self.pass1_io.input_ptr;
         if let Err(err) = self.launch_nv12_crop_kernel(
-            y_ptr,
-            y_stride,
-            uv_ptr,
-            uv_stride,
-            out_ptr,
-            src_w,
-            src_h,
-            crop_x1,
-            crop_y1,
-            crop_w,
-            crop_h,
-            color,
-            2,
-            true,
+            y_ptr, y_stride, uv_ptr, uv_stride, out_ptr, src_w, src_h, crop_x1, crop_y1, crop_w,
+            crop_h, color, 2, true,
         ) {
             let _ = self.synchronize_stream();
             return Err(err);
@@ -1889,20 +1904,8 @@ impl InferenceEngine {
         if self.has_batched_tta() {
             let out_ptr = self.pass2_io_b2.as_ref().unwrap().input_ptr;
             if let Err(err) = self.launch_nv12_crop_kernel(
-                y_ptr,
-                y_stride,
-                uv_ptr,
-                uv_stride,
-                out_ptr,
-                src_w,
-                src_h,
-                crop_x1,
-                crop_y1,
-                crop_w,
-                crop_h,
-                color,
-                1,
-                true,
+                y_ptr, y_stride, uv_ptr, uv_stride, out_ptr, src_w, src_h, crop_x1, crop_y1,
+                crop_w, crop_h, color, 1, true,
             ) {
                 let _ = self.synchronize_stream();
                 return Err(err);
@@ -1913,12 +1916,32 @@ impl InferenceEngine {
             });
         }
         let orig = self.predict_nv12_crop_raw(
-            y_ptr, y_stride, uv_ptr, uv_stride, src_w, src_h, crop_x1, crop_y1, crop_w, crop_h,
-            color, conf_thresh,
+            y_ptr,
+            y_stride,
+            uv_ptr,
+            uv_stride,
+            src_w,
+            src_h,
+            crop_x1,
+            crop_y1,
+            crop_w,
+            crop_h,
+            color,
+            conf_thresh,
         )?;
         let flip = self.predict_nv12_crop_flipped_raw(
-            y_ptr, y_stride, uv_ptr, uv_stride, src_w, src_h, crop_x1, crop_y1, crop_w, crop_h,
-            color, conf_thresh,
+            y_ptr,
+            y_stride,
+            uv_ptr,
+            uv_stride,
+            src_w,
+            src_h,
+            crop_x1,
+            crop_y1,
+            crop_w,
+            crop_h,
+            color,
+            conf_thresh,
         )?;
         Ok((orig, flip))
     }
@@ -1954,20 +1977,8 @@ impl InferenceEngine {
             |eng| {
                 let out_ptr = eng.ensure_dev_bgr_out(needed)?;
                 eng.launch_nv12_to_bgr_u8(
-                    y_ptr,
-                    y_stride,
-                    uv_ptr,
-                    uv_stride,
-                    out_ptr,
-                    src_w,
-                    src_h,
-                    crop_x1,
-                    crop_y1,
-                    crop_w,
-                    crop_h,
-                    dst_w,
-                    dst_h,
-                    color,
+                    y_ptr, y_stride, uv_ptr, uv_stride, out_ptr, src_w, src_h, crop_x1, crop_y1,
+                    crop_w, crop_h, dst_w, dst_h, color,
                 )?;
                 eng.ensure_host_bgr_out(needed)?;
                 let host_bgr = eng.host_bgr_out.as_mut().unwrap();
@@ -2057,14 +2068,22 @@ mod tests {
 
         copy_into_bgr_buf(&frame_a, &mut dst);
         assert_eq!(dst.len(), FRAME_BYTES);
-        assert_eq!(dst.as_ptr(), initial_ptr, "must reuse allocation on first copy");
+        assert_eq!(
+            dst.as_ptr(),
+            initial_ptr,
+            "must reuse allocation on first copy"
+        );
         assert_eq!(dst.capacity(), initial_cap);
         assert_eq!(dst[0], 0x2A);
         assert_eq!(dst[FRAME_BYTES - 1], 0x2A);
 
         copy_into_bgr_buf(&frame_b, &mut dst);
         assert_eq!(dst.len(), FRAME_BYTES);
-        assert_eq!(dst.as_ptr(), initial_ptr, "must reuse allocation on subsequent frames");
+        assert_eq!(
+            dst.as_ptr(),
+            initial_ptr,
+            "must reuse allocation on subsequent frames"
+        );
         assert_eq!(dst.capacity(), initial_cap);
         assert_eq!(dst[0], 0x7F);
         assert_eq!(dst[FRAME_BYTES - 1], 0x7F);
@@ -2192,7 +2211,10 @@ mod tests {
             true,
         );
         assert_eq!(ok_res.unwrap(), 42);
-        assert_eq!(synced_ok, 1, "always_sync must sync exactly once on success");
+        assert_eq!(
+            synced_ok, 1,
+            "always_sync must sync exactly once on success"
+        );
     }
 
     #[test]
@@ -2206,7 +2228,9 @@ mod tests {
             dyn_pass2_cache_dir: None,
             device_id: 0,
         };
-        let err = InferenceEngine::new(&cfg).err().expect("missing ORT must return Err, not Ok or panic");
+        let err = InferenceEngine::new(&cfg)
+            .err()
+            .expect("missing ORT must return Err, not Ok or panic");
         assert!(
             err.to_string().contains("Missing libonnxruntime"),
             "unexpected error: {err}"
@@ -2219,7 +2243,8 @@ mod tests {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let root = std::env::temp_dir().join(format!("aavin_eng_cfg_{}_{}", std::process::id(), nanos));
+        let root =
+            std::env::temp_dir().join(format!("aavin_eng_cfg_{}_{}", std::process::id(), nanos));
         let capi = root.join(".venv_linux/lib/python3.12/site-packages/onnxruntime/capi");
         let dyn_dir = root.join("model/dyn_test");
         std::fs::create_dir_all(&capi).unwrap();

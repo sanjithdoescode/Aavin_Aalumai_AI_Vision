@@ -264,8 +264,10 @@ impl ServerConfig {
             resolved_engine =
                 aavin_infer::EngineConfig::resolve_for_root(&project_root, Some(batched_tta));
         }
-        let (dyn_pass2_onnx, dyn_pass2_cache_dir) =
-            (resolved_engine.dyn_pass2_onnx, resolved_engine.dyn_pass2_cache_dir);
+        let (dyn_pass2_onnx, dyn_pass2_cache_dir) = (
+            resolved_engine.dyn_pass2_onnx,
+            resolved_engine.dyn_pass2_cache_dir,
+        );
 
         let kiosk_public_reads = env::var("AAVIN_KIOSK_PUBLIC_READS")
             .ok()
@@ -472,7 +474,10 @@ mod tests {
             env::remove_var("AAVIN_BATCHED_TTA");
         }
         let cfg = ServerConfig::from_env_and_args();
-        assert!(cfg.batched_tta, "batched_tta should default to true when dynamic ONNX exists");
+        assert!(
+            cfg.batched_tta,
+            "batched_tta should default to true when dynamic ONNX exists"
+        );
         assert_eq!(cfg.dyn_pass2_onnx.as_deref(), Some(dyn_onnx.as_path()));
 
         // 2. Explicit opt-out via AAVIN_BATCHED_TTA=0 -> disabled.
@@ -480,7 +485,10 @@ mod tests {
             env::set_var("AAVIN_BATCHED_TTA", "0");
         }
         let cfg = ServerConfig::from_env_and_args();
-        assert!(!cfg.batched_tta, "AAVIN_BATCHED_TTA=0 must disable batched_tta");
+        assert!(
+            !cfg.batched_tta,
+            "AAVIN_BATCHED_TTA=0 must disable batched_tta"
+        );
         assert!(cfg.dyn_pass2_onnx.is_none());
 
         // 3. Explicit opt-out via AAVIN_BATCHED_TTA=false -> disabled.
@@ -488,7 +496,10 @@ mod tests {
             env::set_var("AAVIN_BATCHED_TTA", "false");
         }
         let cfg = ServerConfig::from_env_and_args();
-        assert!(!cfg.batched_tta, "AAVIN_BATCHED_TTA=false must disable batched_tta");
+        assert!(
+            !cfg.batched_tta,
+            "AAVIN_BATCHED_TTA=false must disable batched_tta"
+        );
         assert!(cfg.dyn_pass2_onnx.is_none());
 
         // 4. Unset AAVIN_BATCHED_TTA + dyn ONNX absent -> disabled by default.
@@ -498,7 +509,10 @@ mod tests {
             env::remove_var("AAVIN_BATCHED_TTA");
         }
         let cfg = ServerConfig::from_env_and_args();
-        assert!(!cfg.batched_tta, "batched_tta should default to false when dynamic ONNX is absent");
+        assert!(
+            !cfg.batched_tta,
+            "batched_tta should default to false when dynamic ONNX is absent"
+        );
         assert!(cfg.dyn_pass2_onnx.is_none());
 
         let _ = std::fs::remove_dir_all(&root_with_model);
@@ -508,11 +522,7 @@ mod tests {
     #[test]
     fn kiosk_public_reads_defaults_securely_on_non_loopback_and_socket() {
         let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let _guard = EnvGuard::new(&[
-            "AAVIN_HOST",
-            "AAVIN_USE_SOCKET",
-            "AAVIN_KIOSK_PUBLIC_READS",
-        ]);
+        let _guard = EnvGuard::new(&["AAVIN_HOST", "AAVIN_USE_SOCKET", "AAVIN_KIOSK_PUBLIC_READS"]);
 
         assert!(is_loopback_host("127.0.0.1"));
         assert!(is_loopback_host("localhost"));

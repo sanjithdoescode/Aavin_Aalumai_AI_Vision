@@ -5,8 +5,8 @@ use std::time::{Duration, Instant};
 
 use aavin_core::BgrImage;
 use aavin_server::{
-    AppState, PipelineCmd, ServerConfig, VisionPipeline, build_router,
-    compute_gate_coords, flush_auto_log_exits, step_tracking_for_frame,
+    AppState, PipelineCmd, ServerConfig, VisionPipeline, build_router, compute_gate_coords,
+    flush_auto_log_exits, step_tracking_for_frame,
 };
 use aavin_track::{
     ConveyorMotionDetector, CrateAccuracyRegulator, Detections, SegmentedCrate,
@@ -47,13 +47,19 @@ async fn http_get(port: u16, path: &str) -> (String, Vec<u8>) {
         .await
         .expect("connect test server");
     stream
-        .write_all(format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n").as_bytes())
+        .write_all(
+            format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+                .as_bytes(),
+        )
         .await
         .unwrap();
     stream.flush().await.unwrap();
     let mut buf = Vec::new();
     stream.read_to_end(&mut buf).await.unwrap();
-    let split = buf.windows(4).position(|w| w == b"\r\n\r\n").expect("http header");
+    let split = buf
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .expect("http header");
     (
         String::from_utf8_lossy(&buf[..split]).to_string(),
         buf[split + 4..].to_vec(),
@@ -104,7 +110,9 @@ async fn c3_healthz_returns_503_when_inference_fails_to_initialize() {
     let _ = sd_tx.send(());
     let _ = srv.await;
     jpeg_hub.close();
-    tokio::task::spawn_blocking(move || pipeline.join()).await.ok();
+    tokio::task::spawn_blocking(move || pipeline.join())
+        .await
+        .ok();
     let _ = std::fs::remove_dir_all(&data_dir);
 
     assert!(
@@ -159,7 +167,17 @@ fn c1_auto_log_preserves_and_retries_pending_exit_on_sqlite_lock() {
         let (rw, rh) = reg.get_reference_crate_size();
         let pred = reg.get_predicted_crate_centers();
         let mut crates = segment_crates_and_packets(
-            &b, &s, &c, img_w, img_h, 56, "horizontal", rw, rh, None, Some(&pred),
+            &b,
+            &s,
+            &c,
+            img_w,
+            img_h,
+            56,
+            "horizontal",
+            rw,
+            rh,
+            None,
+            Some(&pred),
         );
         reg.update_and_regulate(&mut crates, img_w, img_h, "horizontal", 0.20, true);
     }
@@ -167,19 +185,29 @@ fn c1_auto_log_preserves_and_retries_pending_exit_on_sqlite_lock() {
         let mut empty: Vec<SegmentedCrate> = Vec::new();
         reg.update_and_regulate(&mut empty, img_w, img_h, "horizontal", 0.20, true);
     }
-    assert!(!reg.collect_exited_crates(img_w, img_h, "auto", 6).is_empty());
+    assert!(
+        !reg.collect_exited_crates(img_w, img_h, "auto", 6)
+            .is_empty()
+    );
 
     // Acquire exclusive SQLite write lock from external connection
     let locker = rusqlite::Connection::open(&cfg.db_path).unwrap();
     locker.execute_batch("BEGIN IMMEDIATE;").unwrap();
 
-    let epoch = state
-        .shift_epoch
-        .load(std::sync::atomic::Ordering::Acquire);
+    let epoch = state.shift_epoch.load(std::sync::atomic::Ordering::Acquire);
     let session_id = state.runtime.lock().unwrap().source_session_id;
     let snap = BgrImage::new(320, 180, 96);
 
-    flush_auto_log_exits(&state, &mut reg, Some(&snap), img_w, img_h, epoch, session_id).unwrap();
+    flush_auto_log_exits(
+        &state,
+        &mut reg,
+        Some(&snap),
+        img_w,
+        img_h,
+        epoch,
+        session_id,
+    )
+    .unwrap();
     assert!(reg.pending_exits.is_empty());
     assert_eq!(state.staging_depth(), 1);
     assert_eq!(state.outbox.depth(), 0);
@@ -204,7 +232,11 @@ fn c1_auto_log_preserves_and_retries_pending_exit_on_sqlite_lock() {
     let staged = state.outbox.front().unwrap().unwrap();
     assert!(state.drain_one().unwrap());
     assert_eq!(state.outbox.depth(), 0);
-    assert!(cfg.snapshot_dir.join(format!("crate_{}.jpg", staged.record.crate_id)).exists());
+    assert!(
+        cfg.snapshot_dir
+            .join(format!("crate_{}.jpg", staged.record.crate_id))
+            .exists()
+    );
     // Crash after commit and before acknowledgement must not count twice.
     state.outbox.push(&staged).unwrap();
     assert!(state.drain_one().unwrap());
@@ -300,7 +332,10 @@ async fn http_raw(port: u16, req: &str) -> (String, Vec<u8>) {
     stream.flush().await.unwrap();
     let mut buf = Vec::new();
     stream.read_to_end(&mut buf).await.unwrap();
-    let split = buf.windows(4).position(|w| w == b"\r\n\r\n").expect("http header");
+    let split = buf
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .expect("http header");
     (
         String::from_utf8_lossy(&buf[..split]).to_string(),
         buf[split + 4..].to_vec(),
@@ -385,7 +420,10 @@ async fn h2_h3_h4_reset_atomicity_manual_dedup_and_reconnect_stale_guard() {
         rt.active_track_id = Some(42);
     }
     let (sh, _) = http_post_json_auth(port, "/api/trigger_crate", "{}", &token).await;
-    assert!(sh.starts_with("HTTP/1.1 409"), "Stale frame trigger must fail with 409: {sh}");
+    assert!(
+        sh.starts_with("HTTP/1.1 409"),
+        "Stale frame trigger must fail with 409: {sh}"
+    );
 
     {
         let mut rt = state.runtime.lock().unwrap();
@@ -411,7 +449,9 @@ async fn h2_h3_h4_reset_atomicity_manual_dedup_and_reconnect_stale_guard() {
         rt.current_frame.total_value_rs = 528.0;
         rt.current_frame.verdict = "PASSED".to_string();
         rt.current_frame.verdict_level = "pass".to_string();
-        rt.current_frame.breakdown.insert("blue_500".to_string(), 24);
+        rt.current_frame
+            .breakdown
+            .insert("blue_500".to_string(), 24);
         rt.source_session_id
     };
 
@@ -434,12 +474,13 @@ async fn h2_h3_h4_reset_atomicity_manual_dedup_and_reconnect_stale_guard() {
     assert!(saw_mark_cmd, "Expected MarkTrackLogged command");
 
     let (h2, _) = http_post_json_auth(port, "/api/trigger_crate", "{}", &token).await;
-    assert!(h2.starts_with("HTTP/1.1 409"), "Repeat manual trigger must return 409: {h2}");
+    assert!(
+        h2.starts_with("HTTP/1.1 409"),
+        "Repeat manual trigger must return 409: {h2}"
+    );
 
     // Simulate auto-exit for same (session_id, 42) -> must NOT insert duplicate
-    let epoch = state
-        .shift_epoch
-        .load(std::sync::atomic::Ordering::Acquire);
+    let epoch = state.shift_epoch.load(std::sync::atomic::Ordering::Acquire);
     let skipped = state
         .persist_crate_checked(
             Some(epoch),
@@ -460,13 +501,14 @@ async fn h2_h3_h4_reset_atomicity_manual_dedup_and_reconnect_stale_guard() {
             None,
         )
         .unwrap();
-    assert!(skipped.is_none(), "Auto-exit must skip already-logged track");
+    assert!(
+        skipped.is_none(),
+        "Auto-exit must skip already-logged track"
+    );
     assert_eq!(state.db.count_all_crates().unwrap(), 1);
 
     // H2: Reset shift atomicity + stale epoch guard prevents pre-reset exit from polluting new shift
-    let pre_reset_epoch = state
-        .shift_epoch
-        .load(std::sync::atomic::Ordering::Acquire);
+    let pre_reset_epoch = state.shift_epoch.load(std::sync::atomic::Ordering::Acquire);
     let (rh, _) = http_post_json_auth(port, "/api/reset_shift", "{}", &token).await;
     assert!(rh.starts_with("HTTP/1.1 200"), "{rh}");
     assert_eq!(state.runtime.lock().unwrap().total_crates, 0);
@@ -493,7 +535,10 @@ async fn h2_h3_h4_reset_atomicity_manual_dedup_and_reconnect_stale_guard() {
             None,
         )
         .unwrap();
-    assert!(after_reset.is_none(), "Pre-reset epoch exit must not write to new shift");
+    assert!(
+        after_reset.is_none(),
+        "Pre-reset epoch exit must not write to new shift"
+    );
     assert_eq!(state.runtime.lock().unwrap().total_crates, 0);
 
     let _ = sd_tx.send(());
@@ -676,7 +721,11 @@ fn h8_non_720p_software_frame_uses_actual_dimensions_for_gate_roi_and_exit() {
                     classes.push(2);
                 }
             }
-            Detections { boxes, scores, classes }
+            Detections {
+                boxes,
+                scores,
+                classes,
+            }
         } else {
             Detections::empty()
         };
@@ -702,7 +751,8 @@ fn h8_non_720p_software_frame_uses_actual_dimensions_for_gate_roi_and_exit() {
             480,
             frame_shift_epoch,
             1,
-        ).unwrap();
+        )
+        .unwrap();
     }
     while state.drain_one().unwrap() {}
 
@@ -747,9 +797,17 @@ async fn h6_h7_h11_auth_cors_rtsp_redaction_confinement_and_upload_quota() {
     std::fs::write(data_dir.join("uploads/valid.mp4"), b"abc").unwrap();
     std::fs::write(data_dir.join("outside.mp4"), b"abc").unwrap();
     std::fs::write(data_dir.join("uploads/bad.txt"), b"abc").unwrap();
-    assert!(aavin_server::pipeline::resolve_upload_file(&data_dir.join("uploads"), "../outside.mp4").is_none());
-    assert!(aavin_server::pipeline::resolve_upload_file(&data_dir.join("uploads"), "bad.txt").is_none());
-    assert!(aavin_server::pipeline::resolve_upload_file(&data_dir.join("uploads"), "valid.mp4").is_some());
+    assert!(
+        aavin_server::pipeline::resolve_upload_file(&data_dir.join("uploads"), "../outside.mp4")
+            .is_none()
+    );
+    assert!(
+        aavin_server::pipeline::resolve_upload_file(&data_dir.join("uploads"), "bad.txt").is_none()
+    );
+    assert!(
+        aavin_server::pipeline::resolve_upload_file(&data_dir.join("uploads"), "valid.mp4")
+            .is_some()
+    );
 
     let app = build_router(Arc::clone(&state));
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -778,7 +836,10 @@ async fn h6_h7_h11_auth_cors_rtsp_redaction_confinement_and_upload_quota() {
             ),
         )
         .await;
-        assert!(h.starts_with("HTTP/1.1 401"), "{method_path} expected 401, got {h}");
+        assert!(
+            h.starts_with("HTTP/1.1 401"),
+            "{method_path} expected 401, got {h}"
+        );
     }
 
     // Disallowed Origin must NOT receive Access-Control-Allow-Origin
@@ -788,7 +849,9 @@ async fn h6_h7_h11_auth_cors_rtsp_redaction_confinement_and_upload_quota() {
     )
     .await;
     assert!(
-        !cors_h.to_ascii_lowercase().contains("access-control-allow-origin"),
+        !cors_h
+            .to_ascii_lowercase()
+            .contains("access-control-allow-origin"),
         "Unexpected CORS allow header: {cors_h}"
     );
 
@@ -827,7 +890,11 @@ async fn h6_h7_h11_auth_cors_rtsp_redaction_confinement_and_upload_quota() {
         let (header, _) = http_raw(port, &format!(
             "POST /api/auth/login HTTP/1.1\r\nHost: localhost\r\nX-Forwarded-For: 192.0.2.{i}\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"
         )).await;
-        let expected = if i == 10 { "HTTP/1.1 429" } else { "HTTP/1.1 401" };
+        let expected = if i == 10 {
+            "HTTP/1.1 429"
+        } else {
+            "HTTP/1.1 401"
+        };
         assert!(header.starts_with(expected), "{header}");
     }
 
@@ -845,7 +912,10 @@ async fn h6_h7_h11_auth_cors_rtsp_redaction_confinement_and_upload_quota() {
         ),
     )
     .await;
-    assert!(qh.starts_with("HTTP/1.1 507"), "Quota exceeded must return 507, got: {qh}");
+    assert!(
+        qh.starts_with("HTTP/1.1 507"),
+        "Quota exceeded must return 507, got: {qh}"
+    );
 
     let _ = sd_tx.send(());
     let _ = srv.await;
@@ -857,7 +927,11 @@ async fn h6_h7_h11_auth_cors_rtsp_redaction_confinement_and_upload_quota() {
 
 #[test]
 fn binary_lifetime_and_source_readiness() {
-    use std::{io::{Read, Write}, os::unix::net::UnixStream, process::Command};
+    use std::{
+        io::{Read, Write},
+        os::unix::net::UnixStream,
+        process::Command,
+    };
     for source in ["sim", "cctv"] {
         let dir = temp_data_dir(source);
         let socket = dir.join("test.sock");
@@ -867,16 +941,22 @@ fn binary_lifetime_and_source_readiness() {
             .env("AAVIN_DATA_DIR", &dir)
             .args(["--no-infer", "--source", source, "--socket"])
             .arg(&socket)
-            .spawn().unwrap();
+            .spawn()
+            .unwrap();
         let result = std::panic::catch_unwind(|| {
             let start = Instant::now();
             while !socket.exists() && start.elapsed() < Duration::from_secs(4) {
                 std::thread::sleep(Duration::from_millis(20));
             }
-            std::thread::sleep(Duration::from_millis(if source == "sim" { 5500 } else { 300 }));
+            std::thread::sleep(Duration::from_millis(if source == "sim" {
+                5500
+            } else {
+                300
+            }));
             let mut conn = UnixStream::connect(&socket).unwrap();
             conn.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
-            conn.write_all(b"GET /readyz HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n").unwrap();
+            conn.write_all(b"GET /readyz HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+                .unwrap();
             let mut response = String::new();
             conn.read_to_string(&mut response).unwrap();
             if source == "sim" {
@@ -887,7 +967,11 @@ fn binary_lifetime_and_source_readiness() {
             }
         });
         if child.try_wait().unwrap().is_none() {
-            Command::new("kill").arg("-TERM").arg(child.id().to_string()).status().unwrap();
+            Command::new("kill")
+                .arg("-TERM")
+                .arg(child.id().to_string())
+                .status()
+                .unwrap();
         }
         let status = child.wait().unwrap();
         std::fs::remove_dir_all(dir).unwrap();

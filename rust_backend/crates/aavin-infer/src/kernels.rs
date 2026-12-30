@@ -577,12 +577,16 @@ impl CudaKernels {
                 m
             } else {
                 if ptx_path.exists() {
-                    eprintln!("[CUDA] Removing invalid cached PTX and recompiling: {}", ptx_path.display());
+                    eprintln!(
+                        "[CUDA] Removing invalid cached PTX and recompiling: {}",
+                        ptx_path.display()
+                    );
                     let _ = std::fs::remove_file(&ptx_path);
                 }
                 let compiled = compile_ptx(CUDA_KERNEL_SRC).context("NVRTC compile_ptx failed")?;
                 let _ = write_ptx_atomically(&ptx_path, &compiled.to_src());
-                ctx.load_module(compiled).context("load compiled CUDA PTX module")?
+                ctx.load_module(compiled)
+                    .context("load compiled CUDA PTX module")?
             }
         } else {
             let compiled = compile_ptx(CUDA_KERNEL_SRC).context("NVRTC compile_ptx failed")?;
@@ -591,7 +595,8 @@ impl CudaKernels {
 
         Ok(Self {
             bgr_crop_resize_nchw_norm: module.load_function("bgr_crop_resize_nchw_norm")?,
-            bgr_crop_resize_area_nchw_norm: module.load_function("bgr_crop_resize_area_nchw_norm")?,
+            bgr_crop_resize_area_nchw_norm: module
+                .load_function("bgr_crop_resize_area_nchw_norm")?,
             nv12_crop_resize_nchw_norm: module.load_function("nv12_crop_resize_nchw_norm")?,
             nv12_crop_area_nchw_norm: module.load_function("nv12_crop_area_nchw_norm")?,
             nv12_to_bgr_resize_u8: module.load_function("nv12_to_bgr_resize_u8")?,

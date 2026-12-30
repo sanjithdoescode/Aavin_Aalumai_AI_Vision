@@ -45,7 +45,10 @@ async fn http_raw(port: u16, req: &str) -> (String, Vec<u8>) {
     stream.flush().await.unwrap();
     let mut buf = Vec::new();
     stream.read_to_end(&mut buf).await.unwrap();
-    let split = buf.windows(4).position(|w| w == b"\r\n\r\n").expect("http header");
+    let split = buf
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .expect("http header");
     (
         String::from_utf8_lossy(&buf[..split]).to_string(),
         buf[split + 4..].to_vec(),
@@ -118,7 +121,9 @@ async fn c1_replay_and_sim_sources_block_manual_trigger_and_report_distinct_stat
     let _ = sd_tx.send(());
     let _ = srv.await;
     jpeg_hub.close();
-    tokio::task::spawn_blocking(move || pipeline.join()).await.ok();
+    tokio::task::spawn_blocking(move || pipeline.join())
+        .await
+        .ok();
     let db_cnt = state.db.count_all_crates().unwrap();
     let outbox_cnt = state.outbox.depth();
     drop(state);
@@ -156,7 +161,11 @@ fn drive_one_pass_and_flush(
             scores.push(0.88);
             classes.push(4);
         }
-        Detections { boxes, scores, classes }
+        Detections {
+            boxes,
+            scores,
+            classes,
+        }
     };
 
     for step in 0..22 {
@@ -199,7 +208,9 @@ fn drive_one_pass_and_flush(
     }
     let epoch = state.shift_epoch.load(std::sync::atomic::Ordering::Acquire);
     let session = state.runtime.lock().unwrap().source_session_id;
-    let exited = !reg.collect_exited_crates(img_w, img_h, "auto", 6).is_empty();
+    let exited = !reg
+        .collect_exited_crates(img_w, img_h, "auto", 6)
+        .is_empty();
     if state.is_logging_allowed() {
         flush_auto_log_exits(state, reg, Some(&blank), img_w, img_h, epoch, session)?;
     } else {
@@ -327,7 +338,9 @@ async fn c1_live_file_replay_reports_replay_status_and_blocks_writes() {
 
     let _ = tx.send(PipelineCmd::Shutdown);
     hub.close();
-    tokio::task::spawn_blocking(move || pipeline.join()).await.ok();
+    tokio::task::spawn_blocking(move || pipeline.join())
+        .await
+        .ok();
     drop(state);
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -403,7 +416,11 @@ async fn c5_server_env_db_precedence_restart_and_mid_track_strict_unlock() {
         scores.push(0.88);
         classes.push(4);
     }
-    let dets11 = Detections { boxes, scores, classes };
+    let dets11 = Detections {
+        boxes,
+        scores,
+        classes,
+    };
     for _ in 0..5 {
         let (crates, ..) = step_tracking_for_frame_with_axis(
             &dets11,
@@ -436,7 +453,10 @@ async fn c5_server_env_db_precedence_restart_and_mid_track_strict_unlock() {
     let j2: serde_json::Value = serde_json::from_slice(&b2).unwrap();
     assert_eq!(j2["settings"]["strict_counting"], true);
     assert_eq!(j2["settings"]["effective_error_correction"], false);
-    assert!(matches!(rx.try_recv(), Ok(PipelineCmd::UnlockToleranceTracks)));
+    assert!(matches!(
+        rx.try_recv(),
+        Ok(PipelineCmd::UnlockToleranceTracks)
+    ));
 
     reg.unlock_tolerance_tracks();
     let (crates_after, ..) = step_tracking_for_frame_with_axis(
@@ -511,7 +531,11 @@ fn c3_server_stall_recovery_prevents_recount_of_logged_parked_crate() {
             scores.push(0.88);
             classes.push(4);
         }
-        Detections { boxes, scores, classes }
+        Detections {
+            boxes,
+            scores,
+            classes,
+        }
     };
 
     // Crate enters, gets logged manually while parked near center
@@ -724,7 +748,11 @@ async fn h2_journal_capacity_warning_frozen_identity_and_shutdown_unresolved_aud
             scores.push(0.88);
             classes.push(4);
         }
-        Detections { boxes, scores, classes }
+        Detections {
+            boxes,
+            scores,
+            classes,
+        }
     };
     for step in 0..22 {
         let x1 = 120.0 + step as f32 * 50.0;
@@ -779,7 +807,10 @@ async fn h2_journal_capacity_warning_frozen_identity_and_shutdown_unresolved_aud
     );
     let _ = locker.execute_batch("ROLLBACK;");
     drop(locker);
-    assert!(res.is_err(), "129th item cannot push into full FIFO during DB lock");
+    assert!(
+        res.is_err(),
+        "129th item cannot push into full FIFO during DB lock"
+    );
     assert_eq!(state.outbox.depth(), 128);
     assert_eq!(state.outbox.unresolved_count(), 1);
     assert!(dir.join("unresolved_exits.jsonl").is_file());
@@ -822,7 +853,11 @@ fn h3_stale_epoch_not_marked_logged_and_full_cmd_queue_shift_reset_barrier() {
             scores.push(0.88);
             classes.push(4);
         }
-        Detections { boxes, scores, classes }
+        Detections {
+            boxes,
+            scores,
+            classes,
+        }
     };
     for step in 0..22 {
         let x1 = 120.0 + step as f32 * 50.0;
@@ -865,8 +900,16 @@ fn h3_stale_epoch_not_marked_logged_and_full_cmd_queue_shift_reset_barrier() {
     state.reset_shift().unwrap();
 
     // Flushing with stale_epoch must NOT stage into new shift AND must NOT mark track logged!
-    flush_auto_log_exits(&state, &mut reg, Some(&blank), 1280, 720, stale_epoch, old_session)
-        .unwrap();
+    flush_auto_log_exits(
+        &state,
+        &mut reg,
+        Some(&blank),
+        1280,
+        720,
+        stale_epoch,
+        old_session,
+    )
+    .unwrap();
     assert_eq!(state.outbox.depth(), 0);
     assert!(
         !reg.tracks[&1].is_logged,
@@ -917,7 +960,12 @@ async fn m9_settings_blocked_db_full_queue_unlock_and_revision() {
     assert!(h_ok.starts_with("HTTP/1.1 200"), "{h_ok}");
     let j_ok: serde_json::Value = serde_json::from_slice(&b_ok).unwrap();
     assert!(j_ok["settings_revision"].as_u64().unwrap() >= 1);
-    assert!(state.unlock_tolerance_epoch.load(std::sync::atomic::Ordering::Acquire) >= 1);
+    assert!(
+        state
+            .unlock_tolerance_epoch
+            .load(std::sync::atomic::Ordering::Acquire)
+            >= 1
+    );
 
     // 2. Block DB writes on app_settings -> POST /api/settings MUST return 503 and NOT mutate runtime!
     {
@@ -937,8 +985,14 @@ async fn m9_settings_blocked_db_full_queue_unlock_and_revision() {
         ),
     )
     .await;
-    assert!(h_fail.starts_with("HTTP/1.1 503"), "blocked DB must fail settings save with 503, got {h_fail}");
-    assert!(state.runtime.lock().unwrap().strict_counting, "runtime must remain strict=true on DB save failure");
+    assert!(
+        h_fail.starts_with("HTTP/1.1 503"),
+        "blocked DB must fail settings save with 503, got {h_fail}"
+    );
+    assert!(
+        state.runtime.lock().unwrap().strict_counting,
+        "runtime must remain strict=true on DB save failure"
+    );
     assert!((state.runtime.lock().unwrap().roi_margin - 0.22).abs() < 1e-4);
 
     let _ = sd_tx.send(());
@@ -1052,7 +1106,9 @@ async fn h4_nonblocking_cmd_submission_busy_on_full_queue_and_skips_expired_swit
 
     let _ = tx2.send(PipelineCmd::Shutdown);
     hub2.close();
-    tokio::task::spawn_blocking(move || pipeline2.join()).await.ok();
+    tokio::task::spawn_blocking(move || pipeline2.join())
+        .await
+        .ok();
     drop(state2);
     let _ = std::fs::remove_dir_all(&dir2);
 }
@@ -1107,11 +1163,13 @@ fn m15_rolling_stage_timings_reflect_recent_window_and_drop_stale_baseline() {
     );
 }
 
-
 #[test]
 fn h9_server_app_state_rejects_second_owner_across_alias() {
     let dir = temp_data_dir("h9_srv_main");
-    let alias = dir.parent().unwrap().join(format!("h9_srv_alias_{}", std::process::id()));
+    let alias = dir
+        .parent()
+        .unwrap()
+        .join(format!("h9_srv_alias_{}", std::process::id()));
     let _ = std::fs::remove_file(&alias);
     std::os::unix::fs::symlink(&dir, &alias).unwrap();
 
@@ -1220,7 +1278,11 @@ async fn h11_server_healthz_degrades_on_quarantined_outbox_and_resolves_via_api(
         ),
     )
     .await;
-    assert!(h.starts_with("HTTP/1.1 200"), "{h} {}", String::from_utf8_lossy(&b));
+    assert!(
+        h.starts_with("HTTP/1.1 200"),
+        "{h} {}",
+        String::from_utf8_lossy(&b)
+    );
     assert!(state.drain_one().unwrap());
     assert_eq!(state.db.count_all_crates().unwrap(), 2);
     assert_eq!(state.outbox.quarantined_count(), 0);
@@ -1241,8 +1303,9 @@ fn m11_rust_tta_schedule_zero_based_and_resets_on_source_switch() {
         vec![true, false, true, false, true, false]
     );
     let src = include_str!("../src/pipeline.rs");
-    assert!(src.contains("frame_counter = 0;"), "SwitchSource must reset processed frame_counter");
+    assert!(
+        src.contains("frame_counter = 0;"),
+        "SwitchSource must reset processed frame_counter"
+    );
     assert!(src.contains("should_allow_tta(frame_counter)"));
 }
-
-

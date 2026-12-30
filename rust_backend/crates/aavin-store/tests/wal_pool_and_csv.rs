@@ -144,15 +144,13 @@ fn populate_rows(db_path: &std::path::Path, shift_id: i64, n: usize) {
             .unwrap();
         }
     }
-    conn.execute_batch("COMMIT; PRAGMA wal_checkpoint(TRUNCATE);").unwrap();
+    conn.execute_batch("COMMIT; PRAGMA wal_checkpoint(TRUNCATE);")
+        .unwrap();
 }
 
 #[test]
 fn csv_narrow_projection_is_byte_identical_to_full_scan() {
-    let dir = std::env::temp_dir().join(format!(
-        "aavin_csv_regression_{}",
-        std::process::id()
-    ));
+    let dir = std::env::temp_dir().join(format!("aavin_csv_regression_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let db = ProductionDB::open(dir.join("prod.db")).unwrap();
@@ -182,7 +180,13 @@ fn csv_narrow_projection_is_byte_identical_to_full_scan() {
 
     // Add a second shift to verify shift_id filtering and all-shifts ordering.
     let shift2 = db.start_new_shift(&dc, &dv).unwrap();
-    let s2_rec = sample_crate("CR-004".into(), 24, 12.5, 550.25, "PASSED (12.5L / 24 Pkts)");
+    let s2_rec = sample_crate(
+        "CR-004".into(),
+        24,
+        12.5,
+        550.25,
+        "PASSED (12.5L / 24 Pkts)",
+    );
     let totals2 = ShiftTotalsUpdate {
         total_crates: 1,
         passed_crates: 1,
@@ -193,8 +197,15 @@ fn csv_narrow_projection_is_byte_identical_to_full_scan() {
         crate_variant_counts: dc.clone(),
         variant_counts: dv.clone(),
     };
-    db.persist_inspection_at(shift2.shift_id, &s2_rec, &totals2, &booth, None, Local::now())
-        .unwrap();
+    db.persist_inspection_at(
+        shift2.shift_id,
+        &s2_rec,
+        &totals2,
+        &booth,
+        None,
+        Local::now(),
+    )
+    .unwrap();
 
     for filter in [Some(shift1.shift_id), Some(shift2.shift_id), None] {
         let full_bytes = format_csv_from_full(db.iter_shift_crates_for_csv(filter).unwrap());
@@ -212,10 +223,7 @@ fn csv_narrow_projection_is_byte_identical_to_full_scan() {
 
 #[test]
 fn concurrent_csv_scan_does_not_block_persist_inspection_at() {
-    let dir = std::env::temp_dir().join(format!(
-        "aavin_wal_concurrency_{}",
-        std::process::id()
-    ));
+    let dir = std::env::temp_dir().join(format!("aavin_wal_concurrency_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let db_path = dir.join("prod.db");
@@ -296,10 +304,8 @@ fn concurrent_csv_scan_does_not_block_persist_inspection_at() {
 #[ignore]
 fn bench_wal_pool_and_narrow_csv() {
     for &rows in &[10_000usize, 50_000, 100_000] {
-        let dir = std::env::temp_dir().join(format!(
-            "aavin_bench_post_{rows}_{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("aavin_bench_post_{rows}_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let db_path = dir.join("prod.db");

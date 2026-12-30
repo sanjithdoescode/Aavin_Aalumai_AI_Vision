@@ -15,7 +15,8 @@ fn m5_invalid_cached_ptx_recovers_via_atomic_recompile_and_reuses_valid_cache() 
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_nanos();
-    let cache_dir = std::env::temp_dir().join(format!("aavin_ptx_m5_{}_{}", std::process::id(), nanos));
+    let cache_dir =
+        std::env::temp_dir().join(format!("aavin_ptx_m5_{}_{}", std::process::id(), nanos));
     std::fs::create_dir_all(&cache_dir).unwrap();
 
     // Compile once to discover exact hash filename, then corrupt the cached PTX entry
@@ -159,15 +160,7 @@ fn perf05_bgr_upload_fault_fences_stale_handle_and_recovers_cleanly() {
     // Trigger a kernel launch fault on an invalid crop while holding a prior scoped handle,
     // confirming active upload generation is fenced and subsequent valid inference recovers cleanly.
     let (_ok_p1, scoped_handle) = engine.predict_bgr_scoped(&img_720, 0.40).unwrap();
-    let err = engine.predict_bgr_crop_with_upload(
-        &img_720,
-        Some(&scoped_handle),
-        0,
-        0,
-        0,
-        0,
-        0.40,
-    );
+    let err = engine.predict_bgr_crop_with_upload(&img_720, Some(&scoped_handle), 0, 0, 0, 0, 0.40);
     assert!(err.is_err(), "zero-sized crop must return Err cleanly");
 
     engine.reset_bgr_upload_stats();

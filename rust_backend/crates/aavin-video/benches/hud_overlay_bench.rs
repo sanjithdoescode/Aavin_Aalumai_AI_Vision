@@ -95,12 +95,12 @@ impl BaselineHudRenderer {
                         let idx = (py as usize * frame.width + px as usize) * 3;
                         frame.data[idx] =
                             (color_bgr[0] as f32 * a + frame.data[idx] as f32 * inv).round() as u8;
-                        frame.data[idx + 1] =
-                            (color_bgr[1] as f32 * a + frame.data[idx + 1] as f32 * inv).round()
-                                as u8;
-                        frame.data[idx + 2] =
-                            (color_bgr[2] as f32 * a + frame.data[idx + 2] as f32 * inv).round()
-                                as u8;
+                        frame.data[idx + 1] = (color_bgr[1] as f32 * a
+                            + frame.data[idx + 1] as f32 * inv)
+                            .round() as u8;
+                        frame.data[idx + 2] = (color_bgr[2] as f32 * a
+                            + frame.data[idx + 2] as f32 * inv)
+                            .round() as u8;
                     }
                 });
             }
@@ -138,16 +138,31 @@ impl BaselineHudRenderer {
             );
             draw_hollow_rect_mut(
                 &mut img,
-                Rect::at(rx1, hud_h as i32 + 6).of_size((rx2 - rx1 + 1) as u32, (hi - 6 - (hud_h as i32 + 6) + 1) as u32),
+                Rect::at(rx1, hud_h as i32 + 6).of_size(
+                    (rx2 - rx1 + 1) as u32,
+                    (hi - 6 - (hud_h as i32 + 6) + 1) as u32,
+                ),
                 Rgb([71, 85, 105]),
             );
         }
         let rx1 = ((w as f64) * 0.16) as i32;
-        self.draw_text(frame, false, 11.5, rx1 + 8, hud_h as i32 + 20, "INSPECTION ROI", [148, 163, 184]);
+        self.draw_text(
+            frame,
+            false,
+            11.5,
+            rx1 + 8,
+            hud_h as i32 + 20,
+            "INSPECTION ROI",
+            [148, 163, 184],
+        );
 
         for c in input.crates {
             let [bx1, by1, bx2, by2] = c.bbox;
-            let color = if c.is_active { c.color_bgr } else { [148, 163, 184] };
+            let color = if c.is_active {
+                c.color_bgr
+            } else {
+                [148, 163, 184]
+            };
             {
                 let mut img = make_canvas(frame);
                 draw_hollow_rect_mut(
@@ -187,7 +202,8 @@ impl BaselineHudRenderer {
                         let mut img = make_canvas(frame);
                         draw_hollow_rect_mut(
                             &mut img,
-                            Rect::at(px1, py1).of_size((px2 - px1 + 1) as u32, (py2 - py1 + 1) as u32),
+                            Rect::at(px1, py1)
+                                .of_size((px2 - px1 + 1) as u32, (py2 - py1 + 1) as u32),
                             Rgb(p_col),
                         );
                         draw_filled_rect_mut(
@@ -196,10 +212,21 @@ impl BaselineHudRenderer {
                             Rgb(p_col),
                         );
                     }
-                    self.draw_text(frame, false, 10.8, px1 + 2, py1 + th + 1, &p_txt, [255, 255, 255]);
+                    self.draw_text(
+                        frame,
+                        false,
+                        10.8,
+                        px1 + 2,
+                        py1 + th + 1,
+                        &p_txt,
+                        [255, 255, 255],
+                    );
                 }
             } else {
-                let q_lbl = format!("[{}] {}: {} Pkts", c.gate_status, c.dominant_name, c.verified_packets);
+                let q_lbl = format!(
+                    "[{}] {}: {} Pkts",
+                    c.gate_status, c.dominant_name, c.verified_packets
+                );
                 let (lw, lh) = self.measure_text(false, 12.0, &q_lbl);
                 let lbl_y = (hud_h as i32 + lh + 4).max(by1 - 6);
                 {
@@ -354,10 +381,19 @@ fn main() {
     let speedup = base_mean / opt_mean.max(1e-9);
 
     println!("HUD Overlay Benchmark (1280x720, 2 crates, 24 packet pills, {FRAMES} frames)");
-    println!("{:<28} | {:>10} | {:>10}", "Implementation", "Mean (ms)", "P95 (ms)");
+    println!(
+        "{:<28} | {:>10} | {:>10}",
+        "Implementation", "Mean (ms)", "P95 (ms)"
+    );
     println!("{}", "-".repeat(56));
-    println!("{:<28} | {:>10.3} | {:>10.3}", "BEFORE (uncached + f32)", base_mean, base_p95);
-    println!("{:<28} | {:>10.3} | {:>10.3}", "AFTER  (cached + int LUT)", opt_mean, opt_p95);
+    println!(
+        "{:<28} | {:>10.3} | {:>10.3}",
+        "BEFORE (uncached + f32)", base_mean, base_p95
+    );
+    println!(
+        "{:<28} | {:>10.3} | {:>10.3}",
+        "AFTER  (cached + int LUT)", opt_mean, opt_p95
+    );
     println!(
         "Speedup: {speedup:.2}x | Glyph cache entries: {cache_len} | Steady-state rasterizations: {}",
         rasters_after - rasters_before

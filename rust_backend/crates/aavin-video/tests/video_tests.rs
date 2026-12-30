@@ -30,7 +30,11 @@ fn find_5mp_mkv() -> PathBuf {
         && !explicit.trim().is_empty()
     {
         let p = PathBuf::from(explicit.trim());
-        assert!(p.is_file(), "AAVIN_5MP_TEST_MKV does not exist: {}", p.display());
+        assert!(
+            p.is_file(),
+            "AAVIN_5MP_TEST_MKV does not exist: {}",
+            p.display()
+        );
         verify_optional_mkv_sha256(&p);
         return p;
     }
@@ -51,9 +55,7 @@ fn find_5mp_mkv() -> PathBuf {
             return c.clone();
         }
     }
-    panic!(
-        "5MP test MKV not found in AAVIN_5MP_TEST_MKV or expected locations: {candidates:?}"
-    );
+    panic!("5MP test MKV not found in AAVIN_5MP_TEST_MKV or expected locations: {candidates:?}");
 }
 
 fn verify_optional_mkv_sha256(path: &PathBuf) {
@@ -68,14 +70,19 @@ fn verify_optional_mkv_sha256(path: &PathBuf) {
         .arg(path)
         .output()
         .expect("run sha256sum on 5MP MKV");
-    assert!(out.status.success(), "sha256sum failed on {}", path.display());
+    assert!(
+        out.status.success(),
+        "sha256sum failed on {}",
+        path.display()
+    );
     let actual = String::from_utf8_lossy(&out.stdout)
         .split_whitespace()
         .next()
         .unwrap_or("")
         .to_ascii_lowercase();
     assert_eq!(
-        actual, expected,
+        actual,
+        expected,
         "checksum mismatch on {}: expected {expected}, got {actual}",
         path.display()
     );
@@ -83,10 +90,17 @@ fn verify_optional_mkv_sha256(path: &PathBuf) {
 
 #[test]
 fn diagnostics_masking_parsing_and_ring_bound() {
-    assert_eq!(mask_rtsp_url("rtsp://user:pass@host/live?token=hidden"), "rtsp://user:****@host/live");
+    assert_eq!(
+        mask_rtsp_url("rtsp://user:pass@host/live?token=hidden"),
+        "rtsp://user:****@host/live"
+    );
     assert_eq!(mask_rtsp_url("file:abc@xyz://test"), "file:abc@xyz://test");
     record_gst_diagnostic("connection failed rtsp://user:private@host/live?token=hidden");
-    assert!(!get_gst_diagnostics().iter().any(|l| l.contains("private") || l.contains("hidden")));
+    assert!(
+        !get_gst_diagnostics()
+            .iter()
+            .any(|l| l.contains("private") || l.contains("hidden"))
+    );
     assert_eq!(
         mask_rtsp_url("rtsp://admin:supersecret@192.168.1.2:554/live/ch0"),
         "rtsp://admin:****@192.168.1.2:554/live/ch0"
@@ -247,7 +261,10 @@ fn simulation_hud_overlay_and_turbojpeg_gating() {
     let mut overlaid = base_frame.clone();
 
     let hud = HudRenderer::new();
-    assert!(hud.has_fonts(), "expected DejaVu fonts present on Ubuntu host");
+    assert!(
+        hud.has_fonts(),
+        "expected DejaVu fonts present on Ubuntu host"
+    );
 
     let crates = vec![
         CrateOverlayItem {
@@ -402,8 +419,8 @@ fn assert_nvdec_multi_loop_decode(
         }
         match frame.payload {
             FramePayload::CudaNv12 { sample, info } => {
-                let mapped = MappedCudaNv12::map(&sample, &info, color)
-                    .expect("MappedCudaNv12::map failed");
+                let mapped =
+                    MappedCudaNv12::map(&sample, &info, color).expect("MappedCudaNv12::map failed");
                 assert_eq!(mapped.width, expected_w as i32);
                 assert_eq!(mapped.height, expected_h as i32);
                 assert_ne!(mapped.y_ptr, 0);
@@ -523,8 +540,8 @@ fn work_dimensions_preserve_small_and_scale_oversized_proportionally() {
 
 #[test]
 fn m14_rtsp_decoder_fallback_handles_all_plugin_combinations() {
-    use std::collections::BTreeMap;
     use aavin_video::select_rtsp_decoder;
+    use std::collections::BTreeMap;
 
     let caps_both = BTreeMap::from([
         ("rtspsrc".to_string(), true),
@@ -554,8 +571,14 @@ fn m14_rtsp_decoder_fallback_handles_all_plugin_combinations() {
 
     assert_eq!(select_rtsp_decoder(&caps_both, false, false), Some(false));
     assert_eq!(select_rtsp_decoder(&caps_both, true, false), Some(true));
-    assert_eq!(select_rtsp_decoder(&caps_h264_only, false, false), Some(true));
-    assert_eq!(select_rtsp_decoder(&caps_h265_only, true, false), Some(false));
+    assert_eq!(
+        select_rtsp_decoder(&caps_h264_only, false, false),
+        Some(true)
+    );
+    assert_eq!(
+        select_rtsp_decoder(&caps_h265_only, true, false),
+        Some(false)
+    );
     assert_eq!(select_rtsp_decoder(&caps_neither, false, false), None);
     assert_eq!(select_rtsp_decoder(&caps_neither, true, false), None);
     assert_eq!(select_rtsp_decoder(&caps_no_src, false, false), None);
@@ -593,10 +616,13 @@ fn jpeg_stream_hub_preframed_bytes_zero_copy_slice() {
     assert_eq!(frame.seq, 1);
     assert_eq!(frame.bytes.as_ref(), raw.as_slice());
 
-    let expected_header = format!(
-        "--frame\r\nContent-Type: image/jpeg\r\nContent-Length: {expected_len}\r\n\r\n"
+    let expected_header =
+        format!("--frame\r\nContent-Type: image/jpeg\r\nContent-Length: {expected_len}\r\n\r\n");
+    assert!(
+        frame
+            .multipart_chunk
+            .starts_with(expected_header.as_bytes())
     );
-    assert!(frame.multipart_chunk.starts_with(expected_header.as_bytes()));
     assert!(frame.multipart_chunk.ends_with(b"\r\n"));
     assert_eq!(
         frame.multipart_chunk.len(),
@@ -631,7 +657,12 @@ async fn jpeg_stream_hub_watch_slow_subscriber_skips_superseded_and_wakes_on_clo
 
     // Publish 4 frames before slow subscriber reads: slow must skip 1..=3 and get seq=4.
     for i in 1u8..=4u8 {
-        hub.publish(Bytes::from(vec![0xFF, 0xD8, i, 0xFF, 0xD9]), 320, 180, Instant::now());
+        hub.publish(
+            Bytes::from(vec![0xFF, 0xD8, i, 0xFF, 0xD9]),
+            320,
+            180,
+            Instant::now(),
+        );
     }
     let slow_frame = tokio::time::timeout(Duration::from_millis(500), sub_slow.recv())
         .await
@@ -878,7 +909,10 @@ async fn bug11_session_fence_blocks_stale_frames_and_gates_zero_subscribers() {
     // Zero subscribers -> encoding suppressed
     assert!(!enc.submit_if_needed_for_session(&img_s1, Instant::now(), false, 1));
     tokio::time::sleep(Duration::from_millis(40)).await;
-    assert!(hub.latest().is_none(), "zero subscribers must suppress encoding");
+    assert!(
+        hub.latest().is_none(),
+        "zero subscribers must suppress encoding"
+    );
 
     // Subscribe in session 1 and receive frame 1
     let mut sub_active = hub.subscribe();
@@ -894,7 +928,13 @@ async fn bug11_session_fence_blocks_stale_frames_and_gates_zero_subscribers() {
     hub.set_active_session(2);
     // Attempt late/stale session 1 publish directly and via encoder
     assert!(
-        !hub.publish_for_session(1, Bytes::from_static(b"\xff\xd8\xff\xd9"), 160, 120, Instant::now()),
+        !hub.publish_for_session(
+            1,
+            Bytes::from_static(b"\xff\xd8\xff\xd9"),
+            160,
+            120,
+            Instant::now()
+        ),
         "hub must reject direct publication for superseded session 1"
     );
     enc.submit_for_session(Arc::clone(&img_s1), Instant::now(), 1);
@@ -918,8 +958,14 @@ async fn bug11_session_fence_blocks_stale_frames_and_gates_zero_subscribers() {
         .await
         .expect("new sub s2 timeout")
         .expect("new sub s2 frame");
-    assert_eq!(f_slow.session_id, 2, "slow viewer must skip stale session 1 frame");
-    assert_eq!(f_new.session_id, 2, "new viewer must receive session 2 frame");
+    assert_eq!(
+        f_slow.session_id, 2,
+        "slow viewer must skip stale session 1 frame"
+    );
+    assert_eq!(
+        f_new.session_id, 2,
+        "new viewer must receive session 2 frame"
+    );
 
     drop(sub_active);
     drop(sub_slow);

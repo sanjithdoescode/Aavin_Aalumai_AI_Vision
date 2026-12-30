@@ -326,7 +326,9 @@ async fn bench_flush_auto_log_exits_50_crates_concurrent_load() {
     // Wait for worker to drain remaining exits
     let deadline = Instant::now() + Duration::from_secs(10);
     while Instant::now() < deadline
-        && (state.staging_depth() > 0 || state.outbox.depth() > 0 || state.db.count_all_crates().unwrap() < 50)
+        && (state.staging_depth() > 0
+            || state.outbox.depth() > 0
+            || state.db.count_all_crates().unwrap() < 50)
     {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
@@ -364,7 +366,10 @@ async fn bench_flush_auto_log_exits_50_crates_concurrent_load() {
         total_persisted >= 50,
         "expected >= 50 persisted crates, got {total_persisted}"
     );
-    assert_eq!(frame_drops, 0, "expected zero frame drops over 33.33 ms budget");
+    assert_eq!(
+        frame_drops, 0,
+        "expected zero frame drops over 33.33 ms budget"
+    );
     if !cfg!(debug_assertions) {
         assert!(p95 < 1.0, "expected p95 < 1.0 ms, got {p95:.3} ms");
         assert!(p99 < 1.0, "expected p99 < 1.0 ms, got {p99:.3} ms");
@@ -417,8 +422,16 @@ async fn staging_backpressure_sets_journal_blocked_healthz_503_and_preserves_out
     for i in 0..STAGING_CAPACITY {
         reg.reset();
         drive_one_exit(&mut reg, &mut motion, &frame);
-        flush_auto_log_exits(&state, &mut reg, Some(&frame), 1280, 720, epoch, 200 + i as u64)
-            .unwrap();
+        flush_auto_log_exits(
+            &state,
+            &mut reg,
+            Some(&frame),
+            1280,
+            720,
+            epoch,
+            200 + i as u64,
+        )
+        .unwrap();
     }
     assert_eq!(state.staging_depth(), STAGING_CAPACITY);
     assert!(!state.journal_blocked.load(Ordering::Acquire));
@@ -436,7 +449,10 @@ async fn staging_backpressure_sets_journal_blocked_healthz_503_and_preserves_out
         epoch,
         200 + STAGING_CAPACITY as u64,
     );
-    assert!(overflow.is_err(), "overflow beyond STAGING_CAPACITY must fail with backpressure");
+    assert!(
+        overflow.is_err(),
+        "overflow beyond STAGING_CAPACITY must fail with backpressure"
+    );
     assert!(state.journal_blocked.load(Ordering::Acquire));
     assert!(state.staging_backpressure_events() >= 1);
 
@@ -446,7 +462,10 @@ async fn staging_backpressure_sets_journal_blocked_healthz_503_and_preserves_out
     )
     .await;
     let hz: serde_json::Value = serde_json::from_slice(&body).unwrap();
-    assert!(head.starts_with("HTTP/1.1 503"), "expected 503 degraded, got {head} body={hz}");
+    assert!(
+        head.starts_with("HTTP/1.1 503"),
+        "expected 503 degraded, got {head} body={hz}"
+    );
     assert_eq!(hz["status"], "degraded");
     assert_eq!(hz["journal_blocked"], true);
     assert_eq!(hz["staging_queue_depth"], STAGING_CAPACITY);
@@ -489,8 +508,16 @@ fn graceful_shutdown_flushes_in_memory_staged_exits_and_recovers_on_restart() {
     for i in 0..5usize {
         reg.reset();
         drive_one_exit(&mut reg, &mut motion, &frame);
-        flush_auto_log_exits(&state, &mut reg, Some(&frame), 1280, 720, epoch, 500 + i as u64)
-            .unwrap();
+        flush_auto_log_exits(
+            &state,
+            &mut reg,
+            Some(&frame),
+            1280,
+            720,
+            epoch,
+            500 + i as u64,
+        )
+        .unwrap();
     }
     assert_eq!(state.staging_depth(), 5);
     assert_eq!(state.outbox.depth(), 0);
@@ -523,10 +550,16 @@ fn graceful_shutdown_flushes_in_memory_staged_exits_and_recovers_on_restart() {
             .collect();
         assert_eq!(rows.len(), 5);
         for (bgr_len, snap_len, thumb_len) in rows {
-            assert!(bgr_len.is_none(), "new outbox rows must not store raw BGR BLOBs");
+            assert!(
+                bgr_len.is_none(),
+                "new outbox rows must not store raw BGR BLOBs"
+            );
             let s = snap_len.expect("snap_jpeg present");
             let t = thumb_len.expect("thumb_jpeg present");
-            assert!(s > 1_000 && s < 400_000, "unexpected compact JPEG size: {s}");
+            assert!(
+                s > 1_000 && s < 400_000,
+                "unexpected compact JPEG size: {s}"
+            );
             assert!(t > 200 && t < 50_000, "unexpected thumbnail JPEG size: {t}");
         }
     }
@@ -670,7 +703,9 @@ fn narrow_admission_lock_and_reset_shift_waits_for_staging_empty() {
         rt.current_frame.total_value_rs = 528.0;
         rt.current_frame.verdict = "PASSED".to_string();
         rt.current_frame.verdict_level = "pass".to_string();
-        rt.current_frame.breakdown.insert("blue_500".to_string(), 24);
+        rt.current_frame
+            .breakdown
+            .insert("blue_500".to_string(), 24);
     }
 
     let st_manual = Arc::clone(&state);
@@ -842,8 +877,16 @@ fn burst_128_crate_exits_drains_batched_without_journal_pause() {
     for i in 0..128usize {
         reg.reset();
         drive_one_exit(&mut reg, &mut motion, &frame);
-        flush_auto_log_exits(&state, &mut reg, Some(&frame), 1280, 720, epoch, 1000 + i as u64)
-            .unwrap();
+        flush_auto_log_exits(
+            &state,
+            &mut reg,
+            Some(&frame),
+            1280,
+            720,
+            epoch,
+            1000 + i as u64,
+        )
+        .unwrap();
         if state.build_stats_payload().journal_paused {
             journal_paused_hits += 1;
         }

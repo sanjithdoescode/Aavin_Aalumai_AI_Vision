@@ -88,11 +88,7 @@ impl GpuTelemetry {
     /// Query NVML (or custom test probe) synchronously and update the cached sample.
     /// Intended for background polling or `tokio::task::spawn_blocking` contexts.
     pub fn refresh(&self) -> GpuSample {
-        let probe = self
-            .probe
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
+        let probe = self.probe.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let fresh = if let Some(probe) = probe {
             probe()
         } else {
@@ -289,7 +285,9 @@ impl StageTimings {
         overlay_ms: Option<f64>,
         total_ms: f64,
     ) {
-        self.record_with_queue(0.0, decode_ms, pass1_ms, pass2_ms, track_ms, overlay_ms, total_ms);
+        self.record_with_queue(
+            0.0, decode_ms, pass1_ms, pass2_ms, track_ms, overlay_ms, total_ms,
+        );
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -336,7 +334,10 @@ impl StageTimings {
         scratch: &mut Histogram<u64>,
     ) -> ((f64, f64), BTreeMap<String, serde_json::Value>) {
         let mut out = BTreeMap::new();
-        out.insert("queue_wait".to_string(), copied.queue_wait.summary(scratch).2);
+        out.insert(
+            "queue_wait".to_string(),
+            copied.queue_wait.summary(scratch).2,
+        );
         out.insert("decode".to_string(), copied.decode.summary(scratch).2);
         let (inf_p50, inf_p95, inf_val) = copied.inference.summary(scratch);
         out.insert("inference".to_string(), inf_val);
@@ -520,7 +521,11 @@ mod tests {
         let snap1 = timings.prometheus_snapshot();
         assert_eq!(snap1.inference_count, 3);
         assert!((snap1.inference_sum_seconds - 0.114).abs() < 0.001);
-        let inf = snap1.stages.iter().find(|s| s.stage == "inference").unwrap();
+        let inf = snap1
+            .stages
+            .iter()
+            .find(|s| s.stage == "inference")
+            .unwrap();
         assert_eq!(inf.count, 3);
         assert!((inf.p50_ms - 20.0).abs() < 0.1);
         assert!((inf.p99_ms - 90.0).abs() < 0.5);
@@ -537,7 +542,11 @@ mod tests {
         timings.reset();
         let snap2 = timings.prometheus_snapshot();
         assert_eq!(snap2.inference_count, 3);
-        let inf2 = snap2.stages.iter().find(|s| s.stage == "inference").unwrap();
+        let inf2 = snap2
+            .stages
+            .iter()
+            .find(|s| s.stage == "inference")
+            .unwrap();
         assert_eq!(inf2.count, 0);
     }
 }

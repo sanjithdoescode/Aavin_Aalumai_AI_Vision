@@ -73,7 +73,10 @@ pub fn csv_summary_cache_entry_count_for_dir(logs_dir: &Path) -> usize {
         return 0;
     }
     let cache = CSV_SUMMARY_CACHE.lock().unwrap_or_else(|e| e.into_inner());
-    cache.keys().filter(|path| path.starts_with(logs_dir)).count()
+    cache
+        .keys()
+        .filter(|path| path.starts_with(logs_dir))
+        .count()
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -127,7 +130,12 @@ pub fn shift_rel_dir(info: &ShiftInfo) -> PathBuf {
 
 /// Exact port of `web_dashboard/shift_logs.py:classify_shift`.
 pub fn classify_shift(dt: NaiveDateTime) -> ShiftInfo {
-    let hour = dt.time().format("%H").to_string().parse::<u32>().unwrap_or(0);
+    let hour = dt
+        .time()
+        .format("%H")
+        .to_string()
+        .parse::<u32>()
+        .unwrap_or(0);
     let (defn, shift_date) = if (9..14).contains(&hour) {
         (MORNING_SHIFT, dt.date())
     } else if (14..21).contains(&hour) {
@@ -190,7 +198,11 @@ pub fn parse_breakdown(raw: &str) -> BTreeMap<String, i64> {
     {
         return obj
             .iter()
-            .filter_map(|(k, v)| v.as_i64().or_else(|| v.as_f64().map(|f| f as i64)).map(|n| (k.clone(), n)))
+            .filter_map(|(k, v)| {
+                v.as_i64()
+                    .or_else(|| v.as_f64().map(|f| f as i64))
+                    .map(|n| (k.clone(), n))
+            })
             .collect();
     }
     // Legacy Python dict literal fallback: replace single quotes safely when valid dict shape
@@ -201,7 +213,11 @@ pub fn parse_breakdown(raw: &str) -> BTreeMap<String, i64> {
         {
             return obj
                 .iter()
-                .filter_map(|(k, v)| v.as_i64().or_else(|| v.as_f64().map(|f| f as i64)).map(|n| (k.clone(), n)))
+                .filter_map(|(k, v)| {
+                    v.as_i64()
+                        .or_else(|| v.as_f64().map(|f| f as i64))
+                        .map(|n| (k.clone(), n))
+                })
                 .collect();
         }
     }
@@ -217,9 +233,7 @@ pub fn verdict_level_from_text(verdict: &str) -> &'static str {
         || upper.starts_with("DEFECT")
     {
         "defect"
-    } else if upper.starts_with("EMPTY")
-        || upper.starts_with("MIXED")
-        || upper.starts_with("WARN")
+    } else if upper.starts_with("EMPTY") || upper.starts_with("MIXED") || upper.starts_with("WARN")
     {
         "warn"
     } else {
@@ -260,8 +274,15 @@ pub fn resolve_shift_csv_path(
         return None;
     }
     let root = fs::canonicalize(logs_dir).ok()?;
-    let rel = PathBuf::from(month).join(week).join(day).join(shift).join("audit_log.csv");
-    if rel.components().any(|c| matches!(c, Component::ParentDir | Component::RootDir)) {
+    let rel = PathBuf::from(month)
+        .join(week)
+        .join(day)
+        .join(shift)
+        .join("audit_log.csv");
+    if rel
+        .components()
+        .any(|c| matches!(c, Component::ParentDir | Component::RootDir))
+    {
         return None;
     }
     let candidate = root.join(rel);
@@ -277,7 +298,10 @@ fn inspect_existing_csv(csv_path: &Path) -> Result<(bool, Vec<Vec<String>>)> {
         return Ok((true, Vec::new()));
     }
     if csv_path.is_dir() {
-        anyhow::bail!("Expected shift CSV file, found directory: {}", csv_path.display());
+        anyhow::bail!(
+            "Expected shift CSV file, found directory: {}",
+            csv_path.display()
+        );
     }
     let raw = fs::read(csv_path)?;
     if raw.is_empty() {
@@ -345,10 +369,7 @@ fn atomic_write_csv(csv_path: &Path, rows: &[Vec<String>]) -> Result<()> {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
-    let tmp_path = parent.join(format!(
-        ".tmp_audit_{}_{nanos}.csv",
-        std::process::id()
-    ));
+    let tmp_path = parent.join(format!(".tmp_audit_{}_{nanos}.csv", std::process::id()));
     let tmp_file = OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -397,7 +418,10 @@ pub fn append_crate_to_shift_log(
         serde_json::to_string(&rec.breakdown)?,
     ];
     let _guard = LOG_WRITE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let nonempty = csv_path.exists() && fs::metadata(&csv_path).map(|m| m.len() > 0).unwrap_or(false);
+    let nonempty = csv_path.exists()
+        && fs::metadata(&csv_path)
+            .map(|m| m.len() > 0)
+            .unwrap_or(false);
     if nonempty {
         let (is_healthy, mut valid_rows) = inspect_existing_csv(&csv_path)?;
         if !is_healthy {
@@ -421,7 +445,10 @@ pub fn append_crate_to_shift_log(
 
 fn summarize_csv_checked(csv_path: &Path) -> Result<(FolderMetrics, Option<String>)> {
     if csv_path.is_dir() {
-        anyhow::bail!("Expected shift CSV file, found directory: {}", csv_path.display());
+        anyhow::bail!(
+            "Expected shift CSV file, found directory: {}",
+            csv_path.display()
+        );
     }
     let mut m = FolderMetrics::default();
     let mut err_msg: Option<String> = None;
@@ -442,19 +469,29 @@ fn summarize_csv_checked(csv_path: &Path) -> Result<(FolderMetrics, Option<Strin
         return Ok((m, err_msg));
     };
     let Ok(hdr) = hdr_res else {
-        return Ok((m, Some(format!("Malformed CSV header in {}", csv_path.display()))));
+        return Ok((
+            m,
+            Some(format!("Malformed CSV header in {}", csv_path.display())),
+        ));
     };
     if hdr.len() != CSV_HEADER.len() || !hdr.iter().zip(CSV_HEADER.iter()).all(|(a, &b)| a == b) {
-        return Ok((m, Some(format!("Unrecognized CSV header in {}", csv_path.display()))));
+        return Ok((
+            m,
+            Some(format!("Unrecognized CSV header in {}", csv_path.display())),
+        ));
     }
 
     for (idx, rec_res) in iter.enumerate() {
         let Ok(rec) = rec_res else {
-            err_msg.get_or_insert_with(|| format!("Malformed CSV row {} in {}", idx + 2, csv_path.display()));
+            err_msg.get_or_insert_with(|| {
+                format!("Malformed CSV row {} in {}", idx + 2, csv_path.display())
+            });
             continue;
         };
         if rec.len() != CSV_HEADER.len() {
-            err_msg.get_or_insert_with(|| format!("Truncated CSV row {} in {}", idx + 2, csv_path.display()));
+            err_msg.get_or_insert_with(|| {
+                format!("Truncated CSV row {} in {}", idx + 2, csv_path.display())
+            });
             continue;
         }
         m.crate_count += 1;
@@ -499,11 +536,22 @@ fn reconcile_single_csv_entries(
 ) -> Result<usize> {
     let _guard = LOG_WRITE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let (is_healthy, valid_rows) = inspect_existing_csv(csv_path)?;
-    let mut existing_keys: HashSet<(String, String)> = HashSet::with_capacity(valid_rows.len() + entries.len());
+    let mut existing_keys: HashSet<(String, String)> =
+        HashSet::with_capacity(valid_rows.len() + entries.len());
     let mut merged_rows: Vec<Vec<String>> = Vec::with_capacity(valid_rows.len() + entries.len());
     for row in valid_rows {
-        let ts = row.first().map(String::as_str).unwrap_or("").trim().to_string();
-        let cid = row.get(1).map(String::as_str).unwrap_or("").trim().to_string();
+        let ts = row
+            .first()
+            .map(String::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let cid = row
+            .get(1)
+            .map(String::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_string();
         if !ts.is_empty() && !cid.is_empty() && existing_keys.insert((ts, cid)) {
             merged_rows.push(row);
         }
@@ -557,8 +605,10 @@ pub fn reconcile_db_to_shift_logs_scoped(
         let Some(max_id) = db.max_crate_rowid(Some(sid))? else {
             continue;
         };
-        let mut grouped: BTreeMap<PathBuf, Vec<(String, String, crate::db::CsvExportRow, ShiftInfo)>> =
-            BTreeMap::new();
+        let mut grouped: BTreeMap<
+            PathBuf,
+            Vec<(String, String, crate::db::CsvExportRow, ShiftInfo)>,
+        > = BTreeMap::new();
         let mut after_id = 0i64;
         loop {
             let page = db.fetch_crates_export_page(Some(sid), after_id, max_id, 4096)?;
@@ -590,7 +640,10 @@ pub fn reconcile_db_to_shift_logs_scoped(
         }
     }
     if !folder_errors.is_empty() {
-        anyhow::bail!("Failed to repair shift CSV(s): {}", folder_errors.join("; "));
+        anyhow::bail!(
+            "Failed to repair shift CSV(s): {}",
+            folder_errors.join("; ")
+        );
     }
     Ok(appended)
 }
@@ -670,7 +723,10 @@ fn summarize_csv_checked_cached(
         return None;
     }
     if csv_path.is_dir() {
-        errors.push(format!("Expected CSV file, found directory: {}", csv_path.display()));
+        errors.push(format!(
+            "Expected CSV file, found directory: {}",
+            csv_path.display()
+        ));
         return None;
     }
     let fs_meta = match fs::metadata(csv_path) {
@@ -753,7 +809,9 @@ pub fn build_logs_hierarchy_with_stats(
                     let mut shifts = Vec::new();
                     for defn in ALL_SHIFTS {
                         let csv_path = day_dir.join(defn.folder).join("audit_log.csv");
-                        let Some(metrics) = summarize_csv_checked_cached(&csv_path, &mut stats, &mut errors) else {
+                        let Some(metrics) =
+                            summarize_csv_checked_cached(&csv_path, &mut stats, &mut errors)
+                        else {
                             continue;
                         };
                         live_paths.insert(csv_path);
@@ -869,7 +927,10 @@ fn match_db_candidate<'a>(
             }
             (None, Some(kdt)) => {
                 let cand_shift = classify_shift(kdt);
-                (cand_shift.day == day && cand_shift.folder == shift, i64::MAX)
+                (
+                    cand_shift.day == day && cand_shift.folder == shift,
+                    i64::MAX,
+                )
             }
             _ => (false, i64::MAX),
         };
@@ -939,7 +1000,12 @@ pub fn read_shift_folder_records(
 
     let crate_ids: Vec<String> = rows
         .iter()
-        .filter_map(|r| i_cid.and_then(|i| r.get(i)).filter(|s| !s.is_empty()).map(str::to_string))
+        .filter_map(|r| {
+            i_cid
+                .and_then(|i| r.get(i))
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        })
         .collect();
     let db_by_id = db
         .and_then(|d| d.get_crates_by_ids_grouped(&crate_ids).ok())
@@ -958,8 +1024,15 @@ pub fn read_shift_folder_records(
             .unwrap_or(0.0) as i64;
 
         if let Some(candidates) = db_by_id.get(&cid)
-            && let Some(rec) =
-                match_db_candidate(candidates, &mut used_db_ids, dt, day, shift, packets, &verdict)
+            && let Some(rec) = match_db_candidate(
+                candidates,
+                &mut used_db_ids,
+                dt,
+                day,
+                shift,
+                packets,
+                &verdict,
+            )
         {
             out.push(rec.clone());
             continue;
@@ -1007,7 +1080,9 @@ pub fn read_shift_folder_records(
                 String::new()
             },
             crate_id: cid,
-            timestamp: dt.map(|d| d.format("%H:%M:%S").to_string()).unwrap_or_else(|| ts_raw.to_string()),
+            timestamp: dt
+                .map(|d| d.format("%H:%M:%S").to_string())
+                .unwrap_or_else(|| ts_raw.to_string()),
             dominant_id,
             raw_optical_packets: packets,
             verified_packets: packets,
