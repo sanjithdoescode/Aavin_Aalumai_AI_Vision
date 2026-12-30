@@ -162,9 +162,11 @@ export function AuditLog({ crates, unavailable, loaded }: { crates: CrateRecord[
     error: string;
   }>({ key: null, status: 'idle', rows: [], error: '' });
   const folderSeqRef = useRef(0);
+  const hierarchySeqRef = useRef(0);
   const initializedRef = useRef(false);
 
   const fetchHierarchy = useCallback(async (jumpToCurrent = false, { promptAuth = false } = {}) => {
+    const seq = ++hierarchySeqRef.current;
     setHierarchyLoading(true);
     setHierarchyError('');
     try {
@@ -172,6 +174,7 @@ export function AuditLog({ crates, unavailable, loaded }: { crates: CrateRecord[
         cache: 'no-store',
         promptAuthOn401: promptAuth,
       });
+      if (seq !== hierarchySeqRef.current) return;
       setAuthRequired(false);
       setHierarchy(data);
       if ((!initializedRef.current || jumpToCurrent) && data.months.length > 0) {
@@ -196,6 +199,7 @@ export function AuditLog({ crates, unavailable, loaded }: { crates: CrateRecord[
         }
       }
     } catch (err) {
+      if (seq !== hierarchySeqRef.current) return;
       const status = (err as { status?: number } | undefined)?.status;
       if (status === 401) {
         setAuthRequired(true);
@@ -205,7 +209,7 @@ export function AuditLog({ crates, unavailable, loaded }: { crates: CrateRecord[
         setHierarchyError('Shift folder hierarchy could not be loaded.');
       }
     } finally {
-      setHierarchyLoading(false);
+      if (seq === hierarchySeqRef.current) setHierarchyLoading(false);
     }
   }, []);
 
@@ -214,6 +218,7 @@ export function AuditLog({ crates, unavailable, loaded }: { crates: CrateRecord[
     const onAuthChanged = (e: Event) => {
       const detail = (e as CustomEvent<{ authenticated?: boolean }>).detail;
       if (detail?.authenticated === false) {
+        hierarchySeqRef.current++;
         setAuthRequired(true);
         setHierarchy(null);
         setSelectedShift(null);
@@ -348,6 +353,10 @@ export function AuditLog({ crates, unavailable, loaded }: { crates: CrateRecord[
       }
       if (response.status === 404) {
         setExportError('No audit records are available to export.');
+        return;
+      }
+      if (response.status === 503) {
+        setExportError('Audit database is temporarily unavailable. Try again.');
         return;
       }
       if (!response.ok || !response.headers.get('content-type')?.includes('text/csv')) {

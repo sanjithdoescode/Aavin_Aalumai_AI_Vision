@@ -45,7 +45,10 @@ async fn http_raw(port: u16, req: &str) -> (String, Vec<u8>) {
     stream.flush().await.unwrap();
     let mut buf = Vec::new();
     stream.read_to_end(&mut buf).await.unwrap();
-    let split = buf.windows(4).position(|w| w == b"\r\n\r\n").expect("http header");
+    let split = buf
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .expect("http header");
     (
         String::from_utf8_lossy(&buf[..split]).to_string(),
         buf[split + 4..].to_vec(),
@@ -118,7 +121,9 @@ async fn c1_replay_and_sim_sources_block_manual_trigger_and_report_distinct_stat
     let _ = sd_tx.send(());
     let _ = srv.await;
     jpeg_hub.close();
-    tokio::task::spawn_blocking(move || pipeline.join()).await.ok();
+    tokio::task::spawn_blocking(move || pipeline.join())
+        .await
+        .ok();
     let db_cnt = state.db.count_all_crates().unwrap();
     let outbox_cnt = state.outbox.depth();
     drop(state);
@@ -156,7 +161,11 @@ fn drive_one_pass_and_flush(
             scores.push(0.88);
             classes.push(4);
         }
-        Detections { boxes, scores, classes }
+        Detections {
+            boxes,
+            scores,
+            classes,
+        }
     };
 
     for step in 0..22 {
@@ -199,7 +208,9 @@ fn drive_one_pass_and_flush(
     }
     let epoch = state.shift_epoch.load(std::sync::atomic::Ordering::Acquire);
     let session = state.runtime.lock().unwrap().source_session_id;
-    let exited = !reg.collect_exited_crates(img_w, img_h, "auto", 6).is_empty();
+    let exited = !reg
+        .collect_exited_crates(img_w, img_h, "auto", 6)
+        .is_empty();
     if state.is_logging_allowed() {
         flush_auto_log_exits(state, reg, Some(&blank), img_w, img_h, epoch, session)?;
     } else {
@@ -283,14 +294,7 @@ fn c1_ten_replay_loops_zero_prod_writes_and_ten_isolated_writes_and_restore_on_c
 #[tokio::test]
 async fn c1_live_file_replay_reports_replay_status_and_blocks_writes() {
     let dir = temp_data_dir("c1_live_file");
-    let demo_src = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .ancestors()
-        .nth(3)
-        .unwrap()
-        .join("web_dashboard/uploads/conveyor_inspection_demo.mp4");
-    std::fs::create_dir_all(dir.join("uploads")).unwrap();
-    std::fs::copy(&demo_src, dir.join("uploads/demo.mp4")).unwrap();
-
+    write_test_clip(&dir);
     let mut cfg = ServerConfig::for_test(dir.clone(), real_frontend_dist());
     cfg.no_infer = true;
     cfg.initial_camera_source = "file:demo.mp4".to_string();
@@ -327,7 +331,9 @@ async fn c1_live_file_replay_reports_replay_status_and_blocks_writes() {
 
     let _ = tx.send(PipelineCmd::Shutdown);
     hub.close();
-    tokio::task::spawn_blocking(move || pipeline.join()).await.ok();
+    tokio::task::spawn_blocking(move || pipeline.join())
+        .await
+        .ok();
     drop(state);
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -403,7 +409,11 @@ async fn c5_server_env_db_precedence_restart_and_mid_track_strict_unlock() {
         scores.push(0.88);
         classes.push(4);
     }
-    let dets11 = Detections { boxes, scores, classes };
+    let dets11 = Detections {
+        boxes,
+        scores,
+        classes,
+    };
     for _ in 0..5 {
         let (crates, ..) = step_tracking_for_frame_with_axis(
             &dets11,
@@ -436,7 +446,10 @@ async fn c5_server_env_db_precedence_restart_and_mid_track_strict_unlock() {
     let j2: serde_json::Value = serde_json::from_slice(&b2).unwrap();
     assert_eq!(j2["settings"]["strict_counting"], true);
     assert_eq!(j2["settings"]["effective_error_correction"], false);
-    assert!(matches!(rx.try_recv(), Ok(PipelineCmd::UnlockToleranceTracks)));
+    assert!(matches!(
+        rx.try_recv(),
+        Ok(PipelineCmd::UnlockToleranceTracks)
+    ));
 
     reg.unlock_tolerance_tracks();
     let (crates_after, ..) = step_tracking_for_frame_with_axis(
@@ -511,7 +524,11 @@ fn c3_server_stall_recovery_prevents_recount_of_logged_parked_crate() {
             scores.push(0.88);
             classes.push(4);
         }
-        Detections { boxes, scores, classes }
+        Detections {
+            boxes,
+            scores,
+            classes,
+        }
     };
 
     // Crate enters, gets logged manually while parked near center
@@ -724,7 +741,11 @@ async fn h2_journal_capacity_warning_frozen_identity_and_shutdown_unresolved_aud
             scores.push(0.88);
             classes.push(4);
         }
-        Detections { boxes, scores, classes }
+        Detections {
+            boxes,
+            scores,
+            classes,
+        }
     };
     for step in 0..22 {
         let x1 = 120.0 + step as f32 * 50.0;
@@ -779,7 +800,10 @@ async fn h2_journal_capacity_warning_frozen_identity_and_shutdown_unresolved_aud
     );
     let _ = locker.execute_batch("ROLLBACK;");
     drop(locker);
-    assert!(res.is_err(), "129th item cannot push into full FIFO during DB lock");
+    assert!(
+        res.is_err(),
+        "129th item cannot push into full FIFO during DB lock"
+    );
     assert_eq!(state.outbox.depth(), 128);
     assert_eq!(state.outbox.unresolved_count(), 1);
     assert!(dir.join("unresolved_exits.jsonl").is_file());
@@ -822,7 +846,11 @@ fn h3_stale_epoch_not_marked_logged_and_full_cmd_queue_shift_reset_barrier() {
             scores.push(0.88);
             classes.push(4);
         }
-        Detections { boxes, scores, classes }
+        Detections {
+            boxes,
+            scores,
+            classes,
+        }
     };
     for step in 0..22 {
         let x1 = 120.0 + step as f32 * 50.0;
@@ -865,8 +893,16 @@ fn h3_stale_epoch_not_marked_logged_and_full_cmd_queue_shift_reset_barrier() {
     state.reset_shift().unwrap();
 
     // Flushing with stale_epoch must NOT stage into new shift AND must NOT mark track logged!
-    flush_auto_log_exits(&state, &mut reg, Some(&blank), 1280, 720, stale_epoch, old_session)
-        .unwrap();
+    flush_auto_log_exits(
+        &state,
+        &mut reg,
+        Some(&blank),
+        1280,
+        720,
+        stale_epoch,
+        old_session,
+    )
+    .unwrap();
     assert_eq!(state.outbox.depth(), 0);
     assert!(
         !reg.tracks[&1].is_logged,
@@ -917,7 +953,12 @@ async fn m9_settings_blocked_db_full_queue_unlock_and_revision() {
     assert!(h_ok.starts_with("HTTP/1.1 200"), "{h_ok}");
     let j_ok: serde_json::Value = serde_json::from_slice(&b_ok).unwrap();
     assert!(j_ok["settings_revision"].as_u64().unwrap() >= 1);
-    assert!(state.unlock_tolerance_epoch.load(std::sync::atomic::Ordering::Acquire) >= 1);
+    assert!(
+        state
+            .unlock_tolerance_epoch
+            .load(std::sync::atomic::Ordering::Acquire)
+            >= 1
+    );
 
     // 2. Block DB writes on app_settings -> POST /api/settings MUST return 503 and NOT mutate runtime!
     {
@@ -937,8 +978,14 @@ async fn m9_settings_blocked_db_full_queue_unlock_and_revision() {
         ),
     )
     .await;
-    assert!(h_fail.starts_with("HTTP/1.1 503"), "blocked DB must fail settings save with 503, got {h_fail}");
-    assert!(state.runtime.lock().unwrap().strict_counting, "runtime must remain strict=true on DB save failure");
+    assert!(
+        h_fail.starts_with("HTTP/1.1 503"),
+        "blocked DB must fail settings save with 503, got {h_fail}"
+    );
+    assert!(
+        state.runtime.lock().unwrap().strict_counting,
+        "runtime must remain strict=true on DB save failure"
+    );
     assert!((state.runtime.lock().unwrap().roi_margin - 0.22).abs() < 1e-4);
 
     let _ = sd_tx.send(());
@@ -1052,7 +1099,9 @@ async fn h4_nonblocking_cmd_submission_busy_on_full_queue_and_skips_expired_swit
 
     let _ = tx2.send(PipelineCmd::Shutdown);
     hub2.close();
-    tokio::task::spawn_blocking(move || pipeline2.join()).await.ok();
+    tokio::task::spawn_blocking(move || pipeline2.join())
+        .await
+        .ok();
     drop(state2);
     let _ = std::fs::remove_dir_all(&dir2);
 }
@@ -1107,11 +1156,13 @@ fn m15_rolling_stage_timings_reflect_recent_window_and_drop_stale_baseline() {
     );
 }
 
-
 #[test]
 fn h9_server_app_state_rejects_second_owner_across_alias() {
     let dir = temp_data_dir("h9_srv_main");
-    let alias = dir.parent().unwrap().join(format!("h9_srv_alias_{}", std::process::id()));
+    let alias = dir
+        .parent()
+        .unwrap()
+        .join(format!("h9_srv_alias_{}", std::process::id()));
     let _ = std::fs::remove_file(&alias);
     std::os::unix::fs::symlink(&dir, &alias).unwrap();
 
@@ -1220,7 +1271,11 @@ async fn h11_server_healthz_degrades_on_quarantined_outbox_and_resolves_via_api(
         ),
     )
     .await;
-    assert!(h.starts_with("HTTP/1.1 200"), "{h} {}", String::from_utf8_lossy(&b));
+    assert!(
+        h.starts_with("HTTP/1.1 200"),
+        "{h} {}",
+        String::from_utf8_lossy(&b)
+    );
     assert!(state.drain_one().unwrap());
     assert_eq!(state.db.count_all_crates().unwrap(), 2);
     assert_eq!(state.outbox.quarantined_count(), 0);
@@ -1241,8 +1296,133 @@ fn m11_rust_tta_schedule_zero_based_and_resets_on_source_switch() {
         vec![true, false, true, false, true, false]
     );
     let src = include_str!("../src/pipeline.rs");
-    assert!(src.contains("frame_counter = 0;"), "SwitchSource must reset processed frame_counter");
+    assert!(
+        src.contains("frame_counter = 0;"),
+        "SwitchSource must reset processed frame_counter"
+    );
     assert!(src.contains("should_allow_tta(frame_counter)"));
 }
 
+fn write_test_clip(dir: &std::path::Path) {
+    std::fs::create_dir_all(dir.join("uploads")).unwrap();
+    let status = std::process::Command::new("ffmpeg")
+        .args([
+            "-nostdin",
+            "-loglevel",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=duration=2:size=320x180:rate=15",
+            "-pix_fmt",
+            "yuv420p",
+            "-y",
+        ])
+        .arg(dir.join("uploads/demo.mp4"))
+        .status()
+        .expect("ffmpeg is required to generate the isolated replay test clip");
+    assert!(status.success(), "fixture encoding failed: {status}");
+}
 
+mod preview_continuity {
+    use aavin_server::{AppState, PipelineCmd, ServerConfig, VisionPipeline};
+    use aavin_video::{DEFAULT_JPEG_QUALITY, MjpegEncoder};
+    use std::{
+        path::PathBuf,
+        thread::sleep,
+        time::{Duration, Instant},
+    };
+    struct TempDirGuard(PathBuf);
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    fn until(f: impl Fn() -> bool) {
+        let start = Instant::now();
+        while !f() {
+            assert!(start.elapsed() < Duration::from_secs(8));
+            sleep(Duration::from_millis(20))
+        }
+    }
+    fn exercise(file: bool) {
+        let dir = std::env::temp_dir().join(format!("test_stream_{}_{}", file, std::process::id()));
+        let _cleanup = TempDirGuard(dir.clone());
+        std::fs::create_dir_all(&dir).unwrap();
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .ancestors()
+            .nth(3)
+            .unwrap()
+            .to_owned();
+        let mut cfg = ServerConfig::for_test(dir.clone(), root.join("web_dashboard/frontend/dist"));
+        cfg.no_infer = true;
+        cfg.initial_camera_source = if file { "file:demo.mp4" } else { "sim" }.into();
+        cfg.max_fps = Some(if file { 10.0 } else { 15.0 });
+        if file {
+            super::write_test_clip(&dir);
+            cfg.upload_dir = dir.join("uploads");
+            cfg.video_max_loops = Some(6);
+        }
+        let enc = MjpegEncoder::start(DEFAULT_JPEG_QUALITY).unwrap();
+        let hub = enc.hub();
+        let _sub = hub.subscribe();
+        let (tx, rx) = crossbeam_channel::bounded::<PipelineCmd>(16);
+        let s = AppState::init(cfg, hub.clone(), tx.clone()).unwrap();
+        let mut p = VisionPipeline::start(s.clone(), rx, enc).unwrap();
+        until(|| hub.latest().is_some());
+        if file {
+            let start = Instant::now();
+            let frames = s
+                .processed_frames
+                .load(std::sync::atomic::Ordering::Acquire);
+            sleep(Duration::from_millis(550));
+            let delta = s
+                .processed_frames
+                .load(std::sync::atomic::Ordering::Acquire)
+                - frames;
+            assert!(delta as f64 <= start.elapsed().as_secs_f64() * 10.0 + 1.0);
+        }
+        if !file {
+            s.reset_shift().unwrap();
+        }
+        until(|| s.runtime.lock().unwrap().source_session_id > 1);
+        let n = hub.metrics().published_frames;
+        until(|| {
+            hub.metrics().published_frames > n
+                && hub
+                    .latest()
+                    .is_some_and(|f| f.session_id > 1 && f.session_id == hub.active_session())
+        });
+        if !file {
+            // Switching to a file source under no_infer must also produce host preview frames.
+            super::write_test_clip(&dir);
+            let (rtx, rrx) = crossbeam_channel::bounded(1);
+            tx.send(PipelineCmd::SwitchSource {
+                source: "file:demo.mp4".into(),
+                generation: 2,
+                expires_at: Instant::now() + Duration::from_secs(5),
+                reply: rtx,
+            })
+            .unwrap();
+            rrx.recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
+            let prev = hub.metrics().published_frames;
+            until(|| {
+                hub.metrics().published_frames > prev
+                    && hub
+                        .latest()
+                        .is_some_and(|f| f.session_id > 2 && f.session_id == hub.active_session())
+            });
+        }
+        assert_eq!(s.db.count_all_crates().unwrap(), 0);
+        s.request_shutdown();
+        p.join().unwrap();
+    }
+    #[test]
+    fn reset_resumes_preview() {
+        exercise(false)
+    }
+    #[test]
+    fn replay_loop_resumes_preview() {
+        exercise(true)
+    }
+}

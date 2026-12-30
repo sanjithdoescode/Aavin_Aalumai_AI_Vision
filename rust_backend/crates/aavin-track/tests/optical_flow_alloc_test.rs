@@ -93,9 +93,7 @@ fn steady_state_fallback_frames_make_fewer_than_20_heap_allocations() {
         max_allocs_per_frame = max_allocs_per_frame.max(allocs);
     }
 
-    println!(
-        "steady-state update_gray_160x120 max heap allocations/frame: {max_allocs_per_frame}"
-    );
+    println!("steady-state update_gray_160x120 max heap allocations/frame: {max_allocs_per_frame}");
     assert!(
         max_allocs_per_frame < 20,
         "expected < 20 heap allocations per steady-state update_gray_160x120 fallback frame, got {max_allocs_per_frame}"
@@ -103,7 +101,9 @@ fn steady_state_fallback_frames_make_fewer_than_20_heap_allocations() {
 
     // Also verify ConveyorMotionDetector::update on 1280x720 BGR frames reuses buffers cleanly.
     let mut det_bgr = ConveyorMotionDetector::new(1.2, 10);
-    let bgr_frames: Vec<BgrImage> = (0..10).map(|i| make_textured_bgr(1280, 720, i * 6)).collect();
+    let bgr_frames: Vec<BgrImage> = (0..10)
+        .map(|i| make_textured_bgr(1280, 720, i * 6))
+        .collect();
     for frame in &bgr_frames[..5] {
         let _ = det_bgr.update(frame, &[], dt, None);
     }

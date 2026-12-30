@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from datetime import datetime
 import fcntl
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -470,7 +471,7 @@ class ProductionDB:
     def get_crates_by_ids(self, crate_ids: List[str]) -> Dict[str, Dict[str, Any]]:
         """Look up full crate records by crate_id in chunks to stay below SQLite param limits."""
         grouped = self.get_crates_by_ids_grouped(crate_ids)
-        return {cid: items[-1]["record"] for cid, items in grouped.items() if items}
+        return {cid: {**items[-1]["record"], "created_at": items[-1]["created_at"]} for cid, items in grouped.items() if items}
 
     def get_crates_by_ids_grouped(self, crate_ids: List[str]) -> Dict[str, List[Dict[str, Any]]]:
         """Look up all candidate crate records per crate_id (ordered oldest-first) for disambiguation."""
@@ -521,16 +522,26 @@ class ProductionDB:
                     item["record"]["id_ambiguous"] = True
         return result
 
+    def stream_shift_crates_for_csv(self, shift_id=None):
+        """Bound the export at the last committed row without holding a long read transaction."""
+        with closing(self._connect()) as conn:
+            high = conn.execute("SELECT MAX(id) FROM crates").fetchone()[0] or 0
+            last = 0
+            while last < high:
+                query = "SELECT * FROM crates WHERE id > ? AND id <= ?"
+                args = [last, high]
+                if shift_id is not None:
+                    query += " AND shift_id = ?"
+                    args.append(int(shift_id))
+                rows = conn.execute(query + " ORDER BY id LIMIT 512", args).fetchall()
+                if not rows:
+                    break
+                for row in rows:
+                    last = row["id"]
+                    yield dict(row)
+
     def iter_shift_crates_for_csv(self, shift_id: Optional[int] = None) -> List[Dict[str, Any]]:
-        with self._lock, closing(self._connect()) as conn:
-            if shift_id is not None:
-                rows = conn.execute(
-                    "SELECT * FROM crates WHERE shift_id = ? ORDER BY id ASC",
-                    (int(shift_id),),
-                ).fetchall()
-            else:
-                rows = conn.execute("SELECT * FROM crates ORDER BY id ASC").fetchall()
-            return [dict(r) for r in rows]
+        return list(self.stream_shift_crates_for_csv(shift_id))
 
     def get_setting(self, key: str, default: Optional[str] = None) -> Optional[str]:
         with self._lock, closing(self._connect()) as conn:
@@ -669,6 +680,9 @@ class InspectionOutbox:
             return int(self._unresolved)
 
     def push(self, shift_id, observed, record, frame):
+        if not isinstance(record, dict):
+            raise ValueError("invalid record")
+        self._validate_dto(record)
         w = 0
         h = 0
         bgr_blob = None
@@ -696,6 +710,8 @@ class InspectionOutbox:
             if frame.shape != (h, w, 3) or frame.dtype != "uint8" or w <= 0 or h <= 0:
                 raise ValueError("Expected BGR24 evidence")
             bgr_blob = frame.tobytes()
+        self._decode_pending(record["crate_id"], shift_id, observed.isoformat(), json.dumps(record),
+                             int(w), int(h), bgr_blob, snap_blob, thumb_blob)
         with self._lock, closing(sqlite3.connect(self.path, timeout=10.0)) as conn:
             conn.execute("PRAGMA busy_timeout=5000;")
             self._sync_counts_locked(conn)
@@ -769,6 +785,84 @@ class InspectionOutbox:
             datetime.now().astimezone().isoformat(),
         )
 
+    @staticmethod
+    def _validate_dto(record):
+        def integer(value):
+            return type(value) is int and -(1 << 63) <= value < 1 << 63
+
+        for key in ("crate_id", "timestamp", "dominant_name", "dominant_id", "overlap_note",
+                    "verdict", "verdict_level", "snapshot_url", "thumbnail_url"):
+            if not isinstance(record.get(key), str):
+                raise ValueError(f"missing or invalid {key}")
+        for key in ("raw_optical_packets", "verified_packets", "total_packets", "expected_packets"):
+            if not integer(record.get(key)):
+                raise ValueError(f"missing or invalid {key}")
+        if type(record.get("is_compensated")) is not bool:
+            raise ValueError("invalid is_compensated")
+        for key in ("total_liters", "total_value_rs"):
+            value = record.get(key)
+            if type(value) not in (int, float) or not math.isfinite(value):
+                raise ValueError(f"invalid {key}")
+        counts = record.get("breakdown")
+        if not isinstance(counts, dict) or not all(integer(v) for v in counts.values()):
+            raise ValueError("invalid breakdown")
+        if record.get("db_row_id") is not None and not integer(record["db_row_id"]):
+            raise ValueError("invalid db_row_id")
+        if record.get("id_ambiguous") is not None and type(record["id_ambiguous"]) is not bool:
+            raise ValueError("invalid id_ambiguous")
+
+    def _decode_pending(self, crate_id, shift_id, observed, raw_record, width, height, bgr, snap_jpeg, thumb_jpeg):
+        if not isinstance(crate_id, str):
+            raise ValueError("pending crate_id must be TEXT")
+        if not isinstance(shift_id, int) or isinstance(shift_id, bool) or shift_id <= 0:
+            raise ValueError("pending shift_id must be positive INTEGER")
+        if not isinstance(observed, str) or not isinstance(raw_record, str):
+            raise ValueError("pending observed and record must be TEXT")
+        if (
+            not isinstance(width, int)
+            or not isinstance(height, int)
+            or isinstance(width, bool)
+            or isinstance(height, bool)
+        ):
+            raise ValueError("pending width and height must be INTEGER")
+        for col_name, blob in (("bgr", bgr), ("snap_jpeg", snap_jpeg), ("thumb_jpeg", thumb_jpeg)):
+            if blob is not None and not isinstance(blob, bytes):
+                raise ValueError(f"pending {col_name} must be BLOB or NULL")
+
+        parsed_record = json.loads(raw_record)
+        if not isinstance(parsed_record, dict):
+            raise ValueError("pending record JSON must be an object")
+        if parsed_record.get("crate_id") != crate_id or not re.fullmatch(
+            r"CR-[a-zA-Z0-9-]+", crate_id
+        ):
+            raise ValueError("invalid pending inspection identifier")
+        self._validate_record_urls(crate_id, parsed_record)
+        self._validate_dto(parsed_record)
+        if not re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?(?:Z|[+-]\d\d:\d\d)", observed):
+            raise ValueError("pending observations require RFC 3339 with an explicit offset")
+        datetime.fromisoformat(observed)
+
+        if bgr is not None and (snap_jpeg is not None or thumb_jpeg is not None):
+            raise ValueError("mutually exclusive bgr and jpeg payloads")
+        if (snap_jpeg is None) != (thumb_jpeg is None):
+            raise ValueError("incomplete jpeg pair: orphan snapshot or thumbnail")
+
+        if snap_jpeg is not None and thumb_jpeg is not None:
+            if not (1 <= width <= 16384 and 1 <= height <= 16384):
+                raise ValueError("invalid pending jpeg dimensions")
+            if not (self.is_valid_jpeg_bytes(snap_jpeg) and self.is_valid_jpeg_bytes(thumb_jpeg)):
+                raise ValueError("invalid pending jpeg payload")
+            evidence = CompressedJpegPayload(snap_jpeg=snap_jpeg, thumb_jpeg=thumb_jpeg)
+        elif bgr is not None:
+            if not (1 <= width <= 16384 and 1 <= height <= 16384) or width * height * 3 != len(bgr):
+                raise ValueError("invalid pending snapshot dimensions")
+            evidence = bgr
+        else:
+            if width != 0 or height != 0:
+                raise ValueError("unexpected dimensions without frame payload")
+            evidence = None
+        return parsed_record, evidence
+
     def next_valid_or_quarantine(self):
         """Return head pending row + typed evidence payload, atomically quarantining corrupt rows."""
         with self._lock, closing(sqlite3.connect(self.path, timeout=10.0)) as conn:
@@ -785,53 +879,8 @@ class InspectionOutbox:
                 parsed_record = None
                 evidence = None
                 try:
-                    if not isinstance(crate_id, str):
-                        raise ValueError("pending crate_id must be TEXT")
-                    if not isinstance(shift_id, int) or isinstance(shift_id, bool) or shift_id <= 0:
-                        raise ValueError("pending shift_id must be positive INTEGER")
-                    if not isinstance(observed, str) or not isinstance(raw_record, str):
-                        raise ValueError("pending observed and record must be TEXT")
-                    if (
-                        not isinstance(width, int)
-                        or not isinstance(height, int)
-                        or isinstance(width, bool)
-                        or isinstance(height, bool)
-                    ):
-                        raise ValueError("pending width and height must be INTEGER")
-                    for col_name, blob in (("bgr", bgr), ("snap_jpeg", snap_jpeg), ("thumb_jpeg", thumb_jpeg)):
-                        if blob is not None and not isinstance(blob, bytes):
-                            raise ValueError(f"pending {col_name} must be BLOB or NULL")
-
-                    parsed_record = json.loads(raw_record)
-                    if not isinstance(parsed_record, dict):
-                        raise ValueError("pending record JSON must be an object")
-                    if parsed_record.get("crate_id") != crate_id or not re.fullmatch(
-                        r"CR-[a-zA-Z0-9-]+", crate_id
-                    ):
-                        raise ValueError("invalid pending inspection identifier")
-                    self._validate_record_urls(crate_id, parsed_record)
-                    datetime.fromisoformat(observed)
-
-                    if bgr is not None and (snap_jpeg is not None or thumb_jpeg is not None):
-                        raise ValueError("mutually exclusive bgr and jpeg payloads")
-                    if (snap_jpeg is None) != (thumb_jpeg is None):
-                        raise ValueError("incomplete jpeg pair: orphan snapshot or thumbnail")
-
-                    if snap_jpeg is not None and thumb_jpeg is not None:
-                        if not (1 <= width <= 16384 and 1 <= height <= 16384):
-                            raise ValueError("invalid pending jpeg dimensions")
-                        if not (self.is_valid_jpeg_bytes(snap_jpeg) and self.is_valid_jpeg_bytes(thumb_jpeg)):
-                            raise ValueError("invalid pending jpeg payload")
-                        evidence = CompressedJpegPayload(snap_jpeg=snap_jpeg, thumb_jpeg=thumb_jpeg)
-                    elif bgr is not None:
-                        if not (1 <= width <= 16384 and 1 <= height <= 16384) or width * height * 3 != len(bgr):
-                            raise ValueError("invalid pending snapshot dimensions")
-                        evidence = bgr
-                    else:
-                        if width != 0 or height != 0:
-                            raise ValueError("unexpected dimensions without frame payload")
-                        evidence = None
-                except (ValueError, TypeError, KeyError, json.JSONDecodeError) as exc:
+                    parsed_record, evidence = self._decode_pending(*row[1:])
+                except (ValueError, TypeError, KeyError, OverflowError, RecursionError) as exc:
                     reason = str(exc)
 
                 if reason is None:
@@ -931,6 +980,8 @@ class InspectionOutbox:
             if row is None:
                 raise ValueError(f"missing quarantined inspection {crate_id}")
             q_id, shift_id, observed, width, height, pixels, snap_jpeg, thumb_jpeg = row
+            self._decode_pending(crate_id, shift_id, observed, repaired_json, width, height,
+                                 pixels, snap_jpeg, thumb_jpeg)
             with conn:
                 conn.execute(
                     """INSERT INTO pending(crate_id, shift_id, observed, record, width, height, bgr, snap_jpeg, thumb_jpeg)
@@ -956,6 +1007,8 @@ class InspectionOutbox:
             self._sync_counts_locked(conn)
 
     def record_unresolved_exit(self, crate_id: str, shift_id: int, observed, record: Dict[str, Any], reason: str) -> None:
+        self._decode_pending(crate_id, shift_id, observed.isoformat(), json.dumps(record),
+                             0, 0, None, None, None)
         with self._lock, closing(sqlite3.connect(self.path, timeout=10.0)) as conn:
             with conn:
                 conn.execute(

@@ -60,14 +60,31 @@ fn sample_record(id: &str, verdict: &str, level: &str, pkts: i64) -> CrateRecord
 fn h10_empty_crate_warnings_count_as_defects_in_csv_summary_and_preserve_zero_packets() {
     let dir = scratch_dir("h10");
     let dt = parse_timestamp("2026-11-29T10:15:00").unwrap();
-    let empty_rec = sample_record("CR-H10-EMPTY", "EMPTY CRATE DETECTED (0 Packets)", "warn", 0);
+    let empty_rec = sample_record(
+        "CR-H10-EMPTY",
+        "EMPTY CRATE DETECTED (0 Packets)",
+        "warn",
+        0,
+    );
     let pass_rec = sample_record("CR-H10-PASS", "PASSED (12.0L / 24 Pkts)", "pass", 24);
-    let under_rec = sample_record("CR-H10-UNDER", "UNDERFILLED (-4 missing pkts)", "defect", 20);
+    let under_rec = sample_record(
+        "CR-H10-UNDER",
+        "UNDERFILLED (-4 missing pkts)",
+        "defect",
+        20,
+    );
     let over_rec = sample_record("CR-H10-OVER", "OVERFILLED (+2 extra pkts)", "defect", 26);
     let mixed_rec = sample_record("CR-H10-MIX", "MIXED SKU WARNING", "warn", 24);
     let unknown_rec = sample_record("CR-H10-UNK", "CUSTOM UNMAPPED TEXT", "normal", 10);
 
-    for rec in [&empty_rec, &pass_rec, &under_rec, &over_rec, &mixed_rec, &unknown_rec] {
+    for rec in [
+        &empty_rec,
+        &pass_rec,
+        &under_rec,
+        &over_rec,
+        &mixed_rec,
+        &unknown_rec,
+    ] {
         append_crate_to_shift_log(&dir, dt, rec).unwrap();
     }
 
@@ -125,7 +142,10 @@ fn h11_malformed_json_quarantines_unblocking_tail_without_deleting_bytes() {
     }
 
     let reopened = InspectionOutbox::open(&dir).unwrap();
-    let next = reopened.next_valid_or_quarantine().unwrap().expect("should yield valid tail");
+    let next = reopened
+        .next_valid_or_quarantine()
+        .unwrap()
+        .expect("should yield valid tail");
     assert_eq!(next.record.crate_id, "CR-H11-OK-2");
     let quarantined = reopened.list_quarantined().unwrap();
     assert_eq!(quarantined.len(), 1);
@@ -287,7 +307,12 @@ fn l2_bounded_tail_csv_read_on_large_log_file() {
     let dir = scratch_dir("l2_tail");
     let dt = parse_timestamp("2026-11-29T10:15:00").unwrap();
     for i in 1..=2500 {
-        let rec = sample_record(&format!("CR-L2-{i:04}"), "PASSED (12.0L / 24 Pkts)", "pass", 24);
+        let rec = sample_record(
+            &format!("CR-L2-{i:04}"),
+            "PASSED (12.0L / 24 Pkts)",
+            "pass",
+            24,
+        );
         append_crate_to_shift_log(&dir, dt, &rec).unwrap();
     }
     let recs = read_shift_folder_records(
@@ -392,13 +417,22 @@ fn bug18_wrong_types_orphan_thumb_truncated_jpeg_zero_size_quarantine_and_good_t
 
     let reopened = InspectionOutbox::open(&dir).unwrap();
     let valid = reopened.next_valid_entries_or_quarantine(4).unwrap();
-    assert_eq!(valid.len(), 1, "valid tail row must drain despite 5 corrupt rows ahead");
+    assert_eq!(
+        valid.len(),
+        1,
+        "valid tail row must drain despite 5 corrupt rows ahead"
+    );
     assert_eq!(valid[0].record.crate_id, "CR-BUG18-TAIL");
     assert_eq!(reopened.quarantined_count(), 5);
     reopened.acknowledge("CR-BUG18-TAIL").unwrap();
     assert_eq!(reopened.depth(), 0);
     // Second read does not re-quarantine or resurrect
-    assert!(reopened.next_valid_entries_or_quarantine(4).unwrap().is_empty());
+    assert!(
+        reopened
+            .next_valid_entries_or_quarantine(4)
+            .unwrap()
+            .is_empty()
+    );
     assert_eq!(reopened.quarantined_count(), 5);
 
     let _ = std::fs::remove_dir_all(&dir);
@@ -440,12 +474,16 @@ fn bug18_snapshot_batch_fault_injection_and_pair_eviction() {
         SnapshotPublishFault::FailBeforeSecondRename,
     ] {
         // Prior pair must survive even when re-written under fault
-        assert!(write_snapshot_batch_for_test(&[new_item("CR-PRIOR-01")], &syncs, Some(fault)).is_err());
+        assert!(
+            write_snapshot_batch_for_test(&[new_item("CR-PRIOR-01")], &syncs, Some(fault)).is_err()
+        );
         assert!(prior_snap.is_file());
         assert!(prior_thumb.is_file());
 
         // Brand-new pair must not leave orphan crate_ or .partial behind on failure
-        assert!(write_snapshot_batch_for_test(&[new_item("CR-FAIL-02")], &syncs, Some(fault)).is_err());
+        assert!(
+            write_snapshot_batch_for_test(&[new_item("CR-FAIL-02")], &syncs, Some(fault)).is_err()
+        );
         assert!(!dir.join("crate_CR-FAIL-02.jpg").exists());
         assert!(!dir.join("thumb_CR-FAIL-02.jpg").exists());
         assert!(!dir.join("crate_CR-FAIL-02.jpg.partial").exists());
@@ -453,13 +491,23 @@ fn bug18_snapshot_batch_fault_injection_and_pair_eviction() {
     }
 
     // Fail before dir sync: complete pair is already atomically published for retry
-    assert!(write_snapshot_batch_for_test(&[new_item("CR-SYNC-03")], &syncs, Some(SnapshotPublishFault::FailBeforeDirSync)).is_err());
+    assert!(
+        write_snapshot_batch_for_test(
+            &[new_item("CR-SYNC-03")],
+            &syncs,
+            Some(SnapshotPublishFault::FailBeforeDirSync)
+        )
+        .is_err()
+    );
     assert!(dir.join("crate_CR-SYNC-03.jpg").is_file());
     assert!(dir.join("thumb_CR-SYNC-03.jpg").is_file());
 
     // Starting writer cleans up stale .partial and evicts by pair under tight quota
     let writer = AsyncSnapshotWriter::start(&dir, 7, 15 * 1024).unwrap();
-    assert!(!stale_partial.exists(), "startup must clean abandoned .partial files");
+    assert!(
+        !stale_partial.exists(),
+        "startup must clean abandoned .partial files"
+    );
 
     for i in 0..4 {
         writer
@@ -490,9 +538,15 @@ fn bug18_snapshot_batch_fault_injection_and_pair_eviction() {
         let p = entry.path();
         let name = p.file_name().unwrap().to_string_lossy();
         if let Some(stem) = name.strip_prefix("crate_") {
-            assert!(dir.join(format!("thumb_{stem}")).exists(), "orphan crate without thumb: {name}");
+            assert!(
+                dir.join(format!("thumb_{stem}")).exists(),
+                "orphan crate without thumb: {name}"
+            );
         } else if let Some(stem) = name.strip_prefix("thumb_") {
-            assert!(dir.join(format!("crate_{stem}")).exists(), "orphan thumb without crate: {name}");
+            assert!(
+                dir.join(format!("crate_{stem}")).exists(),
+                "orphan thumb without crate: {name}"
+            );
         }
     }
 

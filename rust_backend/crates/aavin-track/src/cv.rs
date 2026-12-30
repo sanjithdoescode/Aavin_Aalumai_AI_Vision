@@ -47,7 +47,8 @@ pub fn bilinear_resize_half_pixel(
 #[inline]
 fn bgr_to_gray_pixel(b: u8, g: u8, r: u8) -> u8 {
     // OpenCV exact fixed-point BT.601 conversion
-    (((4899u32 * r as u32 + 9617u32 * g as u32 + 1868u32 * b as u32 + 8192u32) >> 14).min(255)) as u8
+    (((4899u32 * r as u32 + 9617u32 * g as u32 + 1868u32 * b as u32 + 8192u32) >> 14).min(255))
+        as u8
 }
 
 #[inline]
@@ -143,7 +144,11 @@ pub fn lab_u8_to_bgr(lab: &[[u8; 3]], width: usize, height: usize) -> BgrImage {
         data.push((g * 255.0).round().clamp(0.0, 255.0) as u8);
         data.push((r * 255.0).round().clamp(0.0, 255.0) as u8);
     }
-    BgrImage { width, height, data }
+    BgrImage {
+        width,
+        height,
+        data,
+    }
 }
 
 /// Pure-Rust CLAHE matching OpenCV's `cv2.createCLAHE(clipLimit, (tiles_x, tiles_y))`.
@@ -741,8 +746,9 @@ fn build_pyramid_into(
             let r_p2 = &tmp_slice[y_p2..y_p2 + nw];
             let out_row = &mut down[ny * nw..ny * nw + nw];
             for nx in 0..nw {
-                out_row[nx] = (r_m2[nx] + 4.0 * r_m1[nx] + 6.0 * r_0[nx] + 4.0 * r_p1[nx] + r_p2[nx])
-                    * (1.0 / 16.0);
+                out_row[nx] =
+                    (r_m2[nx] + 4.0 * r_m1[nx] + 6.0 * r_0[nx] + 4.0 * r_p1[nx] + r_p2[nx])
+                        * (1.0 / 16.0);
             }
         }
         built += 1;
@@ -753,7 +759,9 @@ fn build_pyramid_into(
 fn compute_scharr_derivs_into(pyr: &ImagePyramid, derivs: &mut PyramidDerivs) {
     let levels = pyr.num_levels;
     if derivs.levels.len() < levels {
-        derivs.levels.resize_with(levels, || (Vec::new(), Vec::new()));
+        derivs
+            .levels
+            .resize_with(levels, || (Vec::new(), Vec::new()));
     }
     for l in 0..levels {
         let lvl = &pyr.levels[l];
@@ -808,11 +816,7 @@ fn eval_ssd_window(
     let max_x = (lw - 1) as f32;
     let max_y = (lh - 1) as f32;
 
-    if x_min >= 0.0
-        && y_min >= 0.0
-        && (cx + win_half_f) < max_x
-        && (cy + win_half_f) < max_y
-    {
+    if x_min >= 0.0 && y_min >= 0.0 && (cx + win_half_f) < max_x && (cy + win_half_f) < max_y {
         let bx0 = x_min.floor() as usize;
         let by0 = y_min.floor() as usize;
         let fx = x_min - bx0 as f32;
@@ -987,9 +991,12 @@ fn calc_optical_flow_pyr_lk_with_pyramids(
                     let dy0 = &idy_img[row0..row0 + win_size + 1];
                     let dy1 = &idy_img[row1..row1 + win_size + 1];
                     for wx in 0..win_size {
-                        let pv = w00 * ip0[wx] + w01 * ip0[wx + 1] + w10 * ip1[wx] + w11 * ip1[wx + 1];
-                        let dxv = w00 * dx0[wx] + w01 * dx0[wx + 1] + w10 * dx1[wx] + w11 * dx1[wx + 1];
-                        let dyv = w00 * dy0[wx] + w01 * dy0[wx + 1] + w10 * dy1[wx] + w11 * dy1[wx + 1];
+                        let pv =
+                            w00 * ip0[wx] + w01 * ip0[wx + 1] + w10 * ip1[wx] + w11 * ip1[wx + 1];
+                        let dxv =
+                            w00 * dx0[wx] + w01 * dx0[wx + 1] + w10 * dx1[wx] + w11 * dx1[wx + 1];
+                        let dyv =
+                            w00 * dy0[wx] + w01 * dy0[wx + 1] + w10 * dy1[wx] + w11 * dy1[wx + 1];
                         patch_prev[k] = pv;
                         patch_dx[k] = dxv;
                         patch_dy[k] = dyv;
@@ -1019,9 +1026,12 @@ fn calc_optical_flow_pyr_lk_with_pyramids(
                         let x1 = x1_buf[wx];
                         let wx0 = wx0_buf[wx];
                         let wx1 = wx1_buf[wx];
-                        let pv = wy0 * (wx0 * ip0[x0] + wx1 * ip0[x1]) + dy * (wx0 * ip1[x0] + wx1 * ip1[x1]);
-                        let dxv = wy0 * (wx0 * dx0[x0] + wx1 * dx0[x1]) + dy * (wx0 * dx1[x0] + wx1 * dx1[x1]);
-                        let dyv = wy0 * (wx0 * dy0[x0] + wx1 * dy0[x1]) + dy * (wx0 * dy1[x0] + wx1 * dy1[x1]);
+                        let pv = wy0 * (wx0 * ip0[x0] + wx1 * ip0[x1])
+                            + dy * (wx0 * ip1[x0] + wx1 * ip1[x1]);
+                        let dxv = wy0 * (wx0 * dx0[x0] + wx1 * dx0[x1])
+                            + dy * (wx0 * dx1[x0] + wx1 * dx1[x1]);
+                        let dyv = wy0 * (wx0 * dy0[x0] + wx1 * dy0[x1])
+                            + dy * (wx0 * dy1[x0] + wx1 * dy1[x1]);
                         patch_prev[k] = pv;
                         patch_dx[k] = dxv;
                         patch_dy[k] = dyv;
@@ -1100,7 +1110,8 @@ fn calc_optical_flow_pyr_lk_with_pyramids(
                     let w11 = fy * fx;
                     for wy in 0..win_size {
                         let r0 = &ic[(by0 + wy) * lw + bx0..(by0 + wy) * lw + bx0 + win_size + 1];
-                        let r1 = &ic[(by0 + wy + 1) * lw + bx0..(by0 + wy + 1) * lw + bx0 + win_size + 1];
+                        let r1 = &ic
+                            [(by0 + wy + 1) * lw + bx0..(by0 + wy + 1) * lw + bx0 + win_size + 1];
                         let p_row = &patch_prev[wy * win_size..(wy + 1) * win_size];
                         let dx_row = &patch_dx[wy * win_size..(wy + 1) * win_size];
                         let dy_row = &patch_dy[wy * win_size..(wy + 1) * win_size];
@@ -1116,7 +1127,8 @@ fn calc_optical_flow_pyr_lk_with_pyramids(
                             }
                         }
                         for wx in (chunks * 4)..win_size {
-                            let cv = w00 * r0[wx] + w01 * r0[wx + 1] + w10 * r1[wx] + w11 * r1[wx + 1];
+                            let cv =
+                                w00 * r0[wx] + w01 * r0[wx + 1] + w10 * r1[wx] + w11 * r1[wx + 1];
                             let diff = p_row[wx] - cv;
                             bx_rem += diff * dx_row[wx];
                             by_rem += diff * dy_row[wx];

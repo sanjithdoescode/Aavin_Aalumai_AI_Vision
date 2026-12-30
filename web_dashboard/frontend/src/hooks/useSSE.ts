@@ -21,7 +21,9 @@ function mergeRecent<T>(newer: T[], older: T[], id: (item: T) => string, limit: 
   return [...items.values()];
 }
 
-const crateId = (crate: CrateRecord) => crate.crate_id;
+const crateId = (crate: CrateRecord) => crate.id_ambiguous
+  ? JSON.stringify([crate.crate_id, crate.db_row_id ?? crate.timestamp])
+  : crate.crate_id;
 const skipSubscription = () => () => {};
 
 export function shallowEqual<T>(a: T, b: T): boolean {
@@ -409,6 +411,41 @@ export function useSSE({ monitor = false }: { monitor?: boolean; showTelemetry?:
     };
 
     let lastSessionKey: string | null = null;
+    let historyShift: string | null = null;
+    const invalidateHistory = () => {
+      shift++;
+      crateEvents = [];
+      alertEvents = [];
+      setCrates([]);
+      setCratesLoaded(false);
+      setAlerts([]);
+    };
+    const clearTelemetry = () => {
+      closeStream();
+      refreshOnOpen = false;
+      lastSessionKey = null;
+      historyShift = null;
+      tickVersion++;
+      invalidateHistory();
+      requestIds.stats++;
+      requestIds.crates++;
+      requestIds.alerts++;
+      statsStore.set(null);
+      updateConnected(false);
+      updateReceivedTick(false);
+      updateTickExpired(false);
+      updateStreamError(false);
+      setErrors((prev) => (Object.keys(prev).length === 0 ? prev : {}));
+    };
+    const receiveStats = (data: ProductionStats) => {
+      const identity = data.shift_id != null ? String(data.shift_id) : data.shift_start;
+      const changed = historyShift !== null && identity != null && historyShift !== identity;
+      if (identity != null) historyShift = identity;
+      if (changed) invalidateHistory();
+      statsStore.set(data);
+      if (changed && !monitor) hydrateHistory();
+      return changed;
+    };
 
     async function read<T>(part: keyof typeof requestIds, path: string, accept: (data: T) => void) {
       const request = ++requestIds[part];
@@ -424,15 +461,16 @@ export function useSSE({ monitor = false }: { monitor?: boolean; showTelemetry?:
           updateAuthLocked(false);
           accept(data);
           setErrors((prev) => (prev[part] === false ? prev : { ...prev, [part]: false }));
+          if (part === 'stats' && !disposed && !es) {
+            connect();
+          }
         }
       } catch (err) {
         if (isCurrent()) {
           const status = (err as { status?: number } | undefined)?.status;
           if (status === 401) {
             updateAuthLocked(true);
-            updateConnected(false);
-            updateReceivedTick(false);
-            closeStream();
+            clearTelemetry();
           }
           setErrors((prev) => (prev[part] === true ? prev : { ...prev, [part]: true }));
         }
@@ -446,15 +484,17 @@ export function useSSE({ monitor = false }: { monitor?: boolean; showTelemetry?:
         setCratesLoaded(true);
       });
     };
+    function hydrateHistory() {
+      void refreshCrates();
+      alertEvents = [];
+      void read<AlertItem[]>('alerts', '/api/alerts', (rows) => setAlerts(mergeRecent(alertEvents, rows, alertKey, 50)));
+    }
     const hydrate = () => {
       const version = tickVersion;
       void read<ProductionStats>('stats', '/api/stats', (data) => {
-        if (version === tickVersion) statsStore.set(data);
+        if (version === tickVersion) receiveStats(data);
       });
-      if (monitor) return;
-      refreshCrates();
-      alertEvents = [];
-      void read<AlertItem[]>('alerts', '/api/alerts', (rows) => setAlerts(mergeRecent(alertEvents, rows, alertKey, 50)));
+      if (!monitor) hydrateHistory();
     };
     refresh.current = (part) => {
       if (part === 'crates') return refreshCrates();
@@ -518,13 +558,13 @@ export function useSSE({ monitor = false }: { monitor?: boolean; showTelemetry?:
       };
       armTickDeadline(currentEs, SILENT_OPEN_TIMEOUT_MS);
       listen<ProductionStats>('tick', (data) => {
-        const nextSessionKey = `${data.source_generation ?? ''}:${data.shift_start ?? ''}:${data.current_shift?.key ?? ''}`;
-        if (lastSessionKey !== null && lastSessionKey !== nextSessionKey) {
-          hydrate();
+        const nextSessionKey = String(data.source_generation ?? '');
+        tickVersion++;
+        const changed = receiveStats(data);
+        if (!monitor && !changed && lastSessionKey !== null && lastSessionKey !== nextSessionKey) {
+          hydrateHistory();
         }
         lastSessionKey = nextSessionKey;
-        tickVersion++;
-        statsStore.set(data);
         updateReceivedTick(true);
         updateStreamError(false);
         updateTickExpired(false);
@@ -542,14 +582,12 @@ export function useSSE({ monitor = false }: { monitor?: boolean; showTelemetry?:
       }
       currentEs.addEventListener('reset', () => {
         if (disposed || es !== currentEs) return;
-        shift++;
+        historyShift = null;
+        invalidateHistory();
         updateReceivedTick(false);
         updateTickExpired(false);
         armTickDeadline(currentEs, SILENT_OPEN_TIMEOUT_MS);
         statsStore.set(null);
-        setCrates([]);
-        setCratesLoaded(false);
-        setAlerts([]);
         hydrate();
       });
     };
@@ -562,10 +600,11 @@ export function useSSE({ monitor = false }: { monitor?: boolean; showTelemetry?:
       const detail = (e as CustomEvent<{ authenticated?: boolean }>).detail;
       if (detail?.authenticated === true) {
         updateAuthLocked(false);
-        updateStreamError(false);
-        if (!es) connect();
+        clearTelemetry();
+        connect();
         hydrate();
       } else if (detail?.authenticated === false) {
+        clearTelemetry();
         hydrate();
       }
     };

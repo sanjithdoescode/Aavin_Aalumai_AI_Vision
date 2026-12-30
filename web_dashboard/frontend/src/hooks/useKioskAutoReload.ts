@@ -161,7 +161,7 @@ export function useKioskAutoReload({
   const baselineBootIdRef = useRef<string | null | undefined>(undefined);
   const baselineHtmlRef = useRef<string | null>(null);
   const domBaselineRef = useRef(readInitialDomBaseline());
-  const failedAssetAttemptsRef = useRef<Map<string, number>>(new Map());
+  const failedAssetAttemptsRef = useRef<{signature: string; count: number; retryAt: number} | null>(null);
   const mountControllerRef = useRef<AbortController | null>(null);
   const checkingRef = useRef(false);
   const queuedRef = useRef(false);
@@ -245,16 +245,24 @@ export function useKioskAutoReload({
 
       if (!shouldReload) return;
 
-      const failedCount = failedAssetAttemptsRef.current.get(htmlSig) ?? 0;
-      if (failedCount >= 12) return;
+      const last = failedAssetAttemptsRef.current;
+      const same = last?.signature === htmlSig;
+      if (same && performance.now() < last.retryAt) return;
+      const failedCount = same ? last.count : 0;
 
       const assetsReady = await verifyMonitorAssetsReady(html, probeController.signal);
       if (!assetsReady) {
-        failedAssetAttemptsRef.current.set(htmlSig, failedCount + 1);
+        if (probeController.signal.aborted) return;
+        failedAssetAttemptsRef.current = {
+          signature: htmlSig,
+          count: Math.min(failedCount + 1, 12),
+          retryAt: performance.now() + Math.min(60000, 500 * 2 ** failedCount),
+        };
         return;
       }
       if (probeController.signal.aborted || unmountedRef.current || reloadingRef.current) return;
 
+      failedAssetAttemptsRef.current = null;
       reloadingRef.current = true;
       reloadPageRef.current();
     } finally {
@@ -278,7 +286,8 @@ export function useKioskAutoReload({
     mountControllerRef.current = controller;
     void checkForUpdatesRef.current(controller.signal);
 
-    const onTrigger = () => {
+    const onTrigger = (event: Event) => {
+      if (event.type === "online") failedAssetAttemptsRef.current = null;
       if (document.visibilityState === 'hidden') return;
       void checkForUpdatesRef.current(controller.signal, true);
     };

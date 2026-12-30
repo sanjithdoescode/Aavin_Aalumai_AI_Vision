@@ -1,0 +1,14 @@
+{
+  "dependencies": {
+    "@fontsource-variable/manrope": "6.0.0",
+    "@fontsource-variable/source-sans-3": "6.0.1",
+    "@fontsource-variable/source-serif-4": "6.0.2",
+    "@fontsource/ibm-plex-mono": "6.0.1",
+    "playwright-core": "1.66.1"
+  },
+  "name": "aavin-handover",
+  "scripts": {
+    "build": "node build.mjs"
+  },
+  "private": true
+}

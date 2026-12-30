@@ -243,7 +243,11 @@ pub fn postprocess_detections(
         if !crate_flag && bw * bh > 0.35 * img_area {
             continue;
         }
-        let thr = if crate_flag { crate_thresh } else { conf_thresh };
+        let thr = if crate_flag {
+            crate_thresh
+        } else {
+            conf_thresh
+        };
         if sc < thr {
             continue;
         }

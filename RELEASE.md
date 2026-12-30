@@ -14,17 +14,17 @@ recorded hardware validation.
 
 ## Mandatory Release Gates
 
-A release candidate is eligible for production cutover only when all four gates
-pass on the exact release commit:
+Use the first three gates on the exact release commit. The fourth provides supplemental workstation evidence.
 
 1. **Software CI (`.github/workflows/ci.yml`)**
-   - `CI Required Gate` passes (`python`, `rust`, `frontend`, `ops-and-config`).
+   - `CI Required Gate` passes (`python`, `rust`, `frontend`, `launch`, `ops-and-config`).
 2. **Security & CodeQL (`.github/workflows/security.yml`, `.github/workflows/codeql.yml`)**
    - `Security Required Gate` passes (`rust-audit`, `python-audit`, `npm-audit`,
      `python-sast`, `secret-scan`) and CodeQL reports no unresolved high-severity alerts.
 3. **GPU & Hardware Validation (`.github/workflows/gpu-hardware-tests.yml`)**
    - Runs on `[self-hosted, linux, gpu]` and passes:
-     - `aavin-infer`: `kernel_parity` and `m5_invalid_cached_ptx_recovers_via_atomic_recompile_and_reuses_valid_cache`
+     - `aavin-server` runs `staging_and_lock_tests` serially in release mode. Set `AAVIN_STORAGE_TEST_DIR` to an absolute, private scratch directory on the deployment storage volume, separate from the live data directory. The workflow defaults to the runner temporary directory and the local verifier uses `TMPDIR` or `/tmp`. Confirm the volume before accepting the timing evidence. A memory-backed run only verifies the test logic.
+     - `aavin-infer`: `kernel_parity` and `gpu_hardware_tests` (`m5_invalid_cached_ptx_recovers_via_atomic_recompile_and_reuses_valid_cache`, `perf04_scoped_bgr_upload_reuses_pass1_transfer_and_fences_dimension_change`, `perf05_bgr_upload_fault_fences_stale_handle_and_recovers_cleanly`)
      - `aavin-video`: `diagnostics_masking_parsing_and_ring_bound`, `rtsp_reconnect_and_watchdog_stress`, `video_file_5mp_nvdec_multi_loop_soak` (warm & cold GStreamer registry)
      - `aavin-bench`: `all --strict --no-batched-tta` and `all --strict --batched-tta`
    - Uploads the `hardware-validation-report` workflow artifact containing the
@@ -33,12 +33,28 @@ pass on the exact release commit:
    - Run `./scripts/verify_release_readiness.sh --with-gpu` to generate a local
      JSON evidence manifest under `/tmp/aavin-release-evidence-<sha>.json`
      recording git revision, model SHA-256, lockfile hashes, and check results.
+   - Accept local hardware evidence only for schema version 2, a matching `git.commit`, a clean tree, `profile=hardware`, `overall_status=pass` and `release_eligible=true`. Verify both benchmark identities and the actual batching modes. Software-only passes are useful for development. Missing required checks exit 2 with `incomplete`. Failures exit 1. Use a unique output file per invocation and reject stale evidence.
+   - Install FFmpeg, Rust stable with rustfmt and Clippy, ShellCheck, Node, and the Python development environment first. The CPU replay test generates its own temporary clip.
+
+## Admission performance
+
+Software CI checks that an unrelated exit can enter staging while a manual inspection holds a reservation and SQLite is write-locked. Under concurrent HTTP load, both queues must drain and the database must contain exactly 50 automatic exits plus every successful manual inspection.
+
+The hardware workflow and local `--with-gpu` profile also enforce the timing limits. Every automatic exit must finish within 33.33 ms including the file and directory syncs. The separate SQLite contention test requires admission in under 5 ms. The 1 ms p95 and p99 limits apply to the work outside journal I/O, including lock waits, serialization and queueing. The benchmark prints both sets of percentiles. The `aavin_admission_write_seconds_total` counter measures cumulative successful journal write time. Review the `admission` workflow step and the local `storage_admission` result before rollout.
+
+## Recovery and recording
+
+- Stop capture and let the writer drain before backups or cutovers. Acknowledged exits first occupy synced files in `admission/` under the data directory. Budget space for 32 raw frames plus headers and measure fsync latency on deployment storage. Leave unfinished files in place for startup recovery. Preserve `unresolved_exits.jsonl` and all databases together. Resume an interrupted restore using the backup tool’s `recover-swap` command before restarting.
+- If both emergency writes fail, stop the conveyor and reconcile from independent records. Invalid fallback bytes are retained in `fallback_evidence_v1` in the pending database. Check quarantine before resuming. Keep the companion `audit_counts_v1.db` with each `audit_log.csv` for offline optical and compensation data. Database reconciliation can rebuild the index. Older CSV-only history may lack these fields.
+- Recorder and watcher messages go to stdout and stderr. Configure retention in the service journal. Treat a failed watcher, a failed EOS confirmation or a timeout as an operator alert. Preserve the final fragment for review.
 
 ## Skipped Tests & Exception Policy
 
-- Only the five hardware-dependent Rust tests explicitly skipped in
-  `.github/workflows/ci.yml` may be skipped in CPU-only CI, and **only** because
-  they are executed by `.github/workflows/gpu-hardware-tests.yml`.
+- Only the three hardware-dependent `aavin-video` tests explicitly skipped in
+  `.github/workflows/ci.yml` and the separate hardware-only integration targets
+  (`aavin-infer` `kernel_parity` + `gpu_hardware_tests`) may be deferred from CPU-only CI,
+  and **only** because they are executed strictly (with no silent skips) by
+  `.github/workflows/gpu-hardware-tests.yml`.
 - Any other temporary test skip or dependency advisory waiver (such as
   `CVE-2026-137940` in `.github/workflows/security.yml`) must include:
   - Scope and affected component

@@ -1,8 +1,8 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::iter::FromIterator;
 use std::ops::{Deref, DerefMut};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 use aavin_core::{BgrImage, PACKET_VARIANT_IDS, expected_crate_pkts, resolve_crate_capacity};
@@ -297,8 +297,10 @@ impl CountBucket {
                     conf_sum: obs.conf_sum,
                     seq,
                 };
-                if let Some((_, existing)) =
-                    self.extra_best_obs.iter_mut().find(|(i, _)| *i == extra_idx)
+                if let Some((_, existing)) = self
+                    .extra_best_obs
+                    .iter_mut()
+                    .find(|(i, _)| *i == extra_idx)
                 {
                     if cand.is_better_or_equal(existing) {
                         *existing = cand;
@@ -449,9 +451,7 @@ impl BucketTable {
             .best_obs_by_variant
             .iter()
             .any(|slot| slot.is_some_and(|e| e.seq == evicted_seq))
-            || bucket
-                .best_obs_zero
-                .is_some_and(|e| e.seq == evicted_seq)
+            || bucket.best_obs_zero.is_some_and(|e| e.seq == evicted_seq)
             || bucket
                 .extra_best_obs
                 .iter()
@@ -911,7 +911,12 @@ impl CrateAccuracyRegulator {
 
     /// Preserve bounded logged occupancy across live camera stalls/reconnects while
     /// discarding transient unlogged tracks and keeping monotonic track IDs.
-    pub fn on_camera_reconnect_or_stall(&mut self, img_w: usize, img_h: usize, belt_direction: &str) {
+    pub fn on_camera_reconnect_or_stall(
+        &mut self,
+        img_w: usize,
+        img_h: usize,
+        belt_direction: &str,
+    ) {
         let now = Instant::now();
         let mut to_archive = Vec::new();
         for tr in self.tracks.values() {
@@ -1104,7 +1109,8 @@ impl CrateAccuracyRegulator {
                 error_correction,
             )
         } else {
-            let temp_acc = RoiConsensusAccumulator::from_observations(&track.roi_observations, axis);
+            let temp_acc =
+                RoiConsensusAccumulator::from_observations(&track.roi_observations, axis);
             Self::evaluate_consensus_from_acc(
                 &temp_acc,
                 &track.roi_observations,
@@ -1131,10 +1137,21 @@ impl CrateAccuracyRegulator {
         };
 
         let n_obs = target_table.total_obs;
-        let min_sustain = if n_obs >= 5 { 3 } else if n_obs >= 2 { 2 } else { 1 };
+        let min_sustain = if n_obs >= 5 {
+            3
+        } else if n_obs >= 2 {
+            2
+        } else {
+            1
+        };
 
         let min_raw = target_table.buckets.keys().next().copied().unwrap_or(0);
-        let max_raw = target_table.buckets.keys().next_back().copied().unwrap_or(0);
+        let max_raw = target_table
+            .buckets
+            .keys()
+            .next_back()
+            .copied()
+            .unwrap_or(0);
 
         let clean_min_threshold: Option<f64> = if max_raw >= 16 {
             let upper_cut = max_raw as f64 * 0.65;
@@ -1149,10 +1166,7 @@ impl CrateAccuracyRegulator {
                     median_from_upper_buckets(&target_table.buckets, upper_cut, upper_len);
                 let low_cut = 0.55 * upper_med;
                 if (min_raw as f64) < low_cut
-                    && target_table
-                        .buckets
-                        .keys()
-                        .any(|&c| (c as f64) >= low_cut)
+                    && target_table.buckets.keys().any(|&c| (c as f64) >= low_cut)
                 {
                     Some(low_cut)
                 } else {
@@ -1165,9 +1179,8 @@ impl CrateAccuracyRegulator {
             None
         };
 
-        let is_clean_bucket = |cnt: i64| -> bool {
-            clean_min_threshold.is_none_or(|cut| (cnt as f64) >= cut)
-        };
+        let is_clean_bucket =
+            |cnt: i64| -> bool { clean_min_threshold.is_none_or(|cut| (cnt as f64) >= cut) };
 
         let n_clean: usize = if clean_min_threshold.is_none() {
             n_obs
@@ -1272,8 +1285,7 @@ impl CrateAccuracyRegulator {
                 }
                 for &(extra_idx, present, w) in &b.extra_weighted {
                     if present > 0 {
-                        if let Some((_, sum)) =
-                            extra_sums.iter_mut().find(|(i, _)| *i == extra_idx)
+                        if let Some((_, sum)) = extra_sums.iter_mut().find(|(i, _)| *i == extra_idx)
                         {
                             *sum += w;
                         } else {
@@ -1289,9 +1301,9 @@ impl CrateAccuracyRegulator {
                     let name = PACKET_VARIANT_IDS[idx];
                     let w = known_sums[idx];
                     total_weight += w;
-                    if best.is_none_or(|(bn, bw)| {
-                        w.total_cmp(&bw).then_with(|| name.cmp(bn)).is_gt()
-                    }) {
+                    if best
+                        .is_none_or(|(bn, bw)| w.total_cmp(&bw).then_with(|| name.cmp(bn)).is_gt())
+                    {
                         best = Some((name, w));
                     }
                 }
@@ -1299,9 +1311,7 @@ impl CrateAccuracyRegulator {
             for (extra_idx, w) in extra_sums {
                 let name = acc.extra_variants[extra_idx].as_str();
                 total_weight += w;
-                if best.is_none_or(|(bn, bw)| {
-                    w.total_cmp(&bw).then_with(|| name.cmp(bn)).is_gt()
-                }) {
+                if best.is_none_or(|(bn, bw)| w.total_cmp(&bw).then_with(|| name.cmp(bn)).is_gt()) {
                     best = Some((name, w));
                 }
             }
@@ -1482,12 +1492,15 @@ impl CrateAccuracyRegulator {
         }
     }
 
-    pub fn is_track_qualified_for_exit(&self, track: &CrateTrackRecord, min_clean_frames: i64) -> bool {
+    pub fn is_track_qualified_for_exit(
+        &self,
+        track: &CrateTrackRecord,
+        min_clean_frames: i64,
+    ) -> bool {
         !track.is_logged
             && (track.entered_center_gate || track.is_passed_locked)
             && (track.is_passed_locked
-                || (track.is_stable_locked
-                    && track.max_consecutive_roi_frames >= min_clean_frames))
+                || (track.is_stable_locked && track.max_consecutive_roi_frames >= min_clean_frames))
             && track.locked_result.is_some()
     }
 
@@ -1578,13 +1591,21 @@ impl CrateAccuracyRegulator {
             center: [track.center.0, track.center.1],
             crate_height: (track.bbox[3] - track.bbox[1]).max(1) as f64,
             frames_in_roi: track.frames_in_roi,
-            dominant_id: lr.map(|l| l.dominant_id.clone()).unwrap_or_else(|| "blue_500".to_string()),
-            raw_optical_packets: lr.map(|l| l.raw_optical_packets).unwrap_or(track.raw_optical_packets),
+            dominant_id: lr
+                .map(|l| l.dominant_id.clone())
+                .unwrap_or_else(|| "blue_500".to_string()),
+            raw_optical_packets: lr
+                .map(|l| l.raw_optical_packets)
+                .unwrap_or(track.raw_optical_packets),
             temporal_smoothed_packets: lr
                 .map(|l| l.temporal_smoothed_packets)
                 .unwrap_or(track.temporal_smoothed_packets),
-            verified_packets: lr.map(|l| l.verified_packets).unwrap_or(track.verified_packets),
-            expected_packets: lr.map(|l| l.expected_packets).unwrap_or(track.expected_packets),
+            verified_packets: lr
+                .map(|l| l.verified_packets)
+                .unwrap_or(track.verified_packets),
+            expected_packets: lr
+                .map(|l| l.expected_packets)
+                .unwrap_or(track.expected_packets),
             is_compensated: lr.map(|l| l.is_compensated).unwrap_or(track.is_compensated),
             compensation_type: lr
                 .map(|l| l.compensation_type.clone())
@@ -1755,11 +1776,7 @@ impl CrateAccuracyRegulator {
         let fw = img_w.max(1) as f64;
         let fh = img_h.max(1) as f64;
         let aspect = bw / bh;
-        if !(0.50..=1.75).contains(&aspect)
-            || bw < 0.22 * fw
-            || bw > 0.58 * fw
-            || bh > 0.68 * fh
-        {
+        if !(0.50..=1.75).contains(&aspect) || bw < 0.22 * fw || bw > 0.58 * fw || bh > 0.68 * fh {
             return false;
         }
 
@@ -1793,8 +1810,10 @@ impl CrateAccuracyRegulator {
         let xb = a[2].min(b[2]) as i64;
         let yb = a[3].min(b[3]) as i64;
         let inter = (xb - xa).max(0) * (yb - ya).max(0);
-        let area_a = ((a[2] as i64 - a[0] as i64).max(0) * (a[3] as i64 - a[1] as i64).max(0)).max(1);
-        let area_b = ((b[2] as i64 - b[0] as i64).max(0) * (b[3] as i64 - b[1] as i64).max(0)).max(1);
+        let area_a =
+            ((a[2] as i64 - a[0] as i64).max(0) * (a[3] as i64 - a[1] as i64).max(0)).max(1);
+        let area_b =
+            ((b[2] as i64 - b[0] as i64).max(0) * (b[3] as i64 - b[1] as i64).max(0)).max(1);
         let union = (area_a + area_b - inter).max(1);
         inter as f64 / union as f64
     }
@@ -1881,7 +1900,8 @@ impl CrateAccuracyRegulator {
                     let pred_cx = (pred_box[0] as f64 + pred_box[2] as f64) * 0.5;
                     let pred_cy = (pred_box[1] as f64 + pred_box[3] as f64) * 0.5;
 
-                    let iou = Self::compute_iou(c_box, pred_box).max(Self::compute_iou(c_box, tr_bbox));
+                    let iou =
+                        Self::compute_iou(c_box, pred_box).max(Self::compute_iou(c_box, tr_bbox));
                     let dist = (cx - pred_cx).hypot(cy - pred_cy);
                     let norm_dist = dist / c_diag;
                     if iou.is_finite()
@@ -1969,7 +1989,10 @@ impl CrateAccuracyRegulator {
                                 }
                                 .to_string();
                             } else if self.motion_axis == "horizontal" {
-                                if self.axis_votes.len() >= 25 && mean_vy >= mean_vx * 2.2 && mean_vy >= 2.5 {
+                                if self.axis_votes.len() >= 25
+                                    && mean_vy >= mean_vx * 2.2
+                                    && mean_vy >= 2.5
+                                {
                                     self.motion_axis = "vertical".to_string();
                                 }
                             } else if self.motion_axis == "vertical"
@@ -1998,8 +2021,9 @@ impl CrateAccuracyRegulator {
                     self.logged_occupancy.retain(|occ| {
                         let overlaps = Self::compute_iou(c_box, occ.bbox) >= 0.30
                             || (cx - occ.center.0).hypot(cy - occ.center.1) <= 0.35 * diag_c;
-                        let distinct_origin =
-                            (entry_c.0 - occ.center.0).hypot(entry_c.1 - occ.center.1) >= 0.45 * diag_c;
+                        let distinct_origin = (entry_c.0 - occ.center.0)
+                            .hypot(entry_c.1 - occ.center.1)
+                            >= 0.45 * diag_c;
                         !(overlaps && distinct_origin)
                     });
                 }
@@ -2026,23 +2050,12 @@ impl CrateAccuracyRegulator {
             };
 
             let roi_box = cr.raw_bbox;
-            let (in_roi, is_clipped) = self.is_crate_in_roi(
-                roi_box,
-                img_w,
-                img_h,
-                cr.is_explicit_box,
-                roi_margin,
-            );
+            let (in_roi, is_clipped) =
+                self.is_crate_in_roi(roi_box, img_w, img_h, cr.is_explicit_box, roi_margin);
 
             let raw_pkt_count = cr.total_optical_packets;
-            let in_center_band_for_crate = self.is_in_physical_center_band(
-                cx,
-                cy,
-                roi_box,
-                cr.is_explicit_box,
-                img_w,
-                img_h,
-            );
+            let in_center_band_for_crate =
+                self.is_in_physical_center_band(cx, cy, roi_box, cr.is_explicit_box, img_w, img_h);
 
             // Pre-compute consensus if needed (borrow checker separation).
             // Once pass-locked with a locked_result, skip redundant weighted_variant clones.
@@ -2083,8 +2096,11 @@ impl CrateAccuracyRegulator {
                             cy_norm: cy / (img_h.max(1) as f64),
                             conf_sum,
                         };
-                        tr.consensus_acc
-                            .push_observation(&mut tr.roi_observations, obs, current_axis);
+                        tr.consensus_acc.push_observation(
+                            &mut tr.roi_observations,
+                            obs,
+                            current_axis,
+                        );
                     }
 
                     let bw_c = (roi_box[2] - roi_box[0]).max(1) as f64;
@@ -2230,7 +2246,8 @@ impl CrateAccuracyRegulator {
                 }
                 tr.regulation_confidence = consensus.regulation_confidence;
                 if tr.compensation_type != consensus.compensation_type {
-                    tr.compensation_type.clone_from(&consensus.compensation_type);
+                    tr.compensation_type
+                        .clone_from(&consensus.compensation_type);
                 }
 
                 let sig_cons = consensus
@@ -2328,14 +2345,20 @@ impl CrateAccuracyRegulator {
                     .map(|(k, _)| k.clone())
                     .unwrap_or_else(|| fallback.to_string());
                 let dom_id = if weighted_lead == "blue_200"
-                    || (cur_b200 >= 3 && cur_total > 0 && (cur_b200 as f64 / cur_total as f64) >= 0.40)
+                    || (cur_b200 >= 3
+                        && cur_total > 0
+                        && (cur_b200 as f64 / cur_total as f64) >= 0.40)
                 {
                     "blue_200".to_string()
                 } else {
                     weighted_lead
                 };
                 let cap = resolve_crate_capacity(&dom_id, raw_pkt_count, false, false);
-                tr.temporal_smoothed_packets = if dom_id == "blue_200" { cap.verified } else { raw_pkt_count };
+                tr.temporal_smoothed_packets = if dom_id == "blue_200" {
+                    cap.verified
+                } else {
+                    raw_pkt_count
+                };
                 tr.verified_packets = cap.verified;
                 tr.expected_packets = cap.expected;
                 tr.is_compensated = cap.is_compensated;
@@ -2367,7 +2390,8 @@ impl CrateAccuracyRegulator {
             cr.is_passed_locked = tr.is_passed_locked;
             cr.velocity = tr.velocity;
 
-            let exiting_with_lock = !tr.in_roi && tr.entered_center_gate && tr.locked_result.is_some();
+            let exiting_with_lock =
+                !tr.in_roi && tr.entered_center_gate && tr.locked_result.is_some();
             cr.in_center_gate =
                 (in_center_band_for_crate && tr.in_roi && tr.consecutive_roi_frames >= 3)
                     || exiting_with_lock;
@@ -2391,8 +2415,10 @@ impl CrateAccuracyRegulator {
                         tr.roi_history.clear();
                         tr.roi_variant_history.clear();
                         tr.roi_observations.clear();
-                        tr.consensus_acc
-                            .clear(MotionAxis::from_str(&self.motion_axis), &tr.roi_observations);
+                        tr.consensus_acc.clear(
+                            MotionAxis::from_str(&self.motion_axis),
+                            &tr.roi_observations,
+                        );
                         tr.locked_result = None;
                         tr.pass_confirm_frames = 0;
                         tr.best_snapshot_frame = None;
@@ -2405,8 +2431,10 @@ impl CrateAccuracyRegulator {
                 if should_delete {
                     let tr = &self.tracks[&tid];
                     if tr.is_logged && !self.has_track_exited_frame(tr, img_w, img_h, "auto") {
-                        let last_seen_step = self.frame_step.saturating_sub(tr.frames_since_seen as u64);
-                        let occ = Self::build_logged_occupancy(tr, last_seen_step, now_instant, false);
+                        let last_seen_step =
+                            self.frame_step.saturating_sub(tr.frames_since_seen as u64);
+                        let occ =
+                            Self::build_logged_occupancy(tr, last_seen_step, now_instant, false);
                         push_bounded(&mut self.logged_occupancy, occ, 32);
                     } else if self.is_track_qualified_for_exit(tr, 6)
                         && self.has_track_exited_frame(tr, img_w, img_h, "auto")
@@ -2493,9 +2521,10 @@ impl CrateAccuracyRegulator {
                 ];
                 let iou_pred = Self::compute_iou(cr.bbox, pred_box);
                 let dist_pred = (cr.center.0 - pred_cx).hypot(cr.center.1 - pred_cy);
-                let forward_dot =
-                    (cr.center.0 - occ.center.0) * occ.velocity.0 + (cr.center.1 - occ.center.1) * occ.velocity.1;
-                (iou_pred >= 0.25 || dist_pred <= 0.45 * diag) && forward_dot >= -0.15 * diag * v_mag
+                let forward_dot = (cr.center.0 - occ.center.0) * occ.velocity.0
+                    + (cr.center.1 - occ.center.1) * occ.velocity.1;
+                (iou_pred >= 0.25 || dist_pred <= 0.45 * diag)
+                    && forward_dot >= -0.15 * diag * v_mag
             } else {
                 false
             };
@@ -2568,15 +2597,25 @@ mod tests {
         reg.tracks.insert(5, stale);
 
         let (locked, hints) = reg.get_locked_and_dom_hints();
-        assert_eq!(locked.len(), 2, "expected only pass-locked and logged tracks in locked skip list");
+        assert_eq!(
+            locked.len(),
+            2,
+            "expected only pass-locked and logged tracks in locked skip list"
+        );
         assert!(locked.contains(&[420, 200, 720, 500]));
         assert!(locked.contains(&[460, 200, 760, 500]));
         assert!(
             !locked.contains(&[440, 200, 740, 500]),
             "un-passed stabilized defect track must remain eligible for Pass-2 occlusion recovery"
         );
-        assert!(!locked.contains(&[400, 200, 700, 500]), "active un-locked track must remain eligible");
-        assert!(!locked.contains(&[480, 200, 780, 500]), "stale track must be omitted");
+        assert!(
+            !locked.contains(&[400, 200, 700, 500]),
+            "active un-locked track must remain eligible"
+        );
+        assert!(
+            !locked.contains(&[480, 200, 780, 500]),
+            "stale track must be omitted"
+        );
 
         // Dominant hints should still be emitted for tracks with locked_result.
         assert_eq!(hints.get(&(570, 350)).map(String::as_str), Some("blue_500"));
@@ -2597,7 +2636,10 @@ mod tests {
             SegmentedCrate {
                 bbox,
                 raw_bbox: bbox,
-                center: ((bbox[0] + bbox[2]) as f64 * 0.5, (bbox[1] + bbox[3]) as f64 * 0.5),
+                center: (
+                    (bbox[0] + bbox[2]) as f64 * 0.5,
+                    (bbox[1] + bbox[3]) as f64 * 0.5,
+                ),
                 is_explicit_box: true,
                 dominant_id: "blue_500".to_string(),
                 variant_counts,
@@ -2642,9 +2684,18 @@ mod tests {
         let mut crates = vec![make_defect_crate(460)];
         reg.update_and_regulate(&mut crates, 1280, 720, "horizontal", 0.20, true);
         let (locked, hints) = reg.get_locked_and_dom_hints();
-        assert!(reg.tracks[&1].is_stable_locked, "frame 6: defect track must lock consensus");
-        assert!(locked.is_empty(), "frame 6: un-passed defect track must stay eligible for Pass-2 recovery");
+        assert!(
+            reg.tracks[&1].is_stable_locked,
+            "frame 6: defect track must lock consensus"
+        );
+        assert!(
+            locked.is_empty(),
+            "frame 6: un-passed defect track must stay eligible for Pass-2 recovery"
+        );
         assert_eq!(hints.values().next().map(String::as_str), Some("blue_500"));
-        assert!(!crates[0].is_passed_locked, "defect track should not be pass-locked");
+        assert!(
+            !crates[0].is_passed_locked,
+            "defect track should not be pass-locked"
+        );
     }
 }

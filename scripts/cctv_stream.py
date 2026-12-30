@@ -51,8 +51,16 @@ _GST_DIAGNOSTICS_LOCK = threading.Lock()
 def record_gst_diagnostic(line: str) -> None:
     """Record a timestamped GStreamer stderr/diagnostic line."""
     clean_line = line.strip()
-    if "rtsp://" in clean_line.lower() or "rtsps://" in clean_line.lower():
+    lower = clean_line.lower()
+    if "rtsp://" in lower or "rtsps://" in lower:
         clean_line = "[RTSP source details redacted]"
+    elif "http://" in lower or "https://" in lower:
+        clean_line = re.sub(
+            r"https?://[^\s]+",
+            lambda m: mask_rtsp_url(m.group(0)),
+            clean_line,
+            flags=re.IGNORECASE,
+        )
     if clean_line:
         ts = time.strftime("%H:%M:%S")
         with _GST_DIAGNOSTICS_LOCK:
@@ -95,8 +103,8 @@ def check_gstreamer_capabilities(force_refresh: bool = False) -> Dict[str, bool]
 
 
 def mask_rtsp_url(url: str) -> str:
-    """Mask password from RTSP URL for safe telemetry display and logging."""
-    if url and url.lower().startswith(("rtsp://", "rtsps://")):
+    """Mask credentials, query strings, and fragments from stream URLs for safe logging."""
+    if url and url.lower().startswith(("rtsp://", "rtsps://", "http://", "https://")):
         url = re.split(r"[?#]", url, maxsplit=1)[0]
     if not url or "://" not in url or "@" not in url.split("://", 1)[1]:
         return url

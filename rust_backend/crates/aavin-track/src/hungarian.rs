@@ -40,7 +40,11 @@ pub fn try_linear_sum_assignment_with_scratch(
     }
 
     let transposed = rows > cols;
-    let (n, m) = if transposed { (cols, rows) } else { (rows, cols) };
+    let (n, m) = if transposed {
+        (cols, rows)
+    } else {
+        (rows, cols)
+    };
 
     // 1-indexed Kuhn-Munkres with n <= m reusing workspace buffers.
     ws.u.clear();
@@ -64,7 +68,11 @@ pub fn try_linear_sum_assignment_with_scratch(
     let used = &mut ws.used;
 
     let cost_at = |r1: usize, c1: usize| -> f64 {
-        let (rr, cc) = if transposed { (c1 - 1, r1 - 1) } else { (r1 - 1, c1 - 1) };
+        let (rr, cc) = if transposed {
+            (c1 - 1, r1 - 1)
+        } else {
+            (r1 - 1, c1 - 1)
+        };
         costs[rr * cols + cc]
     };
 

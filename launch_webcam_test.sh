@@ -9,7 +9,6 @@ set -e
 CYAN='\033[0;36m'
 GREEN='\033[0;32m'
 YELLOW='\033[1;33m'
-RED='\033[0;31m'
 BOLD='\033[1m'
 NC='\033[0m'
 
@@ -22,16 +21,10 @@ echo "       AAVIN MILK PACKET & CRATE INSPECTION — LIVE WEBCAM / VIDEO TEST  
 echo "==============================================================================="
 echo -e "${NC}"
 
-# Find Python in .venv_linux or .venv
-PYTHON_BIN=""
-if [ -f "$SCRIPT_DIR/.venv_linux/bin/python" ]; then
-    PYTHON_BIN="$SCRIPT_DIR/.venv_linux/bin/python"
-    VENV_DIR="$SCRIPT_DIR/.venv_linux"
-elif [ -f "$SCRIPT_DIR/.venv/bin/python" ]; then
-    PYTHON_BIN="$SCRIPT_DIR/.venv/bin/python"
-    VENV_DIR="$SCRIPT_DIR/.venv"
-else
-    echo -e "${RED}[ERROR] Python virtual environment not found! Run ./install_dependencies.sh first.${NC}"
+VENV_DIR="$SCRIPT_DIR/.venv_desktop"
+PYTHON_BIN="$VENV_DIR/bin/python"
+if [[ ! -x "$PYTHON_BIN" ]]; then
+    echo "Install the preview environment with AAVIN_OPENCV_PROFILE=desktop ./install_dependencies.sh" >&2
     exit 1
 fi
 

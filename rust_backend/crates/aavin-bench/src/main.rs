@@ -10,16 +10,14 @@ use aavin_infer::{
     RefineOptions, refine_small_crates_bgr, refine_small_crates_bgr_with_upload,
     refine_small_crates_nv12, resolve_refine_motion_axis,
 };
-use aavin_track::{
-    ConveyorMotionDetector, CrateAccuracyRegulator, Detections,
-};
+use aavin_track::{ConveyorMotionDetector, CrateAccuracyRegulator, Detections};
+use aavin_video::MappedCudaNv12;
 use anyhow::{Context, Result, bail};
 use gstreamer as gst;
 use gstreamer::prelude::*;
 use gstreamer_app as gst_app;
 use gstreamer_video as gst_video;
 use serde::{Deserialize, Serialize};
-use aavin_video::MappedCudaNv12;
 
 #[derive(Deserialize)]
 struct ReplayOracle {
@@ -89,7 +87,12 @@ fn percentile(vals: &mut [f64], p: f64) -> f64 {
     vals[idx.min(vals.len() - 1)]
 }
 
-fn read_frames_ffmpeg(video: &Path, width: usize, height: usize, max_frames: usize) -> Result<Vec<BgrImage>> {
+fn read_frames_ffmpeg(
+    video: &Path,
+    width: usize,
+    height: usize,
+    max_frames: usize,
+) -> Result<Vec<BgrImage>> {
     let mut child = Command::new("ffmpeg")
         .args([
             "-v",
@@ -126,7 +129,11 @@ fn read_frames_ffmpeg(video: &Path, width: usize, height: usize, max_frames: usi
         }
     }
     anyhow::ensure!(child.wait()?.success(), "ffmpeg failed");
-    anyhow::ensure!(frames.len() == max_frames, "truncated clip: decoded {} of {max_frames}", frames.len());
+    anyhow::ensure!(
+        frames.len() == max_frames,
+        "truncated clip: decoded {} of {max_frames}",
+        frames.len()
+    );
     Ok(frames)
 }
 
@@ -185,6 +192,7 @@ struct BenchCli {
     trt_cache: Option<PathBuf>,
     dyn_pass2_onnx: Option<PathBuf>,
     dyn_pass2_cache: Option<PathBuf>,
+    json_report: Option<PathBuf>,
     clip_overrides: BTreeMap<String, PathBuf>,
 }
 
@@ -196,12 +204,14 @@ impl BenchCli {
             strict_raw: false,
             warmup_frames: 5,
             batched_tta_override: None,
-            axis_override: std::env::var("AAVIN_CONVEYOR_AXIS").unwrap_or_else(|_| "auto".to_string()),
+            axis_override: std::env::var("AAVIN_CONVEYOR_AXIS")
+                .unwrap_or_else(|_| "auto".to_string()),
             ort_lib: None,
             onnx: None,
             trt_cache: None,
             dyn_pass2_onnx: None,
             dyn_pass2_cache: None,
+            json_report: None,
             clip_overrides: BTreeMap::new(),
         };
         let mut mode_set = false;
@@ -216,37 +226,62 @@ impl BenchCli {
                 "--batched-tta" => cli.batched_tta_override = Some(true),
                 "--no-batched-tta" => cli.batched_tta_override = Some(false),
                 "--warmup-frames" => {
-                    let val = args.get(i + 1).context("missing value for --warmup-frames")?;
+                    let val = args
+                        .get(i + 1)
+                        .context("missing value for --warmup-frames")?;
                     cli.warmup_frames = val.parse().context("invalid --warmup-frames")?;
                     i += 1;
                 }
                 "--axis" => {
-                    cli.axis_override = args.get(i + 1).context("missing value for --axis")?.clone();
+                    cli.axis_override =
+                        args.get(i + 1).context("missing value for --axis")?.clone();
                     i += 1;
                 }
                 "--ort-lib" => {
-                    cli.ort_lib = Some(PathBuf::from(args.get(i + 1).context("missing value for --ort-lib")?));
+                    cli.ort_lib = Some(PathBuf::from(
+                        args.get(i + 1).context("missing value for --ort-lib")?,
+                    ));
                     i += 1;
                 }
                 "--onnx" => {
-                    cli.onnx = Some(PathBuf::from(args.get(i + 1).context("missing value for --onnx")?));
+                    cli.onnx = Some(PathBuf::from(
+                        args.get(i + 1).context("missing value for --onnx")?,
+                    ));
                     i += 1;
                 }
                 "--trt-cache" => {
-                    cli.trt_cache = Some(PathBuf::from(args.get(i + 1).context("missing value for --trt-cache")?));
+                    cli.trt_cache = Some(PathBuf::from(
+                        args.get(i + 1).context("missing value for --trt-cache")?,
+                    ));
                     i += 1;
                 }
                 "--dyn-pass2-onnx" => {
-                    cli.dyn_pass2_onnx = Some(PathBuf::from(args.get(i + 1).context("missing value for --dyn-pass2-onnx")?));
+                    cli.dyn_pass2_onnx = Some(PathBuf::from(
+                        args.get(i + 1)
+                            .context("missing value for --dyn-pass2-onnx")?,
+                    ));
                     i += 1;
                 }
                 "--dyn-pass2-cache" => {
-                    cli.dyn_pass2_cache = Some(PathBuf::from(args.get(i + 1).context("missing value for --dyn-pass2-cache")?));
+                    cli.dyn_pass2_cache = Some(PathBuf::from(
+                        args.get(i + 1)
+                            .context("missing value for --dyn-pass2-cache")?,
+                    ));
+                    i += 1;
+                }
+                "--json-report" => {
+                    cli.json_report = Some(PathBuf::from(
+                        args.get(i + 1).context("missing value for --json-report")?,
+                    ));
                     i += 1;
                 }
                 "--clip-path" => {
-                    let spec = args.get(i + 1).context("missing value for --clip-path (<name>=<path>)")?;
-                    let (k, v) = spec.split_once('=').context("--clip-path expects <name>=<path>")?;
+                    let spec = args
+                        .get(i + 1)
+                        .context("missing value for --clip-path (<name>=<path>)")?;
+                    let (k, v) = spec
+                        .split_once('=')
+                        .context("--clip-path expects <name>=<path>")?;
                     cli.clip_overrides.insert(k.to_string(), PathBuf::from(v));
                     i += 1;
                 }
@@ -274,7 +309,11 @@ fn verify_optional_sha256(path: &Path, env_var: &str) -> Result<()> {
         .arg(path)
         .output()
         .with_context(|| format!("run sha256sum on {}", path.display()))?;
-    anyhow::ensure!(out.status.success(), "sha256sum failed on {}", path.display());
+    anyhow::ensure!(
+        out.status.success(),
+        "sha256sum failed on {}",
+        path.display()
+    );
     let actual = String::from_utf8_lossy(&out.stdout)
         .split_whitespace()
         .next()
@@ -306,7 +345,10 @@ fn resolve_clip_video_path(
     }
     candidates.push(root.join(video_rel));
     if let Some(fname) = Path::new(video_rel).file_name() {
-        candidates.push(root.join("recordings/session_2026-12-15_17-09-14").join(fname));
+        candidates.push(
+            root.join("recordings/session_2026-12-15_17-09-14")
+                .join(fname),
+        );
     }
     for cand in &candidates {
         if cand.is_file() {
@@ -339,10 +381,105 @@ fn outcomes_match_verified(got: &Outcome, exp: &Outcome) -> bool {
         && got.active_is_scanning == exp.active_is_scanning
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 struct ClipGate {
+    name: String,
+    frames_total: usize,
+    dom_match: usize,
+    verified_match: usize,
+    raw_exact_match: usize,
+    dropped: usize,
+    logged_match: bool,
     strict_ok: bool,
     raw_exact: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct BenchReport {
+    status: String,
+    error: Option<String>,
+    mode: String,
+    strict: bool,
+    strict_raw: bool,
+    requested_batched_tta: Option<bool>,
+    actual_batched_tta: Option<bool>,
+    provider: Option<String>,
+    ort_lib: String,
+    onnx: String,
+    onnx_sha256: Option<String>,
+    dyn_pass2_onnx_sha256: Option<String>,
+    dyn_pass2_onnx: Option<String>,
+    strict_ok: bool,
+    raw_exact: bool,
+    clips: Vec<ClipGate>,
+}
+
+fn validate_requested_tta_config(
+    batched_tta_override: Option<bool>,
+    dyn_pass2_onnx: Option<&Path>,
+) -> Result<()> {
+    if batched_tta_override == Some(true) {
+        let Some(path) = dyn_pass2_onnx else {
+            bail!("--batched-tta requested, but no dynamic Pass-2 ONNX model path is configured");
+        };
+        if !path.is_file() {
+            bail!(
+                "--batched-tta requested, but dynamic Pass-2 ONNX model does not exist at {}",
+                path.display()
+            );
+        }
+    }
+    Ok(())
+}
+
+fn validate_requested_tta_mode(
+    batched_tta_override: Option<bool>,
+    actual_batched_tta: bool,
+    dyn_pass2_onnx: Option<&Path>,
+) -> Result<()> {
+    validate_requested_tta_config(batched_tta_override, dyn_pass2_onnx)?;
+    match batched_tta_override {
+        Some(true) if !actual_batched_tta => {
+            let disp = dyn_pass2_onnx
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| "<unset>".to_string());
+            bail!(
+                "--batched-tta requested, but InferenceEngine fell back to sequential inference (unusable dynamic Pass-2 ONNX at {disp})"
+            );
+        }
+        Some(false) if actual_batched_tta => {
+            bail!("--no-batched-tta requested, but InferenceEngine enabled batched TTA");
+        }
+        _ => Ok(()),
+    }
+}
+
+fn evaluate_clip_gate(
+    name: &str,
+    frames_total: usize,
+    dom_match: usize,
+    verified_match: usize,
+    raw_exact_match: usize,
+    dropped: usize,
+    logged_match: bool,
+) -> ClipGate {
+    let strict_ok = logged_match
+        && frames_total > 0
+        && dom_match == frames_total
+        && verified_match == frames_total
+        && dropped == 0;
+    let raw_exact = frames_total > 0 && raw_exact_match == frames_total;
+    ClipGate {
+        name: name.to_string(),
+        frames_total,
+        dom_match,
+        verified_match,
+        raw_exact_match,
+        dropped,
+        logged_match,
+        strict_ok,
+        raw_exact,
+    }
 }
 
 fn downscale_bgr_area(src: &BgrImage, dst_w: usize, dst_h: usize) -> BgrImage {
@@ -429,7 +566,11 @@ fn step_pipeline_with_gray_slice(
     let outcome = if let Some(active) = active_idx.map(|idx| &crates[idx]) {
         let ev = evaluate_crate_fields(
             &active.variant_counts,
-            if active.dominant_id.is_empty() { None } else { Some(&active.dominant_id) },
+            if active.dominant_id.is_empty() {
+                None
+            } else {
+                Some(&active.dominant_id)
+            },
             active.verified_packets,
             active.expected_packets,
             active.is_compensated,
@@ -507,12 +648,17 @@ fn step_pipeline(
 }
 
 fn validate_clip(clip: &ClipOracle) -> Result<()> {
-    anyhow::ensure!(clip.frames_count > 0 && clip.frames_count == clip.frames.len(), "invalid frame count");
+    anyhow::ensure!(
+        clip.frames_count > 0 && clip.frames_count == clip.frames.len(),
+        "invalid frame count"
+    );
     for (idx, frame) in clip.frames.iter().enumerate() {
         anyhow::ensure!(frame.frame_idx == idx, "out of sequence at frame {idx}");
         for dets in [&frame.pass1, &frame.pass2] {
-            anyhow::ensure!(dets.classes.len() == dets.boxes.len() && dets.scores.len() == dets.boxes.len(),
-                            "invalid detection lengths at frame {idx}");
+            anyhow::ensure!(
+                dets.classes.len() == dets.boxes.len() && dets.scores.len() == dets.boxes.len(),
+                "invalid detection lengths at frame {idx}"
+            );
         }
     }
     Ok(())
@@ -541,18 +687,34 @@ fn run_oracle_clip(
     let mut outcomes_exact = 0usize;
     let mut logged_det = Vec::new();
     for (i, frame_raw) in raw_frames.iter().enumerate() {
-        let norm = if vw > 1280 { downscale_bgr_area(frame_raw, 1280, 720) } else { frame_raw.clone() };
+        let norm = if vw > 1280 {
+            downscale_bgr_area(frame_raw, 1280, 720)
+        } else {
+            frame_raw.clone()
+        };
         let fo = &clip.frames[i];
         let p2 = Detections {
             boxes: fo.pass2.boxes.clone(),
             scores: fo.pass2.scores.clone(),
             classes: fo.pass2.classes.clone(),
         };
-        let (out, l) = step_pipeline(&mut reg_det, &mut mot_det, &p2, norm.width, norm.height, clip.fps, Some(&norm), None);
+        let (out, l) = step_pipeline(
+            &mut reg_det,
+            &mut mot_det,
+            &p2,
+            norm.width,
+            norm.height,
+            clip.fps,
+            Some(&norm),
+            None,
+        );
         if out == fo.outcome {
             outcomes_exact += 1;
         } else if outcomes_exact == i {
-            println!("  [oracle-det diff frame {i}]: got={out:?} exp={:?}", fo.outcome);
+            println!(
+                "  [oracle-det diff frame {i}]: got={out:?} exp={:?}",
+                fo.outcome
+            );
         }
         logged_det.extend(l);
     }
@@ -564,15 +726,29 @@ fn run_oracle_clip(
         clip.logged_crates.len()
     );
 
-    anyhow::ensure!(outcomes_exact == clip.frames_count && logged_det == clip.logged_crates,
-                    "{name}: recorded detection replay changed, logs={logged_det:?}");
+    anyhow::ensure!(
+        outcomes_exact == clip.frames_count && logged_det == clip.logged_crates,
+        "{name}: recorded detection replay changed, logs={logged_det:?}"
+    );
     let Some(engine) = engine else {
-        return Ok(ClipGate { strict_ok: true, raw_exact: true });
+        return Ok(evaluate_clip_gate(
+            name,
+            raw_frames.len(),
+            raw_frames.len(),
+            raw_frames.len(),
+            outcomes_exact,
+            0,
+            true,
+        ));
     };
 
     // Warm up inference / CUDA kernels cleanly on frame 0 before timing.
     if let Some(first_raw) = raw_frames.first() {
-        let first_norm = if vw > 1280 { downscale_bgr_area(first_raw, 1280, 720) } else { first_raw.clone() };
+        let first_norm = if vw > 1280 {
+            downscale_bgr_area(first_raw, 1280, 720)
+        } else {
+            first_raw.clone()
+        };
         let first_hq = if vw > 1280 { Some(first_raw) } else { None };
         let is_cctv = name == "cctv_5mp_mkv";
         for _ in 0..cli.warmup_frames {
@@ -620,7 +796,11 @@ fn run_oracle_clip(
     let t_wall = Instant::now();
 
     for (i, frame_raw) in raw_frames.iter().enumerate() {
-        let norm = if vw > 1280 { downscale_bgr_area(frame_raw, 1280, 720) } else { frame_raw.clone() };
+        let norm = if vw > 1280 {
+            downscale_bgr_area(frame_raw, 1280, 720)
+        } else {
+            frame_raw.clone()
+        };
         let hq = if vw > 1280 { Some(frame_raw) } else { None };
         let fo = &clip.frames[i];
 
@@ -646,13 +826,26 @@ fn run_oracle_clip(
                 allow_tta: i % 2 == 0,
                 disable_refine: false,
                 roi_margin: 0.20,
-                motion_axis: resolve_refine_motion_axis(&cli.axis_override, is_cctv, &reg.motion_axis),
+                motion_axis: resolve_refine_motion_axis(
+                    &cli.axis_override,
+                    is_cctv,
+                    &reg.motion_axis,
+                ),
             },
         )?;
         let dt_p2 = t1.elapsed().as_secs_f64() * 1000.0;
 
         let t2 = Instant::now();
-        let (out, l) = step_pipeline(&mut reg, &mut mot, &p2, norm.width, norm.height, clip.fps, Some(&norm), None);
+        let (out, l) = step_pipeline(
+            &mut reg,
+            &mut mot,
+            &p2,
+            norm.width,
+            norm.height,
+            clip.fps,
+            Some(&norm),
+            None,
+        );
         let dt_tr = t2.elapsed().as_secs_f64() * 1000.0;
         let dt_all = t0.elapsed().as_secs_f64() * 1000.0;
 
@@ -663,17 +856,27 @@ fn run_oracle_clip(
 
         let (rc1, rp1) = crate_pkt_counts(&p1.classes);
         let (oc1, op1) = crate_pkt_counts(&fo.pass1.classes);
-        if rc1 == oc1 { p1_crate_match += 1; }
+        if rc1 == oc1 {
+            p1_crate_match += 1;
+        }
         p1_pkt_diffs.push((rp1 as isize - op1 as isize).abs());
 
         let (rc2, rp2) = crate_pkt_counts(&p2.classes);
         let (oc2, op2) = crate_pkt_counts(&fo.pass2.classes);
-        if rc2 == oc2 { p2_crate_match += 1; }
+        if rc2 == oc2 {
+            p2_crate_match += 1;
+        }
         p2_pkt_diffs.push((rp2 as isize - op2 as isize).abs());
 
-        if out.dominant_id == fo.outcome.dominant_id { outcome_dom_match += 1; }
-        if outcomes_match_verified(&out, &fo.outcome) { outcome_verified += 1; }
-        if out == fo.outcome { outcome_exact += 1; }
+        if out.dominant_id == fo.outcome.dominant_id {
+            outcome_dom_match += 1;
+        }
+        if outcomes_match_verified(&out, &fo.outcome) {
+            outcome_verified += 1;
+        }
+        if out == fo.outcome {
+            outcome_exact += 1;
+        }
         logged_rt.extend(l);
     }
 
@@ -686,21 +889,36 @@ fn run_oracle_clip(
     println!(
         "  [B] Rust E2E TRT FP16 (warmup={}): P1 crates={p1_crate_match}/{n} pkt_diff(mean={:.2}, max={}) | P2 crates={p2_crate_match}/{n} pkt_diff(mean={:.2}, max={})",
         cli.warmup_frames,
-        mae(&p1_pkt_diffs), mx(&p1_pkt_diffs), mae(&p2_pkt_diffs), mx(&p2_pkt_diffs)
+        mae(&p1_pkt_diffs),
+        mx(&p1_pkt_diffs),
+        mae(&p2_pkt_diffs),
+        mx(&p2_pkt_diffs)
     );
     println!(
         "      outcome dom={outcome_dom_match}/{n} verified={outcome_verified}/{n} raw_exact={outcome_exact}/{n} dropped={dropped} | logged={} (exp {})",
-        logged_rt.len(), clip.logged_crates.len()
+        logged_rt.len(),
+        clip.logged_crates.len()
     );
     if logged_rt != clip.logged_crates {
-        println!("      logged diff: got={logged_rt:?} exp={:?}", clip.logged_crates);
+        println!(
+            "      logged diff: got={logged_rt:?} exp={:?}",
+            clip.logged_crates
+        );
     }
     println!(
         "      latency ms (p50/p95/p99): Pass1={:.2}/{:.2}/{:.2} | Pass2+TTA={:.2}/{:.2}/{:.2} | Track+Flow={:.2}/{:.2}/{:.2} | Total={:.2}/{:.2}/{:.2} (median_fps={:.1}, actual_fps={actual_fps:.1})",
-        percentile(&mut t_p1, 0.50), percentile(&mut t_p1, 0.95), percentile(&mut t_p1, 0.99),
-        percentile(&mut t_p2, 0.50), percentile(&mut t_p2, 0.95), percentile(&mut t_p2, 0.99),
-        percentile(&mut t_track, 0.50), percentile(&mut t_track, 0.95), percentile(&mut t_track, 0.99),
-        percentile(&mut t_tot, 0.50), percentile(&mut t_tot, 0.95), percentile(&mut t_tot, 0.99),
+        percentile(&mut t_p1, 0.50),
+        percentile(&mut t_p1, 0.95),
+        percentile(&mut t_p1, 0.99),
+        percentile(&mut t_p2, 0.50),
+        percentile(&mut t_p2, 0.95),
+        percentile(&mut t_p2, 0.99),
+        percentile(&mut t_track, 0.50),
+        percentile(&mut t_track, 0.95),
+        percentile(&mut t_track, 0.99),
+        percentile(&mut t_tot, 0.50),
+        percentile(&mut t_tot, 0.95),
+        percentile(&mut t_tot, 0.99),
         1000.0 / percentile(&mut t_tot, 0.50).max(0.01),
     );
     let (bgr_calls, bgr_bytes) = engine.bgr_upload_stats();
@@ -709,14 +927,18 @@ fn run_oracle_clip(
         bgr_bytes as f64 / (1024.0 * 1024.0),
         engine.stream_sync_count(),
     );
-    anyhow::ensure!(logged_rt == clip.logged_crates, "{name}: GPU crate log mismatch");
-    let strict_ok = outcome_dom_match == n
-        && dropped == 0
-        && (engine.has_batched_tta() || outcome_verified == n);
-    Ok(ClipGate {
-        strict_ok,
-        raw_exact: outcome_exact == n,
-    })
+    let logged_match = logged_rt == clip.logged_crates;
+    let gate = evaluate_clip_gate(
+        name,
+        n,
+        outcome_dom_match,
+        outcome_verified,
+        outcome_exact,
+        dropped,
+        logged_match,
+    );
+    anyhow::ensure!(logged_match, "{name}: GPU crate log mismatch");
+    Ok(gate)
 }
 
 struct StopOnDrop(gst::Pipeline);
@@ -734,12 +956,15 @@ fn run_nvdec_5mp_bench(
 ) -> Result<ClipGate> {
     validate_clip(clip)?;
     gst::init()?;
-    let video_path = resolve_clip_video_path(root, "cctv_5mp_mkv", &clip.video_rel, &cli.clip_overrides)?;
+    let video_path =
+        resolve_clip_video_path(root, "cctv_5mp_mkv", &clip.video_rel, &cli.clip_overrides)?;
     let pipe_str = "filesrc name=input ! matroskademux ! h265parse ! nvh265dec ! video/x-raw(memory:CUDAMemory),format=NV12 ! appsink name=sink sync=false max-buffers=4 drop=false";
     let pipeline = gst::parse::launch(pipe_str)?
         .downcast::<gst::Pipeline>()
         .map_err(|_| anyhow::anyhow!("not a pipeline"))?;
-    pipeline.by_name("input").context("missing file source")?
+    pipeline
+        .by_name("input")
+        .context("missing file source")?
         .set_property("location", video_path.to_str().context("invalid filename")?);
     let appsink = pipeline
         .by_name("sink")
@@ -785,17 +1010,45 @@ fn run_nvdec_5mp_bench(
         let info = gst_video::VideoInfo::from_caps(caps)?;
         if !warmed && cli.warmup_frames > 0 {
             let mapped = MappedCudaNv12::map(&sample, &info, color)?;
-            let (y_p, ys, uv_p, uvs) = (mapped.y_ptr, mapped.y_stride, mapped.uv_ptr, mapped.uv_stride);
+            let (y_p, ys, uv_p, uvs) = (
+                mapped.y_ptr,
+                mapped.y_stride,
+                mapped.uv_ptr,
+                mapped.uv_stride,
+            );
             let (w, h) = (mapped.width, mapped.height);
             for _ in 0..cli.warmup_frames {
                 let p1_w = engine.predict_nv12_device(
-                    y_p, ys, uv_p, uvs, w, h, 1280, 720, color, 0.40,
-                    Nv12ReadbackOptions { readback_motion_gray: true, readback_work_bgr: false },
+                    y_p,
+                    ys,
+                    uv_p,
+                    uvs,
+                    w,
+                    h,
+                    1280,
+                    720,
+                    color,
+                    0.40,
+                    Nv12ReadbackOptions {
+                        readback_motion_gray: true,
+                        readback_work_bgr: false,
+                    },
                 )?;
                 let _ = engine.take_nv12_motion_gray_into(&mut motion_gray_scratch)?;
                 let _ = refine_small_crates_nv12(
-                    engine, y_p, ys, uv_p, uvs, w as usize, h as usize, 1280, 720, color,
-                    &p1_w, &[], &BTreeMap::new(),
+                    engine,
+                    y_p,
+                    ys,
+                    uv_p,
+                    uvs,
+                    w as usize,
+                    h as usize,
+                    1280,
+                    720,
+                    color,
+                    &p1_w,
+                    &[],
+                    &BTreeMap::new(),
                     RefineOptions {
                         conf_thresh: 0.40,
                         max_crops: 1,
@@ -818,7 +1071,12 @@ fn run_nvdec_5mp_bench(
         let t0 = Instant::now();
         let (p1, p2, has_gray, bgr, dt_p1, dt_p2, did_crop) = {
             let mapped = MappedCudaNv12::map(&sample, &info, color)?;
-            let (y_p, ys, uv_p, uvs) = (mapped.y_ptr, mapped.y_stride, mapped.uv_ptr, mapped.uv_stride);
+            let (y_p, ys, uv_p, uvs) = (
+                mapped.y_ptr,
+                mapped.y_stride,
+                mapped.uv_ptr,
+                mapped.uv_stride,
+            );
             let (w, h) = (mapped.width, mapped.height);
             let p1 = engine.predict_nv12_device(
                 y_p,
@@ -840,18 +1098,22 @@ fn run_nvdec_5mp_bench(
             let has_gray = engine.take_nv12_motion_gray_into(&mut motion_gray_scratch)?;
             anyhow::ensure!(has_gray, "missing piggybacked NV12 motion gray");
             if !p1.is_empty() {
-                engine.enqueue_nv12_work_bgr_readback(
-                    y_p, ys, uv_p, uvs, w, h, 1280, 720, color,
-                )?;
+                engine
+                    .enqueue_nv12_work_bgr_readback(y_p, ys, uv_p, uvs, w, h, 1280, 720, color)?;
             }
 
             let (locked, hints) = reg.get_locked_and_dom_hints();
             let t1 = Instant::now();
             let (p2, did_crop) = refine_small_crates_nv12(
                 engine,
-                y_p, ys, uv_p, uvs,
-                w as usize, h as usize,
-                1280, 720,
+                y_p,
+                ys,
+                uv_p,
+                uvs,
+                w as usize,
+                h as usize,
+                1280,
+                720,
                 color,
                 &p1,
                 &locked,
@@ -864,7 +1126,11 @@ fn run_nvdec_5mp_bench(
                     allow_tta: frame_idx.is_multiple_of(2),
                     disable_refine: false,
                     roi_margin: 0.20,
-                    motion_axis: resolve_refine_motion_axis(&cli.axis_override, true, &reg.motion_axis),
+                    motion_axis: resolve_refine_motion_axis(
+                        &cli.axis_override,
+                        true,
+                        &reg.motion_axis,
+                    ),
                 },
             )?;
             let dt_p2 = t1.elapsed().as_secs_f64() * 1000.0;
@@ -892,16 +1158,26 @@ fn run_nvdec_5mp_bench(
             720,
             clip.fps,
             bgr.as_ref(),
-            if has_gray { Some(motion_gray_scratch.as_slice()) } else { None },
+            if has_gray {
+                Some(motion_gray_scratch.as_slice())
+            } else {
+                None
+            },
         );
-        if out.dominant_id == fo.outcome.dominant_id { dom_match += 1; }
-        if outcomes_match_verified(&out, &fo.outcome) { verified_match += 1; }
+        if out.dominant_id == fo.outcome.dominant_id {
+            dom_match += 1;
+        }
+        if outcomes_match_verified(&out, &fo.outcome) {
+            verified_match += 1;
+        }
         exact += usize::from(out == fo.outcome);
         logged.extend(events);
         let dt_m = t2.elapsed().as_secs_f64() * 1000.0;
         let dt_all = t0.elapsed().as_secs_f64() * 1000.0;
 
-        if did_crop { p2_fired += 1; }
+        if did_crop {
+            p2_fired += 1;
+        }
         t_p1.push(dt_p1);
         t_p2.push(dt_p2);
         t_mot.push(dt_m);
@@ -909,12 +1185,16 @@ fn run_nvdec_5mp_bench(
 
         let (rc1, rp1) = crate_pkt_counts(&p1.classes);
         let (oc1, op1) = crate_pkt_counts(&fo.pass1.classes);
-        if rc1 == oc1 { p1_crate_match += 1; }
+        if rc1 == oc1 {
+            p1_crate_match += 1;
+        }
         p1_pkt_diffs.push((rp1 as isize - op1 as isize).abs());
 
         let (rc2, rp2) = crate_pkt_counts(&p2.classes);
         let (oc2, op2) = crate_pkt_counts(&fo.pass2.classes);
-        if rc2 == oc2 { p2_crate_match += 1; }
+        if rc2 == oc2 {
+            p2_crate_match += 1;
+        }
         p2_pkt_diffs.push((rp2 as isize - op2 as isize).abs());
 
         frame_idx += 1;
@@ -923,10 +1203,15 @@ fn run_nvdec_5mp_bench(
     let wall_secs = t_wall.elapsed().as_secs_f64().max(1e-6);
     pipeline.set_state(gst::State::Null)?;
     let dropped = clip.frames_count.saturating_sub(frame_idx);
-    anyhow::ensure!(frame_idx == clip.frames_count, "NVDEC stopped after {frame_idx} frames (dropped={dropped})");
+    anyhow::ensure!(
+        frame_idx == clip.frames_count,
+        "NVDEC stopped after {frame_idx} frames (dropped={dropped})"
+    );
     let n = frame_idx;
     let actual_fps = n as f64 / wall_secs;
-    println!("  NVDEC outcomes dom={dom_match}/{n} verified={verified_match}/{n} raw_exact={exact}/{n}, logged={logged:?}");
+    println!(
+        "  NVDEC outcomes dom={dom_match}/{n} verified={verified_match}/{n} raw_exact={exact}/{n}, logged={logged:?}"
+    );
     let mae = |v: &[isize]| v.iter().sum::<isize>() as f64 / n as f64;
     let mx = |v: &[isize]| v.iter().copied().max().unwrap_or(0);
     println!(
@@ -934,24 +1219,88 @@ fn run_nvdec_5mp_bench(
     );
     println!(
         "  Parity vs 5MP Python oracle: P1 crates={p1_crate_match}/{n} pkt_diff(mean={:.2}, max={}) | P2 crates={p2_crate_match}/{n} pkt_diff(mean={:.2}, max={})",
-        mae(&p1_pkt_diffs), mx(&p1_pkt_diffs), mae(&p2_pkt_diffs), mx(&p2_pkt_diffs)
+        mae(&p1_pkt_diffs),
+        mx(&p1_pkt_diffs),
+        mae(&p2_pkt_diffs),
+        mx(&p2_pkt_diffs)
     );
     println!(
         "  Latency ms (p50/p95/p99): Pass1_NV12={:.2}/{:.2}/{:.2} | Pass2_NV12+TTA={:.2}/{:.2}/{:.2} | Motion+Track={:.2}/{:.2}/{:.2} | Total={:.2}/{:.2}/{:.2} (median_fps={:.1}, actual_fps={actual_fps:.1})",
-        percentile(&mut t_p1, 0.50), percentile(&mut t_p1, 0.95), percentile(&mut t_p1, 0.99),
-        percentile(&mut t_p2, 0.50), percentile(&mut t_p2, 0.95), percentile(&mut t_p2, 0.99),
-        percentile(&mut t_mot, 0.50), percentile(&mut t_mot, 0.95), percentile(&mut t_mot, 0.99),
-        percentile(&mut t_tot, 0.50), percentile(&mut t_tot, 0.95), percentile(&mut t_tot, 0.99),
+        percentile(&mut t_p1, 0.50),
+        percentile(&mut t_p1, 0.95),
+        percentile(&mut t_p1, 0.99),
+        percentile(&mut t_p2, 0.50),
+        percentile(&mut t_p2, 0.95),
+        percentile(&mut t_p2, 0.99),
+        percentile(&mut t_mot, 0.50),
+        percentile(&mut t_mot, 0.95),
+        percentile(&mut t_mot, 0.99),
+        percentile(&mut t_tot, 0.50),
+        percentile(&mut t_tot, 0.95),
+        percentile(&mut t_tot, 0.99),
         1000.0 / percentile(&mut t_tot, 0.50).max(0.01),
     );
-    anyhow::ensure!(logged == clip.logged_crates, "NVDEC crate log mismatch");
-    let strict_ok = dom_match == n
-        && dropped == 0
-        && (engine.has_batched_tta() || verified_match == n);
-    Ok(ClipGate {
-        strict_ok,
-        raw_exact: exact == n,
-    })
+    let logged_match = logged == clip.logged_crates;
+    let gate = evaluate_clip_gate(
+        "cctv_5mp_mkv_nvdec",
+        n,
+        dom_match,
+        verified_match,
+        exact,
+        dropped,
+        logged_match,
+    );
+    anyhow::ensure!(logged_match, "NVDEC crate log mismatch");
+    Ok(gate)
+}
+
+fn model_digest(path: &Path) -> Result<String> {
+    let file =
+        std::fs::File::open(path).with_context(|| format!("open model {}", path.display()))?;
+    let output = Command::new("sha256sum")
+        .stdin(file)
+        .output()
+        .context("run sha256sum")?;
+    anyhow::ensure!(output.status.success(), "could not hash {}", path.display());
+    let hex = std::str::from_utf8(&output.stdout)?
+        .split_whitespace()
+        .next()
+        .unwrap_or("");
+    anyhow::ensure!(
+        hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit()),
+        "invalid model digest"
+    );
+    Ok(hex.to_owned())
+}
+
+fn write_json_report(path: Option<&Path>, report: &BenchReport) -> Result<()> {
+    use std::io::Write;
+    let Some(path) = path else { return Ok(()) };
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    std::fs::create_dir_all(parent)?;
+    let temp = parent.join(format!(
+        ".bench-{}-{}.tmp",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_nanos()
+    ));
+    let mut file = std::fs::File::create_new(&temp)?;
+    let result = (|| -> Result<()> {
+        serde_json::to_writer_pretty(&mut file, report)?;
+        file.write_all(b"\n")?;
+        file.sync_all()?;
+        std::fs::rename(&temp, path)?;
+        std::fs::File::open(parent)?.sync_all()?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&temp);
+    }
+    result.with_context(|| format!("publish benchmark evidence {}", path.display()))
 }
 
 fn main() -> Result<()> {
@@ -961,52 +1310,215 @@ fn main() -> Result<()> {
 
     let t_init = Instant::now();
     let mut cfg = EngineConfig::resolve_for_root(&root, cli.batched_tta_override);
-    if let Some(ref p) = cli.ort_lib { cfg.ort_lib_path = p.clone(); }
-    if let Some(ref p) = cli.onnx { cfg.onnx_path = p.clone(); }
-    if let Some(ref p) = cli.trt_cache { cfg.trt_cache_dir = p.clone(); }
-    if let Some(ref p) = cli.dyn_pass2_onnx { cfg.dyn_pass2_onnx = Some(p.clone()); }
-    if let Some(ref p) = cli.dyn_pass2_cache { cfg.dyn_pass2_cache_dir = Some(p.clone()); }
-
-    let oracle: ReplayOracle = serde_json::from_str(&std::fs::read_to_string(
-        root.join("rust_backend/fixtures/video_replay_oracle.json"),
-    )?)?;
-
-    if cli.mode == "replay" {
-        run_oracle_clip(None, &root, "demo_720p", &oracle.demo_720p, &cli)?;
-        run_oracle_clip(None, &root, "cctv_5mp_mkv", &oracle.cctv_5mp_mkv, &cli)?;
-        return Ok(());
+    if let Some(ref p) = cli.ort_lib {
+        cfg.ort_lib_path = p.clone();
     }
-    anyhow::ensure!(matches!(cli.mode.as_str(), "oracle" | "all" | "nvdec"), "expected replay, oracle, nvdec or all");
-    let mut engine = InferenceEngine::new(&cfg)?;
-    println!(
-        "Engine initialized: {} | batched_tta={} | ort={} | onnx={} | cache={} | init={:.3}s",
-        engine.provider.display_label(),
-        engine.has_batched_tta(),
-        cfg.ort_lib_path.display(),
-        cfg.onnx_path.display(),
-        cfg.trt_cache_dir.display(),
-        t_init.elapsed().as_secs_f64()
-    );
-
-    let mut gates = Vec::new();
-    if cli.mode == "oracle" || cli.mode == "all" {
-        gates.push(run_oracle_clip(Some(&mut engine), &root, "demo_720p", &oracle.demo_720p, &cli)?);
-        gates.push(run_oracle_clip(Some(&mut engine), &root, "cctv_5mp_mkv", &oracle.cctv_5mp_mkv, &cli)?);
+    if let Some(ref p) = cli.onnx {
+        cfg.onnx_path = p.clone();
     }
-    if cli.mode == "nvdec" || cli.mode == "all" {
-        gates.push(run_nvdec_5mp_bench(&mut engine, &root, &oracle.cctv_5mp_mkv, &cli)?);
+    if let Some(ref p) = cli.trt_cache {
+        cfg.trt_cache_dir = p.clone();
+    }
+    if cli.batched_tta_override != Some(false)
+        && let Some(ref p) = cli.dyn_pass2_onnx
+    {
+        cfg.dyn_pass2_onnx = Some(p.clone());
+    }
+    if let Some(ref p) = cli.dyn_pass2_cache {
+        cfg.dyn_pass2_cache_dir = Some(p.clone());
     }
 
-    let strict_ok = gates.iter().all(|g| g.strict_ok);
-    let raw_exact = gates.iter().all(|g| g.raw_exact);
-    if !raw_exact {
-        eprintln!("Note: raw single-frame optical packet counts differ from batch=1 Python fixture on at least one clip");
+    let mut report = BenchReport {
+        status: "running".to_string(),
+        error: None,
+        mode: cli.mode.clone(),
+        strict: cli.strict,
+        strict_raw: cli.strict_raw,
+        requested_batched_tta: cli.batched_tta_override,
+        actual_batched_tta: None,
+        provider: None,
+        ort_lib: cfg.ort_lib_path.display().to_string(),
+        onnx: cfg.onnx_path.display().to_string(),
+        onnx_sha256: None,
+        dyn_pass2_onnx_sha256: None,
+        dyn_pass2_onnx: cfg.dyn_pass2_onnx.as_ref().map(|p| p.display().to_string()),
+        strict_ok: false,
+        raw_exact: false,
+        clips: Vec::new(),
+    };
+
+    let path = cli.json_report.as_deref();
+    // Invalidate any previous successful run even if this run is interrupted.
+    let initial = write_json_report(path, &report);
+    let run = (|| -> Result<()> {
+        if cli.mode != "replay" {
+            report.onnx_sha256 = Some(model_digest(&cfg.onnx_path)?);
+            report.dyn_pass2_onnx_sha256 = cfg
+                .dyn_pass2_onnx
+                .as_deref()
+                .map(model_digest)
+                .transpose()?;
+        }
+        let oracle: ReplayOracle = serde_json::from_str(&std::fs::read_to_string(
+            root.join("rust_backend/fixtures/video_replay_oracle.json"),
+        )?)?;
+        if cli.mode == "replay" {
+            report.clips.push(run_oracle_clip(
+                None,
+                &root,
+                "demo_720p",
+                &oracle.demo_720p,
+                &cli,
+            )?);
+            report.clips.push(run_oracle_clip(
+                None,
+                &root,
+                "cctv_5mp_mkv",
+                &oracle.cctv_5mp_mkv,
+                &cli,
+            )?);
+            report.strict_ok = report.clips.iter().all(|g| g.strict_ok);
+            report.raw_exact = report.clips.iter().all(|g| g.raw_exact);
+            return Ok(());
+        }
+        anyhow::ensure!(
+            matches!(cli.mode.as_str(), "oracle" | "all" | "nvdec"),
+            "expected replay, oracle, nvdec or all"
+        );
+        validate_requested_tta_config(cli.batched_tta_override, cfg.dyn_pass2_onnx.as_deref())?;
+        let mut engine = InferenceEngine::new(&cfg)?;
+        report.actual_batched_tta = Some(engine.has_batched_tta());
+        report.provider = Some(engine.provider.display_label().to_string());
+        validate_requested_tta_mode(
+            cli.batched_tta_override,
+            engine.has_batched_tta(),
+            cfg.dyn_pass2_onnx.as_deref(),
+        )?;
+        println!(
+            "Engine initialized: {} | batched_tta={} | ort={} | onnx={} | cache={} | init={:.3}s",
+            engine.provider.display_label(),
+            engine.has_batched_tta(),
+            cfg.ort_lib_path.display(),
+            cfg.onnx_path.display(),
+            cfg.trt_cache_dir.display(),
+            t_init.elapsed().as_secs_f64()
+        );
+
+        if cli.mode == "oracle" || cli.mode == "all" {
+            report.clips.push(run_oracle_clip(
+                Some(&mut engine),
+                &root,
+                "demo_720p",
+                &oracle.demo_720p,
+                &cli,
+            )?);
+            report.clips.push(run_oracle_clip(
+                Some(&mut engine),
+                &root,
+                "cctv_5mp_mkv",
+                &oracle.cctv_5mp_mkv,
+                &cli,
+            )?);
+        }
+        if cli.mode == "nvdec" || cli.mode == "all" {
+            report.clips.push(run_nvdec_5mp_bench(
+                &mut engine,
+                &root,
+                &oracle.cctv_5mp_mkv,
+                &cli,
+            )?);
+        }
+        let strict_ok = report.clips.iter().all(|g| g.strict_ok);
+        let raw_exact = report.clips.iter().all(|g| g.raw_exact);
+        report.strict_ok = strict_ok;
+        report.raw_exact = raw_exact;
+
+        if !raw_exact {
+            eprintln!(
+                "Note: raw single-frame optical packet counts differ from batch=1 Python fixture on at least one clip"
+            );
+        }
+        anyhow::ensure!(
+            !cli.strict || strict_ok,
+            "strict GPU parity failed (verified outcome or crate log mismatch)"
+        );
+        anyhow::ensure!(
+            !cli.strict_raw || raw_exact,
+            "strict raw per-frame parity failed"
+        );
+        Ok(())
+    })();
+    report.status = if run.is_ok() { "passed" } else { "failed" }.into();
+    report.error = run.as_ref().err().map(|e| format!("{e:#}"));
+    let publication = write_json_report(path, &report).and(initial);
+    match (run, publication) {
+        (Err(e), Err(write)) => bail!("{e:#}, report error: {write:#}"),
+        (result, output) => result.and(output),
     }
-    if cli.strict && !strict_ok {
-        bail!("strict GPU parity failed (verified outcome or crate log mismatch)");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn requested_batched_tta_rejects_missing_or_unusable_dyn_model() {
+        assert!(validate_requested_tta_mode(Some(true), false, None).is_err());
+
+        let missing = Path::new("/tmp/nonexistent_rfdetr_dyn_model.onnx");
+        assert!(validate_requested_tta_mode(Some(true), false, Some(missing)).is_err());
+
+        let dir = std::env::temp_dir().join(format!("aavin_bench_o02_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let fake_dyn = dir.join("rfdetr-nano-544-dyn.onnx");
+        std::fs::write(&fake_dyn, b"corrupt-or-unusable-dyn-onnx").unwrap();
+
+        // Even when the dyn file exists, silent fallback to sequential (actual=false) MUST fail!
+        let fallback_err = validate_requested_tta_mode(Some(true), false, Some(&fake_dyn));
+        assert!(fallback_err.is_err());
+
+        // Valid batched TTA succeeds when actual=true and dyn model file exists.
+        assert!(validate_requested_tta_mode(Some(true), true, Some(&fake_dyn)).is_ok());
+
+        // Opt-out rejects unexpected batched TTA activation.
+        assert!(validate_requested_tta_mode(Some(false), true, Some(&fake_dyn)).is_err());
+        assert!(validate_requested_tta_mode(Some(false), false, None).is_ok());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
-    if cli.strict_raw && !raw_exact {
-        bail!("strict raw per-frame parity failed");
+
+    #[test]
+    fn strict_qualification_rejects_single_verified_discrepancy_and_keeps_strict_raw_separate() {
+        // Even 1 frame verified mismatch out of 90 MUST fail strict qualification (no batched TTA waiver).
+        let mismatch = evaluate_clip_gate("demo_720p", 90, 90, 89, 89, 0, true);
+        assert!(!mismatch.strict_ok);
+        assert!(!mismatch.raw_exact);
+
+        // Verified parity passes strict_ok while raw_exact remains independent for --strict-raw.
+        let verified_ok = evaluate_clip_gate("demo_720p", 90, 90, 90, 88, 0, true);
+        assert!(verified_ok.strict_ok);
+        assert!(!verified_ok.raw_exact);
+
+        // Dropped frame or crate log mismatch always fails strict_ok.
+        assert!(!evaluate_clip_gate("nvdec", 90, 90, 90, 90, 1, true).strict_ok);
+        assert!(!evaluate_clip_gate("nvdec", 90, 90, 90, 90, 0, false).strict_ok);
     }
-    Ok(())
+
+    #[test]
+    fn cli_parses_json_report_and_batched_flags() {
+        let args = vec![
+            "aavin-bench".to_string(),
+            "all".to_string(),
+            "--strict".to_string(),
+            "--batched-tta".to_string(),
+            "--json-report".to_string(),
+            "/tmp/bench.json".to_string(),
+        ];
+        let cli = BenchCli::parse(&args).unwrap();
+        assert_eq!(cli.mode, "all");
+        assert!(cli.strict);
+        assert_eq!(cli.batched_tta_override, Some(true));
+        assert_eq!(cli.json_report, Some(PathBuf::from("/tmp/bench.json")));
+    }
 }

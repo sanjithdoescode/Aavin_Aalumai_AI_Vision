@@ -1,20 +1,20 @@
 //! FIFO journal independent of the production DB's writer lock. Only the server
 //! process owns this file. Acknowledge after both evidence and totals are durable.
 //!
-//! Durability note: When callers stage exits through an in-memory bounded channel
-//! before the background worker calls `push_entry`, an abrupt process kill (`SIGKILL`)
-//! or power loss before the staging worker flushes the channel can lose exits staged
-//! in the last few milliseconds. Graceful shutdown drains the staging channel into
-//! `pending_inspections.db` before exiting.
+//! The server journals raw automatic exits separately before marking them logged.
+//! The worker removes the raw copy only after a durable handoff to this FIFO.
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
-use aavin_core::{BgrImage, CrateRecord};
+use aavin_core::{BgrImage, CrateRecord, default_variant_counts};
 use anyhow::{Result, ensure};
 use chrono::{DateTime, Local};
-use rusqlite::{Connection, params, types::ValueRef};
+use rusqlite::{Connection, params, params_from_iter, types::ValueRef};
 use serde::Serialize;
+
+use crate::{DEFAULT_SHUTDOWN_SQL_SAFETY_MARGIN, ShutdownControl, install_shutdown_busy_handler};
 
 pub const OUTBOX_CAPACITY: usize = 128;
 pub const OUTBOX_WARN_THRESHOLD: usize = 96;
@@ -86,7 +86,10 @@ fn row_opt_blob(row: &rusqlite::Row<'_>, col: &str) -> Result<Option<Vec<u8>>> {
     match row.get_ref(col)? {
         ValueRef::Null => Ok(None),
         ValueRef::Blob(bytes) => Ok(Some(bytes.to_vec())),
-        other => anyhow::bail!("expected BLOB/NULL column {col}, got {:?}", other.data_type()),
+        other => anyhow::bail!(
+            "expected BLOB/NULL column {col}, got {:?}",
+            other.data_type()
+        ),
     }
 }
 
@@ -185,13 +188,51 @@ pub struct UnresolvedExitRecord {
     pub resolved_at: Option<String>,
 }
 
-type FrameColumns<'a> = (usize, usize, Option<&'a [u8]>, Option<&'a [u8]>, Option<&'a [u8]>);
+#[derive(Debug, Clone)]
+pub struct UnresolvedFallbackEntry {
+    pub crate_id: String,
+    pub shift_id: i64,
+    pub observed: DateTime<Local>,
+    pub reason: String,
+    pub record: CrateRecord,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct FallbackReconcileSummary {
+    pub imported: usize,
+    pub already_present: usize,
+    pub corrupt: usize,
+}
+
+type FrameColumns<'a> = (
+    usize,
+    usize,
+    Option<&'a [u8]>,
+    Option<&'a [u8]>,
+    Option<&'a [u8]>,
+);
 
 pub struct InspectionOutbox {
     conn: Mutex<Connection>,
     depth: AtomicUsize,
     quarantined_count: AtomicUsize,
     unresolved_count: AtomicUsize,
+    shutdown_ctrl: Arc<ShutdownControl>,
+}
+
+fn fnv1a64(bytes: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in bytes {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    h
+}
+
+pub fn sync_dir_best_effort(dir: &Path) -> Result<()> {
+    let d = std::fs::File::open(dir)?;
+    d.sync_all()?;
+    Ok(())
 }
 
 impl InspectionOutbox {
@@ -210,11 +251,14 @@ impl InspectionOutbox {
     }
 
     pub fn open(dir: &Path) -> Result<Self> {
-        let conn = Connection::open(dir.join("pending_inspections.db"))?;
+        Self::open_with_shutdown(dir, ShutdownControl::new())
+    }
+
+    pub fn open_with_shutdown(dir: &Path, shutdown_ctrl: Arc<ShutdownControl>) -> Result<Self> {
+        let mut conn = Connection::open(dir.join("pending_inspections.db"))?;
         conn.execute_batch(
             "PRAGMA journal_mode=WAL;
              PRAGMA synchronous=FULL;
-             PRAGMA busy_timeout=5000;
              CREATE TABLE IF NOT EXISTS pending (
                 id INTEGER PRIMARY KEY, crate_id TEXT NOT NULL UNIQUE,
                 shift_id INTEGER NOT NULL, observed TEXT NOT NULL, record TEXT NOT NULL,
@@ -237,6 +281,10 @@ impl InspectionOutbox {
                 resolved_at TEXT,
                 resolution TEXT
              );
+             CREATE TABLE IF NOT EXISTS fallback_evidence_v1 (
+                 crate_id TEXT PRIMARY KEY, line_number INTEGER NOT NULL,
+                 byte_offset INTEGER NOT NULL, raw_line BLOB NOT NULL, error TEXT NOT NULL
+             );
              CREATE TABLE IF NOT EXISTS unresolved_exits (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 crate_id TEXT NOT NULL,
@@ -251,6 +299,11 @@ impl InspectionOutbox {
                 ON quarantined_pending(id) WHERE resolved_at IS NULL;
              CREATE INDEX IF NOT EXISTS idx_unresolved_exits_unresolved
                 ON unresolved_exits(id) WHERE resolved_at IS NULL;",
+        )?;
+        install_shutdown_busy_handler(
+            &mut conn,
+            Arc::clone(&shutdown_ctrl),
+            DEFAULT_SHUTDOWN_SQL_SAFETY_MARGIN,
         )?;
         // Idempotent schema migration for pre-existing databases created before compact JPEG outbox rows.
         Self::ensure_column(&conn, "pending", "snap_jpeg", "BLOB")?;
@@ -274,7 +327,12 @@ impl InspectionOutbox {
             depth: AtomicUsize::new(n),
             quarantined_count: AtomicUsize::new(q),
             unresolved_count: AtomicUsize::new(u),
+            shutdown_ctrl,
         })
+    }
+
+    pub fn shutdown_control(&self) -> &Arc<ShutdownControl> {
+        &self.shutdown_ctrl
     }
 
     pub fn depth(&self) -> usize {
@@ -316,22 +374,37 @@ impl InspectionOutbox {
     }
 
     pub fn push(&self, item: &PendingInspection) -> Result<()> {
+        self.push_raw(
+            item.shift_id,
+            item.observed,
+            &item.record,
+            item.frame.as_ref(),
+        )
+    }
+
+    pub fn push_raw(
+        &self,
+        shift_id: i64,
+        observed: DateTime<Local>,
+        record: &CrateRecord,
+        frame: Option<&BgrImage>,
+    ) -> Result<()> {
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let n = self.depth.load(Ordering::Acquire);
         // Limit disk exposure during an extended outage. The producer must
         // stop advancing at capacity, never evict a previously accepted exit.
         ensure!(n < OUTBOX_CAPACITY, "inspection journal full");
-        let (w, h, bytes) = item.frame.as_ref().map_or((0, 0, None), |frame| {
+        let (w, h, bytes) = frame.map_or((0, 0, None), |frame| {
             (frame.width, frame.height, Some(frame.data.as_slice()))
         });
         let inserted = conn.execute(
             "INSERT INTO pending(crate_id, shift_id, observed, record, width, height, bgr, snap_jpeg, thumb_jpeg)
              VALUES (?, ?, ?, ?, ?, ?, ?, NULL, NULL)",
             params![
-                item.record.crate_id,
-                item.shift_id,
-                item.observed.to_rfc3339(),
-                serde_json::to_string(&item.record)?,
+                record.crate_id,
+                shift_id,
+                observed.to_rfc3339(),
+                serde_json::to_string(record)?,
                 w,
                 h,
                 bytes
@@ -626,6 +699,17 @@ impl InspectionOutbox {
         Self::decode_pending_entry_row(row).map(|e| Some(Self::entry_to_legacy(e)))
     }
 
+    pub fn contains_history(&self, id: &str) -> Result<bool> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        Ok(conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pending WHERE crate_id=?1
+                  UNION ALL SELECT 1 FROM quarantined_pending WHERE crate_id=?1
+                  UNION ALL SELECT 1 FROM unresolved_exits WHERE crate_id=?1)",
+            [id],
+            |r| r.get(0),
+        )?)
+    }
+
     pub fn front_entry(&self) -> Result<Option<PendingOutboxEntry>> {
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let mut stmt = conn.prepare("SELECT * FROM pending ORDER BY id LIMIT 1")?;
@@ -767,17 +851,8 @@ impl InspectionOutbox {
                 ) in to_quarantine
                 {
                     inserted += ins.execute(params![
-                        crate_id,
-                        shift_id,
-                        observed,
-                        raw_record,
-                        width,
-                        height,
-                        bgr,
-                        snap_jpeg,
-                        thumb_jpeg,
-                        reason,
-                        now_str,
+                        crate_id, shift_id, observed, raw_record, width, height, bgr, snap_jpeg,
+                        thumb_jpeg, reason, now_str,
                     ])?;
                     deleted += del.execute(params![row_id])?;
                 }
@@ -934,6 +1009,15 @@ impl InspectionOutbox {
                 row.7,
             ],
         )?;
+        // Commit the resolution only if the ordinary pending reader accepts it.
+        {
+            let mut stmt = tx.prepare("SELECT * FROM pending WHERE crate_id = ?")?;
+            let mut rows = stmt.query([crate_id])?;
+            Self::decode_pending_entry_row(
+                rows.next()?
+                    .ok_or_else(|| anyhow::anyhow!("missing replay row"))?,
+            )?;
+        }
         let updated = tx.execute(
             "UPDATE quarantined_pending SET resolved_at = ?, resolution = 'replayed' WHERE id = ?",
             params![Local::now().to_rfc3339(), row.0],
@@ -972,20 +1056,377 @@ impl InspectionOutbox {
         record: &CrateRecord,
         reason: &str,
     ) -> Result<()> {
+        let entry = UnresolvedFallbackEntry {
+            crate_id: crate_id.to_string(),
+            shift_id,
+            observed,
+            reason: reason.to_string(),
+            record: record.clone(),
+        };
+        let _ = self.record_unresolved_exits_batch(&[entry])?;
+        Ok(())
+    }
+
+    /// Record a batch of unresolved exits in one idempotent transaction, skipping any
+    /// `crate_id` already present in `unresolved_exits` so fallback dual-writes never duplicate.
+    pub fn record_unresolved_exits_batch(
+        &self,
+        items: &[UnresolvedFallbackEntry],
+    ) -> Result<usize> {
+        if items.is_empty() {
+            return Ok(0);
+        }
+        let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let tx = conn.transaction()?;
+        let mut inserted = 0usize;
+        let now_str = Local::now().to_rfc3339();
+        {
+            let mut exists_stmt =
+                tx.prepare("SELECT 1 FROM unresolved_exits WHERE crate_id = ? LIMIT 1")?;
+            let mut ins_stmt = tx.prepare(
+                "INSERT INTO unresolved_exits (crate_id, shift_id, observed, record, reason, created_at)
+                 VALUES (?, ?, ?, ?, ?, ?)",
+            )?;
+            let mut seen_in_batch = HashSet::with_capacity(items.len());
+            for item in items {
+                if !seen_in_batch.insert(item.crate_id.clone()) {
+                    continue;
+                }
+                let already = exists_stmt
+                    .query_row(params![item.crate_id], |_| Ok(()))
+                    .is_ok();
+                if already {
+                    continue;
+                }
+                inserted += ins_stmt.execute(params![
+                    item.crate_id,
+                    item.shift_id,
+                    item.observed.to_rfc3339(),
+                    serde_json::to_string(&item.record)?,
+                    item.reason,
+                    now_str,
+                ])?;
+            }
+        }
+        tx.commit()?;
+        if inserted > 0 {
+            self.unresolved_count.fetch_add(inserted, Ordering::AcqRel);
+        }
+        Ok(inserted)
+    }
+
+    fn collect_existing_ids(
+        tx: &rusqlite::Transaction<'_>,
+        table: &str,
+        candidate_ids: &[String],
+    ) -> Result<HashSet<String>> {
+        let mut found = HashSet::new();
+        for chunk in candidate_ids.chunks(400) {
+            if chunk.is_empty() {
+                continue;
+            }
+            let placeholders = std::iter::repeat_n("?", chunk.len())
+                .collect::<Vec<_>>()
+                .join(",");
+            let sql = format!("SELECT crate_id FROM {table} WHERE crate_id IN ({placeholders})");
+            let mut stmt = tx.prepare(&sql)?;
+            let rows = stmt.query_map(params_from_iter(chunk.iter()), |r| r.get::<_, String>(0))?;
+            for r in rows {
+                found.insert(r?);
+            }
+        }
+        Ok(found)
+    }
+
+    /// Idempotently reconcile `unresolved_exits.jsonl` into `pending_inspections.db`
+    /// against committed production rows (`lookup_committed`), `pending`,
+    /// `quarantined_pending`, and `unresolved_exits` (resolved or unresolved).
+    /// After durable SQLite commit + WAL checkpoint, removes the reconciled JSONL file.
+    pub fn reconcile_unresolved_jsonl<F>(
+        &self,
+        jsonl_path: &Path,
+        lookup_committed: F,
+    ) -> Result<FallbackReconcileSummary>
+    where
+        F: FnOnce(&[String]) -> Result<HashSet<String>>,
+    {
+        let meta = match std::fs::symlink_metadata(jsonl_path) {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(FallbackReconcileSummary::default());
+            }
+            Err(e) => return Err(e.into()),
+        };
+        ensure!(
+            !meta.file_type().is_symlink() && meta.file_type().is_file(),
+            "refusing non-regular unresolved fallback file {}",
+            jsonl_path.display()
+        );
+
+        use std::io::{BufRead, BufReader, Read};
+        let mut input = BufReader::new(std::fs::File::open(jsonl_path)?);
+        let mut offset = 0u64;
+        let mut line = Vec::new();
+        let mut rejected = Vec::new();
+        let mut deduped: HashMap<String, UnresolvedFallbackEntry> = HashMap::new();
+        let mut ordered_ids: Vec<String> = Vec::new();
+        let mut corrupt_count = 0usize;
+
+        for idx in 0usize.. {
+            line.clear();
+            let start = offset;
+            let count = input
+                .by_ref()
+                .take(4 * 1024 * 1024 + 1)
+                .read_until(b'\n', &mut line)?;
+            if count == 0 {
+                break;
+            }
+            ensure!(
+                count <= 4 * 1024 * 1024,
+                "oversized fallback line, original retained for manual recovery"
+            );
+            offset += count as u64;
+            if line.iter().all(u8::is_ascii_whitespace) {
+                continue;
+            }
+            let parsed = (|| -> Result<UnresolvedFallbackEntry> {
+                let val: serde_json::Value = serde_json::from_slice(&line)?;
+                let crate_id = val
+                    .get("crate_id")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| anyhow::anyhow!("missing crate_id"))?
+                    .to_string();
+                let shift_id = val
+                    .get("shift_id")
+                    .and_then(|v| v.as_i64())
+                    .filter(|&s| s > 0)
+                    .ok_or_else(|| anyhow::anyhow!("invalid shift_id"))?;
+                let obs_str = val
+                    .get("observed")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| anyhow::anyhow!("missing observed"))?;
+                let observed: DateTime<Local> = obs_str.parse()?;
+                let reason = val
+                    .get("reason")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("unresolved shutdown fallback")
+                    .to_string();
+                let rec_val = val
+                    .get("record")
+                    .ok_or_else(|| anyhow::anyhow!("missing record"))?;
+                let record: CrateRecord = serde_json::from_value(rec_val.clone())?;
+                ensure!(
+                    record.crate_id == crate_id
+                        && crate_id.starts_with("CR-")
+                        && crate_id
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b == b'-'),
+                    "invalid fallback crate_id {crate_id}"
+                );
+                validate_record_urls(&crate_id, &record)?;
+                Ok(UnresolvedFallbackEntry {
+                    crate_id,
+                    shift_id,
+                    observed,
+                    reason,
+                    record,
+                })
+            })();
+
+            match parsed {
+                Ok(entry) => {
+                    if !deduped.contains_key(&entry.crate_id) {
+                        ordered_ids.push(entry.crate_id.clone());
+                        deduped.insert(entry.crate_id.clone(), entry);
+                    }
+                }
+                Err(err) => {
+                    corrupt_count += 1;
+                    let cid = format!("CORRUPT-FALLBACK-L{}-{:08x}", idx + 1, fnv1a64(&line));
+                    rejected.push((cid.clone(), idx + 1, start, line.clone(), err.to_string()));
+                    if !deduped.contains_key(&cid) {
+                        let now = Local::now();
+                        let placeholder = CrateRecord {
+                            crate_id: cid.clone(),
+                            timestamp: now.format("%H:%M:%S").to_string(),
+                            dominant_name: "Corrupt Fallback Record (quantities unknown)"
+                                .to_string(),
+                            dominant_id: "unknown".to_string(),
+                            raw_optical_packets: 0,
+                            verified_packets: 0,
+                            total_packets: 0,
+                            is_compensated: false,
+                            overlap_note: String::new(),
+                            expected_packets: 0,
+                            total_liters: 0.0,
+                            total_value_rs: 0.0,
+                            verdict: "UNRESOLVED CORRUPT FALLBACK".to_string(),
+                            verdict_level: "defect".to_string(),
+                            breakdown: default_variant_counts(),
+                            snapshot_url: String::new(),
+                            thumbnail_url: String::new(),
+                            db_row_id: None,
+                            id_ambiguous: None,
+                        };
+                        ordered_ids.push(cid.clone());
+                        deduped.insert(
+                            cid.clone(),
+                            UnresolvedFallbackEntry {
+                                crate_id: cid,
+                                shift_id: 0,
+                                observed: now,
+                                reason: format!(
+                                    "Malformed unresolved_exits.jsonl line {}: {err}",
+                                    idx + 1
+                                ),
+                                record: placeholder,
+                            },
+                        );
+                    }
+                }
+            }
+        }
+
+        if ordered_ids.is_empty() {
+            std::fs::remove_file(jsonl_path)?;
+            if let Some(parent) = jsonl_path.parent() {
+                let _ = sync_dir_best_effort(parent);
+            }
+            return Ok(FallbackReconcileSummary::default());
+        }
+
+        let committed_ids = lookup_committed(&ordered_ids)?;
+        let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let tx = conn.transaction()?;
+        for (id, number, offset, raw, error) in rejected {
+            tx.execute(
+                "INSERT OR IGNORE INTO fallback_evidence_v1 VALUES(?,?,?,?,?)",
+                params![id, number, offset, raw, error],
+            )?;
+        }
+        let pending_ids = Self::collect_existing_ids(&tx, "pending", &ordered_ids)?;
+        let quar_ids = Self::collect_existing_ids(&tx, "quarantined_pending", &ordered_ids)?;
+        let unres_ids = Self::collect_existing_ids(&tx, "unresolved_exits", &ordered_ids)?;
+
+        let mut imported = 0usize;
+        let mut already_present = 0usize;
+        let now_str = Local::now().to_rfc3339();
+        {
+            let mut ins_stmt = tx.prepare(
+                "INSERT INTO unresolved_exits (crate_id, shift_id, observed, record, reason, created_at)
+                 VALUES (?, ?, ?, ?, ?, ?)",
+            )?;
+            for cid in &ordered_ids {
+                if committed_ids.contains(cid)
+                    || pending_ids.contains(cid)
+                    || quar_ids.contains(cid)
+                    || unres_ids.contains(cid)
+                {
+                    already_present += 1;
+                    continue;
+                }
+                let entry = &deduped[cid];
+                imported += ins_stmt.execute(params![
+                    entry.crate_id,
+                    entry.shift_id,
+                    entry.observed.to_rfc3339(),
+                    serde_json::to_string(&entry.record)?,
+                    entry.reason,
+                    now_str,
+                ])?;
+            }
+        }
+        tx.commit()?;
+        if imported > 0 {
+            self.unresolved_count.fetch_add(imported, Ordering::AcqRel);
+        }
+        conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")?;
+        drop(conn);
+
+        std::fs::remove_file(jsonl_path)?;
+        if let Some(parent) = jsonl_path.parent() {
+            sync_dir_best_effort(parent)?;
+        }
+
+        Ok(FallbackReconcileSummary {
+            imported,
+            already_present,
+            corrupt: corrupt_count,
+        })
+    }
+
+    pub fn acknowledge_unresolved_exit(&self, crate_id: &str, note: &str) -> Result<()> {
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-        let inserted = conn.execute(
-            "INSERT INTO unresolved_exits (crate_id, shift_id, observed, record, reason, created_at)
-             VALUES (?, ?, ?, ?, ?, ?)",
+        let updated = conn.execute(
+            "UPDATE unresolved_exits
+             SET resolved_at = ?, reason = reason || ' [acknowledged: ' || ? || ']'
+             WHERE id = (
+                SELECT id FROM unresolved_exits
+                WHERE crate_id = ? AND resolved_at IS NULL ORDER BY id ASC LIMIT 1
+             )",
+            params![Local::now().to_rfc3339(), note, crate_id],
+        )?;
+        ensure!(updated == 1, "missing unresolved exit {crate_id}");
+        Self::saturating_sub_locked(&self.unresolved_count, 1);
+        Ok(())
+    }
+
+    pub fn replay_unresolved_exit_with<F>(
+        &self,
+        crate_id: &str,
+        repaired_json: Option<&str>,
+        apply_accounting: F,
+    ) -> Result<()>
+    where
+        F: FnOnce(&mut dyn FnMut()),
+    {
+        let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let n = self.depth.load(Ordering::Acquire);
+        ensure!(n < OUTBOX_CAPACITY, "inspection journal full");
+        let (row_id, shift_id, observed, stored_record): (i64, i64, String, String) = conn
+            .query_row(
+                "SELECT id, shift_id, observed, record FROM unresolved_exits
+                 WHERE crate_id = ? AND resolved_at IS NULL ORDER BY id ASC LIMIT 1",
+                params![crate_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )?;
+        let raw_json = repaired_json.unwrap_or(&stored_record);
+        let parsed: CrateRecord = serde_json::from_str(raw_json)?;
+        ensure!(
+            parsed.crate_id == crate_id
+                && parsed.crate_id.starts_with("CR-")
+                && parsed
+                    .crate_id
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-'),
+            "replayed record crate_id must match unresolved identifier"
+        );
+        validate_record_urls(crate_id, &parsed)?;
+
+        let tx = conn.transaction()?;
+        let inserted = tx.execute(
+            "INSERT INTO pending(crate_id, shift_id, observed, record, width, height, bgr, snap_jpeg, thumb_jpeg)
+             VALUES (?, ?, ?, ?, 0, 0, NULL, NULL, NULL)",
             params![
                 crate_id,
                 shift_id,
-                observed.to_rfc3339(),
-                serde_json::to_string(record)?,
-                reason,
-                Local::now().to_rfc3339(),
+                observed,
+                serde_json::to_string(&parsed)?,
             ],
         )?;
-        self.unresolved_count.fetch_add(inserted, Ordering::AcqRel);
+        let updated = tx.execute(
+            "UPDATE unresolved_exits SET resolved_at = ? WHERE id = ?",
+            params![Local::now().to_rfc3339(), row_id],
+        )?;
+        tx.commit()?;
+        let mut apply_depth = || {
+            self.depth.fetch_add(inserted, Ordering::AcqRel);
+        };
+        apply_accounting(&mut apply_depth);
+        if updated > 0 {
+            Self::saturating_sub_locked(&self.unresolved_count, updated);
+        }
         Ok(())
     }
 
@@ -1182,9 +1623,8 @@ mod tests {
         let batch: Vec<PendingOutboxEntry> = (0..16)
             .map(|i| sample_entry(&format!("CR-BATCH-{i:04}")))
             .collect();
-        let (pushed, batch_push_sqls) = with_sql_trace(&outbox, || {
-            outbox.push_entries_batch(&batch).unwrap()
-        });
+        let (pushed, batch_push_sqls) =
+            with_sql_trace(&outbox, || outbox.push_entries_batch(&batch).unwrap());
         assert_eq!(pushed, 16);
         assert_eq!(outbox.depth(), 16);
         assert!(
@@ -1215,9 +1655,8 @@ mod tests {
         );
 
         let ids: Vec<String> = fetched.iter().map(|e| e.record.crate_id.clone()).collect();
-        let (acked, batch_ack_sqls) = with_sql_trace(&outbox, || {
-            outbox.acknowledge_batch(&ids).unwrap()
-        });
+        let (acked, batch_ack_sqls) =
+            with_sql_trace(&outbox, || outbox.acknowledge_batch(&ids).unwrap());
         assert_eq!(acked, 16);
         assert_eq!(outbox.depth(), 0);
         assert!(
@@ -1247,9 +1686,11 @@ mod tests {
                 )
                 .unwrap();
         });
-        assert!(misc_sqls
-            .iter()
-            .all(|s| !s.to_ascii_lowercase().contains("count(*)")));
+        assert!(
+            misc_sqls
+                .iter()
+                .all(|s| !s.to_ascii_lowercase().contains("count(*)"))
+        );
         assert_eq!(outbox.unresolved_count(), 1);
 
         // Inject 2 malformed rows interleaved with 2 valid rows and verify batch quarantine.
@@ -1265,7 +1706,10 @@ mod tests {
             conn.execute(
                 "INSERT INTO pending(id, crate_id, shift_id, observed, record, width, height, bgr)
                  VALUES (2, 'CR-GOOD-01', 1, ?, ?, 0, 0, NULL)",
-                params![&now, serde_json::to_string(&sample_record("CR-GOOD-01")).unwrap()],
+                params![
+                    &now,
+                    serde_json::to_string(&sample_record("CR-GOOD-01")).unwrap()
+                ],
             )
             .unwrap();
             conn.execute(
@@ -1277,7 +1721,10 @@ mod tests {
             conn.execute(
                 "INSERT INTO pending(id, crate_id, shift_id, observed, record, width, height, bgr)
                  VALUES (4, 'CR-GOOD-02', 1, ?, ?, 0, 0, NULL)",
-                params![&now, serde_json::to_string(&sample_record("CR-GOOD-02")).unwrap()],
+                params![
+                    &now,
+                    serde_json::to_string(&sample_record("CR-GOOD-02")).unwrap()
+                ],
             )
             .unwrap();
         }
@@ -1291,9 +1738,11 @@ mod tests {
         let (valid, q_sqls) = with_sql_trace(&reopened, || {
             reopened.next_valid_entries_or_quarantine(2).unwrap()
         });
-        assert!(q_sqls
-            .iter()
-            .all(|s| !s.to_ascii_lowercase().contains("count(*)")));
+        assert!(
+            q_sqls
+                .iter()
+                .all(|s| !s.to_ascii_lowercase().contains("count(*)"))
+        );
         assert_eq!(valid.len(), 2);
         assert_eq!(valid[0].record.crate_id, "CR-GOOD-01");
         assert_eq!(valid[1].record.crate_id, "CR-GOOD-02");
@@ -1308,9 +1757,11 @@ mod tests {
                 .acknowledge_unresolved_quarantined("CR-BAD-02", "operator reviewed")
                 .unwrap();
         });
-        assert!(replay_sqls
-            .iter()
-            .all(|s| !s.to_ascii_lowercase().contains("count(*)")));
+        assert!(
+            replay_sqls
+                .iter()
+                .all(|s| !s.to_ascii_lowercase().contains("count(*)"))
+        );
         assert_eq!(reopened.depth(), 3);
         assert_eq!(reopened.quarantined_count(), 0);
 

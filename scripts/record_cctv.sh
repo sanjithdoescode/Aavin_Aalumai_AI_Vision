@@ -64,7 +64,6 @@ MAX_BYTES=$((MAX_GIB * 1024 * 1024 * 1024))
 SESSION_DIR="${OUT_BASE}/session_$(date +%Y-%m-%d_%H-%M-%S)_$$"
 mkdir -p "${SESSION_DIR}"
 
-LOG_FILE="${SESSION_DIR}/recorder.log"
 PID_FILE="${OUT_BASE}/recorder.pid"
 echo $$ > "${PID_FILE}"
 
@@ -72,21 +71,26 @@ STOP_REQUESTED=0
 GST_PID=""
 
 cleanup() {
+    trap '' INT TERM
     STOP_REQUESTED=1
-    echo "[$(date '+%Y-%m-%d %H:%M:%S')] Stop requested, finalizing active segment..." | tee -a "${LOG_FILE}"
-    if [[ -n "${GST_PID}" ]] && kill -0 "${GST_PID}" 2>/dev/null; then
-        # Let the recorder finalize the active fragment before closing it.
-        kill -TERM "${GST_PID}" 2>/dev/null || true
-        wait "${GST_PID}" 2>/dev/null || true
+    local status=0
+    if [[ -n "$GST_PID" ]]; then
+        kill -TERM "$GST_PID" 2>/dev/null || true
+        # Bound a native EOS or NULL transition that never returns.
+        if ! timeout 10s tail --pid="$GST_PID" -s 0.1 -f /dev/null; then
+            kill -KILL "$GST_PID" 2>/dev/null || true
+        fi
+        wait "$GST_PID" || status=$?
     fi
-    rm -f "${PID_FILE}"
-    echo "[$(date '+%Y-%m-%d %H:%M:%S')] Recorder stopped." | tee -a "${LOG_FILE}"
-    exit 0
+    if (( status != 0 )); then
+        echo "Recording finalization incomplete (status=$status)" >&2
+    fi
+    exit "$status"
 }
-
+trap 'rm -f "$PID_FILE"' EXIT
 trap cleanup INT TERM
 
-echo "[$(date '+%Y-%m-%d %H:%M:%S')] Recording started -> ${SESSION_DIR} (segment=${SEGMENT_SECONDS}s, cap=${MAX_GIB}GiB)" | tee -a "${LOG_FILE}"
+echo "[$(date '+%Y-%m-%d %H:%M:%S')] Recording started -> ${SESSION_DIR} (segment=${SEGMENT_SECONDS}s, cap=${MAX_GIB}GiB)"
 
 PART=0
 while [[ "${STOP_REQUESTED}" -eq 0 ]]; do
@@ -94,25 +98,28 @@ while [[ "${STOP_REQUESTED}" -eq 0 ]]; do
     PART_PREFIX="$(printf 'part%03d' "${PART}")_$(date +%H%M%S)"
     OUT_PATTERN="${SESSION_DIR}/${PART_PREFIX}_%05d.mkv"
 
-    echo "[$(date '+%Y-%m-%d %H:%M:%S')] Launching GStreamer pipeline (part ${PART}) -> ${OUT_PATTERN}" | tee -a "${LOG_FILE}"
+    if (( PART == 1 || PART % 20 == 0 )); then
+        echo "Recording connection attempt $PART"
+    fi
 
     env -u AAVIN_CCTV_PASS -u AAVIN_CCTV_RTSP GST_DEBUG=0 /usr/bin/python3 -I "${SCRIPT_DIR}/recorder.py" \
         "${OUT_PATTERN}" "${SEGMENT_SECONDS}" "${MAX_BYTES}" "${MIN_FREE_BYTES}" \
-        <<< "${RTSP_URL}" >> "${LOG_FILE}" 2>&1 &
+        <<< "${RTSP_URL}" &
     GST_PID=$!
     EXIT_CODE=0
     wait "${GST_PID}" || EXIT_CODE=$?
     GST_PID=""
-    if [[ "${EXIT_CODE}" -eq 2 ]]; then
-        echo "[ERROR] Recorder setup or retention failed, stopping." | tee -a "${LOG_FILE}" >&2
-        rm -f "${PID_FILE}"
-        exit 1
+    if (( EXIT_CODE == 2 || EXIT_CODE == 3 )); then
+        echo "[ERROR] Recorder setup, retention or finalization failed, stopping." >&2
+        exit "$EXIT_CODE"
     fi
 
     if [[ "${STOP_REQUESTED}" -eq 1 ]]; then
         break
     fi
 
-    echo "[$(date '+%Y-%m-%d %H:%M:%S')] Pipeline exited (code=${EXIT_CODE}); reconnecting in 3s..." | tee -a "${LOG_FILE}"
+    if (( PART == 1 || PART % 20 == 0 )); then
+        echo "Pipeline interrupted (code=$EXIT_CODE). Reconnecting in 3s."
+    fi
     sleep 3
 done
