@@ -320,6 +320,12 @@ export function KioskApp({ reloadPage }: { reloadPage?: () => void } = {}) {
   const [authPending, setAuthPending] = useState(false);
 
   useEffect(() => {
+    if (authRequired) {
+      setAuthenticated(false);
+    }
+  }, [authRequired]);
+
+  useEffect(() => {
     const initialAuthGen = getAuthGeneration();
     void getAuthStatus()
       .then(async (res) => {

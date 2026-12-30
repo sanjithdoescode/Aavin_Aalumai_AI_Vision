@@ -1,15 +1,32 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
-import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, renderHook, screen, waitFor } from '@testing-library/react';
 import { App } from '../App';
+import { useSSE } from '../hooks/useSSE';
 import { KioskApp } from '../kiosk/KioskApp';
 
 class MockEventSource {
   static instances: MockEventSource[] = [];
   onopen: ((ev: Event) => void) | null = null;
   onerror: ((ev: Event) => void) | null = null;
-  addEventListener() {}
+  closed = false;
+  private listeners = new Map<string, Array<(ev: MessageEvent<string>) => void>>();
+  addEventListener(type: string, cb: EventListenerOrEventListenerObject) {
+    const fn = typeof cb === 'function' ? cb : cb.handleEvent.bind(cb);
+    const arr = this.listeners.get(type) ?? [];
+    arr.push(fn as (ev: MessageEvent<string>) => void);
+    this.listeners.set(type, arr);
+  }
   removeEventListener() {}
-  close() {}
+  close() {
+    this.closed = true;
+  }
+  emitOpen() {
+    this.onopen?.(new Event('open'));
+  }
+  emitEvent(type: string, data: unknown) {
+    const ev = new MessageEvent(type, { data: typeof data === 'string' ? data : JSON.stringify(data) });
+    for (const cb of this.listeners.get(type) ?? []) cb(ev);
+  }
   constructor(_url: string) {
     MockEventSource.instances.push(this);
   }
@@ -395,5 +412,173 @@ describe('BUG-22 auth session and passive diagnostics safety', () => {
     expect(screen.queryByRole('heading', { name: /Kiosk Operator Sign-In/i })).toBeNull();
     const img = screen.getByAltText('Overhead view of the conveyor inspection line') as HTMLImageElement;
     expect(img.getAttribute('src')).toBe('/video_feed');
+  });
+
+  it('clears cached telemetry and discards delayed pre-lock responses on logout and HTTP 401', async () => {
+    let authed = true;
+    let delayOldStats = false;
+    let resolveDelayedStats: ((resp: Response) => void) | null = null;
+
+    vi.stubGlobal('fetch', vi.fn((input: RequestInfo | URL) => {
+      const path = String(input);
+      if (delayOldStats && path === '/api/stats') {
+        delayOldStats = false;
+        return new Promise<Response>((resolve) => {
+          resolveDelayedStats = resolve;
+        });
+      }
+      if (!authed) {
+        return Promise.resolve(new Response(JSON.stringify({
+          success: false,
+          auth_required: true,
+        }), { status: 401, headers: { 'Content-Type': 'application/json' } }));
+      }
+      return Promise.resolve(new Response(JSON.stringify(
+        path === '/api/stats'
+          ? { ...makeStats(), total_crates: 31337 }
+          : path === '/api/crates'
+            ? [{ crate_id: 'FIXTURE-CRATE', timestamp: '10:00:00', verdict: 'PASSED', verdict_level: 'pass', total_packets: 24, total_liters: 12, total_value_rs: 528, dominant_id: 'blue_500', dominant_name: 'Delite', raw_optical_packets: 24, verified_packets: 24, expected_packets: 24, is_compensated: false, overlap_note: '', breakdown: {}, snapshot_url: '', thumbnail_url: '' }]
+            : [{ timestamp: '10:00:00', message: 'FIXTURE-ALERT', level: 'defect', crate_id: 'FIXTURE-CRATE' }],
+      ), { status: 200, headers: { 'Content-Type': 'application/json' } }));
+    }));
+
+    const { result } = renderHook(() => useSSE());
+    await waitFor(() => expect(result.current.crates).toHaveLength(1));
+    expect(result.current.statsStore.get()?.total_crates).toBe(31337);
+    expect(result.current.alerts).toHaveLength(1);
+    const firstEs = MockEventSource.instances[0];
+
+    // Trigger an in-flight /api/stats from the authenticated session, then immediately lock
+    delayOldStats = true;
+    act(() => {
+      result.current.retry();
+    });
+
+    authed = false;
+    await act(async () => {
+      window.dispatchEvent(new CustomEvent('aavin-auth-changed', {
+        detail: { authenticated: false, generation: 1 },
+      }));
+    });
+
+    await waitFor(() => expect(result.current.authRequired).toBe(true));
+    expect(firstEs.closed).toBe(true);
+    expect(result.current.statsStore.get()).toBeNull();
+    expect(result.current.crates).toHaveLength(0);
+    expect(result.current.alerts).toHaveLength(0);
+
+    // Delayed response from the old authenticated session must NOT repopulate telemetry
+    await act(async () => {
+      resolveDelayedStats?.(new Response(JSON.stringify({ ...makeStats(), total_crates: 99999 }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      }));
+      await Promise.resolve();
+    });
+    expect(result.current.authRequired).toBe(true);
+    expect(result.current.statsStore.get()).toBeNull();
+    expect(result.current.crates).toHaveLength(0);
+    expect(result.current.alerts).toHaveLength(0);
+
+    // Unlocking re-hydrates fresh telemetry cleanly
+    authed = true;
+    await act(async () => {
+      window.dispatchEvent(new CustomEvent('aavin-auth-changed', {
+        detail: { authenticated: true, generation: 2 },
+      }));
+    });
+    await waitFor(() => expect(result.current.authRequired).toBe(false));
+    await waitFor(() => expect(result.current.statsStore.get()?.total_crates).toBe(31337));
+    expect(result.current.crates).toHaveLength(1);
+  });
+
+  it('replaces private App views with a locked placeholder and clears stale telemetry/alerts on Lock', async () => {
+    let authed = true;
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes('/api/auth/status')) {
+        return new Response(JSON.stringify({ authenticated: authed, auth_required: true, kiosk_public_reads: false }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      if (url.includes('/api/auth/logout')) {
+        authed = false;
+        return new Response(JSON.stringify({ success: true, authenticated: false }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      if (!authed) {
+        return new Response(JSON.stringify({ success: false, auth_required: true }), {
+          status: 401,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      if (url.includes('/api/crates')) {
+        return new Response(JSON.stringify([]), { status: 200, headers: { 'Content-Type': 'application/json' } });
+      }
+      if (url.includes('/api/alerts')) {
+        return new Response(JSON.stringify([{ timestamp: '10:00:00', message: 'PRIVATE-ALERT', level: 'defect', crate_id: 'CR-PRIV-1' }]), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      return new Response(JSON.stringify({ ...makeStats(), total_crates: 42 }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }));
+
+    window.history.pushState(null, '', '/');
+    await act(async () => {
+      render(<App />);
+    });
+
+    const es = MockEventSource.instances[0];
+    await act(async () => {
+      es.emitOpen();
+      es.emitEvent('tick', { ...makeStats(), total_crates: 42 });
+    });
+
+    await screen.findByText('Shift summary');
+    expect(screen.getAllByText('PRIVATE-ALERT').length).toBeGreaterThan(0);
+
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: /Lock operator session/i }));
+      await new Promise((r) => setTimeout(r, 60));
+    });
+
+    expect(screen.queryByText('Shift summary')).toBeNull();
+    expect(screen.queryByText('Last reported shift summary')).toBeNull();
+    expect(screen.queryByText('PRIVATE-ALERT')).toBeNull();
+    expect(screen.getByRole('heading', { name: /Dashboard Locked/i })).toBeTruthy();
+  });
+
+  it('replaces authenticated cache with fresh public telemetry when public kiosk reads remain enabled', async () => {
+    let authed = true;
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      const path = String(input);
+      if (path === '/api/stats') {
+        return new Response(JSON.stringify({
+          ...makeStats(),
+          total_crates: authed ? 777 : 12,
+        }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+      }
+      return new Response(JSON.stringify([]), { status: 200, headers: { 'Content-Type': 'application/json' } });
+    }));
+
+    const { result } = renderHook(() => useSSE());
+    await waitFor(() => expect(result.current.statsStore.get()?.total_crates).toBe(777));
+
+    authed = false;
+    await act(async () => {
+      window.dispatchEvent(new CustomEvent('aavin-auth-changed', {
+        detail: { authenticated: false, generation: 1 },
+      }));
+    });
+
+    await waitFor(() => expect(result.current.statsStore.get()?.total_crates).toBe(12));
+    expect(result.current.authRequired).toBe(false);
   });
 });
