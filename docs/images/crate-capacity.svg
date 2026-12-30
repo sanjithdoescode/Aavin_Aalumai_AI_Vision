@@ -1,0 +1,69 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink"
+     viewBox="0 0 1080 260" width="1080" height="260" role="img" aria-labelledby="title desc">
+  <title id="title">Three ways to fill a 12 litre milk crate</title>
+  <desc id="desc">Schematic counts for a single variety. Each crate holds 60 pouches of 200 mL, 24 of 500 mL, or 12 of 1000 mL.</desc>
+  <defs>
+    <linearGradient id="background" x2="1" y2="1">
+      <stop stop-color="#10395b"/>
+      <stop offset="1" stop-color="#081c36"/>
+    </linearGradient>
+    <linearGradient id="milk">
+      <stop stop-color="#a0bace"/>
+      <stop offset=".25" stop-color="#fff"/>
+      <stop offset=".75" stop-color="#f1f8fc"/>
+      <stop offset="1" stop-color="#a0bace"/>
+    </linearGradient>
+    <pattern id="belt" width="18" height="10" patternUnits="userSpaceOnUse">
+      <rect width="14" height="10" fill="#87cfff" opacity=".08"/>
+      <path d="M0 0v10" stroke="#87cfff" opacity=".14"/>
+    </pattern>
+    <g id="pouch">
+      <path fill="url(#milk)" d="M1 1h38l-2 6q4 13 0 26l2 6H1l2-6Q-1 20 3 7Z"/>
+      <path fill="currentColor" d="M2 10Q24 21 38 9v16Q21 35 2 25Z"/>
+      <path fill="#fff" d="M20 15q-8 10 0 10t0-10"/>
+      <path stroke="#6e8ea8" opacity=".48" d="M3 4h34M3 36h34"/>
+    </g>
+    <!-- Each 216 by 120 interior contains a whole number of rows and columns. -->
+    <pattern id="small" width="21.6" height="20" patternUnits="userSpaceOnUse">
+      <use xlink:href="#pouch" transform="scale(.54 .5)" color="#126ed5"/>
+    </pattern>
+    <pattern id="medium" width="36" height="30" patternUnits="userSpaceOnUse">
+      <use xlink:href="#pouch" transform="scale(.9 .75)" color="#ed9d0d"/>
+    </pattern>
+    <pattern id="large" width="54" height="40" patternUnits="userSpaceOnUse">
+      <use xlink:href="#pouch" transform="scale(1.35 1)" color="#d93448"/>
+    </pattern>
+    <g id="crate">
+      <rect x="-9" y="-9" width="234" height="138" rx="8" fill="#0c5e9e" stroke="#65baff" stroke-width="2"/>
+      <rect x="-3" y="-3" width="222" height="126" rx="4" fill="#082844"/>
+      <path d="M-6 43v34M222 43v34M91-6h34M91 126h34" stroke="#082844" stroke-width="4" stroke-linecap="round"/>
+      <path d="M-20 6v-25H5M211-19h25V6M-20 114v25H5M211 139h25v-25"
+            fill="none" stroke="#6de4d2" stroke-width="3" stroke-linecap="round"/>
+    </g>
+    <g id="arrows" fill="none" stroke="#79b3d7" stroke-width="4" stroke-linejoin="round">
+      <path d="m-13-11 10 11-10 11m14-22 10 11L1 11"/>
+    </g>
+  </defs>
+  <rect width="1080" height="260" rx="16" fill="url(#background)"/>
+  <rect y="46" width="1080" height="116" fill="url(#belt)"/>
+  <path d="M0 41h1080M0 167h1080" stroke="#568bb0" stroke-width="2"/>
+  <use xlink:href="#arrows" x="370" y="104"/>
+  <use xlink:href="#arrows" x="710" y="104"/>
+  <g transform="translate(92 44)">
+    <use xlink:href="#crate"/>
+    <rect width="216" height="120" fill="url(#small)"/>
+  </g>
+  <g transform="translate(432 44)">
+    <use xlink:href="#crate"/>
+    <rect width="216" height="120" fill="url(#medium)"/>
+  </g>
+  <g transform="translate(772 44)">
+    <use xlink:href="#crate"/>
+    <rect width="216" height="120" fill="url(#large)"/>
+  </g>
+  <g text-anchor="middle" font-family="Arial, sans-serif" font-size="32" font-weight="bold" fill="#fff">
+    <text x="200" y="231">60 × 200 mL</text>
+    <text x="540" y="231">24 × 500 mL</text>
+    <text x="880" y="231">12 × 1000 mL</text>
+  </g>
+</svg>
