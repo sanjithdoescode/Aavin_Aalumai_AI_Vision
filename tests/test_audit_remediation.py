@@ -365,11 +365,13 @@ elif mode == "healthy_advancing":
     assert r2b.returncode != 0, f"Curl timeout shadow run falsely exited 0!\n{r2b.stdout}"
 
     # 4. Healthy advancing stream exits 0
+    # Use --seconds 5 (shadow_run_rust.sh sleeps 2s before the first sample and
+    # requires >=2 settled samples with integer-second date +%s deadlines).
     curl_state.write_text("healthy_advancing", encoding="utf-8")
     curl_cnt.unlink(missing_ok=True)
     d3 = tmp_path / "data_healthy"
     r3 = subprocess.run(
-        [str(shadow_copy), "--seconds", "3", "--sample-interval", "1", "--source", "sim", "--data-dir", str(d3)],
+        [str(shadow_copy), "--seconds", "5", "--sample-interval", "1", "--source", "sim", "--data-dir", str(d3)],
         env=env, capture_output=True, text=True, timeout=20,
     )
     assert r3.returncode == 0, f"Healthy advancing shadow run failed unexpectedly:\n{r3.stdout}\n{r3.stderr}"
