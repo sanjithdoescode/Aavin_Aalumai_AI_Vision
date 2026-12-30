@@ -10,7 +10,7 @@ use anyhow::{Context, Result};
 use axum::http::{HeaderMap, header};
 
 const SESSION_COOKIE_NAME: &str = "aavin_session";
-const SESSION_TTL_SECS: u64 = 12 * 3600;
+const SESSION_TTL_SECS: u64 = 10 * 365 * 24 * 3600;
 const RATE_LIMIT_WINDOW: Duration = Duration::from_secs(60);
 const RATE_LIMIT_MAX_FAILURES: u32 = 10;
 

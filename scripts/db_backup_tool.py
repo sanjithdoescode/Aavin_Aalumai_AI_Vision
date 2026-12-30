@@ -98,6 +98,57 @@ def _fsync_dir(directory: Path) -> None:
         os.close(fd)
 
 
+def _fsync_tree(root: Path) -> None:
+    """Fsync all regular files and directories inside a staged or archived tree."""
+    if not root.exists():
+        return
+    for dirpath, _dirnames, filenames in os.walk(root):
+        d = Path(dirpath)
+        for name in filenames:
+            p = d / name
+            if p.is_file() and not p.is_symlink():
+                with p.open("rb") as f:
+                    os.fsync(f.fileno())
+        _fsync_dir(d)
+
+
+class _ReadOnlyCratesReader:
+    """Read-only SQLite crates iterator for staging derived shift logs without mutating the DB."""
+
+    def __init__(self, db_path: Path) -> None:
+        self._db_path = db_path
+
+    def stream_shift_crates_for_csv(self, shift_id: Optional[int] = None):
+        uri = f"{self._db_path.resolve().as_uri()}?mode=ro"
+        with closing(sqlite3.connect(uri, uri=True, timeout=5.0)) as conn:
+            conn.row_factory = sqlite3.Row
+            high = conn.execute("SELECT MAX(id) FROM crates").fetchone()[0] or 0
+            last = 0
+            while last < high:
+                query = "SELECT * FROM crates WHERE id > ? AND id <= ?"
+                args: list[Any] = [last, high]
+                if shift_id is not None:
+                    query += " AND shift_id = ?"
+                    args.append(int(shift_id))
+                rows = conn.execute(query + " ORDER BY id LIMIT 512", args).fetchall()
+                if not rows:
+                    break
+                for row in rows:
+                    last = row["id"]
+                    yield dict(row)
+
+
+def _stage_derived_logs(staged_prod: Path, staged_logs: Path) -> None:
+    web_dir = str(REPO_ROOT / "web_dashboard")
+    if web_dir not in sys.path:
+        sys.path.insert(0, web_dir)
+    import shift_logs
+
+    staged_logs.mkdir(parents=True, exist_ok=True)
+    shift_logs.sync_db_crates_to_folders(staged_logs, _ReadOnlyCratesReader(staged_prod))
+    _fsync_tree(staged_logs)
+
+
 def _atomic_write_json(path: Path, payload: Dict[str, Any]) -> None:
     tmp = path.with_name(f"{path.name}.tmp")
     data = json.dumps(payload, indent=2, sort_keys=True).encode("utf-8")
@@ -622,6 +673,22 @@ def _execute_swap_plan(data_dir: Path, plan_path: Path) -> None:
         _fsync_dir(data_dir)
         if fault == "after_fallback_install":
             raise RuntimeError("Simulated interruption after journal installation")
+        if plan.get("replace_logs"):
+            live_logs = data_dir / "logs"
+            staged_logs = stage_dir / "logs"
+            old_logs = stage_dir / "old_logs"
+            if live_logs.is_symlink():
+                raise RuntimeError(f"Refusing symlink logs directory: {live_logs}")
+            if staged_logs.exists():
+                if live_logs.exists():
+                    if old_logs.exists():
+                        shutil.rmtree(old_logs)
+                    os.replace(live_logs, old_logs)
+                    _fsync_dir(data_dir)
+                    if fault == "after_logs_old_moved":
+                        raise RuntimeError("Simulated interruption after moving previous logs aside")
+                os.replace(staged_logs, live_logs)
+                _fsync_dir(data_dir)
         plan_path.unlink(missing_ok=True)
         shutil.rmtree(stage_dir, ignore_errors=True)
         _fsync_dir(data_dir)
@@ -669,6 +736,9 @@ def cmd_restore_backup(args: argparse.Namespace) -> int:
             )
 
         # Preserve both current databases via SQLite Online Backup BEFORE mutating DATA_DIR
+        live_logs = data_dir / "logs"
+        if live_logs.is_symlink():
+            raise RuntimeError(f"Refusing symlink logs directory: {live_logs}")
         backup_root.mkdir(parents=True, exist_ok=True)
         pre_archive_dir = backup_root / f"pre_restore_{datetime.now().strftime('%Y%m%d_%H%M%S')}"
         suffix = 0
@@ -678,6 +748,11 @@ def cmd_restore_backup(args: argparse.Namespace) -> int:
         pre_archive_dir.mkdir(parents=True, exist_ok=True)
         try:
             create_archive_pair(data_dir, pre_archive_dir, require_idle_journal=False)
+            if live_logs.is_dir():
+                archived_logs = pre_archive_dir / "logs"
+                shutil.copytree(live_logs, archived_logs, symlinks=True)
+                _fsync_tree(archived_logs)
+                _fsync_dir(pre_archive_dir)
         except Exception:
             shutil.rmtree(pre_archive_dir, ignore_errors=True)
             raise
@@ -691,6 +766,9 @@ def cmd_restore_backup(args: argparse.Namespace) -> int:
         sqlite_consistent_backup(backup_dir / "pending_inspections.db", staged_outbox)
         check_integrity_and_schema(staged_prod, staged_outbox, target_backend=args.target_backend)
 
+        staged_logs = stage_dir / "logs"
+        _stage_derived_logs(staged_prod, staged_logs)
+
         fallback = verified["manifest"].get("fallback")
         if fallback is not None:
             journal = stage_dir / "unresolved_exits.jsonl"
@@ -703,6 +781,7 @@ def cmd_restore_backup(args: argparse.Namespace) -> int:
         plan = {
             "schema_version": 3,
             "fallback": fallback,
+            "replace_logs": True,
             "phase": "prepared",
             "target_backend": args.target_backend,
             "clear_unresolved_jsonl": bool(jsonl_state.get("exists")),
