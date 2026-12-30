@@ -217,7 +217,7 @@ export const SettingsView = memo(function SettingsView({ statsStore, live, onUpd
     ['NVDEC H.265', diagnostics && (diagnostics.gstreamer_caps.nvh265dec ? 'Available' : 'Unavailable')],
     ['Model mode', diagnostics?.model_mode ?? stats.model_mode],
     ['GPU', diagnostics?.gpu_name],
-    ['GPU memory', diagnostics && <><AnimatedCounter value={diagnostics.gpu_vram_mb} grouping="indian" /> / <AnimatedCounter value={diagnostics.gpu_total_mb} grouping="indian" suffix=" MB" /></>],
+    ['GPU memory', !diagnostics?.gpu_total_mb ? 'Unknown' : <>{diagnostics.gpu_stale && 'Last known · '}<AnimatedCounter value={diagnostics.gpu_vram_mb} grouping="indian" /> / <AnimatedCounter value={diagnostics.gpu_total_mb} grouping="indian" suffix=" MB" /></>],
   ];
 
   const trailingStatus: [string, ReactNode][] = [

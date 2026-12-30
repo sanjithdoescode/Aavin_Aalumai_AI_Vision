@@ -96,6 +96,7 @@ export interface LogsHierarchy {
 }
 
 export interface ProductionStats {
+  shift_id?: number;
   shift_start: string;
   server_time: string;
   current_shift?: ShiftInfo;
@@ -110,6 +111,9 @@ export interface ProductionStats {
   variant_counts: Record<string, number>;
   current_frame: FrameStatus;
   model_mode: string;
+  gpu_stale?: boolean;
+  gpu_age_ms?: number | null;
+  gpu_last_probe_ok?: boolean;
   gpu_vram_mb: number;
   gpu_total_mb: number;
   gpu_name: string;
@@ -136,12 +140,15 @@ export interface ProductionStats {
 }
 
 export interface CrateRecord {
+  id_ambiguous?: boolean;
+  db_row_id?: number;
+  count_provenance?: 'legacy_csv' | 'shift_index';
   crate_id: string;
   timestamp: string;
   dominant_name: string;
   dominant_id: string;
   total_packets: number;
-  raw_optical_packets: number;
+  raw_optical_packets: number | null;
   verified_packets: number;
   expected_packets: number;
   total_liters: number;
@@ -151,7 +158,7 @@ export interface CrateRecord {
   breakdown: Record<string, number>;
   snapshot_url: string;
   thumbnail_url?: string;
-  is_compensated?: boolean;
+  is_compensated?: boolean | null;
   overlap_note?: string;
 }
 
@@ -174,6 +181,9 @@ export interface CameraOption {
 export interface DiagnosticsData {
   gstreamer_caps: Record<string, boolean>;
   gstreamer_logs: string[];
+  gpu_stale?: boolean;
+  gpu_age_ms?: number | null;
+  gpu_last_probe_ok?: boolean;
   gpu_vram_mb: number;
   gpu_total_mb: number;
   gpu_name: string;
