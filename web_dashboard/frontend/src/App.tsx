@@ -14,7 +14,7 @@ import {
   useStatsSelector,
   type StatsStore,
 } from './hooks/useSSE';
-import { getAuthGeneration, getAuthStatus, loginOperator, logoutOperator, postJson } from './lib/api';
+import { getAuthGeneration, getAuthStatus, loginOperator, logoutOperator, postJson, tryAutoLoginOperator } from './lib/api';
 import { alertKey } from './lib/format';
 import type { CrateRecord } from './types';
 
@@ -115,9 +115,15 @@ export function App() {
   useEffect(() => {
     const initialAuthGen = getAuthGeneration();
     void getAuthStatus()
-      .then((res) => {
-        if (getAuthGeneration() === initialAuthGen) {
-          setAuthenticated(Boolean(res.authenticated));
+      .then(async (res) => {
+        if (getAuthGeneration() !== initialAuthGen) return;
+        if (res.authenticated) {
+          setAuthenticated(true);
+          return;
+        }
+        const unlocked = await tryAutoLoginOperator();
+        if (getAuthGeneration() === initialAuthGen && unlocked) {
+          setAuthenticated(true);
         }
       })
       .catch(() => {});
