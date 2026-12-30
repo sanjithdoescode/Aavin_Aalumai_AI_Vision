@@ -238,3 +238,141 @@ fn bug17_unrecognized_header_does_not_duplicate_and_duplicate_crate_ids_keep_dis
 
     let _ = fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn semantic_contradictions_invalid_numbers_corrupt_breakdown_and_duplicates_are_repaired() {
+    let tmp = scratch_dir("semantic_repair");
+    let logs = tmp.join("logs");
+    let db = ProductionDB::open(tmp.join("prod.db")).unwrap();
+    let (cv, v) = ProductionDB::default_crate_and_variant_maps();
+    let shift = db.get_or_create_active_shift(&cv, &v).unwrap();
+    let booth = default_booth_state();
+
+    let dt1 = parse_timestamp("2026-12-15 10:00:00").unwrap();
+    let dt2 = parse_timestamp("2026-12-15 10:02:00").unwrap();
+    let rec1 = make_rec("CR-SEM-1");
+    let mut rec2 = make_rec("CR-SEM-2");
+    rec2.breakdown.clear(); // DB breakdown_json = "{}"
+
+    db.persist_inspection_at(
+        shift.shift_id,
+        &rec1,
+        &dummy_totals(1),
+        &booth,
+        None,
+        chrono::Local.from_local_datetime(&dt1).unwrap(),
+    )
+    .unwrap();
+    db.persist_inspection_at(
+        shift.shift_id,
+        &rec2,
+        &dummy_totals(2),
+        &booth,
+        None,
+        chrono::Local.from_local_datetime(&dt2).unwrap(),
+    )
+    .unwrap();
+
+    let csv_path = append_crate_to_shift_log(&logs, dt1, &rec1).unwrap();
+    append_crate_to_shift_log(&logs, dt2, &rec2).unwrap();
+
+    // Tamper semantic fields (Shift, Verdict, Packets, Liters, Value, Breakdown),
+    // add a corrupt non-JSON breakdown on an empty-breakdown DB row,
+    // add a duplicate row for CR-SEM-1, and add a structurally 8-col invalid-numeric CSV-only row.
+    fs::write(
+        &csv_path,
+        "Timestamp,Crate_ID,Shift,Verdict,Total_Packets,Liters,Value_Rs,Breakdown\n\
+2026-12-15 10:00:00,CR-SEM-1,Night Shift,DEFECT,999,999,999,\"{\"\"red_500\"\":99}\"\n\
+2026-12-15 10:00:00,CR-SEM-1,Morning Shift,\"PASSED (12.0L / 24 Pkts)\",24,12,528,\"{\"\"blue_500\"\":24}\"\n\
+2026-12-15 10:02:00,CR-SEM-2,Morning Shift,\"PASSED (12.0L / 24 Pkts)\",24,12,528,CORRUPT_BREAKDOWN\n\
+2026-12-15 10:03:00,CR-BAD-NUM,Morning Shift,PASSED,not_a_num,-1.0,NaN,{}\n",
+    )
+    .unwrap();
+
+    reconcile_db_to_shift_logs(&logs, &db, None).unwrap();
+    let (hierarchy, _) = build_logs_hierarchy_with_stats(&logs, dt1);
+    assert!(
+        !hierarchy.degraded && !hierarchy.partial,
+        "repaired CSV must not remain degraded: {:?}",
+        hierarchy.errors
+    );
+    assert_eq!(hierarchy.months[0].metrics.crate_count, 2);
+    assert_eq!(hierarchy.months[0].metrics.total_packets, 48);
+    assert_eq!(hierarchy.months[0].metrics.total_liters, 24.0);
+    assert_eq!(hierarchy.months[0].metrics.total_value_rs, 1056.0);
+
+    let info = classify_shift(dt1);
+    let recs = aavin_store::read_shift_folder_records(
+        &logs,
+        &info.month,
+        &info.week,
+        &info.day,
+        &info.folder,
+        Some(&db),
+        50,
+    )
+    .unwrap();
+    assert_eq!(recs.len(), 2);
+
+    // Ensure raw CSV on disk actually repaired CR-SEM-2's CORRUPT_BREAKDOWN to "{}"
+    let mut rdr = csv::Reader::from_path(&csv_path).unwrap();
+    let raw_rows: Vec<_> = rdr.records().map(|r| r.unwrap()).collect();
+    assert_eq!(raw_rows.len(), 2);
+    assert_eq!(&raw_rows[0][2], "Morning Shift");
+    assert_eq!(&raw_rows[0][3], "PASSED (12.0L / 24 Pkts)");
+    assert_eq!(&raw_rows[0][4], "24");
+    assert_eq!(&raw_rows[1][7], "{}");
+
+    // Original tampered CSV must be quarantined as forensic evidence
+    let backups: Vec<_> = fs::read_dir(csv_path.parent().unwrap())
+        .unwrap()
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().contains(".corrupt"))
+        .collect();
+    assert_eq!(backups.len(), 1);
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn append_handles_external_edits_truncation_and_warm_scaling() {
+    let tmp = scratch_dir("append_resilience");
+    let dt = parse_timestamp("2026-12-15 10:00:00").unwrap();
+    let logs = tmp.join("logs");
+    let rec = make_rec("CR-INIT");
+    let path = append_crate_to_shift_log(&logs, dt, &rec).unwrap();
+
+    // 1. External valid append (changes size/mtime) triggers validation once and survives
+    {
+        use std::io::Write;
+        let mut f = fs::OpenOptions::new().append(true).open(&path).unwrap();
+        writeln!(
+            f,
+            "2026-12-15 10:01:00,CR-EXT-OK,Morning Shift,\"PASSED (12.0L / 24 Pkts)\",24,12,528,\"{{\"\"blue_500\"\":24}}\""
+        )
+        .unwrap();
+        f.flush().unwrap();
+    }
+    let rec2 = make_rec("CR-WARM-2");
+    append_crate_to_shift_log(&logs, dt, &rec2).unwrap();
+    let rdr = csv::Reader::from_path(&path).unwrap();
+    assert_eq!(rdr.into_records().count(), 3);
+
+    // 2. External truncation without trailing newline triggers quarantine & atomic repair
+    let raw = fs::read_to_string(&path).unwrap();
+    fs::write(&path, format!("{raw}2026-12-15 10:02:00,CR-TRUNC")).unwrap();
+    let rec3 = make_rec("CR-AFTER-TRUNC");
+    append_crate_to_shift_log(&logs, dt, &rec3).unwrap();
+    let repaired = fs::read_to_string(&path).unwrap();
+    assert!(repaired.ends_with('\n'));
+    assert!(!repaired.contains("CR-TRUNC"));
+    assert!(repaired.contains("CR-AFTER-TRUNC"));
+    let backups: Vec<_> = fs::read_dir(path.parent().unwrap())
+        .unwrap()
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().contains(".corrupt"))
+        .collect();
+    assert_eq!(backups.len(), 1);
+
+    let _ = fs::remove_dir_all(&tmp);
+}
