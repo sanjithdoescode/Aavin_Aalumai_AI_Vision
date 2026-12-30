@@ -244,6 +244,8 @@ async fn prometheus_metrics_gated_and_exposes_valid_text_exposition() {
     assert_eq!(help_families, type_families);
 
     // Verify expected metric values
+    assert!(text.contains("# TYPE aavin_admission_write_seconds_total counter\n"));
+    assert!(text.contains("aavin_admission_write_seconds_total 0.000000000\n"));
     assert!(
         text.contains("aavin_inference_duration_seconds_bucket{le=\"0.025\"} 2\n"),
         "{text}"

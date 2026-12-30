@@ -9,13 +9,18 @@ use std::{
     fs::{self, File},
     io::{BufRead, BufReader, Read, Write},
     path::{Path, PathBuf},
-    sync::Mutex,
+    sync::{
+        Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::{Duration, Instant},
 };
 
 pub(crate) struct Journal {
     dir: PathBuf,
     files: Mutex<HashMap<String, PathBuf>>,
-    sequence: std::sync::atomic::AtomicU64,
+    sequence: AtomicU64,
+    write_ns: AtomicU64,
 }
 
 // Preserve even unencodable frames for retry or quarantine. Enforce the
@@ -87,11 +92,16 @@ impl Journal {
             dir,
             files: Mutex::default(),
             sequence: 0.into(),
+            write_ns: 0.into(),
         })
     }
 
     pub fn depth(&self) -> usize {
         self.files.lock().unwrap_or_else(|e| e.into_inner()).len()
+    }
+
+    pub fn write_time(&self) -> Duration {
+        Duration::from_nanos(self.write_ns.load(Ordering::Relaxed))
     }
 
     // Called under the admission mutex. Reuse the same file on a directory-sync retry.
@@ -103,16 +113,11 @@ impl Journal {
         frame: Option<&BgrImage>,
     ) -> Result<()> {
         let mut files = self.files.lock().unwrap_or_else(|e| e.into_inner());
+        let mut elapsed = Duration::ZERO;
         if !files.contains_key(&record.crate_id) {
-            let seq = self
-                .sequence
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let seq = self.sequence.fetch_add(1, Ordering::Relaxed);
             let path = self.dir.join(format!("{seq:020}.exit"));
             let temp = self.dir.join("incomplete");
-            if temp.try_exists()? {
-                fs::remove_file(&temp)?;
-            }
-            let mut f = File::create_new(&temp)?;
             let (w, h) = frame.map_or((0, 0), |im| (im.width, im.height));
             if let Some(image) = frame {
                 ensure!(
@@ -122,6 +127,12 @@ impl Journal {
             }
             let header = serde_json::to_vec(&(shift, observed, record, w, h))?;
             ensure!(header.len() < 1 << 20, "oversized admission record");
+            // Keep mutex contention and serialization outside the storage timer.
+            let start = Instant::now();
+            if temp.try_exists()? {
+                fs::remove_file(&temp)?;
+            }
+            let mut f = File::create_new(&temp)?;
             f.write_all(&header)?;
             f.write_all(b"\n")?;
             if let Some(im) = frame {
@@ -129,9 +140,14 @@ impl Journal {
             }
             f.sync_all()?;
             fs::rename(temp, &path)?;
+            elapsed = start.elapsed();
             files.insert(record.crate_id.clone(), path);
         }
+        let start = Instant::now();
         File::open(&self.dir)?.sync_all()?;
+        elapsed += start.elapsed();
+        self.write_ns
+            .fetch_add(elapsed.as_nanos() as u64, Ordering::Relaxed);
         Ok(())
     }
 

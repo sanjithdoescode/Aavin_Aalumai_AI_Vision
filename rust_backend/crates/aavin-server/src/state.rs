@@ -464,7 +464,8 @@ pub struct AppState {
     pub outbox: InspectionOutbox,
     admissions: crate::admission::Journal,
     // Admission serializes in-memory eligibility checks, logged_tracks reservation,
-    // and shift_epoch updates. It is ALWAYS released before any disk, SQLite, or CSV I/O.
+    // and shift_epoch updates. Automatic exits also sync their journal here.
+    // Snapshot encoding, SQLite and CSV writes run outside this lock.
     admission: Mutex<()>,
     capacity_lock: Mutex<()>,
     reset_lock: Mutex<()>,
@@ -1072,6 +1073,11 @@ impl AppState {
             qs.paused_generation = None;
         }
         self.quiesce_cv.notify_all();
+    }
+
+    /// Cumulative file and directory I/O time for successful automatic admissions.
+    pub fn admission_write_time(&self) -> Duration {
+        self.admissions.write_time()
     }
 
     /// Reconcile committed `(session_id, track_id)` marks onto the pipeline tracker
@@ -3489,6 +3495,17 @@ impl AppState {
         };
 
         let mut out = String::with_capacity(4096);
+
+        let _ = writeln!(
+            out,
+            "# HELP aavin_admission_write_seconds_total Time spent on file and directory I/O for successful automatic admissions."
+        );
+        let _ = writeln!(out, "# TYPE aavin_admission_write_seconds_total counter");
+        let _ = writeln!(
+            out,
+            "aavin_admission_write_seconds_total {:.9}",
+            self.admission_write_time().as_secs_f64()
+        );
 
         let _ = writeln!(
             out,

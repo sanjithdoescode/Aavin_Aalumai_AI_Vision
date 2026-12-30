@@ -39,6 +39,13 @@ jobs:
             echo "AAVIN_DEMO_CLIP_SHA256=$(sha256sum "$demo_path" | awk '{print $1}')"
           } >> "$GITHUB_ENV"
 
+      - name: Verify durable admission latency on workstation storage
+        id: admission
+        run: |
+          TMPDIR="${AAVIN_STORAGE_TEST_DIR:-$RUNNER_TEMP}" cargo test \
+            --manifest-path rust_backend/Cargo.toml --release --locked -p aavin-server \
+            --test staging_and_lock_tests -- --test-threads=1 --nocapture
+
       - name: Run CUDA kernel parity, PTX recovery & GPU upload reuse tests
         id: gpu_infer
         run: |
@@ -76,6 +83,7 @@ jobs:
         if: always()
         env:
           STEP_PREFLIGHT: ${{ steps.preflight.outcome }}
+          STEP_ADMISSION: ${{ steps.admission.outcome }}
           STEP_GPU_INFER: ${{ steps.gpu_infer.outcome }}
           STEP_GPU_VIDEO: ${{ steps.gpu_video.outcome }}
           STEP_BENCH_SEQ: ${{ steps.bench_seq.outcome }}
@@ -97,6 +105,7 @@ jobs:
               "job_status": "${{ job.status }}",
               "steps": {
                   "preflight": os.environ.get("STEP_PREFLIGHT"),
+                  "admission": os.environ["STEP_ADMISSION"],
                   "gpu_infer": os.environ.get("STEP_GPU_INFER"),
                   "gpu_video": os.environ.get("STEP_GPU_VIDEO"),
                   "bench_seq": os.environ.get("STEP_BENCH_SEQ"),

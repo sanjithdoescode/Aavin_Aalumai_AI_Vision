@@ -21,7 +21,7 @@ usage() {
 Usage: scripts/verify_release_readiness.sh [OPTIONS]
 
 Options:
-  --with-gpu       Also run CUDA, NVDEC, RTSP, 5MP soak, and aavin-bench --strict
+  --with-gpu       Also verify storage latency, CUDA, NVDEC, RTSP, 5MP soak, and aavin-bench --strict
   --strict-git     Fail if the git working tree has uncommitted/untracked changes
   --skip-python    Skip Python ruff, compileall, and pytest checks
   --skip-rust      Skip Rust clippy and CPU workspace tests
@@ -404,6 +404,9 @@ verify_gpu_models_present() {
 
 if [[ "$WITH_GPU" == true ]]; then
   run_step "gpu_model_preflight" verify_gpu_models_present
+  run_step "storage_admission" env TMPDIR="${AAVIN_STORAGE_TEST_DIR:-${TMPDIR:-/tmp}}" \
+    cargo test --manifest-path rust_backend/Cargo.toml --release --locked -p aavin-server \
+    --test staging_and_lock_tests -- --test-threads=1 --nocapture
   run_step "gpu_infer_kernel_parity" cargo test \
     --manifest-path rust_backend/Cargo.toml --locked -p aavin-infer --test kernel_parity
   run_step "gpu_infer_hardware_tests" cargo test \
@@ -425,6 +428,7 @@ if [[ "$WITH_GPU" == true ]]; then
     all --strict --batched-tta --json-report "$EVIDENCE_DIR/bench-batched.json"
 else
   record_check "gpu_model_preflight" "skipped" "0"
+  record_check "storage_admission" "skipped" "0"
   record_check "gpu_infer_kernel_parity" "skipped" "0"
   record_check "gpu_infer_hardware_tests" "skipped" "0"
   record_check "gpu_video_diagnostics" "skipped" "0"
@@ -495,7 +499,7 @@ required = set("""python_ruff python_compileall python_pytest ffmpeg_preflight f
     rust_infer_audit_cpu_tests rust_video_lib_tests rust_video_cpu_tests frontend_build frontend_test
     launch_package ops_shell_and_json""".split())
 if with_gpu == "true":
-    required.update("""gpu_model_preflight gpu_infer_kernel_parity gpu_infer_hardware_tests
+    required.update("""gpu_model_preflight storage_admission gpu_infer_kernel_parity gpu_infer_hardware_tests
         gpu_video_diagnostics gpu_video_rtsp_watchdog gpu_video_5mp_nvdec_soak
         gpu_bench_strict_seq gpu_bench_strict_batched""".split())
 statuses = {row["name"]: row["status"] for row in checks}

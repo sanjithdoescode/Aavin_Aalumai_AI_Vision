@@ -171,9 +171,14 @@ def test_o04_model_precedence_and_gpu_preflight_enforcement(tmp_path: Path):
     custom_model.write_bytes(b"primary-onnx-bytes")
     custom_dyn.write_bytes(b"dyn-onnx-bytes")
 
-    # Stub cargo so --with-gpu only exercises model preflight logic safely.
+    # Simulate a failing release storage test without touching hardware.
     cargo_stub = bin_dir / "cargo"
-    cargo_stub.write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
+    cargo_stub.write_text(
+        '#!/usr/bin/env bash\n'
+        'if [[ "$*" == *"--release"* && "$*" == *"--test staging_and_lock_tests"* ]]; then exit 1; fi\n'
+        'exit 0\n',
+        encoding="utf-8",
+    )
     cargo_stub.chmod(0o755)
 
     py_bin = Path(sys.executable).parent
@@ -191,9 +196,12 @@ def test_o04_model_precedence_and_gpu_preflight_enforcement(tmp_path: Path):
         env,
         tmp_path / "gpu_ok.json",
     )
-    # Stub cargo returned success but did not produce either required report.
+    # The storage failure and the two missing benchmark reports are independent.
     assert res.returncode == 1, res.stderr
     assert man["overall_status"] == "fail"
+    assert "storage_admission" in man["required_checks"]
+    assert "storage_admission" in man["incomplete_checks"]
+    assert {c["name"]: c["status"] for c in man["checks"]}["storage_admission"] == "fail"
     assert len(man["evidence_errors"]) == 2
     assert {c["name"]: c["status"] for c in man["checks"]}["gpu_model_preflight"] == "pass"
     assert man["artifacts"]["onnx_model_path"] == str(custom_model)
@@ -213,6 +221,7 @@ def test_o04_model_precedence_and_gpu_preflight_enforcement(tmp_path: Path):
     assert res_nb.returncode == 2
     assert man_nb["overall_status"] == "incomplete"
     assert not man_nb["release_eligible"]
+    assert "storage_admission" not in man_nb["required_checks"]
     assert man_nb["batched_tta_active"] is False
 
     # Missing primary ONNX MUST fail gpu_model_preflight when --with-gpu is passed

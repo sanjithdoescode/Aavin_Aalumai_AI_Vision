@@ -23,6 +23,7 @@ Use the first three gates on the exact release commit. The fourth provides suppl
      `python-sast`, `secret-scan`) and CodeQL reports no unresolved high-severity alerts.
 3. **GPU & Hardware Validation (`.github/workflows/gpu-hardware-tests.yml`)**
    - Runs on `[self-hosted, linux, gpu]` and passes:
+     - `aavin-server` runs `staging_and_lock_tests` serially in release mode. Set `AAVIN_STORAGE_TEST_DIR` to an absolute, private scratch directory on the deployment storage volume, separate from the live data directory. The workflow defaults to the runner temporary directory and the local verifier uses `TMPDIR` or `/tmp`. Confirm the volume before accepting the timing evidence. A memory-backed run only verifies the test logic.
      - `aavin-infer`: `kernel_parity` and `gpu_hardware_tests` (`m5_invalid_cached_ptx_recovers_via_atomic_recompile_and_reuses_valid_cache`, `perf04_scoped_bgr_upload_reuses_pass1_transfer_and_fences_dimension_change`, `perf05_bgr_upload_fault_fences_stale_handle_and_recovers_cleanly`)
      - `aavin-video`: `diagnostics_masking_parsing_and_ring_bound`, `rtsp_reconnect_and_watchdog_stress`, `video_file_5mp_nvdec_multi_loop_soak` (warm & cold GStreamer registry)
      - `aavin-bench`: `all --strict --no-batched-tta` and `all --strict --batched-tta`
@@ -34,6 +35,12 @@ Use the first three gates on the exact release commit. The fourth provides suppl
      recording git revision, model SHA-256, lockfile hashes, and check results.
    - Accept local hardware evidence only for schema version 2, a matching `git.commit`, a clean tree, `profile=hardware`, `overall_status=pass` and `release_eligible=true`. Verify both benchmark identities and the actual batching modes. Software-only passes are useful for development. Missing required checks exit 2 with `incomplete`. Failures exit 1. Use a unique output file per invocation and reject stale evidence.
    - Install FFmpeg, Rust stable with rustfmt and Clippy, ShellCheck, Node, and the Python development environment first. The CPU replay test generates its own temporary clip.
+
+## Admission performance
+
+Software CI checks that an unrelated exit can enter staging while a manual inspection holds a reservation and SQLite is write-locked. Under concurrent HTTP load, both queues must drain and the database must contain exactly 50 automatic exits plus every successful manual inspection.
+
+The hardware workflow and local `--with-gpu` profile also enforce the timing limits. Every automatic exit must finish within 33.33 ms including the file and directory syncs. The separate SQLite contention test requires admission in under 5 ms. The 1 ms p95 and p99 limits apply to the work outside journal I/O, including lock waits, serialization and queueing. The benchmark prints both sets of percentiles. The `aavin_admission_write_seconds_total` counter measures cumulative successful journal write time. Review the `admission` workflow step and the local `storage_admission` result before rollout.
 
 ## Recovery and recording
 
