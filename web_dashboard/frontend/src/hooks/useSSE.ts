@@ -420,6 +420,23 @@ export function useSSE({ monitor = false }: { monitor?: boolean; showTelemetry?:
       setCratesLoaded(false);
       setAlerts([]);
     };
+    const clearTelemetry = () => {
+      closeStream();
+      refreshOnOpen = false;
+      lastSessionKey = null;
+      historyShift = null;
+      tickVersion++;
+      invalidateHistory();
+      requestIds.stats++;
+      requestIds.crates++;
+      requestIds.alerts++;
+      statsStore.set(null);
+      updateConnected(false);
+      updateReceivedTick(false);
+      updateTickExpired(false);
+      updateStreamError(false);
+      setErrors((prev) => (Object.keys(prev).length === 0 ? prev : {}));
+    };
     const receiveStats = (data: ProductionStats) => {
       const identity = data.shift_id != null ? String(data.shift_id) : data.shift_start;
       const changed = historyShift !== null && identity != null && historyShift !== identity;
@@ -444,15 +461,16 @@ export function useSSE({ monitor = false }: { monitor?: boolean; showTelemetry?:
           updateAuthLocked(false);
           accept(data);
           setErrors((prev) => (prev[part] === false ? prev : { ...prev, [part]: false }));
+          if (part === 'stats' && !disposed && !es) {
+            connect();
+          }
         }
       } catch (err) {
         if (isCurrent()) {
           const status = (err as { status?: number } | undefined)?.status;
           if (status === 401) {
             updateAuthLocked(true);
-            updateConnected(false);
-            updateReceivedTick(false);
-            closeStream();
+            clearTelemetry();
           }
           setErrors((prev) => (prev[part] === true ? prev : { ...prev, [part]: true }));
         }
@@ -582,10 +600,11 @@ export function useSSE({ monitor = false }: { monitor?: boolean; showTelemetry?:
       const detail = (e as CustomEvent<{ authenticated?: boolean }>).detail;
       if (detail?.authenticated === true) {
         updateAuthLocked(false);
-        updateStreamError(false);
-        if (!es) connect();
+        clearTelemetry();
+        connect();
         hydrate();
       } else if (detail?.authenticated === false) {
+        clearTelemetry();
         hydrate();
       }
     };

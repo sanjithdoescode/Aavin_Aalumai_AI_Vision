@@ -1,4 +1,4 @@
-import { memo, useEffect, useState, type FormEvent, type ReactNode } from 'react';
+import { memo, useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react';
 import { Camera, ChevronDown, RefreshCw, Save, Terminal, Upload } from 'lucide-react';
 import { Button } from '@/components/motion/button/base';
 import { AnimatedCounter } from '@/components/ui/animated-counter';
@@ -68,6 +68,8 @@ export const SettingsView = memo(function SettingsView({ statsStore, live, onUpd
   const [confidence, setConfidence] = useState<number>();
   const [autoLog, setAutoLog] = useState<boolean>();
   const [errorCorrection, setErrorCorrection] = useState<boolean>();
+  const camerasSeqRef = useRef(0);
+  const diagnosticsSeqRef = useRef(0);
   const activeCamera = cameras.find((camera) => camera.active)?.id ?? stats.camera_index;
   const currentCameraId = selectedCamera ?? (activeCamera !== undefined ? String(activeCamera) : '');
   const currentCamera = cameras.find((camera) => camera.id === currentCameraId);
@@ -76,6 +78,7 @@ export const SettingsView = memo(function SettingsView({ statsStore, live, onUpd
   const errorCorrectionValue = errorCorrection ?? (stats.error_correction_enabled ?? true);
 
   async function fetchCameras(signal?: AbortSignal, { promptAuth = false } = {}) {
+    const seq = ++camerasSeqRef.current;
     setLoadingCameras(true);
     setCameraListError('');
     try {
@@ -84,9 +87,9 @@ export const SettingsView = memo(function SettingsView({ statsStore, live, onUpd
         cache: 'no-store',
         promptAuthOn401: promptAuth,
       });
-      if (!signal?.aborted) setCameras(list);
+      if (!signal?.aborted && seq === camerasSeqRef.current) setCameras(list);
     } catch (error) {
-      if (!signal?.aborted) {
+      if (!signal?.aborted && seq === camerasSeqRef.current) {
         const status = (error as { status?: number } | undefined)?.status;
         if (status === 401) {
           setCameras([]);
@@ -96,11 +99,12 @@ export const SettingsView = memo(function SettingsView({ statsStore, live, onUpd
         }
       }
     } finally {
-      if (!signal?.aborted) setLoadingCameras(false);
+      if (!signal?.aborted && seq === camerasSeqRef.current) setLoadingCameras(false);
     }
   }
 
   async function fetchDiagnostics(signal?: AbortSignal, { promptAuth = false } = {}) {
+    const seq = ++diagnosticsSeqRef.current;
     setLoadingDiagnostics(true);
     setDiagnosticsError('');
     try {
@@ -109,9 +113,9 @@ export const SettingsView = memo(function SettingsView({ statsStore, live, onUpd
         cache: 'no-store',
         promptAuthOn401: promptAuth,
       });
-      if (!signal?.aborted) setDiagnostics(data);
+      if (!signal?.aborted && seq === diagnosticsSeqRef.current) setDiagnostics(data);
     } catch (error) {
-      if (!signal?.aborted) {
+      if (!signal?.aborted && seq === diagnosticsSeqRef.current) {
         const status = (error as { status?: number } | undefined)?.status;
         if (status === 401) {
           setDiagnostics(null);
@@ -121,7 +125,7 @@ export const SettingsView = memo(function SettingsView({ statsStore, live, onUpd
         }
       }
     } finally {
-      if (!signal?.aborted) setLoadingDiagnostics(false);
+      if (!signal?.aborted && seq === diagnosticsSeqRef.current) setLoadingDiagnostics(false);
     }
   }
 
@@ -132,6 +136,8 @@ export const SettingsView = memo(function SettingsView({ statsStore, live, onUpd
     const onAuthChanged = (e: Event) => {
       const detail = (e as CustomEvent<{ authenticated?: boolean }>).detail;
       if (detail?.authenticated === false) {
+        camerasSeqRef.current++;
+        diagnosticsSeqRef.current++;
         setCameras([]);
         setLoadingCameras(false);
         setCameraListError('Operator authentication required to view camera sources.');
