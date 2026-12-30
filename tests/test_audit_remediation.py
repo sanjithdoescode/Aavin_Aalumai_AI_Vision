@@ -171,6 +171,8 @@ def test_h6_cutover_backup_blocks_active_commit_race_and_rollback_preserves_newe
     shift = prod_db.get_or_create_active_shift(def_cv, def_v)
     booth = {"booth_id": "B1", "name": "B1", "vehicle_no": "TN", "requirements": def_v, "loaded": def_v}
     rec = {
+        "total_packets": 12, "is_compensated": False, "overlap_note": "",
+        "snapshot_url": "", "thumbnail_url": "",
         "crate_id": "CR-H6-0", "timestamp": "10:00:00", "dominant_id": "red_1000",
         "dominant_name": "Aavin TeaMate 1000ml", "raw_optical_packets": 12, "verified_packets": 12,
         "expected_packets": 12, "total_liters": 12.0, "total_value_rs": 816.0,
@@ -316,6 +318,9 @@ elif mode == "healthy_advancing":
         "ready": True,
         "persistence_ok": True,
         "inference_ready": True,
+        "inference_provider": "TensorRTExecutionProvider",
+        "source_kind": "sim",
+        "pipeline_status": "SIM",
         "source_frame_id": n * 10,
         "decode_mode": "SIM",
         "capture_fps": 30.0,

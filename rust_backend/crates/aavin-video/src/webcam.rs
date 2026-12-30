@@ -1,6 +1,6 @@
 use std::fs;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -41,7 +41,10 @@ pub struct WebcamWatchdog {
 
 impl WebcamWatchdog {
     pub fn new(timeout: Duration, now: Instant) -> Self {
-        Self { timeout, last_ok: now }
+        Self {
+            timeout,
+            last_ok: now,
+        }
     }
 
     pub fn on_valid_frame(&mut self, now: Instant) {
@@ -164,7 +167,8 @@ impl WebcamReader {
                             }
                         }
                         let mut published = false;
-                        if let Some(sample) = appsink.try_pull_sample(gst::ClockTime::from_mseconds(250))
+                        if let Some(sample) =
+                            appsink.try_pull_sample(gst::ClockTime::from_mseconds(250))
                             && let Some(caps) = sample.caps()
                             && let Ok(info) = gst_video::VideoInfo::from_caps(caps)
                             && let Some(buf) = sample.buffer()
@@ -172,7 +176,9 @@ impl WebcamReader {
                         {
                             let w = info.width() as usize;
                             let h = info.height() as usize;
-                            if let Some(full) = crate::source::unpack_bgr(map.as_slice(), w, h, info.stride()[0]) {
+                            if let Some(full) =
+                                crate::source::unpack_bgr(map.as_slice(), w, h, info.stride()[0])
+                            {
                                 drop(map);
                                 let now = Instant::now();
                                 wd.on_valid_frame(now);

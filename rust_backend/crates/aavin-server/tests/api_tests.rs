@@ -105,7 +105,10 @@ async fn full_react_api_contract_sse_mjpeg_and_unix_socket() {
     let data_dir = temp_data_dir("api");
     let dist = real_frontend_dist();
     assert!(dist.join("index.html").is_file(), "dist/index.html missing");
-    assert!(dist.join("monitor.html").is_file(), "dist/monitor.html missing");
+    assert!(
+        dist.join("monitor.html").is_file(),
+        "dist/monitor.html missing"
+    );
     let asset_name = find_first_asset(&dist);
 
     let mut cfg = ServerConfig::for_test(data_dir.clone(), dist);
@@ -151,7 +154,10 @@ async fn full_react_api_contract_sse_mjpeg_and_unix_socket() {
     // 1. Static SPA, monitor, immutable assets, and removed legacy endpoints -> 404
     let (h, b) = http_get(port, "/").await;
     assert!(h.starts_with("HTTP/1.1 200 OK"), "{h}");
-    assert!(h.to_ascii_lowercase().contains("cache-control: no-cache"), "{h}");
+    assert!(
+        h.to_ascii_lowercase().contains("cache-control: no-cache"),
+        "{h}"
+    );
     assert!(!b.is_empty());
 
     let (h, _) = http_get(port, "/monitor").await;
@@ -186,11 +192,17 @@ async fn full_react_api_contract_sse_mjpeg_and_unix_socket() {
     // 2. /livez, /healthz, /api/v1/diagnostics (requires auth), /api/stats, /api/cameras
     let (lh1, lb1) = http_get(port, "/livez").await;
     assert!(lh1.starts_with("HTTP/1.1 200 OK"), "{lh1}");
-    assert!(lh1.to_ascii_lowercase().contains("cache-control: no-store"), "{lh1}");
+    assert!(
+        lh1.to_ascii_lowercase().contains("cache-control: no-store"),
+        "{lh1}"
+    );
     let live1: serde_json::Value = serde_json::from_slice(&lb1).unwrap();
     assert_eq!(live1["live"], true);
     let boot_id_1 = live1["boot_id"].as_str().expect("livez boot_id string");
-    assert!(boot_id_1.len() >= 16, "expected >=16-char boot_id, got {boot_id_1}");
+    assert!(
+        boot_id_1.len() >= 16,
+        "expected >=16-char boot_id, got {boot_id_1}"
+    );
 
     let (lh2, lb2) = http_get(port, "/livez").await;
     assert!(lh2.starts_with("HTTP/1.1 200 OK"), "{lh2}");
@@ -203,7 +215,10 @@ async fn full_react_api_contract_sse_mjpeg_and_unix_socket() {
     let health: serde_json::Value = serde_json::from_slice(&b).unwrap();
     assert_eq!(health["status"], "ok");
     assert!(health["stage_timings_ms"].is_object());
-    assert!(health["gpu_total_mb"].as_i64().unwrap() > 0);
+    assert_eq!(
+        health["gpu_total_mb"].as_i64().unwrap() > 0,
+        health["gpu_age_ms"].is_number()
+    );
 
     let (unauth_diag_h, _) = http_get(port, "/api/v1/diagnostics").await;
     assert!(unauth_diag_h.starts_with("HTTP/1.1 401"), "{unauth_diag_h}");
@@ -246,7 +261,11 @@ async fn full_react_api_contract_sse_mjpeg_and_unix_socket() {
     assert_eq!(set_resp["settings"]["error_correction_enabled"], false);
     assert_eq!(set_resp["settings"]["roi_margin"], 0.35);
     assert_eq!(
-        state.db.get_setting("error_correction_enabled").unwrap().as_deref(),
+        state
+            .db
+            .get_setting("error_correction_enabled")
+            .unwrap()
+            .as_deref(),
         Some("0")
     );
 
@@ -279,7 +298,9 @@ async fn full_react_api_contract_sse_mjpeg_and_unix_socket() {
         rt.current_frame.total_value_rs = 616.0;
         rt.current_frame.verdict = "UNDERFILLED (22/24) - Missing 2 Pkts".to_string();
         rt.current_frame.verdict_level = "defect".to_string();
-        rt.current_frame.breakdown.insert("gold_500".to_string(), 22);
+        rt.current_frame
+            .breakdown
+            .insert("gold_500".to_string(), 22);
     }
 
     let (h, b) = http_post_json_auth(port, "/api/trigger_crate", "{}", &token).await;
@@ -304,7 +325,10 @@ async fn full_react_api_contract_sse_mjpeg_and_unix_socket() {
             assert!(sh.contains("max-age=86400"), "{sh}");
             break;
         }
-        assert!(Instant::now() < deadline, "snapshot JPEG never written: {snap_url}");
+        assert!(
+            Instant::now() < deadline,
+            "snapshot JPEG never written: {snap_url}"
+        );
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     let (h, _) = http_get(port, "/snapshots/..%2F..%2Fetc%2Fpasswd").await;
@@ -329,7 +353,9 @@ async fn full_react_api_contract_sse_mjpeg_and_unix_socket() {
     let tree: serde_json::Value = serde_json::from_slice(&b).unwrap();
     let m = tree["months"][0]["id"].as_str().unwrap();
     let w = tree["months"][0]["weeks"][0]["id"].as_str().unwrap();
-    let d = tree["months"][0]["weeks"][0]["days"][0]["id"].as_str().unwrap();
+    let d = tree["months"][0]["weeks"][0]["days"][0]["id"]
+        .as_str()
+        .unwrap();
     let s = tree["months"][0]["weeks"][0]["days"][0]["shifts"][0]["id"]
         .as_str()
         .unwrap();
@@ -393,19 +419,30 @@ async fn full_react_api_contract_sse_mjpeg_and_unix_socket() {
     let mut total_read = 0usize;
     let m_deadline = Instant::now() + Duration::from_secs(2);
     while Instant::now() < m_deadline && total_read < mjpeg_buf.len() {
-        if let Ok(Ok(nr)) = tokio::time::timeout(Duration::from_millis(200), mjpeg_sock.read(&mut mjpeg_buf[total_read..])).await {
+        if let Ok(Ok(nr)) = tokio::time::timeout(
+            Duration::from_millis(200),
+            mjpeg_sock.read(&mut mjpeg_buf[total_read..]),
+        )
+        .await
+        {
             if nr == 0 {
                 break;
             }
             total_read += nr;
-            if mjpeg_buf[..total_read].windows(2).any(|w| w == [0xFF, 0xD9]) {
+            if mjpeg_buf[..total_read]
+                .windows(2)
+                .any(|w| w == [0xFF, 0xD9])
+            {
                 break;
             }
         }
     }
     let m_slice = &mjpeg_buf[..total_read];
     let m_str = String::from_utf8_lossy(m_slice);
-    assert!(m_str.contains("multipart/x-mixed-replace; boundary=frame"), "{m_str}");
+    assert!(
+        m_str.contains("multipart/x-mixed-replace; boundary=frame"),
+        "{m_str}"
+    );
     assert!(m_str.contains("--frame"), "{m_str}");
     assert!(m_slice.windows(2).any(|w| w == [0xFF, 0xD8]));
     assert!(m_slice.windows(2).any(|w| w == [0xFF, 0xD9]));
@@ -483,10 +520,7 @@ async fn full_react_api_contract_sse_mjpeg_and_unix_socket() {
         s.flush().await.unwrap();
         let mut resp_buf = Vec::new();
         s.read_to_end(&mut resp_buf).await.unwrap();
-        let split = resp_buf
-            .windows(4)
-            .position(|w| w == b"\r\n\r\n")
-            .unwrap();
+        let split = resp_buf.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
         (
             String::from_utf8_lossy(&resp_buf[..split]).to_string(),
             resp_buf[split + 4..].to_vec(),
@@ -639,7 +673,10 @@ fn video_feed_16_concurrent_subscribers_zero_blocking_pool_tasks() {
                     text.contains("multipart/x-mixed-replace; boundary=frame"),
                     "{text}"
                 );
-                assert!(text.contains("--frame\r\nContent-Type: image/jpeg"), "{text}");
+                assert!(
+                    text.contains("--frame\r\nContent-Type: image/jpeg"),
+                    "{text}"
+                );
                 assert!(slice.windows(2).any(|w| w == [0xFF, 0xD8]));
                 assert!(slice.windows(2).any(|w| w == [0xFF, 0xD9]));
                 drop(sock);
@@ -1135,13 +1172,15 @@ async fn csv_export_and_logs_export_stream_chunked_and_match_full_output() {
 
     // 1. Empty shift with no flat audit_log.csv -> 404.
     let (h, _) = http_get_auth(port, "/api/export_csv", &token).await;
-    assert!(h.starts_with("HTTP/1.1 404"), "expected 404 on empty shift, got: {h}");
-
-    // 2. Empty shift with flat audit_log.csv (> 64 KiB) -> chunked streaming fallback.
-    let flat_csv_path = state.cfg.logs_dir.join("audit_log.csv");
-    let mut flat_expected = String::from(
-        "Timestamp,Crate_ID,Verdict,Total_Packets,Liters,Value_Rs,Breakdown\n",
+    assert!(
+        h.starts_with("HTTP/1.1 404"),
+        "expected 404 on empty shift, got: {h}"
     );
+
+    // 2. Empty shift with flat audit_log.csv -> still 404 (R03: never leak stale unscoped flat CSV).
+    let flat_csv_path = state.cfg.logs_dir.join("audit_log.csv");
+    let mut flat_expected =
+        String::from("Timestamp,Crate_ID,Verdict,Total_Packets,Liters,Value_Rs,Breakdown\n");
     for i in 0..1200 {
         flat_expected.push_str(&format!(
             "2026-12-24 12:00:00,FLAT-CR-{i:05},PASSED (12.0L / 24 Pkts),24,12.0,528.0,\"{{\"\"blue_500\"\":24}}\"\n"
@@ -1150,11 +1189,11 @@ async fn csv_export_and_logs_export_stream_chunked_and_match_full_output() {
     assert!(flat_expected.len() > 64 * 1024);
     std::fs::write(&flat_csv_path, &flat_expected).unwrap();
 
-    let (h, raw_b) = http_get_auth(port, "/api/export_csv", &token).await;
-    assert!(h.starts_with("HTTP/1.1 200 OK"), "{h}");
-    assert!(h.to_ascii_lowercase().contains("text/csv"), "{h}");
-    assert!(h.to_ascii_lowercase().contains("transfer-encoding: chunked"), "{h}");
-    assert_eq!(decode_http_chunked_body(&raw_b), flat_expected.as_bytes());
+    let (h, _) = http_get_auth(port, "/api/export_csv", &token).await;
+    assert!(
+        h.starts_with("HTTP/1.1 404"),
+        "expected 404 on empty shift even with flat audit_log.csv, got: {h}"
+    );
 
     // 3. /api/logs/export streams large shift CSV (> 64 KiB) in chunks.
     let shift_folder = state
@@ -1180,7 +1219,11 @@ async fn csv_export_and_logs_export_stream_chunked_and_match_full_output() {
             || h.contains("filename=\"aavin_audit_2026-12-24_Shift_1_Morning.csv\""),
         "{h}"
     );
-    assert!(h.to_ascii_lowercase().contains("transfer-encoding: chunked"), "{h}");
+    assert!(
+        h.to_ascii_lowercase()
+            .contains("transfer-encoding: chunked"),
+        "{h}"
+    );
     assert_eq!(decode_http_chunked_body(&raw_b), flat_expected.as_bytes());
 
     // 4. Multi-page SQLite shift (> 1000 rows) streams byte-identical CSV via /api/export_csv.
@@ -1268,7 +1311,11 @@ async fn csv_export_and_logs_export_stream_chunked_and_match_full_output() {
     let (h, raw_b) = http_get_auth(port, "/api/export_csv", &token).await;
     assert!(h.starts_with("HTTP/1.1 200 OK"), "{h}");
     assert!(h.to_ascii_lowercase().contains("text/csv"), "{h}");
-    assert!(h.to_ascii_lowercase().contains("transfer-encoding: chunked"), "{h}");
+    assert!(
+        h.to_ascii_lowercase()
+            .contains("transfer-encoding: chunked"),
+        "{h}"
+    );
     assert_eq!(decode_http_chunked_body(&raw_b), expected_csv);
 
     let _ = shutdown_tx.send(());
@@ -1276,5 +1323,3 @@ async fn csv_export_and_logs_export_stream_chunked_and_match_full_output() {
     drop(state);
     let _ = std::fs::remove_dir_all(&data_dir);
 }
-
-

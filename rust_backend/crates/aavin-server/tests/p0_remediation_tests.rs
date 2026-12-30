@@ -1,10 +1,7 @@
 use std::collections::BTreeMap;
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
-use std::sync::{
-    Arc,
-    atomic::Ordering,
-};
+use std::sync::{Arc, atomic::Ordering};
 use std::time::{Duration, Instant};
 
 use aavin_core::{BgrImage, CrateRecord};
@@ -189,7 +186,13 @@ async fn bug01_quarantine_replay_coordinates_capacity_and_drain_makes_progress()
     drop(state);
     let (tx2, _rx2) = bounded::<PipelineCmd>(16);
     let state = AppState::init(cfg.clone(), hub.clone(), tx2).unwrap();
-    assert!(state.outbox.next_valid_entry_or_quarantine().unwrap().is_none());
+    assert!(
+        state
+            .outbox
+            .next_valid_entry_or_quarantine()
+            .unwrap()
+            .is_none()
+    );
     assert_eq!(state.outbox.quarantined_count(), 1);
     assert_eq!(state.outbox.depth(), 0);
 
@@ -261,15 +264,16 @@ async fn bug01_quarantine_replay_coordinates_capacity_and_drain_makes_progress()
     assert_eq!(state.outbox.depth(), 128);
     assert_eq!(state.staging_depth(), 1);
     let progressed = state.drain_batch(16).unwrap();
-    assert!(progressed > 0, "drain_batch must drain durable FIFO heads when staging cannot fit");
+    assert!(
+        progressed > 0,
+        "drain_batch must drain durable FIFO heads when staging cannot fit"
+    );
 
     // Finish draining everything via persistence worker + bounded shutdown.
     let ws = Arc::clone(&state);
     let worker = std::thread::spawn(move || ws.run_persistence_worker());
     let deadline = Instant::now() + Duration::from_secs(10);
-    while Instant::now() < deadline
-        && (state.outbox.depth() > 0 || state.staging_depth() > 0)
-    {
+    while Instant::now() < deadline && (state.outbox.depth() > 0 || state.staging_depth() > 0) {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     state.request_shutdown();
@@ -448,7 +452,9 @@ fn bug04_manual_reservation_failure_does_not_drop_competing_automatic_exit() {
             rt.current_frame.total_value_rs = 528.0;
             rt.current_frame.verdict = "PASSED".to_string();
             rt.current_frame.verdict_level = "pass".to_string();
-            rt.current_frame.breakdown.insert("blue_500".to_string(), 24);
+            rt.current_frame
+                .breakdown
+                .insert("blue_500".to_string(), 24);
         }
 
         // Hold persist_lock behind a barrier before launching manual trigger.
@@ -498,7 +504,10 @@ fn bug04_manual_reservation_failure_does_not_drop_competing_automatic_exit() {
         // Release persist_lock so manual fails, then restore snapshot_dir / drop SQL trigger for auto drain.
         drop(persist_guard);
         let manual_res = manual_handle.join().unwrap();
-        assert!(manual_res.is_err(), "manual trigger must fail in {fail_mode} mode");
+        assert!(
+            manual_res.is_err(),
+            "manual trigger must fail in {fail_mode} mode"
+        );
 
         let (auto_res, reg_after) = auto_handle.join().unwrap();
         auto_res.expect("competing automatic exit must not fail");
@@ -545,11 +554,7 @@ fn bug02_mixed_batch_preserves_fifo_and_undurable_shutdown_fails_explicitly() {
     // Stage 3 exits: valid1 -> broken 65536x1 -> valid2
     let ok_frame = BgrImage::new(320, 180, 65);
     let bad_frame = BgrImage::new(65_536, 1, 65);
-    for (idx, frame) in [
-        (1u64, &ok_frame),
-        (2u64, &bad_frame),
-        (3u64, &ok_frame),
-    ] {
+    for (idx, frame) in [(1u64, &ok_frame), (2u64, &bad_frame), (3u64, &ok_frame)] {
         let mut reg = CrateAccuracyRegulator::new(12, 0.25, 3);
         let mut motion = ConveyorMotionDetector::new(1.2, 10);
         drive_one_exit(&mut reg, &mut motion, &ok_frame);
@@ -705,7 +710,9 @@ fn bug04_manual_success_full_cmd_queue_and_session_track_reuse() {
         rt.current_frame.total_value_rs = 528.0;
         rt.current_frame.verdict = "PASSED".to_string();
         rt.current_frame.verdict_level = "pass".to_string();
-        rt.current_frame.breakdown.insert("blue_500".to_string(), 24);
+        rt.current_frame
+            .breakdown
+            .insert("blue_500".to_string(), 24);
     }
 
     let persist_guard = state.persist_lock.lock().unwrap();
@@ -770,4 +777,3 @@ fn bug04_manual_success_full_cmd_queue_and_session_track_reuse() {
     drop(state);
     let _ = std::fs::remove_dir_all(&dir);
 }
-

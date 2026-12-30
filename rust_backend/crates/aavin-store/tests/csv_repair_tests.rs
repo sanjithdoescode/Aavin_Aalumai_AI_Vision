@@ -2,10 +2,10 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::PathBuf;
 
-use aavin_core::{default_booth_state, CrateRecord, ShiftTotalsUpdate};
+use aavin_core::{CrateRecord, ShiftTotalsUpdate, default_booth_state};
 use aavin_store::{
-    append_crate_to_shift_log, build_logs_hierarchy_with_stats, classify_shift, parse_timestamp,
-    reconcile_db_to_shift_logs, ProductionDB,
+    ProductionDB, append_crate_to_shift_log, build_logs_hierarchy_with_stats, classify_shift,
+    parse_timestamp, reconcile_db_to_shift_logs,
 };
 use chrono::TimeZone;
 
@@ -117,7 +117,10 @@ fn bug17_truncated_no_newline_csv_is_repaired_atomically_preserving_suspect_orig
     assert!(written >= 1);
 
     let repaired_raw = fs::read_to_string(&csv_path).unwrap();
-    assert!(repaired_raw.ends_with('\n'), "repaired CSV must end with newline");
+    assert!(
+        repaired_raw.ends_with('\n'),
+        "repaired CSV must end with newline"
+    );
     let mut rdr = csv::Reader::from_reader(repaired_raw.as_bytes());
     let rows: Vec<_> = rdr.records().map(|r| r.unwrap()).collect();
     assert_eq!(rows.len(), 2);
@@ -129,7 +132,11 @@ fn bug17_truncated_no_newline_csv_is_repaired_atomically_preserving_suspect_orig
         .flatten()
         .filter(|e| e.file_name().to_string_lossy().contains(".corrupt"))
         .collect();
-    assert_eq!(backups.len(), 1, "suspect original must be preserved as .corrupt backup");
+    assert_eq!(
+        backups.len(),
+        1,
+        "suspect original must be preserved as .corrupt backup"
+    );
 
     let _ = fs::remove_dir_all(&tmp);
 }
@@ -191,10 +198,23 @@ fn bug17_unrecognized_header_does_not_duplicate_and_duplicate_crate_ids_keep_dis
     let mut rdr = csv::Reader::from_path(&csv_path).unwrap();
     assert_eq!(
         rdr.headers().unwrap().iter().collect::<Vec<_>>(),
-        vec!["Timestamp", "Crate_ID", "Shift", "Verdict", "Total_Packets", "Liters", "Value_Rs", "Breakdown"]
+        vec![
+            "Timestamp",
+            "Crate_ID",
+            "Shift",
+            "Verdict",
+            "Total_Packets",
+            "Liters",
+            "Value_Rs",
+            "Breakdown"
+        ]
     );
     let rows: Vec<_> = rdr.records().map(|r| r.unwrap()).collect();
-    assert_eq!(rows.len(), 2, "distinct timestamps with same human Crate_ID must both remain");
+    assert_eq!(
+        rows.len(),
+        2,
+        "distinct timestamps with same human Crate_ID must both remain"
+    );
 
     // Append another row with same Crate_ID at 10:10:00
     let dt3 = parse_timestamp("2026-12-15 10:10:00").unwrap();

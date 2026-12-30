@@ -20,7 +20,11 @@ fn textured_bgr(w: usize, h: usize, shift_x: usize) -> BgrImage {
             data[i + 2] = v.wrapping_add(41);
         }
     }
-    BgrImage { width: w, height: h, data }
+    BgrImage {
+        width: w,
+        height: h,
+        data,
+    }
 }
 
 fn make_crate(x1: i32, y1: i32, x2: i32, y2: i32, variant: &str, pkts: i64) -> SegmentedCrate {
@@ -77,11 +81,16 @@ fn bug12_motion_detector_resets_flow_and_regulator_invalidates_ref_on_dim_change
     cached_motion.update_gray_160x120(gray.clone(), 1280, 720, &[], Some(1.0 / 30.0), None);
     cached_motion.update_gray_160x120(gray.clone(), 1280, 720, &[], Some(1.0 / 30.0), None);
     assert!(
-        cached_motion.has_valid_pyramid_cache() || cached_motion.current_state != ConveyorState::Moving
+        cached_motion.has_valid_pyramid_cache()
+            || cached_motion.current_state != ConveyorState::Moving
     );
     cached_motion.update_gray_160x120(gray, 640, 360, &[], Some(1.0 / 30.0), None);
 
-    let zero_img = BgrImage { width: 0, height: 0, data: Vec::new() };
+    let zero_img = BgrImage {
+        width: 0,
+        height: 0,
+        data: Vec::new(),
+    };
     assert_eq!(
         motion.update(&zero_img, &[], Some(1.0 / 30.0), None),
         ConveyorState::Unknown
@@ -99,7 +108,14 @@ fn bug12_motion_detector_resets_flow_and_regulator_invalidates_ref_on_dim_change
     let mut reg = CrateAccuracyRegulator::new(12, 0.25, 3);
     reg.motion_axis = "horizontal".to_string();
     for step in 0..4 {
-        let mut crates = vec![make_crate(420 + step * 5, 180, 420 + step * 5 + 380, 500, "blue_500", 24)];
+        let mut crates = vec![make_crate(
+            420 + step * 5,
+            180,
+            420 + step * 5 + 380,
+            500,
+            "blue_500",
+            24,
+        )];
         reg.update_and_regulate(&mut crates, 1280, 720, "horizontal", 0.20, true);
     }
     let (rw, _rh) = reg.get_reference_crate_size();
@@ -120,7 +136,14 @@ fn bug15_differential_trace_non_pass_gap_pure_pass_and_locked_hints() {
     let mut reg = CrateAccuracyRegulator::new(12, 0.25, 3);
     reg.motion_axis = "horizontal".to_string();
     for step in 0..3 {
-        let mut c = vec![make_crate(460 + step * 6, 180, 780 + step * 6, 520, "blue_500", 19)];
+        let mut c = vec![make_crate(
+            460 + step * 6,
+            180,
+            780 + step * 6,
+            520,
+            "blue_500",
+            19,
+        )];
         reg.update_and_regulate(&mut c, 1280, 720, "horizontal", 0.20, true);
     }
     for _ in 0..2 {
@@ -128,7 +151,14 @@ fn bug15_differential_trace_non_pass_gap_pure_pass_and_locked_hints() {
         reg.update_and_regulate(&mut empty, 1280, 720, "horizontal", 0.20, true);
     }
     for step in 0..3 {
-        let mut c = vec![make_crate(480 + step * 6, 180, 800 + step * 6, 520, "blue_500", 19)];
+        let mut c = vec![make_crate(
+            480 + step * 6,
+            180,
+            800 + step * 6,
+            520,
+            "blue_500",
+            19,
+        )];
         reg.update_and_regulate(&mut c, 1280, 720, "horizontal", 0.20, true);
         let tr = reg.tracks.get(&1).expect("track retained across gap");
         assert!(
@@ -142,10 +172,20 @@ fn bug15_differential_trace_non_pass_gap_pure_pass_and_locked_hints() {
     let mut reg_pass = CrateAccuracyRegulator::new(12, 0.25, 3);
     reg_pass.motion_axis = "horizontal".to_string();
     for step in 0..5 {
-        let mut c = vec![make_crate(460 + step * 6, 180, 780 + step * 6, 520, "blue_500", 24)];
+        let mut c = vec![make_crate(
+            460 + step * 6,
+            180,
+            780 + step * 6,
+            520,
+            "blue_500",
+            24,
+        )];
         reg_pass.update_and_regulate(&mut c, 1280, 720, "horizontal", 0.20, true);
     }
-    assert!(reg_pass.tracks[&1].is_passed_locked, "5 uninterrupted pure-pass frames should lock");
+    assert!(
+        reg_pass.tracks[&1].is_passed_locked,
+        "5 uninterrupted pure-pass frames should lock"
+    );
     let (locked, _) = reg_pass.get_locked_and_dom_hints();
     assert_eq!(locked.len(), 1);
 }
@@ -198,7 +238,10 @@ fn bug16_hungarian_bounded_subprocess_nan_infinity_zero_and_ragged() {
 #[test]
 fn bug16_kalman_detection_and_regulator_handle_nonfinite_and_zero_span() {
     let orig = Detections {
-        boxes: vec![[f32::NAN, 100.0, 200.0, 200.0], [100.0, 100.0, 160.0, 160.0]],
+        boxes: vec![
+            [f32::NAN, 100.0, 200.0, 200.0],
+            [100.0, 100.0, 160.0, 160.0],
+        ],
         scores: vec![0.9, 0.85],
         classes: vec![2, 2],
     };
@@ -227,7 +270,14 @@ fn bug16_kalman_detection_and_regulator_handle_nonfinite_and_zero_span() {
     assert!(b[0] < b[2] && b[1] < b[3]);
 
     let mut reg = CrateAccuracyRegulator::default();
-    let mut bad = vec![make_crate(i32::MIN, i32::MIN, i32::MAX, i32::MAX, "blue_500", 24)];
+    let mut bad = vec![make_crate(
+        i32::MIN,
+        i32::MIN,
+        i32::MAX,
+        i32::MAX,
+        "blue_500",
+        24,
+    )];
     bad[0].center = (f64::NAN, 300.0);
     reg.update_and_regulate(&mut bad, 0, 720, "horizontal", 0.20, true);
     assert!(reg.collect_exited_crates(0, 720, "auto", 6).is_empty());

@@ -71,7 +71,10 @@ async fn http_raw(port: u16, req: &str) -> (String, Vec<u8>) {
         .expect("HTTP header separator");
     let head = String::from_utf8_lossy(&buf[..sep]).to_string();
     let raw_body = &buf[sep + 4..];
-    let body = if head.to_ascii_lowercase().contains("transfer-encoding: chunked") {
+    let body = if head
+        .to_ascii_lowercase()
+        .contains("transfer-encoding: chunked")
+    {
         decode_chunked(raw_body)
     } else {
         raw_body.to_vec()

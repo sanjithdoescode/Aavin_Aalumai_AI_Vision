@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 from pathlib import Path
+import tempfile
 from typing import Any
 
 from PIL import Image
@@ -122,13 +123,22 @@ def main() -> None:
         raise FileNotFoundError(f"Source not found: {source_path}")
 
     print(f"\nProcessing {len(image_paths)} images from {source_path}...")
-    for idx, img_path in enumerate(image_paths[:10], start=1):  # Inspect first 10 for demonstration
+    for idx, img_path in enumerate(image_paths, start=1):
         result = inspector.inspect_image(img_path)
-        out_file = args.output_dir / f"inspected_{img_path.name}"
-        result["annotated_image"].save(out_file)
+        stream = tempfile.NamedTemporaryFile(
+            dir=args.output_dir, prefix=f"inspected_{img_path.stem}_",
+            suffix=img_path.suffix, delete=False,
+        )
+        out_file = Path(stream.name)
+        try:
+            with stream:
+                result["annotated_image"].save(stream)
+        except Exception:
+            out_file.unlink(missing_ok=True)
+            raise
 
         counts_str = ", ".join(f"{k}: {v}" for k, v in result["sku_counts"].items()) or "None"
-        print(f"[{idx}/{min(len(image_paths), 10)}] {img_path.name}: Total={result['total_count']} ({counts_str}) -> Saved: {out_file.name}")
+        print(f"[{idx}/{len(image_paths)}] {img_path.name}: Total={result['total_count']} ({counts_str}) -> Saved: {out_file.name}")
 
     print(f"\nInspection complete! Annotated results saved to: {args.output_dir}")
 

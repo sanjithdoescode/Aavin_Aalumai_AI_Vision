@@ -1,8 +1,8 @@
 # Core Python dependencies for storage utilities, scripts, and CI verification.
 # Note: GPU deployments install CUDA PyTorch + onnxruntime-gpu + rfdetr via install_dependencies.sh.
-numpy>=1.24.0,<2.0.0
+numpy>=1.26.4,<2.0.0
 opencv-python-headless>=4.8.0
 pillow>=13.0.0
-scipy>=1.11.0
+scipy>=1.17.1
 supervision>=0.34.2
 onnxruntime>=1.32.0

@@ -221,7 +221,8 @@ fn get_ort_env(root: &Path) -> Result<&'static Environment> {
     if let Some(env) = ORT_ENV.get() {
         return Ok(env);
     }
-    let ort_lib = root.join(".venv_linux/lib/python3.11/site-packages/onnxruntime/capi/libonnxruntime.so.1.31.0");
+    let ort_lib = root
+        .join(".venv_linux/lib/python3.11/site-packages/onnxruntime/capi/libonnxruntime.so.1.31.0");
     if !ort_lib.exists() {
         bail!("Missing ORT library at {}", ort_lib.display());
     }
@@ -284,7 +285,10 @@ fn run_spike_a(root: &Path) -> Result<()> {
     let onnx_path = root.join("model/rfdetr-nano-544.onnx");
     let trt_cache = root.join("model/trt_cache");
     let mut session = init_ort_and_session(root, &onnx_path, &trt_cache, &stream)?;
-    println!("Session + TRT init time: {:.3}s", t_init.elapsed().as_secs_f64());
+    println!(
+        "Session + TRT init time: {:.3}s",
+        t_init.elapsed().as_secs_f64()
+    );
 
     for inp in session.inputs() {
         println!("  Input: {} {:?}", inp.name(), inp.dtype());
@@ -343,13 +347,21 @@ fn run_spike_a(root: &Path) -> Result<()> {
             max_diff = max_diff.max((expected - got).abs());
         }
     }
-    println!("CUDA bgr_to_nchw_bilinear_norm max_abs_diff vs Python reference: {:.6}", max_diff);
+    println!(
+        "CUDA bgr_to_nchw_bilinear_norm max_abs_diff vs Python reference: {:.6}",
+        max_diff
+    );
     assert!(max_diff < 1e-4, "CUDA resize/norm mismatch: {max_diff}");
 
     // 2. Bind ORT-allocated zero-copy CUDA input buffer + CUDA_PINNED outputs via IoBinding & benchmark 120 runs
     let cuda_alloc = Allocator::new(
         &session,
-        MemoryInfo::new(AllocationDevice::CUDA, 0, AllocatorType::Device, MemoryType::Default)?,
+        MemoryInfo::new(
+            AllocationDevice::CUDA,
+            0,
+            AllocatorType::Device,
+            MemoryType::Default,
+        )?,
     )?;
     let mut input_tensor = Tensor::<f32>::new(&cuda_alloc, [1usize, 3, 544, 544])?;
     let in_ptr = input_tensor.data_ptr_mut() as usize as u64;
@@ -416,8 +428,16 @@ fn run_spike_a(root: &Path) -> Result<()> {
         }
         let _outs = session.run_binding_with_options(&io_binding, &run_opts)?;
         unsafe {
-            cudarc::driver::result::memcpy_dtoh_async(&mut dets_host, dets_ptr, stream.cu_stream())?;
-            cudarc::driver::result::memcpy_dtoh_async(&mut labels_host, labels_ptr, stream.cu_stream())?;
+            cudarc::driver::result::memcpy_dtoh_async(
+                &mut dets_host,
+                dets_ptr,
+                stream.cu_stream(),
+            )?;
+            cudarc::driver::result::memcpy_dtoh_async(
+                &mut labels_host,
+                labels_ptr,
+                stream.cu_stream(),
+            )?;
         }
         stream.synchronize()?;
         lat_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
@@ -425,7 +445,10 @@ fn run_spike_a(root: &Path) -> Result<()> {
     lat_ms.sort_by(|a, b| a.total_cmp(b));
     let p50 = lat_ms[lat_ms.len() / 2];
     let p95 = lat_ms[(lat_ms.len() as f64 * 0.95) as usize];
-    println!("Rust CUDA-Preprocess + TRT IoBinding (120 iters): p50={:.2} ms | p95={:.2} ms", p50, p95);
+    println!(
+        "Rust CUDA-Preprocess + TRT IoBinding (120 iters): p50={:.2} ms | p95={:.2} ms",
+        p50, p95
+    );
 
     // 3. Benchmark turbojpeg on 1280x720 BGR
     let mut compressor = turbojpeg::Compressor::new()?;
@@ -444,7 +467,10 @@ fn run_spike_a(root: &Path) -> Result<()> {
         jpg_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
     }
     jpg_ms.sort_by(|a, b| a.total_cmp(b));
-    println!("turbojpeg 1280x720 Q82 (60 iters): p50={:.2} ms | p95={:.2} ms", jpg_ms[30], jpg_ms[57]);
+    println!(
+        "turbojpeg 1280x720 Q82 (60 iters): p50={:.2} ms | p95={:.2} ms",
+        jpg_ms[30], jpg_ms[57]
+    );
 
     Ok(())
 }
@@ -551,7 +577,9 @@ fn role_separated_nms(
 }
 
 fn run_spike_c(root: &Path) -> Result<()> {
-    println!("=== SPIKE C: gstreamer-rs nvh265dec GstCudaMemory -> cudarc NV12->NCHW -> TRT Pass-1 ===");
+    println!(
+        "=== SPIKE C: gstreamer-rs nvh265dec GstCudaMemory -> cudarc NV12->NCHW -> TRT Pass-1 ==="
+    );
     gst::init()?;
 
     let ctx = CudaContext::new(0)?;
@@ -566,7 +594,12 @@ fn run_spike_c(root: &Path) -> Result<()> {
 
     let cuda_alloc = Allocator::new(
         &session,
-        MemoryInfo::new(AllocationDevice::CUDA, 0, AllocatorType::Device, MemoryType::Default)?,
+        MemoryInfo::new(
+            AllocationDevice::CUDA,
+            0,
+            AllocatorType::Device,
+            MemoryType::Default,
+        )?,
     )?;
     let mut input_tensor = Tensor::<f32>::new(&cuda_alloc, [1usize, 3, 544, 544])?;
     let in_ptr = input_tensor.data_ptr_mut() as usize as u64;
@@ -665,17 +698,20 @@ fn run_spike_c(root: &Path) -> Result<()> {
                 .launch(cfg_544)?;
 
             let _outs = session.run_binding_with_options(&io_binding, &run_opts)?;
-            cudarc::driver::result::memcpy_dtoh_async(&mut dets_host, dets_ptr, stream.cu_stream())?;
-            cudarc::driver::result::memcpy_dtoh_async(&mut labels_host, labels_ptr, stream.cu_stream())?;
+            cudarc::driver::result::memcpy_dtoh_async(
+                &mut dets_host,
+                dets_ptr,
+                stream.cu_stream(),
+            )?;
+            cudarc::driver::result::memcpy_dtoh_async(
+                &mut labels_host,
+                labels_ptr,
+                stream.cu_stream(),
+            )?;
             stream.synchronize()?;
 
-            let (_boxes, _scores, classes) = postprocess_raw_detections(
-                &dets_host,
-                &labels_host,
-                1280.0,
-                720.0,
-                0.40,
-            );
+            let (_boxes, _scores, classes) =
+                postprocess_raw_detections(&dets_host, &labels_host, 1280.0, 720.0, 0.40);
 
             gstreamer_video::ffi::gst_video_frame_unmap(&mut vframe);
             (y_p, ys, uv_p, uvs, w, h, classes)
@@ -684,7 +720,13 @@ fn run_spike_c(root: &Path) -> Result<()> {
         if frame_idx == 0 {
             println!(
                 "Frame 0 mapped GstCudaMemory: {}x{} Y=0x{:x} (stride {}) UV=0x{:x} (stride {}) colorimetry={:?}",
-                w, h, y_ptr, y_stride, uv_ptr, uv_stride, info.colorimetry()
+                w,
+                h,
+                y_ptr,
+                y_stride,
+                uv_ptr,
+                uv_stride,
+                info.colorimetry()
             );
         }
 
@@ -731,7 +773,9 @@ fn run_spike_c(root: &Path) -> Result<()> {
 }
 
 fn run_spike_b(root: &Path) -> Result<()> {
-    println!("=== SPIKE B: Dynamic Batch TRT FP16 (min=1, opt=2, max=4) for Pass-2 + H-flip TTA ===");
+    println!(
+        "=== SPIKE B: Dynamic Batch TRT FP16 (min=1, opt=2, max=4) for Pass-2 + H-flip TTA ==="
+    );
     let ctx = CudaContext::new(0)?;
     let stream = ctx.new_stream()?;
     let env = get_ort_env(root)?;
@@ -770,62 +814,87 @@ fn run_spike_b(root: &Path) -> Result<()> {
         .map_err(|e| anyhow::anyhow!("with_execution_providers failed: {e}"))?
         .commit_from_file(&dyn_onnx)
         .map_err(|e| anyhow::anyhow!("commit_from_file failed: {e}"))?;
-    println!("Dynamic Session + TRT init/build time: {:.3}s", t_init.elapsed().as_secs_f64());
+    println!(
+        "Dynamic Session + TRT init/build time: {:.3}s",
+        t_init.elapsed().as_secs_f64()
+    );
 
     let cuda_alloc = Allocator::new(
         &session,
-        MemoryInfo::new(AllocationDevice::CUDA, 0, AllocatorType::Device, MemoryType::Default)?,
+        MemoryInfo::new(
+            AllocationDevice::CUDA,
+            0,
+            AllocatorType::Device,
+            MemoryType::Default,
+        )?,
     )?;
     let mut run_opts = RunOptions::new()?;
     run_opts.disable_device_sync()?;
 
-    let bench_batch = |session: &mut Session, batch: usize, repeat_calls: usize, label: &str| -> Result<()> {
-        let input_tensor = Tensor::<f32>::new(&cuda_alloc, [batch, 3, 544, 544])?;
-        let mut dets_out = Tensor::<f32>::new(&cuda_alloc, [batch, 300, 4])?;
-        let mut labels_out = Tensor::<f32>::new(&cuda_alloc, [batch, 300, 8])?;
-        let dets_ptr = dets_out.data_ptr_mut() as usize as u64;
-        let labels_ptr = labels_out.data_ptr_mut() as usize as u64;
-        let mut dets_host = vec![0.0f32; batch * 300 * 4];
-        let mut labels_host = vec![0.0f32; batch * 300 * 8];
+    let bench_batch =
+        |session: &mut Session, batch: usize, repeat_calls: usize, label: &str| -> Result<()> {
+            let input_tensor = Tensor::<f32>::new(&cuda_alloc, [batch, 3, 544, 544])?;
+            let mut dets_out = Tensor::<f32>::new(&cuda_alloc, [batch, 300, 4])?;
+            let mut labels_out = Tensor::<f32>::new(&cuda_alloc, [batch, 300, 8])?;
+            let dets_ptr = dets_out.data_ptr_mut() as usize as u64;
+            let labels_ptr = labels_out.data_ptr_mut() as usize as u64;
+            let mut dets_host = vec![0.0f32; batch * 300 * 4];
+            let mut labels_host = vec![0.0f32; batch * 300 * 8];
 
-        let mut io_binding = session.create_binding()?;
-        io_binding.bind_input("input", &input_tensor)?;
-        io_binding.bind_output("dets", dets_out)?;
-        io_binding.bind_output("labels", labels_out)?;
+            let mut io_binding = session.create_binding()?;
+            io_binding.bind_input("input", &input_tensor)?;
+            io_binding.bind_output("dets", dets_out)?;
+            io_binding.bind_output("labels", labels_out)?;
 
-        for _ in 0..10 {
-            for _ in 0..repeat_calls {
-                let _outs = session.run_binding_with_options(&io_binding, &run_opts)?;
-                unsafe {
-                    cudarc::driver::result::memcpy_dtoh_async(&mut dets_host, dets_ptr, stream.cu_stream())?;
-                    cudarc::driver::result::memcpy_dtoh_async(&mut labels_host, labels_ptr, stream.cu_stream())?;
+            for _ in 0..10 {
+                for _ in 0..repeat_calls {
+                    let _outs = session.run_binding_with_options(&io_binding, &run_opts)?;
+                    unsafe {
+                        cudarc::driver::result::memcpy_dtoh_async(
+                            &mut dets_host,
+                            dets_ptr,
+                            stream.cu_stream(),
+                        )?;
+                        cudarc::driver::result::memcpy_dtoh_async(
+                            &mut labels_host,
+                            labels_ptr,
+                            stream.cu_stream(),
+                        )?;
+                    }
                 }
+                stream.synchronize()?;
             }
-            stream.synchronize()?;
-        }
 
-        let mut lat = Vec::with_capacity(100);
-        for _ in 0..100 {
-            let t0 = Instant::now();
-            for _ in 0..repeat_calls {
-                let _outs = session.run_binding_with_options(&io_binding, &run_opts)?;
-                unsafe {
-                    cudarc::driver::result::memcpy_dtoh_async(&mut dets_host, dets_ptr, stream.cu_stream())?;
-                    cudarc::driver::result::memcpy_dtoh_async(&mut labels_host, labels_ptr, stream.cu_stream())?;
+            let mut lat = Vec::with_capacity(100);
+            for _ in 0..100 {
+                let t0 = Instant::now();
+                for _ in 0..repeat_calls {
+                    let _outs = session.run_binding_with_options(&io_binding, &run_opts)?;
+                    unsafe {
+                        cudarc::driver::result::memcpy_dtoh_async(
+                            &mut dets_host,
+                            dets_ptr,
+                            stream.cu_stream(),
+                        )?;
+                        cudarc::driver::result::memcpy_dtoh_async(
+                            &mut labels_host,
+                            labels_ptr,
+                            stream.cu_stream(),
+                        )?;
+                    }
                 }
+                stream.synchronize()?;
+                lat.push(t0.elapsed().as_secs_f64() * 1000.0);
             }
-            stream.synchronize()?;
-            lat.push(t0.elapsed().as_secs_f64() * 1000.0);
-        }
-        lat.sort_by(|a, b| a.total_cmp(b));
-        println!(
-            "  {label:28}: p50={:.2} ms | p95={:.2} ms ({:.2} ms/img)",
-            lat[50],
-            lat[95],
-            lat[50] / (batch * repeat_calls) as f64,
-        );
-        Ok(())
-    };
+            lat.sort_by(|a, b| a.total_cmp(b));
+            println!(
+                "  {label:28}: p50={:.2} ms | p95={:.2} ms ({:.2} ms/img)",
+                lat[50],
+                lat[95],
+                lat[50] / (batch * repeat_calls) as f64,
+            );
+            Ok(())
+        };
 
     bench_batch(&mut session, 1, 1, "dyn batch=1 (1x call)")?;
     bench_batch(&mut session, 1, 2, "dyn 2x batch=1 (sequential)")?;

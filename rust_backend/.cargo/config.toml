@@ -1,2 +1,2 @@
-[build]
-rustflags = ["-C", "target-cpu=native"]
+# Release builds use the portable baseline for the selected Rust target.
+# Opt in to host-only profiling explicitly with RUSTFLAGS="-C target-cpu=native".

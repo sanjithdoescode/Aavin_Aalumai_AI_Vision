@@ -64,7 +64,11 @@ fn bgr_bilinear_kernel_matches_pytorch_bound_gpu_inference() {
         .alloc_zeros::<f32>(3 * MODEL_IN_H * MODEL_IN_W)
         .expect("alloc");
     let cfg = LaunchConfig {
-        grid_dim: ((MODEL_IN_W as u32).div_ceil(16), (MODEL_IN_H as u32).div_ceil(16), 1),
+        grid_dim: (
+            (MODEL_IN_W as u32).div_ceil(16),
+            (MODEL_IN_H as u32).div_ceil(16),
+            1,
+        ),
         block_dim: (16, 16, 1),
         shared_mem_bytes: 0,
     };
@@ -99,13 +103,17 @@ fn bgr_bilinear_kernel_matches_pytorch_bound_gpu_inference() {
     let plane = MODEL_IN_W * MODEL_IN_H;
     let mut max_diff = 0.0f32;
     for y in 0..MODEL_IN_H {
-        let sy = (y as f32 + 0.5).mul_add(scale_y, -0.5).clamp(0.0, (h - 1) as f32);
+        let sy = (y as f32 + 0.5)
+            .mul_add(scale_y, -0.5)
+            .clamp(0.0, (h - 1) as f32);
         let y0 = sy.floor() as usize;
         let y1 = (y0 + 1).min(h - 1);
         let h1 = sy - y0 as f32;
         let h0 = 1.0 - h1;
         for x in 0..MODEL_IN_W {
-            let sx = (x as f32 + 0.5).mul_add(scale_x, -0.5).clamp(0.0, (w - 1) as f32);
+            let sx = (x as f32 + 0.5)
+                .mul_add(scale_x, -0.5)
+                .clamp(0.0, (w - 1) as f32);
             let x0 = sx.floor() as usize;
             let x1 = (x0 + 1).min(w - 1);
             let w1 = sx - x0 as f32;
@@ -155,7 +163,11 @@ fn area_crop_and_post_resize_flip_kernels_match_reference() {
         .alloc_zeros::<f32>(3 * MODEL_IN_H * MODEL_IN_W)
         .expect("alloc flip");
     let cfg = LaunchConfig {
-        grid_dim: ((MODEL_IN_W as u32).div_ceil(16), (MODEL_IN_H as u32).div_ceil(16), 1),
+        grid_dim: (
+            (MODEL_IN_W as u32).div_ceil(16),
+            (MODEL_IN_H as u32).div_ceil(16),
+            1,
+        ),
         block_dim: (16, 16, 1),
         shared_mem_bytes: 0,
     };
@@ -273,7 +285,9 @@ fn nv12_sws_area_kernels_match_bgr_equivalent() {
 
     let dst_w = 640usize;
     let dst_h = 480usize;
-    let dev_u8_nv12 = stream.alloc_zeros::<u8>(dst_w * dst_h * 3).expect("alloc u8");
+    let dev_u8_nv12 = stream
+        .alloc_zeros::<u8>(dst_w * dst_h * 3)
+        .expect("alloc u8");
     let dev_nchw_nv12 = stream
         .alloc_zeros::<f32>(3 * MODEL_IN_H * MODEL_IN_W)
         .expect("alloc nchw nv12");
@@ -287,7 +301,11 @@ fn nv12_sws_area_kernels_match_bgr_equivalent() {
         shared_mem_bytes: 0,
     };
     let cfg_544 = LaunchConfig {
-        grid_dim: ((MODEL_IN_W as u32).div_ceil(16), (MODEL_IN_H as u32).div_ceil(16), 1),
+        grid_dim: (
+            (MODEL_IN_W as u32).div_ceil(16),
+            (MODEL_IN_H as u32).div_ceil(16),
+            1,
+        ),
         block_dim: (16, 16, 1),
         shared_mem_bytes: 0,
     };

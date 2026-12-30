@@ -19,6 +19,7 @@ jobs:
         uses: actions/checkout@v7
 
       - name: Provision job-local GStreamer registry & hardware preflight
+        id: preflight
         run: |
           reg="${RUNNER_TEMP:-/tmp}/gst-registry-gpu.bin"
           rm -f "$reg"
@@ -27,18 +28,32 @@ jobs:
           gst-inspect-1.0 nvh265dec >/dev/null
           gst-inspect-1.0 rtspsrc >/dev/null
           command -v ffprobe >/dev/null
-          echo "AAVIN_5MP_TEST_MKV_SHA256=3f076f551d1cf7ccbdc6b15cb817c73c839d4a697f9b683273ff414fbd61aa1a" >> "$GITHUB_ENV"
-          echo "AAVIN_DEMO_CLIP_SHA256=3d3fbb5b80bce77f78b9eb060c29cbdb374d5f33004f050ad54441c138c83841" >> "$GITHUB_ENV"
-          test -f "${AAVIN_5MP_TEST_MKV:-recordings/session_2026-12-15_17-09-14/part001_170914_00000.mkv}"
-          test -f web_dashboard/uploads/conveyor_inspection_demo.mp4
+          mkv_path="${AAVIN_5MP_TEST_MKV:-recordings/session_2026-12-15_17-09-14/part001_170914_00000.mkv}"
+          demo_path="web_dashboard/uploads/conveyor_inspection_demo.mp4"
+          test -f "$mkv_path"
+          test -f "$demo_path"
+          {
+            echo "AAVIN_5MP_TEST_MKV=$mkv_path"
+            echo "AAVIN_DEMO_CLIP_PATH=$demo_path"
+            echo "AAVIN_5MP_TEST_MKV_SHA256=$(sha256sum "$mkv_path" | awk '{print $1}')"
+            echo "AAVIN_DEMO_CLIP_SHA256=$(sha256sum "$demo_path" | awk '{print $1}')"
+          } >> "$GITHUB_ENV"
 
-      - name: Run CUDA kernel parity & PTX recovery tests
+      - name: Verify durable admission latency on workstation storage
+        id: admission
+        run: |
+          TMPDIR="${AAVIN_STORAGE_TEST_DIR:-$RUNNER_TEMP}" cargo test \
+            --manifest-path rust_backend/Cargo.toml --release --locked -p aavin-server \
+            --test staging_and_lock_tests -- --test-threads=1 --nocapture
+
+      - name: Run CUDA kernel parity, PTX recovery & GPU upload reuse tests
+        id: gpu_infer
         run: |
           cargo test --manifest-path rust_backend/Cargo.toml --locked -p aavin-infer --test kernel_parity
-          cargo test --manifest-path rust_backend/Cargo.toml --locked -p aavin-infer --test audit_remediation \
-            m5_invalid_cached_ptx_recovers_via_atomic_recompile_and_reuses_valid_cache
+          cargo test --manifest-path rust_backend/Cargo.toml --locked -p aavin-infer --test gpu_hardware_tests
 
       - name: Run NVDEC & RTSP hardware video tests (warm & cold registry)
+        id: gpu_video
         run: |
           for run_tag in warm cold; do
             if [ "$run_tag" = "cold" ]; then
@@ -52,38 +67,70 @@ jobs:
               video_file_5mp_nvdec_multi_loop_soak
           done
 
-      - name: Run strict release hardware oracle & NVDEC parity (sequential and batched TTA)
+      - name: Run strict release hardware oracle & NVDEC parity (sequential)
+        id: bench_seq
         run: |
           cargo run --manifest-path rust_backend/Cargo.toml --release --locked -p aavin-bench -- \
-            all --strict --no-batched-tta
+            all --strict --no-batched-tta --json-report "${RUNNER_TEMP:-/tmp}/bench-seq.json"
+
+      - name: Run strict release hardware oracle & NVDEC parity (batched TTA)
+        id: bench_batched
+        run: |
           cargo run --manifest-path rust_backend/Cargo.toml --release --locked -p aavin-bench -- \
-            all --strict --batched-tta
+            all --strict --batched-tta --json-report "${RUNNER_TEMP:-/tmp}/bench-batched.json"
 
       - name: Record hardware validation report
         if: always()
+        env:
+          STEP_PREFLIGHT: ${{ steps.preflight.outcome }}
+          STEP_ADMISSION: ${{ steps.admission.outcome }}
+          STEP_GPU_INFER: ${{ steps.gpu_infer.outcome }}
+          STEP_GPU_VIDEO: ${{ steps.gpu_video.outcome }}
+          STEP_BENCH_SEQ: ${{ steps.bench_seq.outcome }}
+          STEP_BENCH_BATCHED: ${{ steps.bench_batched.outcome }}
         run: |
           python3 - <<'PY'
           import datetime, json, os, pathlib
+          from scripts.benchmark_evidence import read_benchmarks
+          benchmarks, errors = read_benchmarks(pathlib.Path(os.environ["RUNNER_TEMP"]), {
+              "seq": os.environ["STEP_BENCH_SEQ"],
+              "batched": os.environ["STEP_BENCH_BATCHED"],
+          })
+
           report = {
               "timestamp_utc": datetime.datetime.now(datetime.timezone.utc).isoformat(),
               "git_ref": os.environ.get("GITHUB_REF"),
               "git_sha": os.environ.get("GITHUB_SHA"),
               "runner": os.environ.get("RUNNER_NAME"),
               "job_status": "${{ job.status }}",
+              "steps": {
+                  "preflight": os.environ.get("STEP_PREFLIGHT"),
+                  "admission": os.environ["STEP_ADMISSION"],
+                  "gpu_infer": os.environ.get("STEP_GPU_INFER"),
+                  "gpu_video": os.environ.get("STEP_GPU_VIDEO"),
+                  "bench_seq": os.environ.get("STEP_BENCH_SEQ"),
+                  "bench_batched": os.environ.get("STEP_BENCH_BATCHED"),
+              },
               "fixtures": {
+                  "aavin_5mp_test_mkv_path": os.environ.get("AAVIN_5MP_TEST_MKV"),
                   "aavin_5mp_test_mkv_sha256": os.environ.get("AAVIN_5MP_TEST_MKV_SHA256"),
+                  "aavin_demo_clip_path": os.environ.get("AAVIN_DEMO_CLIP_PATH"),
                   "aavin_demo_clip_sha256": os.environ.get("AAVIN_DEMO_CLIP_SHA256"),
               },
+              "rustflags": os.environ.get("RUSTFLAGS", ""),
+              "benchmarks": benchmarks,
+              "evidence_errors": errors,
           }
           out = pathlib.Path(os.environ.get("RUNNER_TEMP", "/tmp")) / "hardware-validation-report.json"
           out.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
-          print(out.read_text(encoding="utf-8"))
+          if errors:
+              raise SystemExit("\n".join(errors))
           PY
 
       - name: Upload hardware validation report
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: hardware-validation-report
           path: ${{ runner.temp }}/hardware-validation-report.json
-          if-no-files-found: warn
+          if-no-files-found: error

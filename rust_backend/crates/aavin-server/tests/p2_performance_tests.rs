@@ -197,7 +197,7 @@ fn find_shift_csvs(logs_dir: &Path) -> Vec<PathBuf> {
 
 #[tokio::test]
 async fn perf01_scoped_shift_reconcile_skips_healthy_shifts_and_streaming_export_matches_bytes_under_stall()
-{
+ {
     let root = temp_dir("perf01");
     let data_dir = root.join("data");
     std::fs::create_dir_all(&data_dir).unwrap();
@@ -238,7 +238,11 @@ async fn perf01_scoped_shift_reconcile_skips_healthy_shifts_and_streaming_export
     // Initial full reconcile writes both shift CSV files cleanly.
     aavin_store::reconcile_db_to_shift_logs(&state.cfg.logs_dir, &state.db, None).unwrap();
     let csv_paths = find_shift_csvs(&state.cfg.logs_dir);
-    assert_eq!(csv_paths.len(), 2, "expected 2 shift CSVs, found {csv_paths:?}");
+    assert_eq!(
+        csv_paths.len(),
+        2,
+        "expected 2 shift CSVs, found {csv_paths:?}"
+    );
     let csv_s1 = csv_paths
         .iter()
         .find(|p| p.to_string_lossy().contains("2026-12-10"))
@@ -403,7 +407,10 @@ async fn perf01_scoped_shift_reconcile_skips_healthy_shifts_and_streaming_export
 
     // 5th concurrent export must be rejected cleanly with 503 + Retry-After.
     let (h5, _) = http_get_auth(port, "/api/export_csv", &token).await;
-    assert!(h5.starts_with("HTTP/1.1 503"), "expected 503 under saturation, got: {h5}");
+    assert!(
+        h5.starts_with("HTTP/1.1 503"),
+        "expected 503 under saturation, got: {h5}"
+    );
     assert!(
         h5.to_ascii_lowercase().contains("retry-after:"),
         "expected Retry-After header on 503, got: {h5}"
@@ -435,7 +442,10 @@ async fn perf01_scoped_shift_reconcile_skips_healthy_shifts_and_streaming_export
             Ok((r.get(0)?, r.get(1)?, r.get(2)?))
         })
         .unwrap();
-    assert_eq!(busy, 0, "stalled CSV export must not hold SQLite lock blocking WAL checkpoint");
+    assert_eq!(
+        busy, 0,
+        "stalled CSV export must not hold SQLite lock blocking WAL checkpoint"
+    );
     drop(chk_conn);
 
     // Drop the 4 stalled clients -> permits release promptly and a fresh export succeeds with 200 OK.
@@ -452,7 +462,10 @@ async fn perf01_scoped_shift_reconcile_skips_healthy_shifts_and_streaming_export
         }
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
-    assert!(recovered, "export semaphore did not recover after clients closed");
+    assert!(
+        recovered,
+        "export semaphore did not recover after clients closed"
+    );
 
     let _ = shutdown_tx.send(());
     let _ = srv.await;
@@ -586,7 +599,11 @@ fn perf07_outbox_byte_budget_corrupt_prefix_cap_and_item15_idempotent_snapshot_r
         )
         .unwrap();
     assert_eq!(f1.entries.len(), 3);
-    let ids1: Vec<String> = f1.entries.iter().map(|e| e.record.crate_id.clone()).collect();
+    let ids1: Vec<String> = f1
+        .entries
+        .iter()
+        .map(|e| e.record.crate_id.clone())
+        .collect();
     assert_eq!(outbox.acknowledge_batch(&ids1).unwrap(), 3);
 
     let f2 = outbox
@@ -597,7 +614,11 @@ fn perf07_outbox_byte_budget_corrupt_prefix_cap_and_item15_idempotent_snapshot_r
         )
         .unwrap();
     assert_eq!(f2.entries.len(), 3);
-    let ids2: Vec<String> = f2.entries.iter().map(|e| e.record.crate_id.clone()).collect();
+    let ids2: Vec<String> = f2
+        .entries
+        .iter()
+        .map(|e| e.record.crate_id.clone())
+        .collect();
     assert_eq!(outbox.acknowledge_batch(&ids2).unwrap(), 3);
     assert_eq!(outbox.depth(), 0);
 
@@ -733,8 +754,18 @@ fn perf07_outbox_byte_budget_corrupt_prefix_cap_and_item15_idempotent_snapshot_r
     assert_eq!(state_i.outbox.depth(), 1);
     assert_eq!(state_i.snapshot_writer.dir_sync_count(), 1);
     assert_eq!(state_i.snapshot_writer.reused_pairs_count(), 0);
-    assert!(cfg_i.snapshot_dir.join("crate_CR-ITEM15-0016.jpg").is_file());
-    assert!(cfg_i.snapshot_dir.join("thumb_CR-ITEM15-0016.jpg").is_file());
+    assert!(
+        cfg_i
+            .snapshot_dir
+            .join("crate_CR-ITEM15-0016.jpg")
+            .is_file()
+    );
+    assert!(
+        cfg_i
+            .snapshot_dir
+            .join("thumb_CR-ITEM15-0016.jpg")
+            .is_file()
+    );
 
     {
         let conn = Connection::open(&cfg_i.db_path).unwrap();
@@ -774,9 +805,15 @@ async fn perf08_sse_fanout_scales_across_0_1_8_32_clients_and_slow_reader_does_n
     let token = state.api_token().to_string();
 
     for i in 0..50 {
-        state
-            .timings
-            .record_with_queue(0.2, 1.0, 5.0 + (i % 5) as f64, Some(2.0), 0.6, Some(0.2), 9.0);
+        state.timings.record_with_queue(
+            0.2,
+            1.0,
+            5.0 + (i % 5) as f64,
+            Some(2.0),
+            0.6,
+            Some(0.2),
+            9.0,
+        );
     }
 
     let app = build_router(state.clone());
@@ -874,7 +911,10 @@ async fn perf08_sse_fanout_scales_across_0_1_8_32_clients_and_slow_reader_does_n
 
     for task in reader_tasks {
         let bytes = task.await.unwrap();
-        assert!(bytes >= 512, "expected healthy SSE client to receive broadcasted ticks, got {bytes}");
+        assert!(
+            bytes >= 512,
+            "expected healthy SSE client to receive broadcasted ticks, got {bytes}"
+        );
     }
 
     drop(slow_client);
@@ -898,9 +938,15 @@ async fn bench_perf08_sse_fanout_and_telemetry() {
     let (cmd_tx, _cmd_rx) = bounded::<PipelineCmd>(8);
     let state = AppState::init(cfg, encoder.hub(), cmd_tx).unwrap();
     for i in 0..240 {
-        state
-            .timings
-            .record_with_queue(0.2, 1.0, 5.0 + (i % 10) as f64, Some(2.0), 0.6, Some(0.2), 9.0);
+        state.timings.record_with_queue(
+            0.2,
+            1.0,
+            5.0 + (i % 10) as f64,
+            Some(2.0),
+            0.6,
+            Some(0.2),
+            9.0,
+        );
     }
 
     let t_snap = Instant::now();

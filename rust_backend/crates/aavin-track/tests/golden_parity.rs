@@ -3,8 +3,8 @@ use std::path::{Path, PathBuf};
 
 use aavin_core::{BgrImage, evaluate_crate_fields};
 use aavin_track::{
-    ConveyorMotionDetector, CrateAccuracyRegulator, CrateTrackRecord, Detections,
-    KalmanBoxTracker, RoiObservation, bilinear_resize_half_pixel, dedup_packet_detections,
+    ConveyorMotionDetector, CrateAccuracyRegulator, CrateTrackRecord, Detections, KalmanBoxTracker,
+    RoiObservation, bilinear_resize_half_pixel, dedup_packet_detections,
     enhance_crate_crop_for_inference, fuse_tta_packet_views, nms_indices, postprocess_detections,
     segment_crates_and_packets,
 };
@@ -88,9 +88,19 @@ fn assert_dets_eq(got: &Detections, eb: &[[f32; 4]], es: &[f32], ec: &[i32], lab
     assert_eq!(got.boxes.len(), eb.len(), "{label} box count mismatch");
     for (i, (gb, b)) in got.boxes.iter().zip(eb.iter()).enumerate() {
         for c in 0..4 {
-            assert!((gb[c] - b[c]).abs() < 1e-4, "{label} box[{i}][{c}]: {} vs {}", gb[c], b[c]);
+            assert!(
+                (gb[c] - b[c]).abs() < 1e-4,
+                "{label} box[{i}][{c}]: {} vs {}",
+                gb[c],
+                b[c]
+            );
         }
-        assert!((got.scores[i] - es[i]).abs() < 1e-5, "{label} score[{i}]: {} vs {}", got.scores[i], es[i]);
+        assert!(
+            (got.scores[i] - es[i]).abs() < 1e-5,
+            "{label} score[{i}]: {} vs {}",
+            got.scores[i],
+            es[i]
+        );
     }
 }
 
@@ -101,8 +111,20 @@ fn golden_dedup_postprocess_nms_and_tta() {
     )
     .unwrap();
 
-    let dd = dedup_packet_detections(&f.smart_dedup.boxes, &f.smart_dedup.scores, &f.smart_dedup.classes, 0.58, 0.80);
-    assert_dets_eq(&dd, &f.smart_dedup.expected_boxes, &f.smart_dedup.expected_scores, &f.smart_dedup.expected_classes, "smart_dedup");
+    let dd = dedup_packet_detections(
+        &f.smart_dedup.boxes,
+        &f.smart_dedup.scores,
+        &f.smart_dedup.classes,
+        0.58,
+        0.80,
+    );
+    assert_dets_eq(
+        &dd,
+        &f.smart_dedup.expected_boxes,
+        &f.smart_dedup.expected_scores,
+        &f.smart_dedup.expected_classes,
+        "smart_dedup",
+    );
 
     let pp = postprocess_detections(
         &f.postprocess.boxes,
@@ -113,11 +135,20 @@ fn golden_dedup_postprocess_nms_and_tta() {
         f.postprocess.conf_thresh,
         f.postprocess.crate_thresh,
     );
-    assert_dets_eq(&pp, &f.postprocess.expected_boxes, &f.postprocess.expected_scores, &f.postprocess.expected_classes, "postprocess");
+    assert_dets_eq(
+        &pp,
+        &f.postprocess.expected_boxes,
+        &f.postprocess.expected_scores,
+        &f.postprocess.expected_classes,
+        "postprocess",
+    );
 
     let tied_scores = vec![1.0f32; f.postprocess.tied_nms_boxes.len()];
     let tied_idx = nms_indices(&f.postprocess.tied_nms_boxes, &tied_scores, 0.5);
-    assert_eq!(tied_idx, f.postprocess.tied_nms_expected_indices, "tied_nms");
+    assert_eq!(
+        tied_idx, f.postprocess.tied_nms_expected_indices,
+        "tied_nms"
+    );
 
     let orig = Detections {
         boxes: f.tta_fusion.orig_boxes,
@@ -129,8 +160,21 @@ fn golden_dedup_postprocess_nms_and_tta() {
         scores: f.tta_fusion.flip_scores,
         classes: f.tta_fusion.flip_classes,
     };
-    let fused = fuse_tta_packet_views(&orig, &flip, f.tta_fusion.img_w, f.tta_fusion.high_conf, f.tta_fusion.rescue_conf, 0.35);
-    assert_dets_eq(&fused, &f.tta_fusion.expected_boxes, &f.tta_fusion.expected_scores, &f.tta_fusion.expected_classes, "tta_fusion");
+    let fused = fuse_tta_packet_views(
+        &orig,
+        &flip,
+        f.tta_fusion.img_w,
+        f.tta_fusion.high_conf,
+        f.tta_fusion.rescue_conf,
+        0.35,
+    );
+    assert_dets_eq(
+        &fused,
+        &f.tta_fusion.expected_boxes,
+        &f.tta_fusion.expected_scores,
+        &f.tta_fusion.expected_classes,
+        "tta_fusion",
+    );
 }
 
 #[derive(Deserialize)]
@@ -259,7 +303,11 @@ fn golden_kalman_split_consensus_and_sequences() {
         assert!((kf.velocity().0 - s.velocity[0]).abs() < 1e-3);
         assert!((kf.velocity().1 - s.velocity[1]).abs() < 1e-3);
         for i in 0..6 {
-            assert!((kf.x[i] - s.x[i]).abs() < 1e-3, "kalman x[{i}] step {}", s.step);
+            assert!(
+                (kf.x[i] - s.x[i]).abs() < 1e-3,
+                "kalman x[{i}] step {}",
+                s.step
+            );
         }
     }
 
@@ -284,11 +332,18 @@ fn golden_kalman_split_consensus_and_sequences() {
         Some(&frame),
         None,
     );
-    assert_eq!(got_crates.len(), ms.expected_crates.len(), "merged split count");
+    assert_eq!(
+        got_crates.len(),
+        ms.expected_crates.len(),
+        "merged split count"
+    );
     for (i, (gc, ec)) in got_crates.iter().zip(ms.expected_crates.iter()).enumerate() {
         assert_eq!(gc.bbox, ec.bbox, "split[{i}] bbox");
         assert_eq!(gc.raw_bbox, ec.raw_bbox, "split[{i}] raw_bbox");
-        assert_eq!(gc.total_optical_packets, ec.total_optical_packets, "split[{i}] pkts");
+        assert_eq!(
+            gc.total_optical_packets, ec.total_optical_packets,
+            "split[{i}] pkts"
+        );
         assert_eq!(gc.variant_counts, ec.variant_counts, "split[{i}] variants");
     }
 
@@ -309,17 +364,57 @@ fn golden_kalman_split_consensus_and_sequences() {
             })
             .collect();
         let got = reg.compute_pass_consensus(&tr, "blue_500", c.error_correction);
-        assert_eq!(got.dominant_id, c.expected.dominant_id, "consensus {} dom", c.name);
-        assert_eq!(got.stabilized_pkts, c.expected.stabilized_pkts, "consensus {} stab", c.name);
-        assert_eq!(got.temporal_smoothed_packets, c.expected.temporal_smoothed_packets, "consensus {} smooth", c.name);
-        assert_eq!(got.verified_packets, c.expected.verified_packets, "consensus {} verif", c.name);
-        assert_eq!(got.expected_packets, c.expected.expected_packets, "consensus {} exp", c.name);
-        assert_eq!(got.is_compensated, c.expected.is_compensated, "consensus {} comp", c.name);
-        assert_eq!(got.compensation_type, c.expected.compensation_type, "consensus {} comp_type", c.name);
-        assert_eq!(got.regulation_note, c.expected.regulation_note, "consensus {} note", c.name);
+        assert_eq!(
+            got.dominant_id, c.expected.dominant_id,
+            "consensus {} dom",
+            c.name
+        );
+        assert_eq!(
+            got.stabilized_pkts, c.expected.stabilized_pkts,
+            "consensus {} stab",
+            c.name
+        );
+        assert_eq!(
+            got.temporal_smoothed_packets, c.expected.temporal_smoothed_packets,
+            "consensus {} smooth",
+            c.name
+        );
+        assert_eq!(
+            got.verified_packets, c.expected.verified_packets,
+            "consensus {} verif",
+            c.name
+        );
+        assert_eq!(
+            got.expected_packets, c.expected.expected_packets,
+            "consensus {} exp",
+            c.name
+        );
+        assert_eq!(
+            got.is_compensated, c.expected.is_compensated,
+            "consensus {} comp",
+            c.name
+        );
+        assert_eq!(
+            got.compensation_type, c.expected.compensation_type,
+            "consensus {} comp_type",
+            c.name
+        );
+        assert_eq!(
+            got.regulation_note, c.expected.regulation_note,
+            "consensus {} note",
+            c.name
+        );
         assert!((got.regulation_confidence - c.expected.regulation_confidence).abs() < 1e-6);
-        assert_eq!(got.variant_counts, c.expected.variant_counts, "consensus {} vc", c.name);
-        assert_eq!(got.raw_optical_packets, c.expected.raw_optical_packets, "consensus {} raw", c.name);
+        assert_eq!(
+            got.variant_counts, c.expected.variant_counts,
+            "consensus {} vc",
+            c.name
+        );
+        assert_eq!(
+            got.raw_optical_packets, c.expected.raw_optical_packets,
+            "consensus {} raw",
+            c.name
+        );
     }
 
     // 4. Full multi-frame tracking sequences
@@ -351,7 +446,11 @@ fn golden_kalman_split_consensus_and_sequences() {
                     .map(|cr| {
                         let ev = evaluate_crate_fields(
                             &cr.variant_counts,
-                            if cr.dominant_id.is_empty() { None } else { Some(&cr.dominant_id) },
+                            if cr.dominant_id.is_empty() {
+                                None
+                            } else {
+                                Some(&cr.dominant_id)
+                            },
                             cr.verified_packets,
                             cr.expected_packets,
                             cr.is_compensated,
@@ -398,12 +497,36 @@ fn golden_kalman_split_consensus_and_sequences() {
 
             let ef = &seq.expected_frames[idx];
             if let Some((cr, ev)) = &active {
-                assert_eq!(ev.dominant_id, ef.dominant_id, "seq {name} step {} dom", ef.step);
-                assert_eq!(ev.verified_packets, ef.verified_packets, "seq {name} step {} verif", ef.step);
-                assert_eq!(ev.verdict, ef.verdict, "seq {name} step {} verdict", ef.step);
-                assert_eq!(ev.verdict_level, ef.verdict_level, "seq {name} step {} level", ef.step);
-                assert_eq!(cr.in_roi, ef.active_in_roi, "seq {name} step {} in_roi", ef.step);
-                assert_eq!(cr.is_scanning, ef.active_is_scanning, "seq {name} step {} scanning", ef.step);
+                assert_eq!(
+                    ev.dominant_id, ef.dominant_id,
+                    "seq {name} step {} dom",
+                    ef.step
+                );
+                assert_eq!(
+                    ev.verified_packets, ef.verified_packets,
+                    "seq {name} step {} verif",
+                    ef.step
+                );
+                assert_eq!(
+                    ev.verdict, ef.verdict,
+                    "seq {name} step {} verdict",
+                    ef.step
+                );
+                assert_eq!(
+                    ev.verdict_level, ef.verdict_level,
+                    "seq {name} step {} level",
+                    ef.step
+                );
+                assert_eq!(
+                    cr.in_roi, ef.active_in_roi,
+                    "seq {name} step {} in_roi",
+                    ef.step
+                );
+                assert_eq!(
+                    cr.is_scanning, ef.active_is_scanning,
+                    "seq {name} step {} scanning",
+                    ef.step
+                );
             }
 
             for ex in r.collect_exited_crates(1280, 720, "auto", 6) {
@@ -420,13 +543,26 @@ fn golden_kalman_split_consensus_and_sequences() {
                 logged.push(ev);
             }
         }
-        assert_eq!(logged.len(), seq.expected_logged.len(), "seq {name} logged count");
+        assert_eq!(
+            logged.len(),
+            seq.expected_logged.len(),
+            "seq {name} logged count"
+        );
         for (i, (gl, el)) in logged.iter().zip(seq.expected_logged.iter()).enumerate() {
             assert_eq!(gl.dominant_id, el.dominant_id, "seq {name} log[{i}] dom");
-            assert_eq!(gl.verified_packets, el.verified_packets, "seq {name} log[{i}] verif");
-            assert_eq!(gl.expected_packets, el.expected_packets, "seq {name} log[{i}] exp");
+            assert_eq!(
+                gl.verified_packets, el.verified_packets,
+                "seq {name} log[{i}] verif"
+            );
+            assert_eq!(
+                gl.expected_packets, el.expected_packets,
+                "seq {name} log[{i}] exp"
+            );
             assert_eq!(gl.verdict, el.verdict, "seq {name} log[{i}] verdict");
-            assert_eq!(gl.verdict_level, el.verdict_level, "seq {name} log[{i}] level");
+            assert_eq!(
+                gl.verdict_level, el.verdict_level,
+                "seq {name} log[{i}] level"
+            );
         }
     }
 }
@@ -515,12 +651,23 @@ fn golden_cv_bilinear_clahe_and_optical_flow_parity() {
             .collect();
         let mean_abs = diffs.iter().map(|&d| d as f64).sum::<f64>() / diffs.len() as f64;
         let max_abs = *diffs.iter().max().unwrap_or(&0);
-        println!("CLAHE parity [{}]: did={} mean_abs={:.3} max_abs={}", c.name, did, mean_abs, max_abs);
+        println!(
+            "CLAHE parity [{}]: did={} mean_abs={:.3} max_abs={}",
+            c.name, did, mean_abs, max_abs
+        );
         if !c.did_enhance {
-            assert_eq!(max_abs, 0, "clahe {} unenhanced should be bit-identical", c.name);
+            assert_eq!(
+                max_abs, 0,
+                "clahe {} unenhanced should be bit-identical",
+                c.name
+            );
         } else {
             // Pure-Rust sRGB->CIE Lab->CLAHE(8x8)->Lab->sRGB vs OpenCV integer Lab lookup tables
-            assert!(mean_abs <= 6.0, "clahe {} mean_abs={mean_abs:.3} exceeded 6.0", c.name);
+            assert!(
+                mean_abs <= 6.0,
+                "clahe {} mean_abs={mean_abs:.3} exceeded 6.0",
+                c.name
+            );
         }
     }
 
@@ -549,7 +696,13 @@ fn golden_cv_bilinear_clahe_and_optical_flow_parity() {
                 det.dominant_axis,
                 st.dominant_axis
             );
-            assert_eq!(state.as_str(), st.state, "flow {} step {} state mismatch", c.name, st.idx);
+            assert_eq!(
+                state.as_str(),
+                st.state,
+                "flow {} step {} state mismatch",
+                c.name,
+                st.idx
+            );
             let _ = st.last_history_speed;
             if st.current_speed_px > 0.0 {
                 let tol = (0.35 * st.current_speed_px).max(0.5);
@@ -560,7 +713,11 @@ fn golden_cv_bilinear_clahe_and_optical_flow_parity() {
                     st.idx
                 );
             }
-            assert_eq!(det.dominant_axis, st.dominant_axis, "flow {} step {} axis mismatch", c.name, st.idx);
+            assert_eq!(
+                det.dominant_axis, st.dominant_axis,
+                "flow {} step {} axis mismatch",
+                c.name, st.idx
+            );
         }
     }
 }

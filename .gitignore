@@ -1,6 +1,7 @@
 # Virtual environments & dependencies
 venv/
 .venv_linux/
+.venv_desktop/
 node_modules/
 __pycache__/
 *.py[cod]
@@ -23,6 +24,10 @@ AAVIN_TRAINED_MODEL_CORE/model/
 *.db-wal
 *.csv
 *.csv.*
+web_dashboard/admission/
+web_dashboard/unresolved_exits.jsonl
+web_dashboard/.restore_swap_plan.json
+web_dashboard/.restore_stage_*/
 web_dashboard/snapshots/
 web_dashboard/uploads/
 inspection_results/
@@ -51,3 +56,6 @@ aavin_launch_video/out/
 rust_backend/target/
 backups/
 .DS_Store
+
+# TypeScript incremental compilation state
+*.tsbuildinfo

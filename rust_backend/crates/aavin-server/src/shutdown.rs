@@ -64,10 +64,12 @@ where
         }
         _ = ext_shutdown => {
             stop_deadline = Instant::now() + stop_budget;
+            state.set_shutdown_deadline(stop_deadline);
             state.request_shutdown();
         }
         _ = wait_for_app_shutdown(&mut app_shutdown) => {
             stop_deadline = Instant::now() + stop_budget;
+            state.set_shutdown_deadline(stop_deadline);
         }
     }
     let _ = tx.send(());
@@ -99,6 +101,7 @@ pub async fn coordinate_shutdown(
     serve_res: std::io::Result<()>,
 ) -> Result<()> {
     tick_task.abort();
+    state.set_shutdown_deadline(stop_deadline);
     state.request_shutdown();
 
     let gpu_wait = stop_deadline
@@ -112,24 +115,31 @@ pub async fn coordinate_shutdown(
 
     let join_budget = stop_deadline.saturating_duration_since(Instant::now());
     let shutdown_state = Arc::clone(&state);
-    let join_fut = tokio::task::spawn_blocking(move || -> Result<()> {
-        let pipe_res = pipeline.join();
-        shutdown_state.wake_persistence_worker();
-        persistence
-            .join()
-            .map_err(|_| anyhow::anyhow!("inspection writer panicked"))?;
-        let snap_rem = stop_deadline.saturating_duration_since(Instant::now());
-        shutdown_state
-            .snapshot_writer
-            .shutdown_and_join(snap_rem)?;
-        let flush_res = shutdown_state.final_shutdown_flush();
-        let alert_wait = stop_deadline
-            .saturating_duration_since(Instant::now())
-            .min(Duration::from_millis(750));
-        shutdown_state.shutdown_alert_writer(alert_wait);
-        flush_res?;
-        pipe_res
-    });
+    // A timed-out Tokio blocking task would still hold runtime teardown open.
+    let (done, join_fut) = tokio::sync::oneshot::channel();
+    std::thread::Builder::new()
+        .name("ShutdownJoin".into())
+        .spawn(move || {
+            let result = (|| -> Result<()> {
+                let pipe_res = pipeline.join();
+                shutdown_state.wake_persistence_worker();
+                persistence
+                    .join()
+                    .map_err(|_| anyhow::anyhow!("inspection writer panicked"))?;
+                let snap_rem = stop_deadline
+                    .saturating_duration_since(Instant::now())
+                    .saturating_sub(Duration::from_millis(300));
+                shutdown_state.snapshot_writer.shutdown_and_join(snap_rem)?;
+                let flush_res = shutdown_state.final_shutdown_flush();
+                let alert_wait = stop_deadline
+                    .saturating_duration_since(Instant::now())
+                    .min(Duration::from_millis(500));
+                shutdown_state.shutdown_alert_writer(alert_wait);
+                flush_res?;
+                pipe_res
+            })();
+            let _ = done.send(result);
+        })?;
 
     let join_res = if join_budget.is_zero() {
         Err(())
@@ -150,17 +160,17 @@ pub async fn coordinate_shutdown(
         Err(()) => anyhow::bail!("server stop deadline exceeded"),
     }
 
-    if state
-        .shutdown_admission_failed
-        .load(Ordering::Acquire)
-    {
+    if state.shutdown_admission_failed.load(Ordering::Acquire) {
         anyhow::bail!(
-            "Server exiting with unresolved shutdown inspection exits recorded in unresolved_exits"
+            "Server exiting with unresolved inspections. Check emergency storage and reconcile before restarting"
         );
     }
     if state.fatal_inference_exit.load(Ordering::Acquire) {
         anyhow::bail!("Server exiting after exhausting inference recovery attempts");
     }
 
+    if state.pipeline_exited.load(Ordering::Acquire) {
+        anyhow::bail!("Vision pipeline terminated unexpectedly");
+    }
     Ok(())
 }
