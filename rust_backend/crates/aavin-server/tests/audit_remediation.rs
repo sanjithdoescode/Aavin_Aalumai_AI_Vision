@@ -1332,6 +1332,12 @@ mod preview_continuity {
         thread::sleep,
         time::{Duration, Instant},
     };
+    struct TempDirGuard(PathBuf);
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
     fn until(f: impl Fn() -> bool) {
         let start = Instant::now();
         while !f() {
@@ -1341,6 +1347,7 @@ mod preview_continuity {
     }
     fn exercise(file: bool) {
         let dir = std::env::temp_dir().join(format!("test_stream_{}_{}", file, std::process::id()));
+        let _cleanup = TempDirGuard(dir.clone());
         std::fs::create_dir_all(&dir).unwrap();
         let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .ancestors()
@@ -1360,7 +1367,7 @@ mod preview_continuity {
         let hub = enc.hub();
         let _sub = hub.subscribe();
         let (tx, rx) = crossbeam_channel::bounded::<PipelineCmd>(16);
-        let s = AppState::init(cfg, hub.clone(), tx).unwrap();
+        let s = AppState::init(cfg, hub.clone(), tx.clone()).unwrap();
         let mut p = VisionPipeline::start(s.clone(), rx, enc).unwrap();
         until(|| hub.latest().is_some());
         if file {
@@ -1386,6 +1393,26 @@ mod preview_continuity {
                     .latest()
                     .is_some_and(|f| f.session_id > 1 && f.session_id == hub.active_session())
         });
+        if !file {
+            // Switching to a file source under no_infer must also produce host preview frames.
+            super::write_test_clip(&dir);
+            let (rtx, rrx) = crossbeam_channel::bounded(1);
+            tx.send(PipelineCmd::SwitchSource {
+                source: "file:demo.mp4".into(),
+                generation: 2,
+                expires_at: Instant::now() + Duration::from_secs(5),
+                reply: rtx,
+            })
+            .unwrap();
+            rrx.recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
+            let prev = hub.metrics().published_frames;
+            until(|| {
+                hub.metrics().published_frames > prev
+                    && hub
+                        .latest()
+                        .is_some_and(|f| f.session_id > 2 && f.session_id == hub.active_session())
+            });
+        }
         assert_eq!(s.db.count_all_crates().unwrap(), 0);
         s.request_shutdown();
         p.join().unwrap();

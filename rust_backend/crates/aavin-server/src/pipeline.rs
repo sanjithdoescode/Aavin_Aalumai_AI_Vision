@@ -665,6 +665,7 @@ fn open_source(
     upload_dir: &Path,
     max_fps: Option<f64>,
     video_max_loops: Option<u64>,
+    prefer_nvdec: bool,
 ) -> Result<(ActiveSource, String, String, String), String> {
     let trimmed = source_id.trim();
     let lower = trimmed.to_ascii_lowercase();
@@ -718,7 +719,7 @@ fn open_source(
             VideoFileConfig {
                 paced: true,
                 max_loops: video_max_loops,
-                prefer_nvdec: true,
+                prefer_nvdec,
             },
         )
         .map_err(|e| format!("Video file reader failed to start: {e:#}"))?;
@@ -885,6 +886,7 @@ fn run_pipeline_loop(
         &state.cfg.upload_dir,
         state.cfg.max_fps,
         state.cfg.video_max_loops,
+        !state.cfg.no_infer,
     ) {
         Ok(v) => v,
         Err(e) => {
@@ -994,6 +996,7 @@ fn run_pipeline_loop(
                         &state.cfg.upload_dir,
                         state.cfg.max_fps,
                         state.cfg.video_max_loops,
+                        !state.cfg.no_infer,
                     ) {
                         Ok((mut new_src, new_id, new_label, new_status)) => {
                             if state.is_switch_stale_or_cancelled(generation, expires_at) {
