@@ -454,3 +454,197 @@ def test_sync_ignores_legacy_same_second_duplicate_id(tmp_path):
     )
     assert len(rows) == 1
     assert rows[0]["raw_optical_packets"] == 3
+
+
+def test_python_csv_reconcile_repairs_all_fields_and_invalid_rows(tmp_path):
+    import csv
+
+    db = ProductionDB(tmp_path / "prod.db")
+    cv = {k: 0 for k in ("red_1000", "red_500", "gold_500", "blue_500", "blue_200")}
+    shift = db.get_or_create_active_shift(cv, dict(cv))
+    booth = {
+        "booth_id": "B1",
+        "name": "B1",
+        "vehicle_no": "TN",
+        "requirements": cv,
+        "loaded": dict(cv),
+    }
+    rec1 = dict(
+        record(),
+        crate_id="CR-PY-SEM-1",
+        verified_packets=12,
+        total_packets=12,
+        total_liters=12.0,
+        total_value_rs=816.0,
+        breakdown={"red_1000": 12},
+    )
+    rec2 = dict(
+        record(),
+        crate_id="CR-PY-SEM-2",
+        verified_packets=0,
+        total_packets=0,
+        total_liters=0.0,
+        total_value_rs=0.0,
+        verdict="EMPTY",
+        verdict_level="warn",
+        breakdown={},
+    )
+    totals = {
+        "total_crates": 2,
+        "passed_crates": 1,
+        "defect_crates": 1,
+        "total_packets": 12,
+        "total_liters": 12.0,
+        "total_value_rs": 816.0,
+        "crate_variant_counts": cv,
+        "variant_counts": dict(cv),
+    }
+    dt1 = datetime(2026, 12, 15, 10, 0, 0)
+    dt2 = datetime(2026, 12, 15, 10, 2, 0)
+    db.persist_inspection(shift["shift_id"], rec1, totals, booth, observed=dt1)
+    db.persist_inspection(shift["shift_id"], rec2, totals, booth, observed=dt2)
+
+    logs = tmp_path / "logs"
+    csv_path = shift_logs.append_crate_to_shift_log(logs, dt1, rec1)
+    shift_logs.append_crate_to_shift_log(logs, dt2, rec2)
+    csv_path.write_text(
+        "Timestamp,Crate_ID,Shift,Verdict,Total_Packets,Liters,Value_Rs,Breakdown\n"
+        '2026-12-15 10:00:00,CR-PY-SEM-1,Night Shift,DEFECT,999,999,999,"{""blue_500"":99}"\n'
+        "2026-12-15 10:00:00,CR-PY-SEM-1,Morning Shift,PASSED,12,12.0,816.0,\"{\"\"red_1000\"\":12}\"\n"
+        "2026-12-15 10:02:00,CR-PY-SEM-2,Morning Shift,EMPTY,0,0.0,0.0,CORRUPT_BREAKDOWN\n"
+        "2026-12-15 10:03:00,CR-PY-BADNUM,Morning Shift,PASSED,bad,-1,NaN,{}\n",
+        encoding="utf-8",
+    )
+
+    shift_logs.sync_db_crates_to_folders(logs, db)
+    hier = shift_logs.build_logs_hierarchy(logs, now=dt1)
+    assert hier["degraded"] is False
+    assert hier["months"][0]["crate_count"] == 2
+    assert hier["months"][0]["total_packets"] == 12
+    raw_rows = list(csv.reader(csv_path.open(encoding="utf-8")))
+    assert len(raw_rows) == 3  # header + 2 rows
+    assert raw_rows[1][2] == "Morning Shift"
+    assert raw_rows[1][3] == "PASSED"
+    assert raw_rows[1][4] == "12"
+    assert raw_rows[2][7] == "{}"
+    assert len([p for p in csv_path.parent.iterdir() if ".corrupt" in p.name]) == 1
+
+
+def test_restore_reconciles_derived_logs_and_verifies_fallback_integrity(tmp_path):
+    from contextlib import closing
+    import db_backup_tool as b
+
+    live = tmp_path / "live"
+    live.mkdir()
+    archives = tmp_path / "archives"
+    archives.mkdir()
+    db = ProductionDB(live / "aavin_production.db")
+    InspectionOutbox(live)
+    cv = {k: 0 for k in ("red_1000", "red_500", "gold_500", "blue_500", "blue_200")}
+    shift = db.get_or_create_active_shift(cv, dict(cv))
+    booth = {
+        "booth_id": "B1",
+        "name": "B1",
+        "vehicle_no": "TN",
+        "requirements": cv,
+        "loaded": dict(cv),
+    }
+    totals = {
+        "total_crates": 1,
+        "passed_crates": 1,
+        "defect_crates": 0,
+        "total_packets": 12,
+        "total_liters": 12.0,
+        "total_value_rs": 816.0,
+        "crate_variant_counts": cv,
+        "variant_counts": dict(cv),
+    }
+    dt_before = datetime(2026, 12, 15, 10, 0, 0)
+    rec_before = dict(record(), crate_id="CR-BEFORE", timestamp="10:00:00")
+    db.persist_inspection(shift["shift_id"], rec_before, totals, booth, observed=dt_before)
+    logs = live / "logs"
+    shift_logs.append_crate_to_shift_log(logs, dt_before, rec_before)
+
+    bak_before = archives / "bak_before"
+    bak_before.mkdir()
+    b.create_archive_pair(live, bak_before, require_idle_journal=True)
+
+    # Advance live DB and derived logs with CR-AFTER and fallback JSONL
+    dt_after = datetime(2026, 12, 15, 10, 5, 0)
+    rec_after = dict(record(), crate_id="CR-AFTER", timestamp="10:05:00")
+    totals2 = dict(totals, total_crates=2, passed_crates=2, total_packets=24, total_liters=24.0, total_value_rs=1632.0)
+    db.persist_inspection(shift["shift_id"], rec_after, totals2, booth, observed=dt_after)
+    shift_logs.append_crate_to_shift_log(logs, dt_after, rec_after)
+    (live / "unresolved_exits.jsonl").write_text(
+        json.dumps({
+            "crate_id": "CR-FALLBACK",
+            "shift_id": shift["shift_id"],
+            "observed": "2026-12-15T10:06:00+05:30",
+            "reason": "shutdown_lock",
+            "record": dict(record(), crate_id="CR-FALLBACK"),
+        }) + "\n",
+        encoding="utf-8",
+    )
+
+    def run_tool(*args, fault=""):
+        return subprocess.run(
+            [
+                sys.executable,
+                str(ROOT / "scripts/db_backup_tool.py"),
+                "--data-dir",
+                str(live),
+                "--backup-root",
+                str(archives),
+                *args,
+            ],
+            env={**os.environ, "AAVIN_TEST_FAULT": fault, "AAVIN_SKIP_SYSTEMD_CHECK": "1"},
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+
+    # Interrupt mid-logs-swap and recover cleanly
+    r_fault = run_tool("restore-backup", str(bak_before), "--confirm-restore", "--force", fault="after_logs_old_moved")
+    assert r_fault.returncode != 0
+    assert (live / ".restore_swap_plan.json").is_file()
+    r_rec = run_tool("recover-swap")
+    assert r_rec.returncode == 0, r_rec.stderr
+    assert not (live / ".restore_swap_plan.json").exists()
+
+    # Authoritative DB, hierarchy, shift folder records, and count index must agree on CR-BEFORE only
+    restored_db = ProductionDB(live / "aavin_production.db")
+    assert [r["crate_id"] for r in restored_db.iter_shift_crates_for_csv()] == ["CR-BEFORE"]
+    assert shift_logs.sync_db_crates_to_folders(logs, restored_db) == 0
+    hier = shift_logs.build_logs_hierarchy(logs, now=dt_before)
+    assert hier["degraded"] is False
+    assert hier["months"][0]["crate_count"] == 1
+    assert hier["months"][0]["total_packets"] == 12
+    info = shift_logs.classify_shift(dt_before)
+    recs = shift_logs.read_shift_folder_records(
+        logs, info.month_folder, info.week_folder, info.day_folder, info.folder, db=restored_db
+    )
+    assert [r["crate_id"] for r in recs] == ["CR-BEFORE"]
+    assert not (live / "unresolved_exits.jsonl").exists()
+
+    # Pre-restore archive must preserve BOTH pre-restore logs (CR-AFTER) and fallback JSONL
+    pre_dir = next(archives.glob("pre_restore_*"))
+    assert (pre_dir / "unresolved_exits.jsonl").is_file()
+    pre_hier = shift_logs.build_logs_hierarchy(pre_dir / "logs", now=dt_before)
+    assert pre_hier["months"][0]["crate_count"] == 2
+
+    # Missing or tampered fallback JSONL in archive must fail verification and restore
+    fb_copy = (pre_dir / "unresolved_exits.jsonl").read_bytes()
+    (pre_dir / "unresolved_exits.jsonl").write_bytes(b"TAMPERED\n")
+    assert run_tool("verify-backup", str(pre_dir)).returncode != 0
+    assert run_tool("restore-backup", str(pre_dir), "--confirm-restore", "--force").returncode != 0
+    (pre_dir / "unresolved_exits.jsonl").unlink()
+    assert run_tool("verify-backup", str(pre_dir)).returncode != 0
+    (pre_dir / "unresolved_exits.jsonl").write_bytes(fb_copy)
+    assert run_tool("verify-backup", str(pre_dir)).returncode == 0
+
+    # Fault at after_fallback_install must also recover cleanly
+    r_fb_fault = run_tool("restore-backup", str(pre_dir), "--confirm-restore", "--force", fault="after_fallback_install")
+    assert r_fb_fault.returncode != 0
+    assert run_tool("recover-swap").returncode == 0
+    assert (live / "unresolved_exits.jsonl").read_bytes() == fb_copy
+    assert shift_logs.build_logs_hierarchy(logs, now=dt_before)["months"][0]["crate_count"] == 2

@@ -188,45 +188,55 @@ pub fn parse_timestamp(raw: &str) -> Option<NaiveDateTime> {
     None
 }
 
-/// Tolerant breakdown parser supporting both JSON (`{"blue_500": 24}`)
-/// and legacy Python repr dicts (`{'red_500': 23, 'gold_500': 1}`).
-pub fn parse_breakdown(raw: &str) -> BTreeMap<String, i64> {
+fn parse_breakdown_value(val: serde_json::Value) -> Option<BTreeMap<String, i64>> {
+    let obj = val.as_object()?;
+    let mut out = BTreeMap::new();
+    for (k, v) in obj {
+        if k.trim().is_empty() {
+            return None;
+        }
+        let n = if let Some(i) = v.as_i64() {
+            i
+        } else if let Some(f) = v.as_f64()
+            && f.is_finite()
+            && f.fract() == 0.0
+            && f >= 0.0
+            && f <= i64::MAX as f64
+        {
+            f as i64
+        } else {
+            return None;
+        };
+        if n < 0 {
+            return None;
+        }
+        out.insert(k.clone(), n);
+    }
+    Some(out)
+}
+
+pub fn try_parse_breakdown(raw: &str) -> Option<BTreeMap<String, i64>> {
     let text = raw.trim();
     if text.is_empty() {
-        return BTreeMap::new();
+        return None;
     }
-    if let Ok(map) = serde_json::from_str::<BTreeMap<String, i64>>(text) {
-        return map;
-    }
-    if let Ok(val) = serde_json::from_str::<serde_json::Value>(text)
-        && let Some(obj) = val.as_object()
-    {
-        return obj
-            .iter()
-            .filter_map(|(k, v)| {
-                v.as_i64()
-                    .or_else(|| v.as_f64().map(|f| f as i64))
-                    .map(|n| (k.clone(), n))
-            })
-            .collect();
+    if let Ok(val) = serde_json::from_str::<serde_json::Value>(text) {
+        return parse_breakdown_value(val);
     }
     // Legacy Python dict literal fallback: replace single quotes safely when valid dict shape
     if text.starts_with('{') && text.ends_with('}') {
         let converted = text.replace('\'', "\"");
-        if let Ok(val) = serde_json::from_str::<serde_json::Value>(&converted)
-            && let Some(obj) = val.as_object()
-        {
-            return obj
-                .iter()
-                .filter_map(|(k, v)| {
-                    v.as_i64()
-                        .or_else(|| v.as_f64().map(|f| f as i64))
-                        .map(|n| (k.clone(), n))
-                })
-                .collect();
+        if let Ok(val) = serde_json::from_str::<serde_json::Value>(&converted) {
+            return parse_breakdown_value(val);
         }
     }
-    BTreeMap::new()
+    None
+}
+
+/// Tolerant breakdown parser supporting both JSON (`{"blue_500": 24}`)
+/// and legacy Python repr dicts (`{'red_500': 23, 'gold_500': 1}`).
+pub fn parse_breakdown(raw: &str) -> BTreeMap<String, i64> {
+    try_parse_breakdown(raw).unwrap_or_default()
 }
 
 pub fn verdict_level_from_text(verdict: &str) -> &'static str {
@@ -343,6 +353,8 @@ fn visit_csv(path: &Path, mut accept: impl FnMut(Vec<String>) -> Result<()>) -> 
         if record.len() != CSV_HEADER.len()
             || parse_timestamp(&record[0]).is_none()
             || record[1].trim().is_empty()
+            || csv_numbers(&record[4], &record[5], &record[6]).is_none()
+            || try_parse_breakdown(&record[7]).is_none()
         {
             healthy = false;
             continue;
@@ -547,10 +559,24 @@ fn summarize_csv_checked(csv_path: &Path) -> Result<(FolderMetrics, Option<Strin
             });
             continue;
         }
+        if parse_timestamp(&rec[0]).is_none() || rec[1].trim().is_empty() {
+            err_msg.get_or_insert_with(|| {
+                format!(
+                    "Invalid timestamp or crate id at row {} in {}",
+                    idx + 2,
+                    csv_path.display()
+                )
+            });
+            continue;
+        }
         let Some((p, l, v)) = csv_numbers(&rec[4], &rec[5], &rec[6]) else {
             err_msg.get_or_insert_with(|| format!("Invalid quantities at row {}", idx + 2));
             continue;
         };
+        if try_parse_breakdown(&rec[7]).is_none() {
+            err_msg.get_or_insert_with(|| format!("Invalid breakdown at row {}", idx + 2));
+            continue;
+        }
         let Some(total) = m.total_packets.checked_add(p) else {
             err_msg.get_or_insert_with(|| "Packet total overflow".to_string());
             continue;
@@ -658,7 +684,7 @@ fn reconcile_folder(index: &rusqlite::Connection, path: &Path) -> Result<usize> 
                     .iter()
                     .zip(&expected[5..7])
                     .any(|(a, b)| a.parse::<f64>().ok() != b.parse::<f64>().ok())
-                || parse_breakdown(&row[7]) != parse_breakdown(&expected[7]);
+                || try_parse_breakdown(&row[7]).is_none_or(|m| m != parse_breakdown(&expected[7]));
             Ok(())
         })?;
     }
