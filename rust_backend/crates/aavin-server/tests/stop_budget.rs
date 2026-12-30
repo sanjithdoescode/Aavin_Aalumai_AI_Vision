@@ -9,20 +9,20 @@ use std::{
 };
 #[test]
 fn stop_budget() {
+    let dir = std::env::temp_dir().join(format!("aavin_stop_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .worker_threads(2)
         .build()
         .unwrap();
     let started = rt.block_on(async {
-        let dir = std::env::temp_dir().join(format!("aavin_stop_{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
         let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .ancestors()
             .nth(3)
             .unwrap()
             .to_owned();
-        let mut cfg = ServerConfig::for_test(dir, root.join("web_dashboard/frontend/dist"));
+        let mut cfg = ServerConfig::for_test(dir.clone(), root.join("web_dashboard/frontend/dist"));
         cfg.use_socket = false;
         cfg.no_infer = true;
         cfg.initial_camera_source = "sim".into();
@@ -47,6 +47,7 @@ fn stop_budget() {
         start
     });
     drop(rt);
+    let _ = std::fs::remove_dir_all(&dir);
     assert!(
         started.elapsed() < Duration::from_millis(1000),
         "runtime teardown waited for stuck worker"

@@ -1067,6 +1067,8 @@ fn staged_before_writer() {
     assert_eq!(std::fs::read_dir(dir.join("admission")).unwrap().count(), 0);
     state.request_shutdown();
     enc.stop();
+    drop(state);
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -1125,6 +1127,8 @@ fn recovery_preserves_malformed_bytes_and_reports_dual_failure() {
                     .clone();
                 assert!(result.is_err());
                 assert!(!alert.contains("stored for manual review"));
+                drop(state);
+                let _ = std::fs::remove_dir_all(&dir);
             }
             Ok(state) => {
                 let rows = state.outbox.list_unresolved_exits().unwrap();
@@ -1138,6 +1142,8 @@ fn recovery_preserves_malformed_bytes_and_reports_dual_failure() {
                 assert!(rows.iter().any(|r| r.crate_id == "CR-VALID"));
                 assert!(!file.exists());
                 state.request_shutdown();
+                drop(state);
+                let _ = std::fs::remove_dir_all(&dir);
             }
         }
     }
