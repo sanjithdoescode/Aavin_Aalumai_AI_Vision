@@ -90,11 +90,7 @@ enum AlertCmd {
 }
 /// Bounded in-memory staging channel capacity between `VisionPipeline` and `InspectionWriter`.
 ///
-/// Crash-window trade-off: Exits accepted into this channel are compressed and persisted to
-/// `pending_inspections.db` asynchronously by `InspectionWriter`. An abrupt process kill
-/// (`SIGKILL`) or sudden power loss before the worker flushes the channel can lose exits
-/// staged in the last few milliseconds. Graceful shutdown (`SIGINT`/`SIGTERM`) drains the
-/// entire staging channel into `pending_inspections.db` before exiting.
+/// The raw record is committed independently before publishing an admission.
 pub const STAGING_CAPACITY: usize = 32;
 /// Bounded micro-batch size drained per iteration by `InspectionWriter`.
 pub const PERSISTENCE_DRAIN_BATCH_SIZE: usize = 16;
@@ -466,6 +462,7 @@ pub struct AppState {
     _data_lock: DataDirLock,
     pub db: ProductionDB,
     pub outbox: InspectionOutbox,
+    admissions: crate::admission::Journal,
     // Admission serializes in-memory eligibility checks, logged_tracks reservation,
     // and shift_epoch updates. It is ALWAYS released before any disk, SQLite, or CSV I/O.
     admission: Mutex<()>,
@@ -545,6 +542,10 @@ impl AppState {
         std::fs::create_dir_all(&cfg.logs_dir)?;
 
         let data_lock = DataDirLock::acquire(&cfg.data_dir)?;
+        anyhow::ensure!(
+            !cfg.data_dir.join(".restore_swap_plan.json").exists(),
+            "Incomplete restore. Recover the swap before starting."
+        );
         let shutdown_ctrl = ShutdownControl::new();
         let db = ProductionDB::open_with_shutdown(&cfg.db_path, Arc::clone(&shutdown_ctrl))?;
         let outbox =
@@ -565,6 +566,7 @@ impl AppState {
                 outbox.unresolved_count()
             );
         }
+        let admissions = crate::admission::Journal::recover(&cfg.data_dir, &outbox, &db)?;
         let mut startup_csv_reconcile_failed = false;
         if let Err(e) = reconcile_db_to_shift_logs(&cfg.logs_dir, &db, None) {
             startup_csv_reconcile_failed = true;
@@ -747,6 +749,7 @@ impl AppState {
 
         Ok(Arc::new(Self {
             outbox,
+            admissions,
             _data_lock: data_lock,
             shutdown_ctrl,
             admission: Mutex::new(()),
@@ -1022,7 +1025,7 @@ impl AppState {
             }
         }
         self.wake_persistence_worker();
-        let _ = self.shutdown_tx.send(true);
+        self.shutdown_tx.send_replace(true);
         self.jpeg_hub.close();
         let _ = self.cmd_tx.try_send(PipelineCmd::Shutdown);
     }
@@ -1054,9 +1057,20 @@ impl AppState {
             .requested
     }
 
+    pub(crate) fn advance_session(&self, rt: &mut RuntimeState) -> u64 {
+        rt.source_session_id = rt.source_session_id.wrapping_add(1).max(1);
+        self.jpeg_hub.set_active_session(rt.source_session_id);
+        rt.source_frame_id = None;
+        rt.captured_at = None;
+        rt.active_track_id = None;
+        rt.active_track_logged = false;
+        rt.source_session_id
+    }
+
     pub fn notify_pipeline_exited(&self) {
-        let mut qs = self.quiesce_state.lock().unwrap_or_else(|e| e.into_inner());
-        qs.paused_generation = None;
+        if let Ok(mut qs) = self.quiesce_state.try_lock() {
+            qs.paused_generation = None;
+        }
         self.quiesce_cv.notify_all();
     }
 
@@ -1452,7 +1466,7 @@ impl AppState {
                 rt.alerts.clear();
                 rt.consecutive_db_failures = 0;
                 rt.last_persist_error = None;
-                rt.source_session_id = rt.source_session_id.saturating_add(1);
+                self.advance_session(&mut rt);
                 rt.active_track_id = None;
                 rt.active_track_logged = false;
                 rt.logged_tracks.clear();
@@ -1871,9 +1885,7 @@ impl AppState {
         }
     }
 
-    /// Stage an exited crate onto the bounded in-memory staging queue for off-thread JPEG
-    /// compression and `InspectionOutbox` persistence. Performs zero SQLite calls,
-    /// zero `sync_all` calls, and zero JPEG compression on the calling vision thread.
+    /// Persist raw evidence before marking an exit logged. JPEG work stays off-thread.
     pub(crate) fn stage_frozen_exit(&self, frozen: &FrozenExit) -> Result<AdmissionOutcome> {
         let rec = Self::build_crate_record_from_frozen(frozen, frozen.fallback_frame.is_some());
         let _admit = self.admission.lock().unwrap_or_else(|e| e.into_inner());
@@ -1912,7 +1924,7 @@ impl AppState {
 
         {
             let _cap = self.capacity_lock.lock().unwrap_or_else(|e| e.into_inner());
-            let mut sq = self.staging.lock().unwrap_or_else(|e| e.into_inner());
+            let sq = self.staging.lock().unwrap_or_else(|e| e.into_inner());
             let staged_total = sq.items.len().saturating_add(sq.inflight_count);
             let reserved = self.replay_reserved.load(Ordering::Acquire);
             if self
@@ -1933,6 +1945,23 @@ impl AppState {
                     .fetch_add(1, Ordering::Relaxed);
                 anyhow::bail!("staging channel full");
             }
+            // Admission is serialized. Never hold queue or capacity locks over fsync.
+            drop(sq);
+            drop(_cap);
+            if self.admissions.depth() >= STAGING_CAPACITY {
+                self.journal_blocked.store(true, Ordering::Release);
+                anyhow::bail!("admission journal full");
+            }
+            if let Err(err) = self.admissions.persist(
+                staged.shift_id,
+                staged.observed,
+                &staged.record,
+                staged.frame.as_deref(),
+            ) {
+                self.journal_blocked.store(true, Ordering::Release);
+                return Err(err);
+            }
+            let mut sq = self.staging.lock().unwrap_or_else(|e| e.into_inner());
             sq.items.push_back(StagingItem::Raw(staged));
             self.staging_pending.store(
                 sq.items.len().saturating_add(sq.inflight_count),
@@ -1993,35 +2022,35 @@ impl AppState {
         // Step 2: Best-effort batch insert into SQLite unresolved_exits only when SQL budget
         // allows (bounded by shutdown_ctrl's busy_handler to <= 250ms).
         let sql_budget = self.remaining_sql_shutdown_budget();
-        let db_res = if !self.shutdown_ctrl.is_shutting_down()
-            || sql_budget >= Duration::from_millis(25)
-        {
-            self.outbox
-                .record_unresolved_exits_batch(entries)
-                .map(|_| ())
-        } else {
-            Err(anyhow::anyhow!(
-                "skipped unresolved_exits SQLite write near stop deadline; preserved in unresolved_exits.jsonl"
-            ))
-        };
+        let db_res =
+            if !self.shutdown_ctrl.is_shutting_down() || sql_budget >= Duration::from_millis(25) {
+                self.outbox
+                    .record_unresolved_exits_batch(entries)
+                    .map(|_| ())
+            } else {
+                Err(anyhow::anyhow!(
+                    "skipped unresolved_exits SQLite write near stop deadline"
+                ))
+            };
         if let Err(ref e) = db_res {
             eprintln!("[CRITICAL] Failed writing unresolved_exits DB table: {e:#}");
         }
 
+        let outcome = match (jsonl_res.is_ok(), db_res.is_ok()) {
+            (true, true) => "stored for manual review in file and database",
+            (true, false) => "stored for manual review in file only",
+            (false, true) => "stored for manual review in database only",
+            (false, false) => "NOT confirmed saved. Immediate manual accounting required",
+        };
         for entry in entries {
             self.add_alert(
-                format!(
-                    "Unresolved exit {} stored for manual review",
-                    entry.crate_id
-                ),
+                format!("Unresolved exit {} {outcome}", entry.crate_id),
                 "defect",
                 Some(&entry.crate_id),
             );
         }
 
-        jsonl_res?;
-        let _ = db_res;
-        Ok(())
+        jsonl_res.or(db_res)
     }
 
     fn write_unresolved_record(
@@ -2381,6 +2410,10 @@ impl AppState {
                 });
             match push_res {
                 Ok(pushed) => {
+                    let ids: Vec<_> = to_push.iter().map(|e| e.record.crate_id.as_str()).collect();
+                    self.admissions
+                        .acknowledge_batch(&ids)
+                        .map_err(StagingFlushErr::Outbox)?;
                     pushed_total = pushed;
                     self.on_outbox_push_success();
                 }
@@ -2505,6 +2538,10 @@ impl AppState {
                                     });
                                 match res {
                                     Ok(_) => {
+                                        self.admissions.acknowledge_batch(&[single[0]
+                                            .record
+                                            .crate_id
+                                            .as_str()])?;
                                         self.on_outbox_push_success();
                                         continue;
                                     }
@@ -3140,6 +3177,7 @@ impl AppState {
             100.0
         };
         ProductionStats {
+            shift_id: rt.shift_id,
             shift_start: rt.shift_start.clone(),
             server_time: Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
             current_shift: classify_shift_now(),
@@ -3154,6 +3192,9 @@ impl AppState {
             variant_counts: rt.variant_counts.clone(),
             current_frame: frame,
             model_mode: rt.model_mode.clone(),
+            gpu_stale: gpu.stale(),
+            gpu_age_ms: gpu.age_ms(),
+            gpu_last_probe_ok: gpu.last_probe_ok,
             gpu_vram_mb: gpu.used_mb,
             gpu_total_mb: gpu.total_mb,
             gpu_name: gpu.name,
@@ -3289,6 +3330,9 @@ impl AppState {
                 "active_source": mask_rtsp_url(&rt.active_source_label),
                 "app_version": APP_VERSION,
             });
+            payload["gpu_age_ms"] = gpu.age_ms().into();
+            payload["gpu_last_probe_ok"] = gpu.last_probe_ok.into();
+            payload["gpu_stale"] = gpu.stale().into();
             payload["pending_inspections"] = total_pending.into();
             payload["staging_queue_depth"] = staging_depth.into();
             payload["staging_capacity"] = STAGING_CAPACITY.into();
@@ -3367,6 +3411,9 @@ impl AppState {
         DiagnosticsData {
             gstreamer_caps: check_gstreamer_capabilities(),
             gstreamer_logs: get_gst_diagnostics(),
+            gpu_stale: gpu.stale(),
+            gpu_age_ms: gpu.age_ms(),
+            gpu_last_probe_ok: gpu.last_probe_ok,
             gpu_vram_mb: gpu.used_mb,
             gpu_total_mb: gpu.total_mb,
             gpu_name: gpu.name,
@@ -3643,25 +3690,44 @@ impl AppState {
 
         let _ = writeln!(
             out,
-            "# HELP aavin_gpu_memory_used_bytes NVML reported GPU memory currently in use in bytes."
+            "# HELP aavin_gpu_sample_stale One when the GPU sample is unavailable, older than 15 seconds or the probe failed.\n# TYPE aavin_gpu_sample_stale gauge\naavin_gpu_sample_stale {}",
+            u8::from(gpu.stale())
         );
-        let _ = writeln!(out, "# TYPE aavin_gpu_memory_used_bytes gauge");
         let _ = writeln!(
             out,
-            "aavin_gpu_memory_used_bytes{{gpu=\"{gpu_label}\"}} {}",
-            gpu.used_mb.max(0).saturating_mul(1024 * 1024)
+            "# HELP aavin_gpu_last_probe_ok One when the latest NVML probe succeeded.\n# TYPE aavin_gpu_last_probe_ok gauge\naavin_gpu_last_probe_ok {}",
+            u8::from(gpu.last_probe_ok)
         );
+        if let Some(ms) = gpu.age_ms() {
+            let _ = writeln!(
+                out,
+                "# HELP aavin_gpu_sample_age_seconds Seconds since the last successful GPU sample.\n# TYPE aavin_gpu_sample_age_seconds gauge\naavin_gpu_sample_age_seconds {}",
+                ms as f64 / 1000.0
+            );
+        }
+        if !gpu.stale() {
+            let _ = writeln!(
+                out,
+                "# HELP aavin_gpu_memory_used_bytes NVML reported GPU memory currently in use in bytes."
+            );
+            let _ = writeln!(out, "# TYPE aavin_gpu_memory_used_bytes gauge");
+            let _ = writeln!(
+                out,
+                "aavin_gpu_memory_used_bytes{{gpu=\"{gpu_label}\"}} {}",
+                gpu.used_mb.max(0).saturating_mul(1024 * 1024)
+            );
 
-        let _ = writeln!(
-            out,
-            "# HELP aavin_gpu_memory_total_bytes NVML reported total GPU memory in bytes."
-        );
-        let _ = writeln!(out, "# TYPE aavin_gpu_memory_total_bytes gauge");
-        let _ = writeln!(
-            out,
-            "aavin_gpu_memory_total_bytes{{gpu=\"{gpu_label}\"}} {}",
-            gpu.total_mb.max(0).saturating_mul(1024 * 1024)
-        );
+            let _ = writeln!(
+                out,
+                "# HELP aavin_gpu_memory_total_bytes NVML reported total GPU memory in bytes."
+            );
+            let _ = writeln!(out, "# TYPE aavin_gpu_memory_total_bytes gauge");
+            let _ = writeln!(
+                out,
+                "aavin_gpu_memory_total_bytes{{gpu=\"{gpu_label}\"}} {}",
+                gpu.total_mb.max(0).saturating_mul(1024 * 1024)
+            );
+        }
 
         let _ = writeln!(
             out,

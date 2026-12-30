@@ -104,7 +104,7 @@ fn build_engine_config(state: &AppState) -> EngineConfig {
         trt_cache_dir: state.cfg.trt_cache_dir.clone(),
         dyn_pass2_onnx: state.cfg.dyn_pass2_onnx.clone(),
         dyn_pass2_cache_dir: state.cfg.dyn_pass2_cache_dir.clone(),
-        device_id: 0,
+        device_id: state.cfg.device_id,
     }
 }
 
@@ -618,16 +618,11 @@ impl Drop for PipelineExitGuard {
     fn drop(&mut self) {
         if !self.state.shutting_down.load(Ordering::Acquire) {
             self.state.pipeline_exited.store(true, Ordering::Release);
-            let mut err = self
-                .state
-                .pipeline_error
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            if err.is_none() {
-                *err = Some("VisionPipeline loop terminated unexpectedly".to_string());
-            }
+            // Keep this signal for late subscribers during startup.
+            self.state.shutdown_tx.send_replace(true);
         }
         self.state.notify_pipeline_exited();
+        self.state.wake_persistence_worker();
     }
 }
 
@@ -938,6 +933,7 @@ fn run_pipeline_loop(
     let mut tracker_epoch = state.shift_epoch.load(Ordering::Acquire);
     let mut tracker_unlock_epoch = state.unlock_tolerance_epoch.load(Ordering::Acquire);
     let mut tracker_marks_seq = state.committed_marks_seq();
+    let mut next_frame = Instant::now();
     let mut frozen_pending: Vec<FrozenExit> = Vec::new();
     let mut bgr_pool = BgrBufferPool::new(BGR_BUFFER_POOL_CAP);
     let mut last_stream_frame: Option<Arc<BgrImage>> = None;
@@ -1037,9 +1033,7 @@ fn run_pipeline_loop(
                             let prev_annotated = {
                                 let mut rt =
                                     state.runtime.lock().unwrap_or_else(|e| e.into_inner());
-                                rt.source_session_id = rt.source_session_id.saturating_add(1);
-                                source_session_id = rt.source_session_id;
-                                state.jpeg_hub.set_active_session(source_session_id);
+                                source_session_id = state.advance_session(&mut rt);
                                 rt.source_generation = generation;
                                 rt.source_state = source_state_for_opened(&active, &pipe_status);
                                 rt.source_logging_eligible = new_eligible;
@@ -1100,6 +1094,9 @@ fn run_pipeline_loop(
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .source_session_id;
+            if let Some(prev) = last_stream_frame.take() {
+                bgr_pool.recycle_arc(prev);
+            }
             tracker_epoch = frame_shift_epoch;
         }
         let frame_unlock_epoch = state.unlock_tolerance_epoch.load(Ordering::Acquire);
@@ -1118,6 +1115,16 @@ fn run_pipeline_loop(
             )
         };
 
+        if !matches!(active, ActiveSource::Sim(_))
+            && let Some(rate) = state.cfg.max_fps.filter(|v| v.is_finite() && *v > 0.0)
+        {
+            let now = Instant::now();
+            if now < next_frame {
+                thread::sleep((next_frame - now).min(Duration::from_millis(10)));
+                continue;
+            }
+            next_frame = now + Duration::from_secs_f64(1.0 / rate.clamp(0.1, 1000.0));
+        }
         let t_frame_start = Instant::now();
         let mut captured_at = None;
         let (maybe_payload, cur_decode_mode, rtsp_rec, loop_reset, cap_fid) = match &mut active {
@@ -1305,8 +1312,7 @@ fn run_pipeline_loop(
             let prev_annotated = if matches!(active, ActiveSource::File { .. }) {
                 reg.reset();
                 let mut rt = state.runtime.lock().unwrap_or_else(|e| e.into_inner());
-                rt.source_session_id = rt.source_session_id.saturating_add(1);
-                source_session_id = rt.source_session_id;
+                source_session_id = state.advance_session(&mut rt);
                 rt.active_track_id = None;
                 rt.active_track_logged = false;
                 rt.annotated_frame.take()

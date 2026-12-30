@@ -2,7 +2,6 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use aavin_core::{GPU_NAME_DEFAULT, GPU_TOTAL_MB_DEFAULT};
 use hdrhistogram::Histogram;
 use nvml_wrapper::Nvml;
 
@@ -12,15 +11,25 @@ pub struct GpuSample {
     pub total_mb: i64,
     pub name: String,
     sampled_at: Instant,
+    pub last_probe_ok: bool,
 }
 
 impl GpuSample {
+    pub fn age_ms(&self) -> Option<u64> {
+        (self.total_mb > 0).then(|| self.sampled_at.elapsed().as_millis() as u64)
+    }
+
+    pub fn stale(&self) -> bool {
+        !self.last_probe_ok || self.age_ms().is_none_or(|ms| ms > 15_000)
+    }
+
     pub fn new(used_mb: i64, total_mb: i64, name: String) -> Self {
         Self {
             used_mb,
             total_mb,
             name,
             sampled_at: Instant::now(),
+            last_probe_ok: total_mb > 0,
         }
     }
 }
@@ -29,7 +38,8 @@ type GpuProbeFn = Arc<dyn Fn() -> Option<GpuSample> + Send + Sync>;
 
 /// Cached NVML GPU telemetry reader with graceful fallback when NVML is unavailable.
 pub struct GpuTelemetry {
-    nvml: Option<Nvml>,
+    nvml: Mutex<Option<Nvml>>,
+    last_attempt: Mutex<Option<Instant>>,
     probe: Mutex<Option<GpuProbeFn>>,
     cache: Mutex<GpuSample>,
     ttl: Duration,
@@ -43,15 +53,10 @@ impl Default for GpuTelemetry {
 
 impl GpuTelemetry {
     pub fn new() -> Self {
-        let nvml = Nvml::init().ok();
-        let initial = query_nvml(nvml.as_ref()).unwrap_or_else(|| GpuSample {
-            used_mb: 0,
-            total_mb: GPU_TOTAL_MB_DEFAULT,
-            name: GPU_NAME_DEFAULT.to_string(),
-            sampled_at: Instant::now() - Duration::from_secs(60),
-        });
+        let initial = GpuSample::new(0, 0, "Unknown".into());
         Self {
-            nvml,
+            nvml: Mutex::new(None),
+            last_attempt: Mutex::new(None),
             probe: Mutex::new(None),
             cache: Mutex::new(initial),
             ttl: Duration::from_secs(5),
@@ -65,7 +70,8 @@ impl GpuTelemetry {
         probe: impl Fn() -> Option<GpuSample> + Send + Sync + 'static,
     ) -> Self {
         Self {
-            nvml: None,
+            nvml: Mutex::new(None),
+            last_attempt: Mutex::new(None),
             probe: Mutex::new(Some(Arc::new(probe))),
             cache: Mutex::new(initial),
             ttl,
@@ -92,20 +98,37 @@ impl GpuTelemetry {
         let fresh = if let Some(probe) = probe {
             probe()
         } else {
-            query_nvml(self.nvml.as_ref())
+            let Ok(mut handle) = self.nvml.try_lock() else {
+                return self.cached_sample();
+            };
+            let mut last = self.last_attempt.lock().unwrap_or_else(|e| e.into_inner());
+            if last.is_some_and(|t| t.elapsed() < self.ttl) {
+                return self.cached_sample();
+            }
+            *last = Some(Instant::now());
+            if handle.is_none() {
+                *handle = Nvml::init().ok();
+            }
+            let result = query_nvml(handle.as_ref());
+            if result.is_none() {
+                *handle = None;
+            }
+            result
         };
         if let Some(fresh) = fresh {
             let mut g = self.cache.lock().unwrap_or_else(|e| e.into_inner());
             *g = fresh.clone();
             return fresh;
         }
-        self.cached_sample()
+        let mut last = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        last.last_probe_ok = false;
+        last.clone()
     }
 
     pub fn sample(&self, force: bool) -> GpuSample {
         if !force {
             let g = self.cache.lock().unwrap_or_else(|e| e.into_inner());
-            if g.sampled_at.elapsed() < self.ttl {
+            if g.last_probe_ok && g.sampled_at.elapsed() < self.ttl {
                 return g.clone();
             }
         }
@@ -114,15 +137,19 @@ impl GpuTelemetry {
 }
 
 fn query_nvml(nvml: Option<&Nvml>) -> Option<GpuSample> {
-    let dev = nvml?.device_by_index(0).ok()?;
+    // Never guess the mapping from CUDA logical ordinals to several NVML devices.
+    let nvml = nvml?;
+    if nvml.device_count().ok()? != 1 {
+        return None;
+    }
+    let dev = nvml.device_by_index(0).ok()?;
     let mem = dev.memory_info().ok()?;
-    let name = dev.name().unwrap_or_else(|_| GPU_NAME_DEFAULT.to_string());
-    Some(GpuSample {
-        used_mb: (mem.used / (1024 * 1024)) as i64,
-        total_mb: (mem.total / (1024 * 1024)) as i64,
+    let name = dev.name().unwrap_or_else(|_| "Unknown".into());
+    Some(GpuSample::new(
+        (mem.used / (1024 * 1024)) as i64,
+        (mem.total / (1024 * 1024)) as i64,
         name,
-        sampled_at: Instant::now(),
-    })
+    ))
 }
 
 pub const ROLLING_STAGE_WINDOW: usize = 240;
@@ -445,6 +472,7 @@ mod tests {
             total_mb: 8192,
             name: "Initial GPU".to_string(),
             sampled_at: Instant::now() - Duration::from_secs(60),
+            last_probe_ok: true,
         };
         let gpu = GpuTelemetry::with_probe(initial, Duration::from_secs(5), move || {
             let n = calls_clone.fetch_add(1, Ordering::SeqCst) + 1;
@@ -462,6 +490,7 @@ mod tests {
 
         // cached_sample must never invoke the probe even when TTL is expired
         let cached = gpu.cached_sample();
+        assert!(cached.stale());
         assert_eq!(cached.used_mb, 128);
         assert_eq!(cached.name, "Initial GPU");
         assert_eq!(calls.load(Ordering::SeqCst), 0);
@@ -475,12 +504,14 @@ mod tests {
 
         // transient None preserves previous cached sample
         let fallback = gpu.refresh();
+        assert!(fallback.stale());
         assert_eq!(fallback.used_mb, 256);
         assert_eq!(fallback.name, "Refreshed GPU #1");
         assert_eq!(calls.load(Ordering::SeqCst), 2);
 
         // sample(true) forces a fresh probe
         let forced = gpu.sample(true);
+        assert!(!forced.stale());
         assert_eq!(forced.used_mb, 768);
         assert_eq!(forced.name, "Refreshed GPU #3");
         assert_eq!(calls.load(Ordering::SeqCst), 3);

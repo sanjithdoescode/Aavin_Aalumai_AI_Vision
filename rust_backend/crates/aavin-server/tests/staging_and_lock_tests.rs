@@ -988,3 +988,125 @@ fn burst_128_crate_exits_drains_batched_without_journal_pause() {
     drop(state2);
     let _ = std::fs::remove_dir_all(&dir_outbox);
 }
+
+#[test]
+fn staged_before_writer() {
+    const CHILD: &str = "AAVIN_TEST_CHILD_DIRECTORY";
+    if let Some(dir) = std::env::var_os(CHILD) {
+        let dir = PathBuf::from(dir);
+        assert!(dir.starts_with(std::env::temp_dir()));
+        let mut cfg = ServerConfig::for_test(dir.clone(), real_frontend_dist());
+        // Only the production-eligibility setting. No pipeline or camera is opened.
+        cfg.initial_camera_source = "cctv".into();
+        let enc = MjpegEncoder::start(DEFAULT_JPEG_QUALITY).unwrap();
+        let (tx, _rx) = bounded::<PipelineCmd>(16);
+        let state = AppState::init(cfg, enc.hub(), tx).unwrap();
+        let frame = make_720p_frame(77);
+        let mut reg = CrateAccuracyRegulator::new(12, 0.25, 3);
+        let mut motion = ConveyorMotionDetector::new(1.2, 10);
+        let epoch = state.shift_epoch.load(Ordering::Acquire);
+        drive_one_exit(&mut reg, &mut motion, &frame);
+        flush_auto_log_exits(&state, &mut reg, Some(&frame), 1280, 720, epoch, 500).unwrap();
+        assert_eq!(state.staging_depth(), 1);
+        std::process::exit(42);
+    }
+    let dir = temp_data_dir("admission");
+    let result = std::process::Command::new(std::env::current_exe().unwrap())
+        .env(CHILD, &dir)
+        .args(["--exact", "staged_before_writer", "--nocapture"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        result.status.code(),
+        Some(42),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let cfg = ServerConfig::for_test(dir.clone(), real_frontend_dist());
+    let mut enc = MjpegEncoder::start(DEFAULT_JPEG_QUALITY).unwrap();
+    let (tx, _rx) = bounded::<PipelineCmd>(16);
+    let state = AppState::init(cfg, enc.hub(), tx).unwrap();
+    assert_eq!(state.staging_depth(), 0);
+    assert_eq!(
+        state.outbox.depth() as i64 + state.db.count_all_crates().unwrap(),
+        1
+    );
+    assert_eq!(std::fs::read_dir(dir.join("admission")).unwrap().count(), 0);
+    state.request_shutdown();
+    enc.stop();
+}
+
+#[test]
+fn recovery_preserves_malformed_bytes_and_reports_dual_failure() {
+    let mut enc = MjpegEncoder::start(DEFAULT_JPEG_QUALITY).unwrap();
+    for case in ["partial", "utf8", "unwritable"] {
+        let dir = temp_data_dir(case);
+        let file = dir.join("unresolved_exits.jsonl");
+        let cfg = ServerConfig::for_test(dir.clone(), real_frontend_dist());
+        let mut expected = Vec::new();
+        if case != "unwritable" {
+            let rec = sample_record("CR-VALID");
+            let entry = serde_json::json!({"crate_id":rec.crate_id,"shift_id":1,"observed":"2026-01-02T12:00:00+00:00","reason":"shutdown_lock","record":rec});
+            let mut bytes = format!(
+                "{}\n{{\"crate_id\":\"CR-RECOVER-77\",\"shift_id\":7,\"reason\":\"",
+                entry
+            )
+            .into_bytes();
+            if case == "utf8" {
+                bytes.push(0xc2);
+            } // Incomplete first byte of ±.
+            expected = bytes.split(|b| *b == 10).nth(1).unwrap().to_vec();
+            std::fs::write(&file, bytes).unwrap();
+        }
+        let (tx, _rx) = bounded::<PipelineCmd>(16);
+        match AppState::init(cfg, enc.hub(), tx) {
+            Err(e) => panic!("{case} startup failed={e}"),
+            Ok(state) if case == "unwritable" => {
+                let frame = make_720p_frame(77);
+                let mut reg = CrateAccuracyRegulator::new(12, 0.25, 3);
+                let mut motion = ConveyorMotionDetector::new(1.2, 10);
+                drive_one_exit(&mut reg, &mut motion, &frame);
+                let ex = reg
+                    .collect_exited_crates(1280, 720, "auto", 6)
+                    .pop()
+                    .unwrap();
+                let frozen = state.freeze_exit(
+                    state.shift_epoch.load(Ordering::Acquire),
+                    500,
+                    ex,
+                    None,
+                    None,
+                );
+                std::fs::create_dir(&file).unwrap();
+                state.set_shutdown_deadline(Instant::now());
+                let result =
+                    state.record_unresolved_shutdown_exits_batch(&[frozen], "synthetic shutdown");
+                let alert = state
+                    .runtime
+                    .lock()
+                    .unwrap()
+                    .alerts
+                    .front()
+                    .unwrap()
+                    .message
+                    .clone();
+                assert!(result.is_err());
+                assert!(!alert.contains("stored for manual review"));
+            }
+            Ok(state) => {
+                let rows = state.outbox.list_unresolved_exits().unwrap();
+                let conn = rusqlite::Connection::open(dir.join("pending_inspections.db")).unwrap();
+                let saved: Vec<u8> = conn
+                    .query_row("SELECT raw_line FROM fallback_evidence_v1", [], |r| {
+                        r.get(0)
+                    })
+                    .unwrap();
+                assert_eq!(saved, expected);
+                assert!(rows.iter().any(|r| r.crate_id == "CR-VALID"));
+                assert!(!file.exists());
+                state.request_shutdown();
+            }
+        }
+    }
+    enc.stop();
+}

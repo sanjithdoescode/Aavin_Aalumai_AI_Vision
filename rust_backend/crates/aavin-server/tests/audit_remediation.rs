@@ -294,14 +294,7 @@ fn c1_ten_replay_loops_zero_prod_writes_and_ten_isolated_writes_and_restore_on_c
 #[tokio::test]
 async fn c1_live_file_replay_reports_replay_status_and_blocks_writes() {
     let dir = temp_data_dir("c1_live_file");
-    let demo_src = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .ancestors()
-        .nth(3)
-        .unwrap()
-        .join("web_dashboard/uploads/conveyor_inspection_demo.mp4");
-    std::fs::create_dir_all(dir.join("uploads")).unwrap();
-    std::fs::copy(&demo_src, dir.join("uploads/demo.mp4")).unwrap();
-
+    write_test_clip(&dir);
     let mut cfg = ServerConfig::for_test(dir.clone(), real_frontend_dist());
     cfg.no_infer = true;
     cfg.initial_camera_source = "file:demo.mp4".to_string();
@@ -1308,4 +1301,101 @@ fn m11_rust_tta_schedule_zero_based_and_resets_on_source_switch() {
         "SwitchSource must reset processed frame_counter"
     );
     assert!(src.contains("should_allow_tta(frame_counter)"));
+}
+
+fn write_test_clip(dir: &std::path::Path) {
+    std::fs::create_dir_all(dir.join("uploads")).unwrap();
+    let status = std::process::Command::new("ffmpeg")
+        .args([
+            "-nostdin",
+            "-loglevel",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=duration=2:size=320x180:rate=15",
+            "-pix_fmt",
+            "yuv420p",
+            "-y",
+        ])
+        .arg(dir.join("uploads/demo.mp4"))
+        .status()
+        .expect("ffmpeg is required to generate the isolated replay test clip");
+    assert!(status.success(), "fixture encoding failed: {status}");
+}
+
+mod preview_continuity {
+    use aavin_server::{AppState, PipelineCmd, ServerConfig, VisionPipeline};
+    use aavin_video::{DEFAULT_JPEG_QUALITY, MjpegEncoder};
+    use std::{
+        path::PathBuf,
+        thread::sleep,
+        time::{Duration, Instant},
+    };
+    fn until(f: impl Fn() -> bool) {
+        let start = Instant::now();
+        while !f() {
+            assert!(start.elapsed() < Duration::from_secs(8));
+            sleep(Duration::from_millis(20))
+        }
+    }
+    fn exercise(file: bool) {
+        let dir = std::env::temp_dir().join(format!("test_stream_{}_{}", file, std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .ancestors()
+            .nth(3)
+            .unwrap()
+            .to_owned();
+        let mut cfg = ServerConfig::for_test(dir.clone(), root.join("web_dashboard/frontend/dist"));
+        cfg.no_infer = true;
+        cfg.initial_camera_source = if file { "file:demo.mp4" } else { "sim" }.into();
+        cfg.max_fps = Some(if file { 10.0 } else { 15.0 });
+        if file {
+            super::write_test_clip(&dir);
+            cfg.upload_dir = dir.join("uploads");
+            cfg.video_max_loops = Some(6);
+        }
+        let enc = MjpegEncoder::start(DEFAULT_JPEG_QUALITY).unwrap();
+        let hub = enc.hub();
+        let _sub = hub.subscribe();
+        let (tx, rx) = crossbeam_channel::bounded::<PipelineCmd>(16);
+        let s = AppState::init(cfg, hub.clone(), tx).unwrap();
+        let mut p = VisionPipeline::start(s.clone(), rx, enc).unwrap();
+        until(|| hub.latest().is_some());
+        if file {
+            let start = Instant::now();
+            let frames = s
+                .processed_frames
+                .load(std::sync::atomic::Ordering::Acquire);
+            sleep(Duration::from_millis(550));
+            let delta = s
+                .processed_frames
+                .load(std::sync::atomic::Ordering::Acquire)
+                - frames;
+            assert!(delta as f64 <= start.elapsed().as_secs_f64() * 10.0 + 1.0);
+        }
+        if !file {
+            s.reset_shift().unwrap();
+        }
+        until(|| s.runtime.lock().unwrap().source_session_id > 1);
+        let n = hub.metrics().published_frames;
+        until(|| {
+            hub.metrics().published_frames > n
+                && hub
+                    .latest()
+                    .is_some_and(|f| f.session_id > 1 && f.session_id == hub.active_session())
+        });
+        assert_eq!(s.db.count_all_crates().unwrap(), 0);
+        s.request_shutdown();
+        p.join().unwrap();
+    }
+    #[test]
+    fn reset_resumes_preview() {
+        exercise(false)
+    }
+    #[test]
+    fn replay_loop_resumes_preview() {
+        exercise(true)
+    }
 }

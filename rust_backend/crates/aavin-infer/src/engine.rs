@@ -242,10 +242,11 @@ impl EngineConfig {
         } else {
             (None, None)
         };
-        let device_id = std::env::var("AAVIN_CUDA_DEVICE_ID")
-            .ok()
-            .and_then(|s| s.trim().parse::<i32>().ok())
-            .unwrap_or(0);
+        let device_id = match std::env::var("AAVIN_CUDA_DEVICE_ID") {
+            Ok(s) => s.trim().parse::<i32>().unwrap_or(-1),
+            Err(std::env::VarError::NotPresent) => 0,
+            Err(_) => -1,
+        };
 
         Self {
             ort_lib_path,
@@ -617,6 +618,16 @@ pub struct InferenceEngine {
 
 impl InferenceEngine {
     pub fn new(cfg: &EngineConfig) -> Result<Self> {
+        anyhow::ensure!(
+            cfg.device_id == 0,
+            "Only AAVIN_CUDA_DEVICE_ID=0 is supported by the shared decoder and inference pipeline"
+        );
+        if let Some(devices) = std::env::var_os("CUDA_VISIBLE_DEVICES") {
+            anyhow::ensure!(
+                devices == "0" || devices.is_empty(),
+                "CUDA_VISIBLE_DEVICES remapping is unsupported with the shared decoder"
+            );
+        }
         let _ = CUDA_KERNEL_SRC;
         // Validate ORT and model paths before loading CUDA/NVRTC so missing runtime files fail fast cleanly.
         let env = init_ort_env(&cfg.ort_lib_path)?;

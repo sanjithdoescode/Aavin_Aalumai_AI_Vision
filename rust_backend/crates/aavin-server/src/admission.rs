@@ -1,0 +1,149 @@
+//! Small write-ahead spool. The server holds DataDirLock for its lifetime.
+//! No DB, compression or queue locks are needed to write the raw frame.
+use aavin_core::{BgrImage, CrateRecord};
+use aavin_store::{InspectionOutbox, ProductionDB};
+use anyhow::{Result, ensure};
+use chrono::{DateTime, Local};
+use std::{
+    collections::HashMap,
+    fs::{self, File},
+    io::{BufRead, BufReader, Read, Write},
+    path::{Path, PathBuf},
+    sync::Mutex,
+};
+
+pub(crate) struct Journal {
+    dir: PathBuf,
+    files: Mutex<HashMap<String, PathBuf>>,
+    sequence: std::sync::atomic::AtomicU64,
+}
+
+// Preserve even unencodable frames for retry or quarantine. Enforce the
+// outbox's maximum raw byte budget independently of decoder axis limits.
+fn payload_len(width: usize, height: usize) -> Result<usize> {
+    ensure!(
+        (width == 0) == (height == 0),
+        "incomplete admission dimensions"
+    );
+    let pixels = width
+        .checked_mul(height)
+        .filter(|&n| n <= 16384 * 16384)
+        .ok_or_else(|| anyhow::anyhow!("admission frame exceeds raw byte budget"))?;
+    Ok(pixels * 3)
+}
+
+impl Journal {
+    pub fn recover(root: &Path, outbox: &InspectionOutbox, db: &ProductionDB) -> Result<Self> {
+        let dir = root.join("admission");
+        fs::create_dir_all(&dir)?;
+        ensure!(!dir.is_symlink(), "invalid admission directory");
+        File::open(root)?.sync_all()?;
+        let mut paths = fs::read_dir(&dir)?
+            .map(|entry| entry.map(|e| e.path()))
+            .collect::<std::io::Result<Vec<_>>>()?;
+        paths.sort();
+        for path in paths {
+            if path.extension().is_none_or(|e| e != "exit") {
+                continue;
+            }
+            ensure!(
+                path.symlink_metadata()?.is_file(),
+                "expected regular admission file"
+            );
+            let mut reader = BufReader::new(File::open(&path)?);
+            let mut line = String::new();
+            reader.by_ref().take(1 << 20).read_line(&mut line)?;
+            ensure!(line.ends_with('\n'), "truncated admission");
+            let (shift, observed, record, width, height): (
+                i64,
+                DateTime<Local>,
+                CrateRecord,
+                usize,
+                usize,
+            ) = serde_json::from_str(&line)?;
+            let id = &record.crate_id;
+            if !outbox.contains_history(id)?
+                && db.get_crates_by_ids(std::slice::from_ref(id))?.is_empty()
+            {
+                let expected = payload_len(width, height)?;
+                ensure!(
+                    reader.get_ref().metadata()?.len() == (line.len() + expected) as u64,
+                    "incomplete admission image"
+                );
+                let mut data = Vec::new();
+                reader.take(expected as u64 + 1).read_to_end(&mut data)?;
+                ensure!(expected == data.len(), "incomplete admission image");
+                let frame = (!data.is_empty()).then_some(BgrImage {
+                    width,
+                    height,
+                    data,
+                });
+                outbox.push_raw(shift, observed, &record, frame.as_ref())?;
+            }
+            fs::remove_file(path)?;
+        }
+        File::open(&dir)?.sync_all()?;
+        Ok(Self {
+            dir,
+            files: Mutex::default(),
+            sequence: 0.into(),
+        })
+    }
+
+    pub fn depth(&self) -> usize {
+        self.files.lock().unwrap_or_else(|e| e.into_inner()).len()
+    }
+
+    // Called under the admission mutex. Reuse the same file on a directory-sync retry.
+    pub fn persist(
+        &self,
+        shift: i64,
+        observed: DateTime<Local>,
+        record: &CrateRecord,
+        frame: Option<&BgrImage>,
+    ) -> Result<()> {
+        let mut files = self.files.lock().unwrap_or_else(|e| e.into_inner());
+        if !files.contains_key(&record.crate_id) {
+            let seq = self
+                .sequence
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let path = self.dir.join(format!("{seq:020}.exit"));
+            let temp = self.dir.join("incomplete");
+            if temp.try_exists()? {
+                fs::remove_file(&temp)?;
+            }
+            let mut f = File::create_new(&temp)?;
+            let (w, h) = frame.map_or((0, 0), |im| (im.width, im.height));
+            if let Some(image) = frame {
+                ensure!(
+                    payload_len(w, h)? == image.data.len(),
+                    "invalid admission frame"
+                );
+            }
+            let header = serde_json::to_vec(&(shift, observed, record, w, h))?;
+            ensure!(header.len() < 1 << 20, "oversized admission record");
+            f.write_all(&header)?;
+            f.write_all(b"\n")?;
+            if let Some(im) = frame {
+                f.write_all(&im.data)?;
+            }
+            f.sync_all()?;
+            fs::rename(temp, &path)?;
+            files.insert(record.crate_id.clone(), path);
+        }
+        File::open(&self.dir)?.sync_all()?;
+        Ok(())
+    }
+
+    pub fn acknowledge_batch(&self, ids: &[&str]) -> Result<()> {
+        let mut files = self.files.lock().unwrap_or_else(|e| e.into_inner());
+        for &id in ids {
+            if let Some(path) = files.get(id) {
+                fs::remove_file(path)?;
+                files.remove(id);
+            }
+        }
+        File::open(&self.dir)?.sync_all()?;
+        Ok(())
+    }
+}

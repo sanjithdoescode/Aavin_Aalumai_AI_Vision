@@ -528,7 +528,10 @@ async fn single_threaded_runtime_stays_responsive_under_blocking_sqlite_and_nvml
         max_stats_ms = max_stats_ms.max(elapsed_ms);
         assert!(h.starts_with("HTTP/1.1 200 OK"), "{h}");
         let stats: serde_json::Value = serde_json::from_slice(&b).unwrap();
-        assert!(stats["gpu_total_mb"].as_i64().unwrap() > 0);
+        assert_eq!(
+            stats["gpu_total_mb"].as_i64().unwrap() > 0,
+            stats["gpu_age_ms"].is_number()
+        );
     }
 
     // Receive an SSE tick without stalling

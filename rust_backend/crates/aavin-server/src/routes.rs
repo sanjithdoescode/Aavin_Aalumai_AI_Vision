@@ -1817,14 +1817,15 @@ async fn list_quarantined_outbox(
     if let Err(resp) = require_operator_auth(&state, &headers) {
         return resp;
     }
-    let Ok((q, u)) = tokio::task::spawn_blocking(move || {
-        let q = state.outbox.list_quarantined().unwrap_or_default();
-        let u = state.outbox.list_unresolved_exits().unwrap_or_default();
-        (q, u)
+    let Ok(Ok((q, u))) = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
+        Ok((
+            state.outbox.list_quarantined()?,
+            state.outbox.list_unresolved_exits()?,
+        ))
     })
     .await
     else {
-        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
     axum::Json(serde_json::json!({
         "quarantined": q,
@@ -2096,7 +2097,26 @@ async fn logs_records(
     };
 
     match res {
-        Some(rows) => no_store_json(StatusCode::OK, rows),
+        Some(rows) => {
+            let data: Vec<_> = rows
+                .into_iter()
+                .map(|row| {
+                    let unknown = row.raw_optical_packets == -1 && row.db_row_id.is_none();
+                    let from_index = row.overlap_note == "Recovered from shift count index.";
+                    let mut item = serde_json::json!(row);
+                    if from_index {
+                        item["count_provenance"] = "shift_index".into();
+                    }
+                    if unknown {
+                        item["raw_optical_packets"] = serde_json::Value::Null;
+                        item["is_compensated"] = serde_json::Value::Null;
+                        item["count_provenance"] = "legacy_csv".into();
+                    }
+                    item
+                })
+                .collect();
+            no_store_json(StatusCode::OK, data)
+        }
         None => no_store_json(
             StatusCode::NOT_FOUND,
             serde_json::json!({

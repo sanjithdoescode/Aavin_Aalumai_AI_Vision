@@ -215,7 +215,10 @@ async fn full_react_api_contract_sse_mjpeg_and_unix_socket() {
     let health: serde_json::Value = serde_json::from_slice(&b).unwrap();
     assert_eq!(health["status"], "ok");
     assert!(health["stage_timings_ms"].is_object());
-    assert!(health["gpu_total_mb"].as_i64().unwrap() > 0);
+    assert_eq!(
+        health["gpu_total_mb"].as_i64().unwrap() > 0,
+        health["gpu_age_ms"].is_number()
+    );
 
     let (unauth_diag_h, _) = http_get(port, "/api/v1/diagnostics").await;
     assert!(unauth_diag_h.starts_with("HTTP/1.1 401"), "{unauth_diag_h}");

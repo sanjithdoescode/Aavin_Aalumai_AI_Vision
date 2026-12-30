@@ -174,6 +174,8 @@ pub struct LogsHierarchy {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProductionStats {
+    #[serde(default)]
+    pub shift_id: i64,
     pub shift_start: String,
     pub server_time: String,
     pub current_shift: ShiftInfo,
@@ -188,6 +190,12 @@ pub struct ProductionStats {
     pub variant_counts: BTreeMap<String, i64>,
     pub current_frame: FrameStatus,
     pub model_mode: String,
+    #[serde(default)]
+    pub gpu_stale: bool,
+    #[serde(default)]
+    pub gpu_age_ms: Option<u64>,
+    #[serde(default)]
+    pub gpu_last_probe_ok: bool,
     pub gpu_vram_mb: i64,
     pub gpu_total_mb: i64,
     pub gpu_name: String,
@@ -285,6 +293,12 @@ pub struct CameraOption {
 pub struct DiagnosticsData {
     pub gstreamer_caps: BTreeMap<String, bool>,
     pub gstreamer_logs: Vec<String>,
+    #[serde(default)]
+    pub gpu_stale: bool,
+    #[serde(default)]
+    pub gpu_age_ms: Option<u64>,
+    #[serde(default)]
+    pub gpu_last_probe_ok: bool,
     pub gpu_vram_mb: i64,
     pub gpu_total_mb: i64,
     pub gpu_name: String,
