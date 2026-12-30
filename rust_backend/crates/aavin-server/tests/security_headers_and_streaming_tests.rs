@@ -94,15 +94,27 @@ async fn security_headers_present_on_html_api_static_and_error_responses() {
     let data_dir = root.join("data");
     let dist = root.join("dist");
     fs::create_dir_all(dist.join("assets")).unwrap();
-    fs::write(dist.join("index.html"), b"<!doctype html><html><body>index</body></html>").unwrap();
-    fs::write(dist.join("monitor.html"), b"<!doctype html><html><body>monitor</body></html>").unwrap();
+    fs::write(
+        dist.join("index.html"),
+        b"<!doctype html><html><body>index</body></html>",
+    )
+    .unwrap();
+    fs::write(
+        dist.join("monitor.html"),
+        b"<!doctype html><html><body>monitor</body></html>",
+    )
+    .unwrap();
     fs::write(dist.join("assets/main.js"), b"export const ok = true;").unwrap();
 
     let cfg = ServerConfig::for_test(data_dir.clone(), dist);
     let mut encoder = MjpegEncoder::start(DEFAULT_JPEG_QUALITY).unwrap();
     let (cmd_tx, _cmd_rx) = bounded::<PipelineCmd>(8);
     let state = AppState::init(cfg, encoder.hub(), cmd_tx).unwrap();
-    fs::write(state.cfg.snapshot_dir.join("crate_test.jpg"), b"\xff\xd8\xff\xd9").unwrap();
+    fs::write(
+        state.cfg.snapshot_dir.join("crate_test.jpg"),
+        b"\xff\xd8\xff\xd9",
+    )
+    .unwrap();
 
     let app = build_router(state.clone());
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -215,14 +227,20 @@ async fn static_assets_and_snapshots_stream_chunks_preserve_mime_cache_and_block
     });
 
     // 1. HTML entrypoints
-    for (path, expected_body) in [("/", b"<html>dashboard</html>".as_slice()), ("/monitor", b"<html>kiosk</html>".as_slice())] {
+    for (path, expected_body) in [
+        ("/", b"<html>dashboard</html>".as_slice()),
+        ("/monitor", b"<html>kiosk</html>".as_slice()),
+    ] {
         let (st, hdrs, body) = http_raw(
             port,
             &format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"),
         )
         .await;
         assert!(st.starts_with("HTTP/1.1 200 OK"), "{path}: {st}");
-        assert!(hdrs.get("content-type").unwrap().contains("text/html"), "{hdrs:?}");
+        assert!(
+            hdrs.get("content-type").unwrap().contains("text/html"),
+            "{hdrs:?}"
+        );
         assert_eq!(
             hdrs.get("cache-control").map(String::as_str),
             Some("no-cache, no-store, must-revalidate")
@@ -241,12 +259,18 @@ async fn static_assets_and_snapshots_stream_chunks_preserve_mime_cache_and_block
     )
     .await;
     assert!(st.starts_with("HTTP/1.1 200 OK"), "{st}");
-    assert!(hdrs.get("content-type").unwrap().contains("javascript"), "{hdrs:?}");
+    assert!(
+        hdrs.get("content-type").unwrap().contains("javascript"),
+        "{hdrs:?}"
+    );
     assert_eq!(
         hdrs.get("cache-control").map(String::as_str),
         Some("public, max-age=31536000, immutable")
     );
-    assert_eq!(hdrs.get("content-length").map(String::as_str), Some("200000"));
+    assert_eq!(
+        hdrs.get("content-length").map(String::as_str),
+        Some("200000")
+    );
     assert_eq!(body, large_js);
 
     let (st_head, hdrs_head, body_head) = http_raw(
@@ -255,8 +279,16 @@ async fn static_assets_and_snapshots_stream_chunks_preserve_mime_cache_and_block
     )
     .await;
     assert!(st_head.starts_with("HTTP/1.1 200 OK"), "{st_head}");
-    assert!(hdrs_head.get("content-type").unwrap().contains("javascript"));
-    assert_eq!(hdrs_head.get("content-length").map(String::as_str), Some("200000"));
+    assert!(
+        hdrs_head
+            .get("content-type")
+            .unwrap()
+            .contains("javascript")
+    );
+    assert_eq!(
+        hdrs_head.get("content-length").map(String::as_str),
+        Some("200000")
+    );
     assert!(body_head.is_empty());
 
     let (st_css, hdrs_css, body_css) = http_raw(
@@ -265,7 +297,10 @@ async fn static_assets_and_snapshots_stream_chunks_preserve_mime_cache_and_block
     )
     .await;
     assert!(st_css.starts_with("HTTP/1.1 200 OK"), "{st_css}");
-    assert!(hdrs_css.get("content-type").unwrap().contains("text/css"), "{hdrs_css:?}");
+    assert!(
+        hdrs_css.get("content-type").unwrap().contains("text/css"),
+        "{hdrs_css:?}"
+    );
     assert_eq!(body_css, large_css);
 
     // 3. Empty file & SVG via SPA fallback
@@ -275,7 +310,10 @@ async fn static_assets_and_snapshots_stream_chunks_preserve_mime_cache_and_block
     )
     .await;
     assert!(st_empty.starts_with("HTTP/1.1 200 OK"), "{st_empty}");
-    assert_eq!(hdrs_empty.get("content-length").map(String::as_str), Some("0"));
+    assert_eq!(
+        hdrs_empty.get("content-length").map(String::as_str),
+        Some("0")
+    );
     assert!(body_empty.is_empty());
 
     let (st_svg, hdrs_svg, body_svg) = http_raw(
@@ -284,8 +322,17 @@ async fn static_assets_and_snapshots_stream_chunks_preserve_mime_cache_and_block
     )
     .await;
     assert!(st_svg.starts_with("HTTP/1.1 200 OK"), "{st_svg}");
-    assert!(hdrs_svg.get("content-type").unwrap().contains("image/svg+xml"), "{hdrs_svg:?}");
-    assert_eq!(hdrs_svg.get("cache-control").map(String::as_str), Some("public, max-age=3600"));
+    assert!(
+        hdrs_svg
+            .get("content-type")
+            .unwrap()
+            .contains("image/svg+xml"),
+        "{hdrs_svg:?}"
+    );
+    assert_eq!(
+        hdrs_svg.get("cache-control").map(String::as_str),
+        Some("public, max-age=3600")
+    );
     assert_eq!(body_svg, b"<svg></svg>");
 
     // 4. Multi-chunk snapshot streaming
@@ -295,9 +342,18 @@ async fn static_assets_and_snapshots_stream_chunks_preserve_mime_cache_and_block
     )
     .await;
     assert!(st_snap.starts_with("HTTP/1.1 200 OK"), "{st_snap}");
-    assert_eq!(hdrs_snap.get("content-type").map(String::as_str), Some("image/jpeg"));
-    assert_eq!(hdrs_snap.get("cache-control").map(String::as_str), Some("public, max-age=86400"));
-    assert_eq!(hdrs_snap.get("content-length").map(String::as_str), Some("180000"));
+    assert_eq!(
+        hdrs_snap.get("content-type").map(String::as_str),
+        Some("image/jpeg")
+    );
+    assert_eq!(
+        hdrs_snap.get("cache-control").map(String::as_str),
+        Some("public, max-age=86400")
+    );
+    assert_eq!(
+        hdrs_snap.get("content-length").map(String::as_str),
+        Some("180000")
+    );
     assert_eq!(body_snap, large_snap);
 
     // 5. Missing files, directory paths, and path-traversal / symlink escapes return 404
@@ -316,7 +372,10 @@ async fn static_assets_and_snapshots_stream_chunks_preserve_mime_cache_and_block
             &format!("GET {bad} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"),
         )
         .await;
-        assert!(st_bad.starts_with("HTTP/1.1 404"), "{bad}: expected 404, got {st_bad}");
+        assert!(
+            st_bad.starts_with("HTTP/1.1 404"),
+            "{bad}: expected 404, got {st_bad}"
+        );
         assert_security_headers(&hdrs_bad, bad);
     }
 

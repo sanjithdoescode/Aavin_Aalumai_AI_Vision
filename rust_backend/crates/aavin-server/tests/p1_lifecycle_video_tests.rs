@@ -48,13 +48,19 @@ fn bug07_reinit_success_without_valid_frame_does_not_reset_attempts_loop() {
         for _ in 0..5 {
             last = tracker.on_failure();
         }
-        assert!(last.prolonged_loss, "cycle {cycle}: expected prolonged_loss");
+        assert!(
+            last.prolonged_loss,
+            "cycle {cycle}: expected prolonged_loss"
+        );
         assert!(
             last.should_reinit,
             "cycle {cycle}: expected should_reinit before budget exhaustion (attempts={})",
             tracker.reinit_attempts()
         );
-        assert!(!last.exhausted, "cycle {cycle}: must not exhaust prematurely");
+        assert!(
+            !last.exhausted,
+            "cycle {cycle}: must not exhaust prematurely"
+        );
         tracker.record_reinit_success();
     }
 
@@ -208,7 +214,10 @@ async fn bug08_monotonic_stop_budget_enforces_deadline_and_unlinks_socket() {
     )
     .await
     .expect("graceful Unix socket shutdown should succeed");
-    assert!(!sock1.exists(), "Unix socket must be unlinked after clean stop");
+    assert!(
+        !sock1.exists(),
+        "Unix socket must be unlinked after clean stop"
+    );
     drop(state1);
     let _ = std::fs::remove_dir_all(&dir1);
 
@@ -365,7 +374,9 @@ async fn bug09_non_standby_source_stays_opening_until_first_frame() {
 
     let _ = tx.send(PipelineCmd::Shutdown);
     hub.close();
-    tokio::task::spawn_blocking(move || pipeline.join()).await.ok();
+    tokio::task::spawn_blocking(move || pipeline.join())
+        .await
+        .ok();
     drop(state);
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -402,7 +413,10 @@ async fn bug09_expired_and_cancelled_switch_during_open_delay_do_not_commit() {
     {
         let rt = state.runtime.lock().unwrap();
         assert_eq!(rt.camera_index, "0", "cancelled switch must not commit");
-        assert_eq!(rt.source_session_id, 1, "cancelled switch must not advance session");
+        assert_eq!(
+            rt.source_session_id, 1,
+            "cancelled switch must not advance session"
+        );
         assert_eq!(rt.source_state, initial_state);
     }
 
@@ -420,7 +434,10 @@ async fn bug09_expired_and_cancelled_switch_during_open_delay_do_not_commit() {
         .await
         .unwrap()
         .unwrap();
-    assert!(exp_reply.is_err(), "expired-during-open switch must return Err: {exp_reply:?}");
+    assert!(
+        exp_reply.is_err(),
+        "expired-during-open switch must return Err: {exp_reply:?}"
+    );
     {
         let rt = state.runtime.lock().unwrap();
         assert_eq!(rt.camera_index, "0", "expired switch must not commit");
@@ -439,7 +456,9 @@ async fn bug09_expired_and_cancelled_switch_during_open_delay_do_not_commit() {
 
     let _ = tx.send(PipelineCmd::Shutdown);
     hub.close();
-    tokio::task::spawn_blocking(move || pipeline.join()).await.ok();
+    tokio::task::spawn_blocking(move || pipeline.join())
+        .await
+        .ok();
     drop(state);
     let _ = std::fs::remove_dir_all(&dir);
 }

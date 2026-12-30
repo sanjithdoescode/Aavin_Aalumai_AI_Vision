@@ -1,38 +1,34 @@
-# Aavin Milk Packet & Crate Inspection - Live Webcam PowerShell Launcher
-Write-Host "===============================================================================" -ForegroundColor Cyan
-Write-Host "       AAVIN MILK PACKET AND CRATE INSPECTION - LIVE WEBCAM TEST" -ForegroundColor Cyan
-Write-Host "===============================================================================" -ForegroundColor Cyan
-Write-Host ""
-Write-Host "Detected Cameras on this PC:" -ForegroundColor Yellow
-Write-Host "  - Camera 0 (640x480 standard webcam)"
-Write-Host "  - Camera 1 (1280x720 HD external webcam)"
-Write-Host ""
-Write-Host "Select Mode to Run:"
-Write-Host "  [1] Fast RTX 5060 Ti GPU FP16 Mode - 60 FPS [RECOMMENDED]" -ForegroundColor Green
-Write-Host "  [2] Standalone ONNX Mode (NVIDIA GPU CUDA Acceleration Active)" -ForegroundColor Cyan
-Write-Host ""
-$choice = Read-Host "Enter choice [1 or 2, default is 1]"
-if ([string]::IsNullOrWhiteSpace($choice)) { $choice = "1" }
-
-Write-Host ""
-Write-Host "Interactive Keyboard Controls in the Camera Window:" -ForegroundColor Yellow
-Write-Host "  [q] or [ESC] : Quit inspection"
-Write-Host "  [s]          : Save snapshot to inspection_results and log to CSV"
-Write-Host "  [c]          : Toggle between Camera 0 and Camera 1"
-Write-Host "  [+] or [-]   : Adjust detection confidence threshold live (0.10 to 0.95)"
-Write-Host ""
-
-$pythonExe = "D:\Aavin-RFDETR\.venv\Scripts\python.exe"
-$scriptPath = "D:\Aavin-RFDETR\scripts\aavin_inspector.py"
-$outputDir = "D:\Aavin-RFDETR\inspection_results"
-
-if ($choice -eq "2") {
-    $modelPath = "D:\Aavin-RFDETR\model\rfdetr-nano-544.onnx"
-    Write-Host "Starting Standalone ONNX Mode on Camera 0..." -ForegroundColor Cyan
-} else {
-    $modelPath = "D:\Aavin-RFDETR\runs\rfdetr_nano_v1\checkpoint_best_total.pth"
-    Write-Host "Starting RTX 5060 Ti GPU FP16 Mode on Camera 0..." -ForegroundColor Green
+# Both Windows entry points use this model search order.
+$ErrorActionPreference = "Stop"
+$python = Join-Path $PSScriptRoot ".venv\Scripts\python.exe"
+$script = Join-Path $PSScriptRoot "scripts\aavin_inspector.py"
+if (!(Test-Path -LiteralPath $python -PathType Leaf) -or !(Test-Path -LiteralPath $script -PathType Leaf)) {
+    Write-Error "Missing .venv interpreter or inspector. Follow the Windows setup instructions."
+    exit 1
 }
-
-Write-Host "===============================================================================" -ForegroundColor Cyan
-& $pythonExe $scriptPath --model $modelPath --source 0 --output-dir $outputDir --conf 0.40
+$pth = @(
+    "AAVIN_TRAINED_MODEL_CORE\model\checkpoint_best_total.pth"
+    "runs\rfdetr_nano_v2\checkpoint_best_total.pth"
+    "runs\rfdetr_nano_v2\checkpoint_best_ema.pth"
+)
+$onnx = @(
+    "AAVIN_TRAINED_MODEL_CORE\model\rfdetr-nano-544.onnx"
+    "model\rfdetr-nano-544.onnx"
+    "runs\rfdetr_nano_v2\exported_onnx\rfdetr-nano-544.onnx"
+)
+$choice = Read-Host "Choose model [Enter for automatic, 1 for PyTorch, 2 for ONNX]"
+switch ($choice) {
+    "" { $candidates = $pth + $onnx }
+    "1" { $candidates = $pth }
+    "2" { $candidates = $onnx }
+    default { Write-Error "Unknown model selection"; exit 2 }
+}
+$model = $candidates | ForEach-Object { Join-Path $PSScriptRoot $_ } |
+    Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } | Select-Object -First 1
+if (!$model) { Write-Error "No matching model. Download the published weights first."; exit 1 }
+$camera = Read-Host "Camera index [default 0]"
+if (!$camera) { $camera = "0" }
+if ($camera -notmatch '^[0-9]+$') { Write-Error "Expected a numeric camera index"; exit 2 }
+Write-Host "Press q to quit, s to save or c to switch cameras."
+& $python $script --model $model --source $camera --output-dir (Join-Path $PSScriptRoot "inspection_results") --conf 0.40
+exit $LASTEXITCODE

@@ -1,18 +1,26 @@
-# Aavin Vision AI — Implemented Issue Mitigations & Architecture Guide
+# Aavin Vision AI maintenance reference
 
-This document describes the production issues encountered in the **Aavin-RFDETR** conveyor inspection system and the exact mitigations **currently implemented** in the codebase. It is intended as a technical reference for any AI agent or engineer building on or repurposing this system.
+## Current implementation
 
----
+- [Server pipeline](rust_backend/crates/aavin-server/src/pipeline.rs) and [application state](rust_backend/crates/aavin-server/src/state.rs) own capture, sessions and production admission.
+- [Durable admission](rust_backend/crates/aavin-server/src/admission.rs) writes the raw exit to disk before marking the track. [Outbox recovery](rust_backend/crates/aavin-store/src/outbox.rs) handles pending records and unresolved evidence.
+- [Capacity rules](rust_backend/crates/aavin-core/src/lib.rs) have an immutable oracle in [golden_capacity_resolution_240_cases](rust_backend/crates/aavin-core/tests/golden_capacity.rs).
+- [Server regressions](rust_backend/crates/aavin-server/tests/audit_remediation.rs) include `c1_live_file_replay_reports_replay_status_and_blocks_writes`. [Staging tests](rust_backend/crates/aavin-server/tests/staging_and_lock_tests.rs) include `staged_before_writer`.
+- [Release criteria](RELEASE.md) identify hardware tests that require separate qualification.
+
+## Historical Python implementation
+
+The remainder describes a retired architecture. File names, commands, test names and claims of coverage below are archival and may no longer exist. Use the references above for the running service.
 
 ## 1. System Overview & Relevant Files
 
-- **Core Inference, Segmentation, Tracking & Lifecycle Engine:** [web_dashboard/app.py](file:///home/aavin/Projects/Aavin-RFDETR/web_dashboard/app.py)
-- **Standalone CLI / Edge Inspector:** [scripts/aavin_inspector.py](file:///home/aavin/Projects/Aavin-RFDETR/scripts/aavin_inspector.py)
-- **Conveyor Motion & Gate Tracker:** [scripts/conveyor_crate_tracker.py](file:///home/aavin/Projects/Aavin-RFDETR/scripts/conveyor_crate_tracker.py)
-- **Class Definitions (7-Class RF-DETR Model):** [AAVIN_TRAINED_MODEL_CORE/metadata/class_labels.yaml](file:///home/aavin/Projects/Aavin-RFDETR/AAVIN_TRAINED_MODEL_CORE/metadata/class_labels.yaml)
+- **Core Inference, Segmentation, Tracking & Lifecycle Engine:** `web_dashboard/app.py`
+- **Standalone CLI / Edge Inspector:** `scripts/aavin_inspector.py`
+- **Conveyor Motion & Gate Tracker:** `scripts/conveyor_crate_tracker.py`
+- **Class Definitions (7-Class RF-DETR Model):** `AAVIN_TRAINED_MODEL_CORE/metadata/class_labels.yaml`
   - Crates: `0: Blue_Crater`, `1: Orange_Crater`
   - Packets: `2: Purple_Packet` (Blue 500ml, 24/crate), `3: Purple_Packet_200` (Blue 200ml, 60/crate), `4: Red_Packet` (Red 1000ml, 12/crate), `5: Red_Packet_500` (Red 500ml, 24/crate), `6: Yellow_Packet` (Gold 500ml, 24/crate)
-- **Automated Regression Tests:** [tests/test_production_pipeline.py](file:///home/aavin/Projects/Aavin-RFDETR/tests/test_production_pipeline.py)
+- **Automated Regression Tests:** `tests/test_production_pipeline.py`
 
 ---
 
@@ -84,7 +92,7 @@ Before a crate fully enters the camera frame, partial detections caused the syst
 
 ## 5. Verification Coverage
 
-Regression tests in [tests/test_production_pipeline.py](file:///home/aavin/Projects/Aavin-RFDETR/tests/test_production_pipeline.py) validate:
+Regression tests in `tests/test_production_pipeline.py` validate:
 - `test_kalman_hungarian_tracking_no_id_swaps`: Track ID stability across multi-crate horizontal motion.
 - `test_adjacent_merged_crates_separation`: Splitting a single merged `880px`-wide `Orange_Crater` detection containing 48 packets into 2 crates of 24 packets each.
 - `test_partial_entry_crate_stays_scanning_no_premature_underfill`: Ensuring a partially entered, edge-clipped crate remains in `SCANNING` (`in_roi=False`, `in_center_gate=False`) until fully inside safe margins, then locks at `EXACT_OPTICAL`.

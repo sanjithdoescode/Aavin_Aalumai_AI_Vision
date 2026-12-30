@@ -17,7 +17,11 @@ fn make_crate_det(x1: i32, y1: i32, x2: i32, y2: i32, n_pkts: i64, pkt_cls: i32)
         scores.push(0.88);
         classes.push(pkt_cls);
     }
-    Detections { boxes, scores, classes }
+    Detections {
+        boxes,
+        scores,
+        classes,
+    }
 }
 
 fn step_reg(reg: &mut CrateAccuracyRegulator, dets: &Detections, ec: bool) -> Vec<SegmentedCrate> {
@@ -48,8 +52,14 @@ fn c2_pass_lock_never_invents_center_gate_entry_and_blocks_reverse_exit() {
         let dets = make_crate_det(120, 150, 440, 510, 12, 4);
         let crates = step_reg(&mut reg, &dets, false);
         assert_eq!(crates.len(), 1);
-        assert!(!crates[0].is_passed_locked, "must not pass-lock outside center gate");
-        assert!(!crates[0].in_center_gate, "center=280 is outside [332.8, 870.4]");
+        assert!(
+            !crates[0].is_passed_locked,
+            "must not pass-lock outside center gate"
+        );
+        assert!(
+            !crates[0].in_center_gate,
+            "center=280 is outside [332.8, 870.4]"
+        );
     }
     assert!(
         !reg.tracks[&1].entered_center_gate,
@@ -182,7 +192,10 @@ fn c5_all_four_mode_combinations_and_blue_200_invariant() {
         let eff = ec && !strict;
 
         // red_1000 (12 expected)
-        assert_eq!(resolve_crate_capacity("red_1000", 12, strict, ec).verified, 12);
+        assert_eq!(
+            resolve_crate_capacity("red_1000", 12, strict, ec).verified,
+            12
+        );
         let r11 = resolve_crate_capacity("red_1000", 11, strict, ec);
         assert_eq!(r11.verified, if eff { 12 } else { 11 });
         let r13 = resolve_crate_capacity("red_1000", 13, strict, ec);
@@ -236,7 +249,11 @@ fn c2_rtl_pass_entry_flicker_and_hand_occlusion_preservation() {
     for _ in 0..4 {
         step_reg(&mut reg_flicker, &Detections::empty(), false);
     }
-    assert!(reg_flicker.collect_exited_crates(1280, 720, "rtl", 6).is_empty());
+    assert!(
+        reg_flicker
+            .collect_exited_crates(1280, 720, "rtl", 6)
+            .is_empty()
+    );
 
     // 3. Hand occlusion after legitimate pass lock inside center gate preserves 12-packet lock
     let mut reg_occ = CrateAccuracyRegulator::new(12, 0.25, 3);
@@ -340,7 +357,10 @@ fn c3_stall_reconnect_and_two_distinct_crates() {
             b_exits += 1;
         }
     }
-    assert_eq!(b_exits, 1, "second distinct crate entering upstream must count");
+    assert_eq!(
+        b_exits, 1,
+        "second distinct crate entering upstream must count"
+    );
 }
 
 #[test]
@@ -370,7 +390,11 @@ fn m3_non_finite_detections_filtered_before_nms() {
     let scores = [f32::NAN, f32::INFINITY, 0.91];
     let classes = [0, 1, 1];
     let out = postprocess_detections(&boxes, &scores, &classes, 1280, 720, 0.40, 0.25);
-    assert_eq!(out.len(), 1, "only the finite detection may survive: {out:?}");
+    assert_eq!(
+        out.len(),
+        1,
+        "only the finite detection may survive: {out:?}"
+    );
     assert!(out.scores[0].is_finite());
     assert!(out.boxes[0].iter().all(|v| v.is_finite()));
 }
@@ -397,7 +421,10 @@ fn step_explicit_class2_trace(
         vec![SegmentedCrate {
             bbox,
             raw_bbox: bbox,
-            center: ((bbox[0] + bbox[2]) as f64 * 0.5, (bbox[1] + bbox[3]) as f64 * 0.5),
+            center: (
+                (bbox[0] + bbox[2]) as f64 * 0.5,
+                (bbox[1] + bbox[3]) as f64 * 0.5,
+            ),
             is_explicit_box: true,
             dominant_id: if n_pkts > 0 {
                 "blue_500".to_string()
@@ -491,7 +518,11 @@ fn bug24_positive_control_six_clean_frames_pure_pass_and_occlusion_emit_exit() {
         step_explicit_class2_trace(&mut reg_pos, None, 150, 340, 340, 0, "horizontal", 0.20);
         pos_exits.extend(reg_pos.collect_exited_crates(1280, 720, "ltr", 6));
     }
-    assert_eq!(pos_exits.len(), 1, "6 clean frames before departure must emit 1 exit");
+    assert_eq!(
+        pos_exits.len(),
+        1,
+        "6 clean frames before departure must emit 1 exit"
+    );
     assert_eq!(pos_exits[0].verified_packets, 1);
 
     // 2. Pure-pass (5 clean 24-pkt frames) + occlusion during departure preserves lock and emits 1 exit
@@ -515,7 +546,11 @@ fn bug24_positive_control_six_clean_frames_pure_pass_and_occlusion_emit_exit() {
         step_reg(&mut reg_pass, &Detections::empty(), false);
         pass_exits.extend(reg_pass.collect_exited_crates(1280, 720, "ltr", 6));
     }
-    assert_eq!(pass_exits.len(), 1, "pure-pass + departure occlusion must emit 1 exit");
+    assert_eq!(
+        pass_exits.len(),
+        1,
+        "pure-pass + departure occlusion must emit 1 exit"
+    );
     assert_eq!(pass_exits[0].verified_packets, 24);
 }
 
@@ -525,16 +560,8 @@ fn bug25_unknown_axis_outside_center_bands_never_latches_until_axis_or_center() 
         for margin in [0.20, 0.15] {
             let mut reg = CrateAccuracyRegulator::new(12, 0.25, 3);
             for frame in 0..6 {
-                let crates = step_explicit_class2_trace(
-                    &mut reg,
-                    Some(70),
-                    55,
-                    300,
-                    180,
-                    1,
-                    axis,
-                    margin,
-                );
+                let crates =
+                    step_explicit_class2_trace(&mut reg, Some(70), 55, 300, 180, 1, axis, margin);
                 let tr = &reg.tracks[&1];
                 assert!(
                     !tr.entered_center_gate,
@@ -561,13 +588,18 @@ fn bug25_unknown_axis_outside_center_bands_never_latches_until_axis_or_center() 
     for _ in 0..12 {
         step_explicit_class2_trace(&mut reg_full, Some(40), 20, 1200, 680, 24, "auto", 0.20);
     }
-    assert_eq!(reg_full.collect_exited_crates(1280, 720, "auto", 6).len(), 1);
+    assert_eq!(
+        reg_full.collect_exited_crates(1280, 720, "auto", 6).len(),
+        1
+    );
 
     // Start stationary off-center in corner [70, 55, 370, 235] under auto, then move horizontally
     // across true center to acquire horizontal axis and emit one valid eventual exit.
     let mut reg_move = CrateAccuracyRegulator::new(12, 0.25, 3);
     let mut move_exits = Vec::new();
-    for x in [70, 70, 70, 70, 70, 70, 150, 230, 310, 390, 460, 510, 560, 610, 720, 840, 950] {
+    for x in [
+        70, 70, 70, 70, 70, 70, 150, 230, 310, 390, 460, 510, 560, 610, 720, 840, 950,
+    ] {
         let crates =
             step_explicit_class2_trace(&mut reg_move, Some(x), 55, 300, 180, 1, "auto", 0.20);
         if x == 70 {
@@ -580,5 +612,9 @@ fn bug25_unknown_axis_outside_center_bands_never_latches_until_axis_or_center() 
         move_exits.extend(reg_move.collect_exited_crates(1280, 720, "auto", 6));
     }
     assert_eq!(reg_move.motion_axis, "horizontal");
-    assert_eq!(move_exits.len(), 1, "one valid exit expected after crossing center");
+    assert_eq!(
+        move_exits.len(),
+        1,
+        "one valid exit expected after crossing center"
+    );
 }

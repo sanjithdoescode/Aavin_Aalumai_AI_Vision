@@ -2,7 +2,7 @@ use std::fs;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use aavin_server::{build_router, AppState, PipelineCmd, ServerConfig};
+use aavin_server::{AppState, PipelineCmd, ServerConfig, build_router};
 use aavin_video::{DEFAULT_JPEG_QUALITY, MjpegEncoder};
 use crossbeam_channel::bounded;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -105,9 +105,8 @@ async fn sec01_public_endpoints_omit_pii_errors_and_credentials() {
         .unwrap();
     }
     assert!(state.outbox.next_valid_or_quarantine().unwrap().is_none());
-    *state.pipeline_error.lock().unwrap() = Some(
-        "SENTINEL_PIPELINE_ERR rtsp://admin:PipelineSecret@10.0.0.9/live".into(),
-    );
+    *state.pipeline_error.lock().unwrap() =
+        Some("SENTINEL_PIPELINE_ERR rtsp://admin:PipelineSecret@10.0.0.9/live".into());
     {
         let mut rt = state.runtime.lock().unwrap();
         rt.last_persist_error = Some("SENTINEL_PERSIST_ERR /etc/aavin/secret.db".into());
@@ -212,7 +211,8 @@ async fn sec02_csrf_cors_and_cookie_security_enforced_while_bearer_intact() {
     let cors_req = "GET /api/stats HTTP/1.1\r\nHost: localhost\r\nOrigin: https://evil.example\r\nConnection: close\r\n\r\n";
     let (ch, _) = http_raw_bytes(port, cors_req.as_bytes()).await;
     assert!(
-        !ch.to_ascii_lowercase().contains("access-control-allow-origin"),
+        !ch.to_ascii_lowercase()
+            .contains("access-control-allow-origin"),
         "untrusted Origin received CORS header: {ch}"
     );
 
@@ -245,7 +245,10 @@ async fn sec02_csrf_cors_and_cookie_security_enforced_while_bearer_intact() {
         settings_body.len()
     );
     let (eh, _) = http_raw_bytes(port, evil_post.as_bytes()).await;
-    assert!(eh.starts_with("HTTP/1.1 403"), "cross-origin cookie POST must return 403: {eh}");
+    assert!(
+        eh.starts_with("HTTP/1.1 403"),
+        "cross-origin cookie POST must return 403: {eh}"
+    );
     assert!((state.runtime.lock().unwrap().roi_margin - 0.20).abs() < 1e-6);
 
     // Null Origin or missing Origin/Referer with cookie -> 403
@@ -254,7 +257,10 @@ async fn sec02_csrf_cors_and_cookie_security_enforced_while_bearer_intact() {
         settings_body.len()
     );
     let (nh, _) = http_raw_bytes(port, null_post.as_bytes()).await;
-    assert!(nh.starts_with("HTTP/1.1 403"), "null Origin cookie POST must return 403: {nh}");
+    assert!(
+        nh.starts_with("HTTP/1.1 403"),
+        "null Origin cookie POST must return 403: {nh}"
+    );
 
     // Same-origin cookie POST -> 200 OK
     let same_post = format!(
@@ -262,7 +268,10 @@ async fn sec02_csrf_cors_and_cookie_security_enforced_while_bearer_intact() {
         settings_body.len()
     );
     let (sh, _) = http_raw_bytes(port, same_post.as_bytes()).await;
-    assert!(sh.starts_with("HTTP/1.1 200 OK"), "same-origin cookie POST must succeed: {sh}");
+    assert!(
+        sh.starts_with("HTTP/1.1 200 OK"),
+        "same-origin cookie POST must succeed: {sh}"
+    );
 
     // Bearer token POST without Origin still works
     let bearer_body = r#"{"roi_margin":0.22}"#;
@@ -271,7 +280,10 @@ async fn sec02_csrf_cors_and_cookie_security_enforced_while_bearer_intact() {
         bearer_body.len()
     );
     let (bh, _) = http_raw_bytes(port, bearer_post.as_bytes()).await;
-    assert!(bh.starts_with("HTTP/1.1 200 OK"), "Bearer POST must succeed: {bh}");
+    assert!(
+        bh.starts_with("HTTP/1.1 200 OK"),
+        "Bearer POST must succeed: {bh}"
+    );
 
     srv.abort();
     drop(encoder);
@@ -279,7 +291,8 @@ async fn sec02_csrf_cors_and_cookie_security_enforced_while_bearer_intact() {
 }
 
 #[tokio::test]
-async fn sec03_upload_validates_codec_before_publish_preserves_replay_and_enforces_timeout_and_quota() {
+async fn sec03_upload_validates_codec_before_publish_preserves_replay_and_enforces_timeout_and_quota()
+ {
     let data_dir = temp_data_dir("sec03");
     let mut cfg = ServerConfig::for_test(data_dir.clone(), real_frontend_dist());
     cfg.no_infer = true;
@@ -320,8 +333,14 @@ async fn sec03_upload_validates_codec_before_publish_preserves_replay_and_enforc
         bad_mp4.len()
     );
     let (bh, _) = http_raw_bytes(port, bad_req.as_bytes()).await;
-    assert!(bh.starts_with("HTTP/1.1 400"), "unprobed garbage mp4 must fail 400 before publish: {bh}");
-    assert!(!data_dir.join("uploads/evil_fake.mp4").exists(), "corrupt file must not be published");
+    assert!(
+        bh.starts_with("HTTP/1.1 400"),
+        "unprobed garbage mp4 must fail 400 before publish: {bh}"
+    );
+    assert!(
+        !data_dir.join("uploads/evil_fake.mp4").exists(),
+        "corrupt file must not be published"
+    );
 
     // 2. Slowloris partial upload hits upload_chunk_timeout -> 408 and cleans up lock & .part
     {
@@ -336,7 +355,10 @@ async fn sec03_upload_validates_codec_before_publish_preserves_replay_and_enforc
         let r = tokio::time::timeout(Duration::from_secs(2), slow.read_to_end(&mut resp)).await;
         assert!(r.is_ok(), "server must close stalled upload on timeout");
         let resp_str = String::from_utf8_lossy(&resp);
-        assert!(resp_str.starts_with("HTTP/1.1 408"), "stalled upload must return 408: {resp_str}");
+        assert!(
+            resp_str.starts_with("HTTP/1.1 408"),
+            "stalled upload must return 408: {resp_str}"
+        );
     }
 
     // 3. Valid 895B MP4 succeeds, and uploading SAME name under higher quota gets unique filename instead of overwriting;
@@ -361,7 +383,10 @@ async fn sec03_upload_validates_codec_before_publish_preserves_replay_and_enforc
 
     // Replay same filename with 895B > remaining 605B quota -> MUST fail 507 (cannot exclude colliding file from quota!)
     let (h_q, _) = http_raw_bytes(port, &req).await;
-    assert!(h_q.starts_with("HTTP/1.1 507"), "replay exceeding quota must return 507: {h_q}");
+    assert!(
+        h_q.starts_with("HTTP/1.1 507"),
+        "replay exceeding quota must return 507: {h_q}"
+    );
 
     // Now test unique ID when quota permits two files (increase limit)
     srv.abort();
@@ -402,14 +427,30 @@ async fn sec03_upload_validates_codec_before_publish_preserves_replay_and_enforc
 
     let (ha, ba) = http_raw_bytes(p2, &req2).await;
     assert!(ha.starts_with("HTTP/1.1 200 OK"), "{ha}");
-    let fa = serde_json::from_slice::<serde_json::Value>(&ba).unwrap()["filename"].as_str().unwrap().to_string();
+    let fa = serde_json::from_slice::<serde_json::Value>(&ba).unwrap()["filename"]
+        .as_str()
+        .unwrap()
+        .to_string();
     // Modify first file bytes slightly or record hash/size and verify replay produces DIFFERENT filename and leaves fa untouched
-    fs::write(data_dir2.join("uploads").join(&fa), b"ORIGINAL_PROTECTED_BYTES").unwrap();
+    fs::write(
+        data_dir2.join("uploads").join(&fa),
+        b"ORIGINAL_PROTECTED_BYTES",
+    )
+    .unwrap();
     let (hb, bb) = http_raw_bytes(p2, &req2).await;
     assert!(hb.starts_with("HTTP/1.1 200 OK"), "{hb}");
-    let fb = serde_json::from_slice::<serde_json::Value>(&bb).unwrap()["filename"].as_str().unwrap().to_string();
-    assert_ne!(fa, fb, "replay upload must generate a unique filename instead of overwriting existing {fa}");
-    assert_eq!(fs::read(data_dir2.join("uploads").join(&fa)).unwrap(), b"ORIGINAL_PROTECTED_BYTES");
+    let fb = serde_json::from_slice::<serde_json::Value>(&bb).unwrap()["filename"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_ne!(
+        fa, fb,
+        "replay upload must generate a unique filename instead of overwriting existing {fa}"
+    );
+    assert_eq!(
+        fs::read(data_dir2.join("uploads").join(&fa)).unwrap(),
+        b"ORIGINAL_PROTECTED_BYTES"
+    );
     assert!(Instant::now() > Instant::now() - Duration::from_secs(1));
 
     srv2.abort();
@@ -493,7 +534,13 @@ async fn sec04_sensitive_exports_logs_cameras_and_non_public_kiosk_reads_require
         .trim()
         .to_string();
 
-    for path in ["/api/stats", "/api/crates", "/api/alerts", "/api/cameras", "/api/logs/hierarchy"] {
+    for path in [
+        "/api/stats",
+        "/api/crates",
+        "/api/alerts",
+        "/api/cameras",
+        "/api/logs/hierarchy",
+    ] {
         let req = format!(
             "GET {path} HTTP/1.1\r\nHost: localhost\r\nCookie: {cookie_kv}\r\nConnection: close\r\n\r\n"
         );

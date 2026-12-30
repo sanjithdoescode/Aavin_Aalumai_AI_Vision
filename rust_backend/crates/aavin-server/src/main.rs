@@ -9,8 +9,21 @@ use anyhow::{Context, Result};
 use crossbeam_channel::bounded;
 use tokio::net::{TcpListener, UnixListener};
 
-#[tokio::main]
-async fn main() -> Result<()> {
+fn main() -> Result<()> {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
+    let mut deadline = None;
+    let result = runtime.block_on(run(&mut deadline));
+    runtime.shutdown_timeout(
+        deadline
+            .map(|d| d.saturating_duration_since(std::time::Instant::now()))
+            .unwrap_or_default(),
+    );
+    result
+}
+
+async fn run(deadline: &mut Option<std::time::Instant>) -> Result<()> {
     let cfg = ServerConfig::from_env_and_args();
     let encoder = MjpegEncoder::start(cfg.jpeg_quality).context("MjpegEncoder init failed")?;
     let jpeg_hub = encoder.hub();
@@ -124,6 +137,7 @@ async fn main() -> Result<()> {
         }
     };
 
+    *deadline = Some(stop_deadline);
     aavin_server::shutdown::coordinate_shutdown(
         state,
         &cfg,

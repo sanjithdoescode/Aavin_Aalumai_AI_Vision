@@ -93,7 +93,9 @@ fn golden_shift_logs_hierarchy_and_traversal() {
 
     // Traversal rejection
     assert!(resolve_shift_csv_path(&tmp, "..", "Week-48", "2026-11-29", "Morning_Shift").is_none());
-    assert!(resolve_shift_csv_path(&tmp, "2026-11", "../x", "2026-11-29", "Morning_Shift").is_none());
+    assert!(
+        resolve_shift_csv_path(&tmp, "2026-11", "../x", "2026-11-29", "Morning_Shift").is_none()
+    );
     assert!(
         resolve_shift_csv_path(&tmp, "2026-11", "Week-48", "2026-11-29", "Morning_Shift").is_some()
     );
@@ -102,8 +104,16 @@ fn golden_shift_logs_hierarchy_and_traversal() {
     assert_eq!(hier.months.len(), 1);
     assert_eq!(hier.months[0].metrics.crate_count, 1);
     assert_eq!(hier.months[0].metrics.passed_count, 1);
-    let recs = read_shift_folder_records(&tmp, "2026-11", "Week-48", "2026-11-29", "Morning_Shift", None, 500)
-        .expect("records exist");
+    let recs = read_shift_folder_records(
+        &tmp,
+        "2026-11",
+        "Week-48",
+        "2026-11-29",
+        "Morning_Shift",
+        None,
+        500,
+    )
+    .expect("records exist");
     assert_eq!(recs.len(), 1);
     assert_eq!(recs[0].crate_id, "CR-TEST-001");
     assert_eq!(recs[0].verdict_level, "pass");
@@ -118,8 +128,18 @@ fn snapshot_writer_writes_full_and_thumb() {
     let thumb = tmp.join("thumb_TEST.jpg");
     {
         let writer = AsyncSnapshotWriter::start(&tmp, 7, 5 * 1024 * 1024 * 1024).unwrap();
-        writer.write(snap.clone(), thumb.clone(), BgrImage::new(320, 240, 120)).unwrap();
-        assert!(writer.write(tmp.join("missing/fail.jpg"), thumb.clone(), BgrImage::new(32, 24, 0)).is_err());
+        writer
+            .write(snap.clone(), thumb.clone(), BgrImage::new(320, 240, 120))
+            .unwrap();
+        assert!(
+            writer
+                .write(
+                    tmp.join("missing/fail.jpg"),
+                    thumb.clone(),
+                    BgrImage::new(32, 24, 0)
+                )
+                .is_err()
+        );
         assert_eq!(writer.failure_count(), 1);
         assert_eq!(writer.queue_depth(), 0);
     } // drop joins writer thread
@@ -219,7 +239,11 @@ fn isolated_schema_and_legacy_db_compatibility() {
     assert_eq!(shift.total_crates, 1);
 
     let mut booth = db.get_or_init_booth(&default_booth_state()).unwrap();
-    booth.loaded.entry("blue_500".to_string()).and_modify(|v| *v += 24).or_insert(24);
+    booth
+        .loaded
+        .entry("blue_500".to_string())
+        .and_modify(|v| *v += 24)
+        .or_insert(24);
     let crate_rec = CrateRecord {
         crate_id: "RS-PARITY-001".to_string(),
         timestamp: "23:59:59".to_string(),
@@ -254,11 +278,18 @@ fn isolated_schema_and_legacy_db_compatibility() {
     db.persist_inspection(shift.shift_id, &crate_rec, &totals, &booth, None)
         .expect("persist inspection on compat fixture");
     assert_eq!(db.count_all_crates().unwrap(), before_count + 1);
-    let lookup = db.get_crates_by_ids(&["RS-PARITY-001".to_string()]).unwrap();
+    let lookup = db
+        .get_crates_by_ids(&["RS-PARITY-001".to_string()])
+        .unwrap();
     assert!(lookup.contains_key("RS-PARITY-001"));
 
     db.set_setting("error_correction_enabled", "0").unwrap();
-    assert_eq!(db.get_setting("error_correction_enabled").unwrap().as_deref(), Some("0"));
+    assert_eq!(
+        db.get_setting("error_correction_enabled")
+            .unwrap()
+            .as_deref(),
+        Some("0")
+    );
 
     // C2: Duplicate crate_id insert must be rejected for new inspections while preserving legacy duplicates
     assert!(
@@ -318,11 +349,23 @@ fn isolated_schema_and_legacy_db_compatibility() {
 
     // Note: 00:59:37 belongs to previous operational day's Night_Shift
     let got_dec2 = read_shift_folder_records(
-        &logs_dir, "2026-12", "Week-49", "2026-12-01", "Night_Shift", Some(&db), 50,
+        &logs_dir,
+        "2026-12",
+        "Week-49",
+        "2026-12-01",
+        "Night_Shift",
+        Some(&db),
+        50,
     )
     .unwrap();
     let got_dec7 = read_shift_folder_records(
-        &logs_dir, "2026-12", "Week-49", "2026-12-06", "Night_Shift", Some(&db), 50,
+        &logs_dir,
+        "2026-12",
+        "Week-49",
+        "2026-12-06",
+        "Night_Shift",
+        Some(&db),
+        50,
     )
     .unwrap();
     assert_eq!(got_dec2[0].verified_packets, 60);
@@ -335,7 +378,11 @@ fn isolated_schema_and_legacy_db_compatibility() {
 #[ignore = "requires populated web_dashboard/aavin_production.db; run manually with --ignored"]
 fn isolated_production_db_copy_compatibility() {
     let prod_db = project_root().join("web_dashboard/aavin_production.db");
-    assert!(prod_db.exists(), "expected production DB at {}", prod_db.display());
+    assert!(
+        prod_db.exists(),
+        "expected production DB at {}",
+        prod_db.display()
+    );
 
     let tmp = scratch_dir("proddb");
     let copy_db = tmp.join("aavin_production_copy.db");
@@ -350,7 +397,10 @@ fn isolated_production_db_copy_compatibility() {
 
     let db = ProductionDB::open(&copy_db).expect("open copied prod db");
     let before_count = db.count_all_crates().unwrap();
-    assert!(before_count >= 120_000, "unexpected crate count {before_count}");
+    assert!(
+        before_count >= 120_000,
+        "unexpected crate count {before_count}"
+    );
     println!("Production DB isolated copy read: {before_count} crates");
 
     let (dc, dv) = ProductionDB::default_crate_and_variant_maps();
@@ -359,7 +409,11 @@ fn isolated_production_db_copy_compatibility() {
     assert!(!recent.is_empty() || shift.total_crates == 0);
 
     let mut booth = db.get_or_init_booth(&default_booth_state()).unwrap();
-    booth.loaded.entry("blue_500".to_string()).and_modify(|v| *v += 24).or_insert(24);
+    booth
+        .loaded
+        .entry("blue_500".to_string())
+        .and_modify(|v| *v += 24)
+        .or_insert(24);
     let crate_rec = CrateRecord {
         crate_id: "RS-PARITY-001".to_string(),
         timestamp: "23:59:59".to_string(),
@@ -395,12 +449,22 @@ fn isolated_production_db_copy_compatibility() {
         .expect("persist inspection on isolated copy");
     let after_count = db.count_all_crates().unwrap();
     assert_eq!(after_count, before_count + 1);
-    let lookup = db.get_crates_by_ids(&["RS-PARITY-001".to_string()]).unwrap();
+    let lookup = db
+        .get_crates_by_ids(&["RS-PARITY-001".to_string()])
+        .unwrap();
     assert!(lookup.contains_key("RS-PARITY-001"));
 
     db.set_setting("error_correction_enabled", "0").unwrap();
-    assert_eq!(db.get_setting("error_correction_enabled").unwrap().as_deref(), Some("0"));
-    println!("Production DB isolated copy write latency: {:.2} ms", db.last_write_ms());
+    assert_eq!(
+        db.get_setting("error_correction_enabled")
+            .unwrap()
+            .as_deref(),
+        Some("0")
+    );
+    println!(
+        "Production DB isolated copy write latency: {:.2} ms",
+        db.last_write_ms()
+    );
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
@@ -443,11 +507,25 @@ fn logs_hierarchy_cache_matches_uncached_across_months_and_shifts() {
     let entries = [
         (
             "2026-09-14T10:15:00",
-            make_crate_record("CR-SEP-M1", "PASSED (12.0L / 24 Pkts)", "pass", 24, 12.004, 528.004),
+            make_crate_record(
+                "CR-SEP-M1",
+                "PASSED (12.0L / 24 Pkts)",
+                "pass",
+                24,
+                12.004,
+                528.004,
+            ),
         ),
         (
             "2026-09-14T10:20:00",
-            make_crate_record("CR-SEP-M2", "UNDERFILLED (-2 pkts)", "defect", 22, 11.004, 484.004),
+            make_crate_record(
+                "CR-SEP-M2",
+                "UNDERFILLED (-2 pkts)",
+                "defect",
+                22,
+                11.004,
+                484.004,
+            ),
         ),
         (
             "2026-09-14T16:30:00",
@@ -455,15 +533,36 @@ fn logs_hierarchy_cache_matches_uncached_across_months_and_shifts() {
         ),
         (
             "2026-10-05T22:10:00",
-            make_crate_record("CR-OCT-N1", "OVERFILLED (+2 pkts)", "defect", 26, 13.0, 572.0),
+            make_crate_record(
+                "CR-OCT-N1",
+                "OVERFILLED (+2 pkts)",
+                "defect",
+                26,
+                13.0,
+                572.0,
+            ),
         ),
         (
             "2026-10-05T22:25:00",
-            make_crate_record("CR-OCT-N2", "CUSTOM UNMAPPED TEXT", "normal", 10, 5.0, 220.0),
+            make_crate_record(
+                "CR-OCT-N2",
+                "CUSTOM UNMAPPED TEXT",
+                "normal",
+                10,
+                5.0,
+                220.0,
+            ),
         ),
         (
             "2026-11-29T10:05:00",
-            make_crate_record("CR-NOV-M1", "PASSED (12.0L / 24 Pkts)", "pass", 24, 12.0, 528.0),
+            make_crate_record(
+                "CR-NOV-M1",
+                "PASSED (12.0L / 24 Pkts)",
+                "pass",
+                24,
+                12.0,
+                528.0,
+            ),
         ),
     ];
 
@@ -616,13 +715,27 @@ fn logs_hierarchy_cache_misses_on_external_csv_modification() {
     let csv1 = append_crate_to_shift_log(
         &tmp,
         dt1,
-        &make_crate_record("CR-EXT-1", "PASSED (12.0L / 24 Pkts)", "pass", 24, 12.0, 528.0),
+        &make_crate_record(
+            "CR-EXT-1",
+            "PASSED (12.0L / 24 Pkts)",
+            "pass",
+            24,
+            12.0,
+            528.0,
+        ),
     )
     .unwrap();
     let _csv2 = append_crate_to_shift_log(
         &tmp,
         dt2,
-        &make_crate_record("CR-EXT-2", "PASSED (12.0L / 24 Pkts)", "pass", 24, 12.0, 528.0),
+        &make_crate_record(
+            "CR-EXT-2",
+            "PASSED (12.0L / 24 Pkts)",
+            "pass",
+            24,
+            12.0,
+            528.0,
+        ),
     )
     .unwrap();
 
@@ -636,7 +749,10 @@ fn logs_hierarchy_cache_misses_on_external_csv_modification() {
     // External modification 1: append a row directly (changes size and mtime)
     {
         use std::io::Write;
-        let mut f = std::fs::OpenOptions::new().append(true).open(&csv1).unwrap();
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&csv1)
+            .unwrap();
         writeln!(
             f,
             "2026-10-10 10:05:00,CR-EXT-1B,Morning Shift,UNDERFILLED (-2 pkts),22,11,484,\"{{\"\"blue_500\"\":22}}\""
@@ -647,7 +763,10 @@ fn logs_hierarchy_cache_misses_on_external_csv_modification() {
 
     let (h_after_append, s_after_append) = build_logs_hierarchy_with_stats(&tmp, dt2);
     assert_eq!(s_after_append.hits, 1, "unmodified shift must hit cache");
-    assert_eq!(s_after_append.misses, 1, "externally appended CSV must miss");
+    assert_eq!(
+        s_after_append.misses, 1,
+        "externally appended CSV must miss"
+    );
     assert_eq!(h_after_append.months[0].metrics.crate_count, 3);
     assert_eq!(h_after_append.months[0].metrics.defect_count, 1);
 
@@ -655,10 +774,15 @@ fn logs_hierarchy_cache_misses_on_external_csv_modification() {
     {
         let content = std::fs::read_to_string(&csv1).unwrap();
         let replaced = content.replacen("22,11,484", "20,10,440", 1);
-        assert_eq!(content.len(), replaced.len(), "test requires identical byte size");
+        assert_eq!(
+            content.len(),
+            replaced.len(),
+            "test requires identical byte size"
+        );
         std::fs::write(&csv1, replaced).unwrap();
         let f = std::fs::OpenOptions::new().write(true).open(&csv1).unwrap();
-        f.set_modified(SystemTime::now() + Duration::from_secs(5)).unwrap();
+        f.set_modified(SystemTime::now() + Duration::from_secs(5))
+            .unwrap();
     }
 
     let (h_after_mtime, s_after_mtime) = build_logs_hierarchy_with_stats(&tmp, dt2);

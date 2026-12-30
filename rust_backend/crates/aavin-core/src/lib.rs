@@ -118,13 +118,8 @@ pub const VARIANTS: [VariantSpec; 7] = [
     },
 ];
 
-pub const PACKET_VARIANT_IDS: [&str; 5] = [
-    "blue_500",
-    "blue_200",
-    "red_1000",
-    "red_500",
-    "gold_500",
-];
+pub const PACKET_VARIANT_IDS: [&str; 5] =
+    ["blue_500", "blue_200", "red_1000", "red_500", "gold_500"];
 
 #[inline]
 pub fn is_crate_class(class_id: i32) -> bool {
@@ -141,8 +136,21 @@ pub fn variant_by_class(class_id: i32) -> Option<&'static VariantSpec> {
 }
 
 #[inline]
+pub fn canonical_sku_id(id: &str) -> &str {
+    match id {
+        "Purple_Packet" => "blue_500",
+        "Purple_Packet_200" => "blue_200",
+        "Red_Packet" => "red_1000",
+        "Red_Packet_500" => "red_500",
+        "Yellow_Packet" => "gold_500",
+        _ => id,
+    }
+}
+
+#[inline]
 pub fn variant_by_id(id: &str) -> Option<&'static VariantSpec> {
-    VARIANTS.iter().find(|v| v.id == id)
+    let canon = canonical_sku_id(id);
+    VARIANTS.iter().find(|v| v.id == canon)
 }
 
 #[inline]
@@ -152,11 +160,11 @@ pub fn class_id_from_name(name: &str) -> Option<usize> {
 
 #[inline]
 pub fn expected_crate_pkts(dominant_id: &str) -> i64 {
-    match dominant_id {
-        "blue_200" | "Purple_Packet_200" => 60,
-        "red_1000" | "Red_Packet" => 12,
+    match canonical_sku_id(dominant_id) {
+        "blue_200" => 60,
+        "red_1000" => 12,
         "blue_500" | "gold_500" | "red_500" => 24,
-        _ => variant_by_id(dominant_id)
+        canon => variant_by_id(canon)
             .map(|v| v.expected_crate_pkts)
             .unwrap_or(24),
     }
@@ -206,9 +214,10 @@ pub fn resolve_crate_capacity(
     strict_mode: bool,
     error_correction: bool,
 ) -> CapacityResolution {
-    let expected = expected_crate_pkts(dominant_id);
+    let canon = canonical_sku_id(dominant_id);
+    let expected = expected_crate_pkts(canon);
 
-    if dominant_id == "blue_200" || dominant_id == "Purple_Packet_200" {
+    if canon == "blue_200" {
         if raw_count > 0 {
             let is_comp = raw_count != 60;
             let note = if is_comp {
@@ -238,7 +247,8 @@ pub fn resolve_crate_capacity(
             is_compensated: false,
             note: format!("Exact {expected} Packets (Direct Optical)"),
         }
-    } else if error_correction && !strict_mode && raw_count > 0 && (raw_count - expected).abs() == 1 {
+    } else if error_correction && !strict_mode && raw_count > 0 && (raw_count - expected).abs() == 1
+    {
         CapacityResolution {
             verified: expected,
             expected,
@@ -297,7 +307,11 @@ impl BgrImage {
 
     pub fn from_raw(width: usize, height: usize, data: Vec<u8>) -> Option<Self> {
         if data.len() == width.checked_mul(height)?.checked_mul(3)? {
-            Some(Self { width, height, data })
+            Some(Self {
+                width,
+                height,
+                data,
+            })
         } else {
             None
         }
@@ -366,7 +380,7 @@ pub fn evaluate_crate_fields(
     is_scanning: bool,
 ) -> CrateEvaluation {
     if is_scanning {
-        let dom_id = dominant_id_hint.unwrap_or("blue_500");
+        let dom_id = canonical_sku_id(dominant_id_hint.unwrap_or("blue_500"));
         let dom_info = variant_by_id(dom_id).unwrap_or(&VARIANTS[2]);
         return CrateEvaluation {
             dominant_id: dom_id.to_string(),
@@ -387,12 +401,12 @@ pub fn evaluate_crate_fields(
     if verified_packets > 0 {
         let dom_id = dominant_id_hint
             .filter(|s| !s.is_empty())
-            .map(str::to_string)
+            .map(|s| canonical_sku_id(s).to_string())
             .unwrap_or_else(|| {
                 variant_counts
                     .iter()
-                    .max_by_key(|(_, v)| **v)
-                    .map(|(k, _)| k.clone())
+                    .max_by(|(ka, va), (kb, vb)| va.cmp(vb).then_with(|| kb.cmp(ka)))
+                    .map(|(k, _)| canonical_sku_id(k).to_string())
                     .unwrap_or_else(|| "blue_500".to_string())
             });
         let dom_info = variant_by_id(&dom_id).unwrap_or(&VARIANTS[2]);
@@ -427,14 +441,18 @@ pub fn evaluate_crate_fields(
         } else if verified_packets < expected_packets {
             let shortage = expected_packets - verified_packets;
             (
-                format!("UNDERFILLED ({verified_packets}/{expected_packets}) - Missing {shortage} Pkts"),
+                format!(
+                    "UNDERFILLED ({verified_packets}/{expected_packets}) - Missing {shortage} Pkts"
+                ),
                 "defect",
                 [20, 20, 220],
             )
         } else {
             let excess = verified_packets - expected_packets;
             (
-                format!("OVERFILLED ({verified_packets}/{expected_packets}) - Excess +{excess} Pkts"),
+                format!(
+                    "OVERFILLED ({verified_packets}/{expected_packets}) - Excess +{excess} Pkts"
+                ),
                 "warn",
                 [0, 140, 255],
             )
@@ -469,5 +487,41 @@ pub fn evaluate_crate_fields(
         verdict: "EMPTY CRATE DETECTED (0 Packets)".to_string(),
         verdict_level: "warn".to_string(),
         color_bgr: [0, 140, 255],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn canonical_aliases_and_tie_break_are_consistent() {
+        let aliases = [
+            ("Purple_Packet", "blue_500", 24),
+            ("Purple_Packet_200", "blue_200", 60),
+            ("Red_Packet", "red_1000", 12),
+            ("Red_Packet_500", "red_500", 24),
+            ("Yellow_Packet", "gold_500", 24),
+        ];
+        for (raw_sku, canon, expected) in aliases {
+            assert_eq!(canonical_sku_id(raw_sku), canon);
+            assert_eq!(expected_crate_pkts(raw_sku), expected);
+            assert_eq!(expected_crate_pkts(canon), expected);
+            for raw in 0..=62 {
+                for strict in [false, true] {
+                    for ec in [false, true] {
+                        assert_eq!(
+                            resolve_crate_capacity(raw_sku, raw, strict, ec),
+                            resolve_crate_capacity(canon, raw, strict, ec),
+                        );
+                    }
+                }
+            }
+        }
+        let mut tied = BTreeMap::new();
+        tied.insert("red_1000".to_string(), 12);
+        tied.insert("blue_500".to_string(), 12);
+        let eval = evaluate_crate_fields(&tied, None, 24, 24, false, "tie", false);
+        assert_eq!(eval.dominant_id, "blue_500");
     }
 }

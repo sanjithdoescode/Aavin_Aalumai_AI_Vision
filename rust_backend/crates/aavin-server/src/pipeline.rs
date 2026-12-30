@@ -104,7 +104,7 @@ fn build_engine_config(state: &AppState) -> EngineConfig {
         trt_cache_dir: state.cfg.trt_cache_dir.clone(),
         dyn_pass2_onnx: state.cfg.dyn_pass2_onnx.clone(),
         dyn_pass2_cache_dir: state.cfg.dyn_pass2_cache_dir.clone(),
-        device_id: 0,
+        device_id: state.cfg.device_id,
     }
 }
 
@@ -348,7 +348,14 @@ fn step_tracking_for_frame_core_with_ws(
         enable_compensation,
     );
     if let Some(g_slice) = gray_160_slice {
-        let _ = motion.update_gray_160x120_slice(g_slice, work_w, work_h, &disps, Some(dt_inv), Some(&vecs));
+        let _ = motion.update_gray_160x120_slice(
+            g_slice,
+            work_w,
+            work_h,
+            &disps,
+            Some(dt_inv),
+            Some(&vecs),
+        );
     } else if let Some(g) = gray_160_opt {
         let _ = motion.update_gray_160x120(g, work_w, work_h, &disps, Some(dt_inv), Some(&vecs));
     } else if let Some(bgr) = host_bgr_opt {
@@ -403,7 +410,10 @@ impl VisionPipeline {
             .spawn(move || run_pipeline_loop(st_guard, cmd_rx, encoder))
             .map_err(|e| {
                 state.pipeline_exited.store(true, Ordering::Release);
-                *state.pipeline_error.lock().unwrap_or_else(|l| l.into_inner()) =
+                *state
+                    .pipeline_error
+                    .lock()
+                    .unwrap_or_else(|l| l.into_inner()) =
                     Some(format!("Failed to spawn VisionPipeline thread: {e}"));
                 anyhow::anyhow!("Failed to spawn VisionPipeline thread: {e}")
             })?;
@@ -523,13 +533,13 @@ fn flush_frozen_queue_inner(
                         // Only possible if shutting_down became true while manual is still pending.
                         if state.shutting_down.load(Ordering::Acquire) {
                             let rem: Vec<FrozenExit> = frozen_queue.drain(idx..).collect();
-                            for item in rem {
-                                state.record_unresolved_shutdown_exit(
-                                    &item,
-                                    "shutdown occurred while competing manual inspection was pending",
-                                );
-                            }
-                            anyhow::bail!("Shutdown occurred while competing manual inspection was pending");
+                            let _ = state.record_unresolved_shutdown_exits_batch(
+                                &rem,
+                                "shutdown occurred while competing manual inspection was pending",
+                            );
+                            anyhow::bail!(
+                                "Shutdown occurred while competing manual inspection was pending"
+                            );
                         }
                     }
                 }
@@ -537,11 +547,16 @@ fn flush_frozen_queue_inner(
             Err(err) => {
                 if state.shutting_down.load(Ordering::Acquire) {
                     let mut last_err = err.to_string();
-                    for _ in 0..5 {
+                    let mut attempts = 0usize;
+                    while attempts < 2
+                        && state.remaining_sql_shutdown_budget() >= Duration::from_millis(250)
+                    {
+                        attempts += 1;
                         let _ = state.flush_staging_to_outbox();
                         let _ = state.drain_one();
                         match state.stage_frozen_exit(&frozen_queue[idx]) {
-                            Ok(AdmissionOutcome::Admitted(_)) | Ok(AdmissionOutcome::DuplicateTrack) => {
+                            Ok(AdmissionOutcome::Admitted(_))
+                            | Ok(AdmissionOutcome::DuplicateTrack) => {
                                 frozen_queue.remove(idx);
                                 reg.mark_logged(Some(tid));
                                 last_err.clear();
@@ -565,13 +580,22 @@ fn flush_frozen_queue_inner(
                             }
                             Err(retry_err) => {
                                 last_err = retry_err.to_string();
-                                thread::sleep(Duration::from_millis(100));
+                                if state.remaining_sql_shutdown_budget()
+                                    >= Duration::from_millis(400)
+                                {
+                                    thread::sleep(Duration::from_millis(50));
+                                }
                             }
                         }
                     }
                     if !last_err.is_empty() {
-                        for rem in frozen_queue.drain(idx..) {
-                            state.record_unresolved_shutdown_exit(&rem, &last_err);
+                        let rem: Vec<FrozenExit> = frozen_queue.drain(idx..).collect();
+                        if let Err(fb_err) =
+                            state.record_unresolved_shutdown_exits_batch(&rem, &last_err)
+                        {
+                            last_err = format!(
+                                "{last_err}; emergency fallback write also failed: {fb_err:#}"
+                            );
                         }
                         anyhow::bail!(
                             "Journal admission failed across bounded shutdown retries: {last_err}"
@@ -594,16 +618,11 @@ impl Drop for PipelineExitGuard {
     fn drop(&mut self) {
         if !self.state.shutting_down.load(Ordering::Acquire) {
             self.state.pipeline_exited.store(true, Ordering::Release);
-            let mut err = self
-                .state
-                .pipeline_error
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            if err.is_none() {
-                *err = Some("VisionPipeline loop terminated unexpectedly".to_string());
-            }
+            // Keep this signal for late subscribers during startup.
+            self.state.shutdown_tx.send_replace(true);
         }
         self.state.notify_pipeline_exited();
+        self.state.wake_persistence_worker();
     }
 }
 
@@ -630,11 +649,7 @@ pub fn resolve_upload_file(upload_dir: &Path, raw_name: &str) -> Option<PathBuf>
         return None;
     }
     let rel = Path::new(raw_name);
-    if rel
-        .components()
-        .any(|c| !matches!(c, Component::Normal(_)))
-        || !is_allowed_video_ext(rel)
-    {
+    if rel.components().any(|c| !matches!(c, Component::Normal(_))) || !is_allowed_video_ext(rel) {
         return None;
     }
     let root = std::fs::canonicalize(upload_dir).ok()?;
@@ -650,6 +665,7 @@ fn open_source(
     upload_dir: &Path,
     max_fps: Option<f64>,
     video_max_loops: Option<u64>,
+    prefer_nvdec: bool,
 ) -> Result<(ActiveSource, String, String, String), String> {
     let trimmed = source_id.trim();
     let lower = trimmed.to_ascii_lowercase();
@@ -703,7 +719,7 @@ fn open_source(
             VideoFileConfig {
                 paced: true,
                 max_loops: video_max_loops,
-                prefer_nvdec: true,
+                prefer_nvdec,
             },
         )
         .map_err(|e| format!("Video file reader failed to start: {e:#}"))?;
@@ -768,7 +784,10 @@ fn run_pipeline_loop(
                     rt.current_frame.decode_mode = "ERROR".to_string();
                     rt.current_frame.has_crate = false;
                 }
-                *state.pipeline_error.lock().unwrap_or_else(|l| l.into_inner()) = Some(msg);
+                *state
+                    .pipeline_error
+                    .lock()
+                    .unwrap_or_else(|l| l.into_inner()) = Some(msg);
                 // Bounded retry (up to cfg.infer_init_max_retries attempts spaced by cfg.infer_init_retry_delay)
                 // while keeping /livez=200 & /healthz=503 until exhausted.
                 let mut recovered: Option<InferenceEngine> = None;
@@ -789,7 +808,8 @@ fn run_pipeline_loop(
                         match InferenceEngine::new(&build_engine_config(&state)) {
                             Ok(eng) => {
                                 {
-                                    let mut rt = state.runtime.lock().unwrap_or_else(|l| l.into_inner());
+                                    let mut rt =
+                                        state.runtime.lock().unwrap_or_else(|l| l.into_inner());
                                     rt.model_mode = eng.provider.display_label().to_string();
                                     rt.inference_provider = format!("{:?}", eng.provider);
                                     rt.gpu_pipeline = if eng.has_batched_tta() {
@@ -798,7 +818,10 @@ fn run_pipeline_loop(
                                         "cuda_nv12_zero_copy".to_string()
                                     };
                                 }
-                                *state.pipeline_error.lock().unwrap_or_else(|l| l.into_inner()) = None;
+                                *state
+                                    .pipeline_error
+                                    .lock()
+                                    .unwrap_or_else(|l| l.into_inner()) = None;
                                 recovered = Some(eng);
                                 break;
                             }
@@ -808,7 +831,10 @@ fn run_pipeline_loop(
                                     state.cfg.infer_init_max_retries
                                 );
                                 record_gst_diagnostic(&rmsg);
-                                *state.pipeline_error.lock().unwrap_or_else(|l| l.into_inner()) = Some(rmsg);
+                                *state
+                                    .pipeline_error
+                                    .lock()
+                                    .unwrap_or_else(|l| l.into_inner()) = Some(rmsg);
                                 if init_retries >= state.cfg.infer_init_max_retries {
                                     state.fatal_inference_exit.store(true, Ordering::Release);
                                     state.request_shutdown();
@@ -832,12 +858,16 @@ fn run_pipeline_loop(
                             break;
                         }
                         PipelineCmd::SwitchSource { reply, .. } => {
-                            let _ = reply.send(Err("Inference engine failed to initialize".to_string()));
+                            let _ = reply
+                                .send(Err("Inference engine failed to initialize".to_string()));
                         }
                         _ => {}
                     }
                 }
-                if shutdown_requested || state.shutting_down.load(Ordering::Acquire) || recovered.is_none() {
+                if shutdown_requested
+                    || state.shutting_down.load(Ordering::Acquire)
+                    || recovered.is_none()
+                {
                     encoder.stop();
                     return;
                 }
@@ -851,20 +881,24 @@ fn run_pipeline_loop(
     let hud = HudRenderer::new();
     let color = Nv12ColorSpec::default();
 
-    let (mut active, init_id, init_label, mut pipe_status) =
-        match open_source(
-            &state.cfg.initial_camera_source,
-            &state.cfg.upload_dir,
-            state.cfg.max_fps,
-            state.cfg.video_max_loops,
-        ) {
-            Ok(v) => v,
-            Err(e) => {
-                record_gst_diagnostic(format!("Initial source open failed: {e}"));
-                (ActiveSource::Unavailable, mask_rtsp_url(&state.cfg.initial_camera_source),
-                 "Source unavailable".into(), "ERROR".into())
-            }
-        };
+    let (mut active, init_id, init_label, mut pipe_status) = match open_source(
+        &state.cfg.initial_camera_source,
+        &state.cfg.upload_dir,
+        state.cfg.max_fps,
+        state.cfg.video_max_loops,
+        !state.cfg.no_infer,
+    ) {
+        Ok(v) => v,
+        Err(e) => {
+            record_gst_diagnostic(format!("Initial source open failed: {e}"));
+            (
+                ActiveSource::Unavailable,
+                mask_rtsp_url(&state.cfg.initial_camera_source),
+                "Source unavailable".into(),
+                "ERROR".into(),
+            )
+        }
+    };
     let init_eligible = active.is_production_eligible();
     {
         let mut rt = state.runtime.lock().unwrap_or_else(|e| e.into_inner());
@@ -873,7 +907,8 @@ fn run_pipeline_loop(
         rt.source_logging_eligible = init_eligible;
         rt.source_state = source_state_for_opened(&active, &pipe_status);
         rt.current_frame.pipeline_status = pipe_status.clone();
-        rt.current_frame.logging_eligible = init_eligible || state.effective_allow_replay_persistence();
+        rt.current_frame.logging_eligible =
+            init_eligible || state.effective_allow_replay_persistence();
     }
 
     let mut last_fid = 0u64;
@@ -900,6 +935,7 @@ fn run_pipeline_loop(
     let mut tracker_epoch = state.shift_epoch.load(Ordering::Acquire);
     let mut tracker_unlock_epoch = state.unlock_tolerance_epoch.load(Ordering::Acquire);
     let mut tracker_marks_seq = state.committed_marks_seq();
+    let mut next_frame = Instant::now();
     let mut frozen_pending: Vec<FrozenExit> = Vec::new();
     let mut bgr_pool = BgrBufferPool::new(BGR_BUFFER_POOL_CAP);
     let mut last_stream_frame: Option<Arc<BgrImage>> = None;
@@ -960,6 +996,7 @@ fn run_pipeline_loop(
                         &state.cfg.upload_dir,
                         state.cfg.max_fps,
                         state.cfg.video_max_loops,
+                        !state.cfg.no_infer,
                     ) {
                         Ok((mut new_src, new_id, new_label, new_status)) => {
                             if state.is_switch_stale_or_cancelled(generation, expires_at) {
@@ -997,10 +1034,9 @@ fn run_pipeline_loop(
                             reg.reset();
                             motion = ConveyorMotionDetector::new(1.2, 10);
                             let prev_annotated = {
-                                let mut rt = state.runtime.lock().unwrap_or_else(|e| e.into_inner());
-                                rt.source_session_id = rt.source_session_id.saturating_add(1);
-                                source_session_id = rt.source_session_id;
-                                state.jpeg_hub.set_active_session(source_session_id);
+                                let mut rt =
+                                    state.runtime.lock().unwrap_or_else(|e| e.into_inner());
+                                source_session_id = state.advance_session(&mut rt);
                                 rt.source_generation = generation;
                                 rt.source_state = source_state_for_opened(&active, &pipe_status);
                                 rt.source_logging_eligible = new_eligible;
@@ -1026,12 +1062,20 @@ fn run_pipeline_loop(
                                 bgr_pool.recycle_arc(prev);
                             }
                             state.clear_switch_token(generation);
-                            state.add_alert(format!("Switched camera source: {}", mask_rtsp_url(&new_label)), "info", None);
+                            state.add_alert(
+                                format!("Switched camera source: {}", mask_rtsp_url(&new_label)),
+                                "info",
+                                None,
+                            );
                             let _ = reply.send(Ok(format!("Switched to {new_label}")));
                         }
                         Err(err) => {
                             state.clear_switch_token(generation);
-                            state.add_alert("Failed to switch camera source".to_string(), "warn", None);
+                            state.add_alert(
+                                "Failed to switch camera source".to_string(),
+                                "warn",
+                                None,
+                            );
                             let _ = reply.send(Err(err));
                         }
                     }
@@ -1048,7 +1092,14 @@ fn run_pipeline_loop(
             reg.reset();
             frozen_pending.clear();
             motion = ConveyorMotionDetector::new(1.2, 10);
-            source_session_id = state.runtime.lock().unwrap_or_else(|e| e.into_inner()).source_session_id;
+            source_session_id = state
+                .runtime
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .source_session_id;
+            if let Some(prev) = last_stream_frame.take() {
+                bgr_pool.recycle_arc(prev);
+            }
             tracker_epoch = frame_shift_epoch;
         }
         let frame_unlock_epoch = state.unlock_tolerance_epoch.load(Ordering::Acquire);
@@ -1067,6 +1118,16 @@ fn run_pipeline_loop(
             )
         };
 
+        if !matches!(active, ActiveSource::Sim(_))
+            && let Some(rate) = state.cfg.max_fps.filter(|v| v.is_finite() && *v > 0.0)
+        {
+            let now = Instant::now();
+            if now < next_frame {
+                thread::sleep((next_frame - now).min(Duration::from_millis(10)));
+                continue;
+            }
+            next_frame = now + Duration::from_secs_f64(1.0 / rate.clamp(0.1, 1000.0));
+        }
         let t_frame_start = Instant::now();
         let mut captured_at = None;
         let (maybe_payload, cur_decode_mode, rtsp_rec, loop_reset, cap_fid) = match &mut active {
@@ -1096,7 +1157,13 @@ fn run_pipeline_loop(
                     last_reconnect_epoch = f.reconnect_epoch;
                     last_fid = f.frame_id;
                     pipe_status = "LIVE".to_string();
-                    (Some(f.payload), tel.decode_mode, tel.reconnect_count, rec_reset, f.frame_id)
+                    (
+                        Some(f.payload),
+                        tel.decode_mode,
+                        tel.reconnect_count,
+                        rec_reset,
+                        f.frame_id,
+                    )
                 } else {
                     pipe_status = if last_fid > 0 {
                         "STALE".to_string()
@@ -1129,7 +1196,13 @@ fn run_pipeline_loop(
                     last_reconnect_epoch = f.reconnect_epoch;
                     last_fid = f.frame_id;
                     pipe_status = "LIVE".to_string();
-                    (Some(f.payload), "V4L2".to_string(), 0u64, rec_reset, f.frame_id)
+                    (
+                        Some(f.payload),
+                        "V4L2".to_string(),
+                        0u64,
+                        rec_reset,
+                        f.frame_id,
+                    )
                 } else {
                     pipe_status = if last_fid > 0 {
                         "STALE".to_string()
@@ -1152,14 +1225,16 @@ fn run_pipeline_loop(
             }
             let prev_annotated = {
                 let mut rt = state.runtime.lock().unwrap_or_else(|e| e.into_inner());
-                rt.current_frame.pipeline_status = if stalled && matches!(pipe_status.as_str(), "LIVE" | "REPLAY") {
-                    "STALE".to_string()
-                } else {
-                    pipe_status.clone()
-                };
+                rt.current_frame.pipeline_status =
+                    if stalled && matches!(pipe_status.as_str(), "LIVE" | "REPLAY") {
+                        "STALE".to_string()
+                    } else {
+                        pipe_status.clone()
+                    };
                 rt.current_frame.decode_mode = cur_decode_mode;
                 rt.current_frame.is_stalled = stalled;
-                rt.current_frame.frame_age_ms = py_round(last_ok_frame.elapsed().as_secs_f64() * 1000.0, 1);
+                rt.current_frame.frame_age_ms =
+                    py_round(last_ok_frame.elapsed().as_secs_f64() * 1000.0, 1);
                 rt.rtsp_reconnect_count = rtsp_rec;
                 if stalled || pipe_status == "STANDBY" {
                     let prev = rt.annotated_frame.take();
@@ -1215,12 +1290,20 @@ fn run_pipeline_loop(
             if dt > 0.001 && captured_at > prev_t {
                 let df = cap_fid.saturating_sub(prev_fid).max(1) as f64;
                 let f = (df / dt).clamp(0.1, 240.0);
-                cap_fps_ema = if cap_fps_ema <= 0.0 { f } else { cap_fps_ema * 0.8 + f * 0.2 };
+                cap_fps_ema = if cap_fps_ema <= 0.0 {
+                    f
+                } else {
+                    cap_fps_ema * 0.8 + f * 0.2
+                };
             } else if let Some(prev) = last_cap_at {
                 let cdt = now.duration_since(prev).as_secs_f64();
                 if cdt > 0.0 {
                     let f = (1.0 / cdt).clamp(0.1, 240.0);
-                    cap_fps_ema = if cap_fps_ema <= 0.0 { f } else { cap_fps_ema * 0.8 + f * 0.2 };
+                    cap_fps_ema = if cap_fps_ema <= 0.0 {
+                        f
+                    } else {
+                        cap_fps_ema * 0.8 + f * 0.2
+                    };
                 }
             }
         }
@@ -1232,8 +1315,7 @@ fn run_pipeline_loop(
             let prev_annotated = if matches!(active, ActiveSource::File { .. }) {
                 reg.reset();
                 let mut rt = state.runtime.lock().unwrap_or_else(|e| e.into_inner());
-                rt.source_session_id = rt.source_session_id.saturating_add(1);
-                source_session_id = rt.source_session_id;
+                source_session_id = state.advance_session(&mut rt);
                 rt.active_track_id = None;
                 rt.active_track_logged = false;
                 rt.annotated_frame.take()
@@ -1384,7 +1466,9 @@ fn run_pipeline_loop(
                                             dets = p2;
                                         }
                                         Err(e) => {
-                                            record_gst_diagnostic(format!("Pass-2 NV12 error: {e:#}"));
+                                            record_gst_diagnostic(format!(
+                                                "Pass-2 NV12 error: {e:#}"
+                                            ));
                                             valid = false;
                                         }
                                     }
@@ -1400,7 +1484,8 @@ fn run_pipeline_loop(
                                 }
                                 let needed = mww.saturating_mul(mwh).saturating_mul(3);
                                 let mut buf = bgr_pool.checkout(needed);
-                                let bgr_res = match eng.take_nv12_work_bgr_into(mww, mwh, &mut buf) {
+                                let bgr_res = match eng.take_nv12_work_bgr_into(mww, mwh, &mut buf)
+                                {
                                     Ok(true) => Ok(BgrImage {
                                         width: mww,
                                         height: mwh,
@@ -1440,7 +1525,9 @@ fn run_pipeline_loop(
                                 match bgr_res {
                                     Ok(bgr) => host_bgr_opt = Some(bgr),
                                     Err(e) => {
-                                        record_gst_diagnostic(format!("NV12 BGR extraction failed: {e:#}"));
+                                        record_gst_diagnostic(format!(
+                                            "NV12 BGR extraction failed: {e:#}"
+                                        ));
                                         valid &= dets.is_empty();
                                     }
                                 }
@@ -1561,15 +1648,20 @@ fn run_pipeline_loop(
                             rt.model_mode = new_eng.provider.display_label().to_string();
                             rt.inference_provider = format!("{:?}", new_eng.provider);
                         }
-                        *state.pipeline_error.lock().unwrap_or_else(|l| l.into_inner()) = None;
+                        *state
+                            .pipeline_error
+                            .lock()
+                            .unwrap_or_else(|l| l.into_inner()) = None;
                         engine = Some(new_eng);
                         state.add_alert("Inference engine recovered".to_string(), "info", None);
                     }
                     Err(e) => {
                         let msg = format!("Inference reinit failed: {e:#}");
                         record_gst_diagnostic(&msg);
-                        *state.pipeline_error.lock().unwrap_or_else(|l| l.into_inner()) =
-                            Some(msg);
+                        *state
+                            .pipeline_error
+                            .lock()
+                            .unwrap_or_else(|l| l.into_inner()) = Some(msg);
                         let d2 = infer_recovery.record_reinit_failure();
                         {
                             let mut rt = state.runtime.lock().unwrap_or_else(|l| l.into_inner());
@@ -1596,7 +1688,11 @@ fn run_pipeline_loop(
         last_work_h = work_h;
 
         let t_track = Instant::now();
-        let dt_inv = if cap_fps_ema > 1.0 { 1.0 / cap_fps_ema } else { 1.0 / 25.0 };
+        let dt_inv = if cap_fps_ema > 1.0 {
+            1.0 / cap_fps_ema
+        } else {
+            1.0 / 25.0
+        };
         let cfg_axis = state.cfg.conveyor_axis.as_str();
         let axis_hint = if cfg_axis == "horizontal" || cfg_axis == "vertical" {
             cfg_axis
@@ -1728,12 +1824,16 @@ fn run_pipeline_loop(
 
         // Never advance the tracker or reset it while an accepted exit is
         // still only in memory. A full journal degrades readiness immediately.
-        let logging_allowed = active.is_production_eligible() || state.effective_allow_replay_persistence();
+        let logging_allowed =
+            active.is_production_eligible() || state.effective_allow_replay_persistence();
         let belt_dir = state.cfg.belt_direction.as_str();
         if auto_log && logging_allowed {
             let new_exits = reg.collect_exited_crates(work_w, work_h, belt_dir, 6);
             for ex in new_exits {
-                if !frozen_pending.iter().any(|f| f.exit.track_id == ex.track_id && f.session_id == source_session_id) {
+                if !frozen_pending
+                    .iter()
+                    .any(|f| f.exit.track_id == ex.track_id && f.session_id == source_session_id)
+                {
                     if ex.snapshot_frame.is_none()
                         && shared_clean_frame.is_none()
                         && let Some(ref frame) = host_bgr_opt
@@ -1749,7 +1849,8 @@ fn run_pipeline_loop(
                     ));
                 }
             }
-            while let Err(e) = flush_frozen_queue_inner(&state, &mut reg, &mut frozen_pending, false)
+            while let Err(e) =
+                flush_frozen_queue_inner(&state, &mut reg, &mut frozen_pending, false)
             {
                 if state.shutting_down.load(Ordering::Acquire) {
                     eprintln!("Shutdown exited with unresolved inspections: {e:#}");
@@ -1795,7 +1896,12 @@ fn run_pipeline_loop(
                                     &c.regulation_note,
                                     c.is_scanning,
                                 );
-                                (ev.dominant_name, ev.verified_packets, ev.verdict, ev.color_bgr)
+                                (
+                                    ev.dominant_name,
+                                    ev.verified_packets,
+                                    ev.verdict,
+                                    ev.color_bgr,
+                                )
                             };
                         CrateOverlayItem {
                             bbox: c.bbox,
@@ -1873,7 +1979,11 @@ fn run_pipeline_loop(
             let dt = inf_now.duration_since(prev).as_secs_f64();
             if dt > 0.0 {
                 let f = 1.0 / dt;
-                inf_fps_ema = if inf_fps_ema <= 0.0 { f } else { inf_fps_ema * 0.8 + f * 0.2 };
+                inf_fps_ema = if inf_fps_ema <= 0.0 {
+                    f
+                } else {
+                    inf_fps_ema * 0.8 + f * 0.2
+                };
             }
         }
         last_inf_at = Some(inf_now);
@@ -1900,14 +2010,16 @@ fn run_pipeline_loop(
                 continue;
             }
             rt.source_state = "ready".to_string();
-            if !loop_reset && matches!(active, ActiveSource::Rtsp(_) | ActiveSource::Webcam(_))
+            if !loop_reset
+                && matches!(active, ActiveSource::Rtsp(_) | ActiveSource::Webcam(_))
                 && let Some(prev) = rt.source_frame_id
             {
                 rt.skipped_live_frames += cap_fid.saturating_sub(prev.saturating_add(1));
             }
             rt.captured_at = Some(captured_at);
             let active_logged = active_logged_in_reg
-                || active_tid.is_some_and(|tid| rt.logged_tracks.contains(&(source_session_id, tid)));
+                || active_tid
+                    .is_some_and(|tid| rt.logged_tracks.contains(&(source_session_id, tid)));
             rt.source_frame_id = Some(cap_fid);
             rt.rtsp_reconnect_count = rtsp_rec;
             rt.active_track_id = active_tid;
@@ -1919,8 +2031,13 @@ fn run_pipeline_loop(
             st.inspection_ready = logging_allowed
                 && active_idx.is_some_and(|i| {
                     let c = &crates[i];
-                    !c.is_scanning && c.in_center_gate && !active_logged
-                        && reg.tracks.get(&c.track_id).is_some_and(|tr| tr.locked_result.is_some())
+                    !c.is_scanning
+                        && c.in_center_gate
+                        && !active_logged
+                        && reg
+                            .tracks
+                            .get(&c.track_id)
+                            .is_some_and(|tr| tr.locked_result.is_some())
                 });
             st.active_track_id = active_tid;
             st.active_is_logged = active_logged;
@@ -2181,7 +2298,11 @@ mod tests {
         assert_eq!(pool.len(), 1);
 
         let reused = pool.checkout(FRAME_BYTES);
-        assert_eq!(reused.as_ptr(), ptr, "steady-state checkout must reuse pooled buffer");
+        assert_eq!(
+            reused.as_ptr(),
+            ptr,
+            "steady-state checkout must reuse pooled buffer"
+        );
         assert_eq!(reused.capacity(), cap);
         assert!(reused.is_empty(), "checked-out buffer must be cleared");
         pool.recycle_vec(reused);
@@ -2195,10 +2316,18 @@ mod tests {
         });
         let held_clone = Arc::clone(&held);
         pool.recycle_arc(held);
-        assert_eq!(pool.len(), 0, "shared Arc must not be reclaimed while still referenced");
+        assert_eq!(
+            pool.len(),
+            0,
+            "shared Arc must not be reclaimed while still referenced"
+        );
 
         let fresh = pool.checkout(FRAME_BYTES);
-        assert_ne!(fresh.as_ptr(), ptr, "must allocate fresh buffer when pool is empty");
+        assert_ne!(
+            fresh.as_ptr(),
+            ptr,
+            "must allocate fresh buffer when pool is empty"
+        );
         assert!(fresh.capacity() >= FRAME_BYTES);
         pool.recycle_vec(fresh);
         drop(held_clone);

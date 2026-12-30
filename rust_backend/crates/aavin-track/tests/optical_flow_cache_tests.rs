@@ -194,7 +194,10 @@ fn dimension_change_resets_cached_pyramid_cleanly() {
         let got_state = cached.update_gray_160x120(gray.clone(), w, h, &[], dt, None);
         let exp_state = reference.update_gray_160x120(gray, w, h, &[], dt);
 
-        assert_eq!(got_state, exp_state, "step {step}: state mismatch after dim change");
+        assert_eq!(
+            got_state, exp_state,
+            "step {step}: state mismatch after dim change"
+        );
         assert!(
             (cached.current_speed_px - reference.current_speed_px).abs() < 1e-9,
             "step {step}: speed mismatch after dim change"
@@ -225,7 +228,9 @@ fn bench_100_synthetic_textured_frames() {
     let dt = Some(1.0 / 25.0);
 
     // 1. update_gray_160x120 across 100 textured fallback frames
-    let gray_frames: Vec<Vec<u8>> = (0..105).map(|i| make_textured_gray_160x120(i * 2, 0)).collect();
+    let gray_frames: Vec<Vec<u8>> = (0..105)
+        .map(|i| make_textured_gray_160x120(i * 2, 0))
+        .collect();
     let mut det_gray = ConveyorMotionDetector::new(1.2, 10);
     for g in gray_frames.iter().take(5) {
         black_box(det_gray.update_gray_160x120(g.clone(), 1280, 720, &[], dt, None));
@@ -238,7 +243,9 @@ fn bench_100_synthetic_textured_frames() {
     let gray_ms_per_frame = t0.elapsed().as_secs_f64() * 1000.0 / 100.0;
 
     // 2. ConveyorMotionDetector::update on 1280x720 BGR across 100 textured fallback frames
-    let bgr_frames: Vec<BgrImage> = (0..105).map(|i| make_textured_bgr(1280, 720, i * 6)).collect();
+    let bgr_frames: Vec<BgrImage> = (0..105)
+        .map(|i| make_textured_bgr(1280, 720, i * 6))
+        .collect();
     let mut det_bgr = ConveyorMotionDetector::new(1.2, 10);
     for f in bgr_frames.iter().take(5) {
         black_box(det_bgr.update(f, &[], dt, None));
@@ -250,7 +257,9 @@ fn bench_100_synthetic_textured_frames() {
     let bgr_ms_per_frame = t1.elapsed().as_secs_f64() * 1000.0 / 100.0;
 
     println!("update_gray_160x120: {gray_ms_per_frame:.3} ms/frame (target < 6.0 ms)");
-    println!("ConveyorMotionDetector::update (1280x720 BGR): {bgr_ms_per_frame:.3} ms/frame (target < 7.0 ms)");
+    println!(
+        "ConveyorMotionDetector::update (1280x720 BGR): {bgr_ms_per_frame:.3} ms/frame (target < 7.0 ms)"
+    );
 
     assert!(
         gray_ms_per_frame < 6.0,

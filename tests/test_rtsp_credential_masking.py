@@ -208,6 +208,71 @@ print("OK")
         )
         self.assertEqual(res.returncode, 0, f"STDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}")
 
+    def test_scripts_aavin_inspector_run_inspection_masks_open_failure_and_releases(self):
+        marker = "aavin_fail_open_secret_44c2"
+        scripts_dir = PROJECT_ROOT / "scripts"
+        script = f"""
+import argparse, io, sys, tempfile, types
+from contextlib import redirect_stdout
+from pathlib import Path
+
+for mod_name in ("cv2", "onnxruntime"):
+    m = types.ModuleType(mod_name)
+    if mod_name == "cv2":
+        m.VideoCapture = lambda *a, **k: _ClosedCap()
+        m.destroyAllWindows = lambda: None
+    sys.modules[mod_name] = m
+pil_mod = types.ModuleType("PIL")
+pil_mod.Image = object
+sys.modules["PIL"] = pil_mod
+sys.modules["numpy"] = types.ModuleType("numpy")
+
+released = []
+class _ClosedCap:
+    def isOpened(self):
+        return False
+    def release(self):
+        released.append("released")
+
+sys.path.insert(0, {str(scripts_dir)!r})
+import cctv_stream
+cctv_stream.GstRTSPReader = lambda url: _ClosedCap()
+
+import aavin_inspector
+aavin_inspector.AavinPacketDetector = lambda *a, **k: object()
+
+with tempfile.TemporaryDirectory() as tmp:
+    for scheme in ("rtsp", "rtsps", "http", "https"):
+        released.clear()
+        buf = io.StringIO()
+        args = argparse.Namespace(
+            model=Path(tmp) / "m.onnx",
+            source=f"{{scheme}}://op:{marker}@10.20.30.40:554/ch0?tok={marker}#frag",
+            output_dir=Path(tmp) / scheme,
+            conf=0.4,
+        )
+        with redirect_stdout(buf):
+            aavin_inspector.run_inspection(args)
+        out = buf.getvalue()
+        assert {marker!r} not in out, f"Leaked marker in {{scheme}} error: {{out}}"
+        assert "op:****@10.20.30.40:554/ch0" in out, f"Missing masked URL in {{scheme}}: {{out}}"
+        assert released == ["released"], f"Expected cap.release() on failed {{scheme}} open"
+
+    assert "****@" in aavin_inspector.format_camera_source_for_display(f"HTTPS://user:{marker}@cam/live?a=1")
+    cctv_stream.record_gst_diagnostic(f"http://user:{marker}@cam/live?k=v")
+    diag = cctv_stream.get_gst_diagnostics()[-1]
+    assert {marker!r} not in diag and "user:****@cam/live" in diag, diag
+print("OK")
+"""
+        res = subprocess.run(
+            [sys.executable, "-I", "-c", script],
+            cwd=str(scripts_dir),
+            capture_output=True,
+            text=True,
+            timeout=20,
+        )
+        self.assertEqual(res.returncode, 0, f"STDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}")
+
 
 if __name__ == "__main__":
     unittest.main()

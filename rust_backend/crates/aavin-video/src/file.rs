@@ -138,7 +138,11 @@ pub fn probe_codec_and_fps_with_bin_timeout(
     } else {
         fps_str.parse().unwrap_or(25.0)
     };
-    let clamped = if fps > 1.0 { fps.clamp(10.0, 60.0) } else { 25.0 };
+    let clamped = if fps > 1.0 {
+        fps.clamp(10.0, 60.0)
+    } else {
+        25.0
+    };
     (codec, clamped)
 }
 
@@ -226,7 +230,7 @@ fn build_file_pipeline_desc(path: &Path, codec: &str, use_nvdec: bool) -> (Strin
     (
         String::from(
             "filesrc name=input ! decodebin ! videoconvert ! \
-             video/x-raw,format=BGR ! appsink name=sink sync=false max-buffers=4 drop=false"
+             video/x-raw,format=BGR ! appsink name=sink sync=false max-buffers=4 drop=false",
         ),
         false,
     )
@@ -375,7 +379,10 @@ impl VideoFileReader {
     }
 
     pub fn decode_mode(&self) -> String {
-        self.decode_mode.lock().unwrap_or_else(|e| e.into_inner()).clone()
+        self.decode_mode
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     pub fn loop_epoch(&self) -> u64 {
@@ -432,7 +439,9 @@ fn run_one_file_pass(
         .with_context(|| format!("parse file pipeline: {desc}"))?
         .downcast::<gst::Pipeline>()
         .map_err(|_| anyhow::anyhow!("not a pipeline"))?;
-    pipeline.by_name("input").context("missing file source")?
+    pipeline
+        .by_name("input")
+        .context("missing file source")?
         .set_property("location", path.to_str().context("invalid filename")?);
     let appsink = pipeline
         .by_name("sink")
@@ -469,9 +478,14 @@ fn run_one_file_pass(
             if appsink.is_eos() {
                 // Drain the sink before seeking. Reuse the decoder and its surface pool.
                 let next = loop_epoch.load(Ordering::Acquire) + 1;
-                if produced == 0 || max_loops.is_some_and(|limit| next >= limit)
-                    || pipeline.seek_simple(gst::SeekFlags::FLUSH | gst::SeekFlags::ACCURATE,
-                                            gst::ClockTime::ZERO).is_err()
+                if produced == 0
+                    || max_loops.is_some_and(|limit| next >= limit)
+                    || pipeline
+                        .seek_simple(
+                            gst::SeekFlags::FLUSH | gst::SeekFlags::ACCURATE,
+                            gst::ClockTime::ZERO,
+                        )
+                        .is_err()
                 {
                     break;
                 }
@@ -509,7 +523,8 @@ fn run_one_file_pass(
             let Some((work_w, work_h)) = compute_work_dimensions(w, h) else {
                 continue;
             };
-            let Some(full) = crate::source::unpack_bgr(map.as_slice(), w, h, info.stride()[0]) else {
+            let Some(full) = crate::source::unpack_bgr(map.as_slice(), w, h, info.stride()[0])
+            else {
                 record_gst_diagnostic("Invalid or truncated BGR frame");
                 continue;
             };
@@ -530,7 +545,11 @@ fn run_one_file_pass(
 
         if paced {
             while running.load(Ordering::Acquire) && Instant::now() < next_emit {
-                thread::sleep(next_emit.saturating_duration_since(Instant::now()).min(Duration::from_millis(50)));
+                thread::sleep(
+                    next_emit
+                        .saturating_duration_since(Instant::now())
+                        .min(Duration::from_millis(50)),
+                );
             }
             next_emit = Instant::now().max(next_emit + frame_interval);
         }

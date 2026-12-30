@@ -20,6 +20,11 @@ from typing import Any, Dict, List, Optional, Tuple
 import cv2
 import numpy as np
 
+if __package__:
+    from .aavin_inspector import resolve_crate_capacity
+else:
+    from aavin_inspector import resolve_crate_capacity
+
 
 class ConveyorState(str, Enum):
     MOVING = "MOVING"
@@ -174,7 +179,11 @@ class ConveyorCrateTracker:
         max_disappeared_frames: int = 15,
         iou_threshold: float = 0.35,
         event_sink_path: Optional[Path] = None,
+        strict_mode: bool = False,
+        error_correction: bool = False,
     ):
+        self.strict_mode = strict_mode
+        self.error_correction = error_correction
         self.trigger_line_ratio = trigger_line_ratio
         self.trigger_margin_px = trigger_margin_px
         self.max_disappeared_frames = max_disappeared_frames
@@ -199,7 +208,7 @@ class ConveyorCrateTracker:
         classes: np.ndarray,
     ) -> Dict[str, Any]:
         """Process one video frame with AI detections and update conveyor & crate state."""
-        h, w = frame_bgr.shape[:2]
+        h = frame_bgr.shape[0]
         trigger_y = int(h * self.trigger_line_ratio)
 
         # 1. Separate Crates from Packets
@@ -232,7 +241,7 @@ class ConveyorCrateTracker:
         crate_displacements: List[float] = []
         matched_track_ids = set()
 
-        for c_box, c_score, c_cid in crates_detected:
+        for c_box, _c_score, c_cid in crates_detected:
             cx = (c_box[0] + c_box[2]) / 2.0
             cy = (c_box[1] + c_box[3]) / 2.0
             best_iou = 0.0
@@ -273,25 +282,24 @@ class ConveyorCrateTracker:
                 self.active_tracks[tid] = new_track
                 matched_track_ids.add(tid)
 
-        # 3. Associate Packets to their enclosing Crate
-        for tid, track in self.active_tracks.items():
-            if tid in matched_track_ids:
-                # Find all packets falling inside this crate box (with 5% margin)
+        # One owner per detection. Prefer actual containment to margin-only matches.
+        observations = {tid: Counter() for tid in matched_track_ids}
+        for packet in packets_detected:
+            left, top, right, bottom = packet.xyxy
+            x, y = (left + right) / 2, (top + bottom) / 2
+            choices = []
+            for tid in matched_track_ids:
+                track = self.active_tracks[tid]
                 x1, y1, x2, y2 = track.bbox
-                crate_w = x2 - x1
-                crate_h = y2 - y1
-                margin_x = crate_w * 0.05
-                margin_y = crate_h * 0.05
-
-                frame_counts: Dict[str, int] = Counter()
-                for p in packets_detected:
-                    pxc = (p.xyxy[0] + p.xyxy[2]) / 2.0
-                    pyc = (p.xyxy[1] + p.xyxy[3]) / 2.0
-                    if (x1 - margin_x <= pxc <= x2 + margin_x) and (y1 - margin_y <= pyc <= y2 + margin_y):
-                        frame_counts[p.class_name] += 1
-
-                if frame_counts:
-                    track.packet_observations.append(dict(frame_counts))
+                dx, dy = (x2 - x1) * .05, (y2 - y1) * .05
+                if x1 - dx <= x <= x2 + dx and y1 - dy <= y <= y2 + dy:
+                    inside = x1 <= x <= x2 and y1 <= y <= y2
+                    cx, cy = track.centroid
+                    choices.append((not inside, (cx-x)**2 + (cy-y)**2, tid))
+            if choices:
+                observations[min(choices)[2]][packet.class_name] += 1
+        for tid, counts in observations.items():
+            self.active_tracks[tid].packet_observations.append(dict(counts))
 
         # 4. Conveyor Motion State Estimation
         conveyor_state = self.motion_detector.update(frame_bgr, crate_displacements)
@@ -304,22 +312,27 @@ class ConveyorCrateTracker:
                 track.frames_since_seen += 1
                 if track.frames_since_seen > self.max_disappeared_frames:
                     del self.active_tracks[tid]
-                    continue
+                continue
 
             cy = track.centroid[1]
 
             # Check if crate is in inspection zone
             in_inspection_zone = abs(cy - trigger_y) <= self.trigger_margin_px
 
-            # Consolidate packet counts over observed frames
-            if track.packet_observations:
-                track.verified_packets = self._aggregate_packet_observations(track.packet_observations)
-                track.total_verified_count = sum(track.verified_packets.values())
-                if track.verified_packets:
-                    track.dominant_variant = max(track.verified_packets.items(), key=lambda x: x[1])[0]
-
-            # Determine Crate Quality Verdict
-            exp_count = self.CRATE_RULES.get(track.dominant_variant, 24)
+            optical = self._aggregate_packet_observations(track.packet_observations)
+            dominant = min(optical, key=lambda name: (-optical[name], name), default="Unknown")
+            track.dominant_variant = dominant
+            raw = sum(optical.values())
+            verified, exp_count, compensated, _ = resolve_crate_capacity(
+                dominant, raw, self.strict_mode, self.error_correction
+            )
+            track.total_verified_count = verified
+            track.verified_packets = dict(optical)
+            if compensated:
+                if dominant in ("Purple_Packet_200", "blue_200"):
+                    track.verified_packets = {dominant: verified}
+                else:
+                    track.verified_packets[dominant] += verified - raw
             if track.total_verified_count == exp_count:
                 track.crate_verdict = f"PASSED ({track.total_verified_count}/{exp_count})"
             elif track.total_verified_count < exp_count:
@@ -330,20 +343,17 @@ class ConveyorCrateTracker:
             # TRIGGER GATE LOGIC:
             # Count exactly ONCE when centroid crosses the trigger line while conveyor is MOVING
             if (not track.is_counted) and in_inspection_zone and (conveyor_state == ConveyorState.MOVING):
-                # Lock and record this crate!
-                track.is_counted = True
-                self.lifetime_crates_counted += 1
-                self.lifetime_packets_counted += track.total_verified_count
-
                 # Calculate volume in Liters
                 vol_l = sum(
-                    (0.2 if "200" in name else (1.0 if "1L" in name or name == "Red_Packet" else 0.5)) * cnt
+                    (0.2 if "200" in name else (1.0 if "1L" in name or name in ("Red_Packet", "red_1000") else 0.5)) * cnt
                     for name, cnt in track.verified_packets.items()
                 )
-                self.lifetime_liters_counted += vol_l
 
                 event = {
-                    "crate_number": self.lifetime_crates_counted,
+                    "crate_number": self.lifetime_crates_counted + 1,
+                    "raw_optical_packets": raw,
+                    "optical_breakdown": optical,
+                    "is_compensated": compensated,
                     "track_id": track.track_id,
                     "timestamp": time.strftime("%H:%M:%S"),
                     "verdict": track.crate_verdict,
@@ -353,11 +363,15 @@ class ConveyorCrateTracker:
                     "dominant_variant": track.dominant_variant,
                     "breakdown": track.verified_packets,
                 }
-                self.logged_crate_events.append(event)
                 if self.event_sink_path is not None:
                     self.event_sink_path.parent.mkdir(parents=True, exist_ok=True)
                     with open(self.event_sink_path, "a", encoding="utf-8") as sink_f:
                         sink_f.write(json.dumps(event) + "\n")
+                track.is_counted = True
+                self.lifetime_crates_counted += 1
+                self.lifetime_packets_counted += verified
+                self.lifetime_liters_counted += vol_l
+                self.logged_crate_events.append(event)
                 newly_logged_crates.append(event)
                 print(f"[CONVEYOR GATE] Logged Crate #{self.lifetime_crates_counted}: {track.crate_verdict} | Vol: {vol_l}L")
 
@@ -425,7 +439,7 @@ class ConveyorCrateTracker:
         crates: List[Tuple[np.ndarray, float, int]],
         packets: List[PacketDetection],
     ) -> np.ndarray:
-        h, w = frame.shape[:2]
+        w = frame.shape[1]
 
         # Draw Trigger Gate Line across conveyor
         gate_color = (0, 255, 255) if conveyor_state == ConveyorState.MOVING else (0, 165, 255)
@@ -509,7 +523,7 @@ if __name__ == "__main__":
     prev_crate_count = tracker.lifetime_crates_counted
     prev_packet_count = tracker.lifetime_packets_counted
 
-    for frame_idx in range(15):
+    for _frame_idx in range(15):
         # Crate remains static at y=250
         crate_box = np.array([120, 170, 520, 330], dtype=np.float32)
         all_boxes = np.vstack([crate_box[None, :], packet_boxes])

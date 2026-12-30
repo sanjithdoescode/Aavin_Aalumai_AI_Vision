@@ -740,7 +740,14 @@ fn bug26_same_length_observation_edits_invalidate_consensus_cache() {
         "gold_500",
     );
     for _ in 0..10 {
-        reg.update_and_regulate(std::slice::from_mut(&mut cr), 1280, 720, "horizontal", 0.20, true);
+        reg.update_and_regulate(
+            std::slice::from_mut(&mut cr),
+            1280,
+            720,
+            "horizontal",
+            0.20,
+            true,
+        );
     }
     let tid = *reg.tracks.keys().next().expect("active track");
 
@@ -748,7 +755,8 @@ fn bug26_same_length_observation_edits_invalidate_consensus_cache() {
     {
         let tracked = &reg.tracks[&tid];
         let base_got = reg.compute_pass_consensus(tracked, "gold_500", true);
-        let base_exp = reference_compute_pass_consensus(&reg.motion_axis, tracked, "gold_500", true);
+        let base_exp =
+            reference_compute_pass_consensus(&reg.motion_axis, tracked, "gold_500", true);
         assert_consensus_eq(&base_got, &base_exp, "synced_baseline");
     }
 
@@ -760,9 +768,15 @@ fn bug26_same_length_observation_edits_invalidate_consensus_cache() {
         for mid in 1..len - 1 {
             tracked.roi_observations[mid].raw_count = 18;
             tracked.roi_observations[mid].variant_counts.clear();
-            tracked.roi_observations[mid].variant_counts.insert("gold_500".to_string(), 18);
-            tracked.roi_observations[mid].variant_counts_weighted.clear();
-            tracked.roi_observations[mid].variant_counts_weighted.insert("gold_500".to_string(), 15.0);
+            tracked.roi_observations[mid]
+                .variant_counts
+                .insert("gold_500".to_string(), 18);
+            tracked.roi_observations[mid]
+                .variant_counts_weighted
+                .clear();
+            tracked.roi_observations[mid]
+                .variant_counts_weighted
+                .insert("gold_500".to_string(), 15.0);
         }
     }
     {
@@ -777,9 +791,11 @@ fn bug26_same_length_observation_edits_invalidate_consensus_cache() {
         let tracked = reg.tracks.get_mut(&tid).unwrap();
         for obs in &mut tracked.roi_observations {
             obs.variant_counts.clear();
-            obs.variant_counts.insert("blue_500".to_string(), obs.raw_count);
+            obs.variant_counts
+                .insert("blue_500".to_string(), obs.raw_count);
             obs.variant_counts_weighted.clear();
-            obs.variant_counts_weighted.insert("blue_500".to_string(), 25.0);
+            obs.variant_counts_weighted
+                .insert("blue_500".to_string(), 25.0);
         }
     }
     {
@@ -796,11 +812,23 @@ fn bug26_same_length_observation_edits_invalidate_consensus_cache() {
         [("blue_500".to_string(), 19.0)].into_iter().collect(),
         "blue_500",
     );
-    reg.update_and_regulate(std::slice::from_mut(&mut cr_next), 1280, 720, "horizontal", 0.20, true);
+    reg.update_and_regulate(
+        std::slice::from_mut(&mut cr_next),
+        1280,
+        720,
+        "horizontal",
+        0.20,
+        true,
+    );
     let tracked = &reg.tracks[&tid];
     let got_after_push = reg.compute_pass_consensus(tracked, "gold_500", true);
-    let exp_after_push = reference_compute_pass_consensus(&reg.motion_axis, tracked, "gold_500", true);
-    assert_consensus_eq(&got_after_push, &exp_after_push, "push_after_same_length_edit");
+    let exp_after_push =
+        reference_compute_pass_consensus(&reg.motion_axis, tracked, "gold_500", true);
+    assert_consensus_eq(
+        &got_after_push,
+        &exp_after_push,
+        "push_after_same_length_edit",
+    );
 }
 
 fn run_multi_crate_benchmark(n_crates: usize, n_frames: usize) -> std::time::Duration {

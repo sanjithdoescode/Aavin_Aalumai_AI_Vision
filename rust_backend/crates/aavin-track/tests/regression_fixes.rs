@@ -65,7 +65,17 @@ fn oversized_or_stationary_wide_crate_cannot_poison_ref_size_and_deadlock_roi() 
         let (rw, rh) = reg.get_reference_crate_size();
         let pred = reg.get_predicted_crate_centers();
         let mut crates = segment_crates_and_packets(
-            &b, &s, &c, img_w, img_h, 56, "horizontal", rw, rh, None, Some(&pred),
+            &b,
+            &s,
+            &c,
+            img_w,
+            img_h,
+            56,
+            "horizontal",
+            rw,
+            rh,
+            None,
+            Some(&pred),
         );
         reg.update_and_regulate(&mut crates, img_w, img_h, "horizontal", 0.20, true);
     }
@@ -78,7 +88,17 @@ fn oversized_or_stationary_wide_crate_cannot_poison_ref_size_and_deadlock_roi() 
         let (rw, rh) = reg.get_reference_crate_size();
         let pred = reg.get_predicted_crate_centers();
         let mut crates = segment_crates_and_packets(
-            &b, &s, &c, img_w, img_h, 56, "horizontal", rw, rh, None, Some(&pred),
+            &b,
+            &s,
+            &c,
+            img_w,
+            img_h,
+            56,
+            "horizontal",
+            rw,
+            rh,
+            None,
+            Some(&pred),
         );
         reg.update_and_regulate(&mut crates, img_w, img_h, "horizontal", 0.20, true);
     }
@@ -104,7 +124,17 @@ fn oversized_or_stationary_wide_crate_cannot_poison_ref_size_and_deadlock_roi() 
         let (rw, rh) = reg.get_reference_crate_size();
         let pred = reg.get_predicted_crate_centers();
         let mut crates = segment_crates_and_packets(
-            &b, &s, &c, img_w, img_h, 56, "horizontal", rw, rh, None, Some(&pred),
+            &b,
+            &s,
+            &c,
+            img_w,
+            img_h,
+            56,
+            "horizontal",
+            rw,
+            rh,
+            None,
+            Some(&pred),
         );
         reg.update_and_regulate(&mut crates, img_w, img_h, "horizontal", 0.20, true);
         if let Some(cr) = crates.first() {
@@ -129,7 +159,10 @@ fn oversized_or_stationary_wide_crate_cannot_poison_ref_size_and_deadlock_roi() 
         }
     }
 
-    assert!(saw_in_roi, "normal 430px crate was locked out of ROI by poisoned ref_crate_w");
+    assert!(
+        saw_in_roi,
+        "normal 430px crate was locked out of ROI by poisoned ref_crate_w"
+    );
     assert!(saw_locked, "normal 430px crate failed to pass-lock");
     assert_eq!(logged.len(), 1, "expected 1 exited crate logged");
     assert_eq!(logged[0].verified_packets, 24);
@@ -157,7 +190,11 @@ fn nested_half_crate_does_not_steal_packets_or_split_subsequent_full_crates() {
         .filter(|(_, cl)| **cl == 0 || **cl == 1)
         .map(|(bx, _)| *bx)
         .collect();
-    assert_eq!(pp_crates.len(), 1, "nested half-crate must be suppressed: {pp_crates:?}");
+    assert_eq!(
+        pp_crates.len(),
+        1,
+        "nested half-crate must be suppressed: {pp_crates:?}"
+    );
 
     // 2. Even if narrow boxes (255x359) appear repeatedly in ROI, ref_crate_w must not shrink below
     // plausible crate width or split a subsequent compact 24-packet crate (420x355, dark center divider).
@@ -166,7 +203,17 @@ fn nested_half_crate_does_not_steal_packets_or_split_subsequent_full_crates() {
         let (rw, rh) = reg.get_reference_crate_size();
         let pred = reg.get_predicted_crate_centers();
         let mut crates = segment_crates_and_packets(
-            &nb, &ns, &nc, img_w, img_h, 56, "horizontal", rw, rh, None, Some(&pred),
+            &nb,
+            &ns,
+            &nc,
+            img_w,
+            img_h,
+            56,
+            "horizontal",
+            rw,
+            rh,
+            None,
+            Some(&pred),
         );
         reg.update_and_regulate(&mut crates, img_w, img_h, "horizontal", 0.20, true);
     }
@@ -193,7 +240,11 @@ fn nested_half_crate_does_not_steal_packets_or_split_subsequent_full_crates() {
         Some(&frame_with_divider),
         Some(&pred),
     );
-    assert_eq!(full_segs.len(), 1, "single 24-packet full crate must never be split in half");
+    assert_eq!(
+        full_segs.len(),
+        1,
+        "single 24-packet full crate must never be split in half"
+    );
     assert_eq!(full_segs[0].total_optical_packets, 24);
 }
 
@@ -222,7 +273,17 @@ fn poisoned_ref_crate_w_self_heals_when_normal_crates_traverse_center() {
             let (rw, rh) = reg.get_reference_crate_size();
             let pred = reg.get_predicted_crate_centers();
             let mut crates = segment_crates_and_packets(
-                &b, &s, &c, img_w, img_h, 56, "horizontal", rw, rh, None, Some(&pred),
+                &b,
+                &s,
+                &c,
+                img_w,
+                img_h,
+                56,
+                "horizontal",
+                rw,
+                rh,
+                None,
+                Some(&pred),
             );
             reg.update_and_regulate(&mut crates, img_w, img_h, "horizontal", 0.20, true);
             for ex in reg.collect_exited_crates(img_w, img_h, "auto", 6) {
@@ -246,7 +307,8 @@ fn poisoned_ref_crate_w_self_heals_when_normal_crates_traverse_center() {
         "poisoned ref_crate_w never self-healed across 3 normal crates"
     );
     assert!(
-        reg.ref_crate_w.is_some_and(|w| (400.0..=460.0).contains(&w)),
+        reg.ref_crate_w
+            .is_some_and(|w| (400.0..=460.0).contains(&w)),
         "expected ref_crate_w to recalibrate near 430px, got {:?}",
         reg.ref_crate_w
     );
