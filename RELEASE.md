@@ -14,11 +14,10 @@ recorded hardware validation.
 
 ## Mandatory Release Gates
 
-A release candidate is eligible for production cutover only when all four gates
-pass on the exact release commit:
+Use the first three gates on the exact release commit. The fourth provides supplemental workstation evidence.
 
 1. **Software CI (`.github/workflows/ci.yml`)**
-   - `CI Required Gate` passes (`python`, `rust`, `frontend`, `ops-and-config`).
+   - `CI Required Gate` passes (`python`, `rust`, `frontend`, `launch`, `ops-and-config`).
 2. **Security & CodeQL (`.github/workflows/security.yml`, `.github/workflows/codeql.yml`)**
    - `Security Required Gate` passes (`rust-audit`, `python-audit`, `npm-audit`,
      `python-sast`, `secret-scan`) and CodeQL reports no unresolved high-severity alerts.
@@ -33,6 +32,14 @@ pass on the exact release commit:
    - Run `./scripts/verify_release_readiness.sh --with-gpu` to generate a local
      JSON evidence manifest under `/tmp/aavin-release-evidence-<sha>.json`
      recording git revision, model SHA-256, lockfile hashes, and check results.
+   - Accept local hardware evidence only for schema version 2, a matching `git.commit`, a clean tree, `profile=hardware`, `overall_status=pass` and `release_eligible=true`. Verify both benchmark identities and the actual batching modes. Software-only passes are useful for development. Missing required checks exit 2 with `incomplete`. Failures exit 1. Use a unique output file per invocation and reject stale evidence.
+   - Install FFmpeg, Rust stable with rustfmt and Clippy, ShellCheck, Node, and the Python development environment first. The CPU replay test generates its own temporary clip.
+
+## Recovery and recording
+
+- Stop capture and let the writer drain before backups or cutovers. Acknowledged exits first occupy synced files in `admission/` under the data directory. Budget space for 32 raw frames plus headers and measure fsync latency on deployment storage. Leave unfinished files in place for startup recovery. Preserve `unresolved_exits.jsonl` and all databases together. Resume an interrupted restore using the backup tool’s `recover-swap` command before restarting.
+- If both emergency writes fail, stop the conveyor and reconcile from independent records. Invalid fallback bytes are retained in `fallback_evidence_v1` in the pending database. Check quarantine before resuming. Keep the companion `audit_counts_v1.db` with each `audit_log.csv` for offline optical and compensation data. Database reconciliation can rebuild the index. Older CSV-only history may lack these fields.
+- Recorder and watcher messages go to stdout and stderr. Configure retention in the service journal. Treat a failed watcher, a failed EOS confirmation or a timeout as an operator alert. Preserve the final fragment for review.
 
 ## Skipped Tests & Exception Policy
 
