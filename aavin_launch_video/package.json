@@ -14,11 +14,11 @@
   "dependencies": {
     "@remotion/cli": "^4.0.551",
     "@remotion/google-fonts": "^4.0.551",
-    "@types/react": "^19.3.0",
+    "@types/react": "^19.3.4",
     "@types/react-dom": "^19.3.0",
     "react": "^19.3.1",
     "react-dom": "^19.3.1",
     "remotion": "^4.0.551",
-    "typescript": "^7.0.2"
+    "typescript": "^7.1.2"
   }
 }
