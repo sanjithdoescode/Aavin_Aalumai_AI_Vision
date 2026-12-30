@@ -4,5 +4,5 @@ numpy>=1.26.4,<2.0.0
 opencv-python-headless>=4.8.0
 pillow>=13.0.0
 scipy>=1.17.1
-supervision>=0.34.2
+supervision>=0.34.3
 onnxruntime>=1.32.0
