@@ -152,9 +152,24 @@ def check_integrity_and_schema(prod_db: Path, outbox_db: Path, target_backend: s
                     )
 
 
-def _rows_digest(rows: list[tuple[Any, ...]]) -> str:
+def _summarize(rows, *, legacy=False, has_id=True, resolved=None):
+    """Digest the ordered cursor in one pass, retaining only one evidence row."""
+    result = {"count": 0}
+    if has_id:
+        result["max_id"] = 0
+    if resolved is not None:
+        result["unresolved_count"] = 0
     h = hashlib.sha256()
     for row in rows:
+        result["count"] += 1
+        if has_id:
+            result["max_id"] = int(row[0])
+        if resolved is not None and row[resolved] is None:
+            result["unresolved_count"] += 1
+        if legacy:
+            h.update(json.dumps(list(row), separators=(",", ":"), sort_keys=True).encode("utf-8"))
+            h.update(b"\n")
+            continue
         encoded = []
         for cell in row:
             if isinstance(cell, (bytes, bytearray, memoryview)):
@@ -172,92 +187,57 @@ def _rows_digest(rows: list[tuple[Any, ...]]) -> str:
                 encoded.append(["str", str(cell)])
         h.update(json.dumps(encoded, separators=(",", ":")).encode("utf-8"))
         h.update(b"\n")
-    return h.hexdigest()
+    result["digest"] = h.hexdigest()
+    return result
 
 
 def inspect_pair_state(prod_db: Path, outbox_db: Path) -> Dict[str, Any]:
     """Compute a complete state summary across all business columns and evidence blobs."""
     check_integrity_and_schema(prod_db, outbox_db)
 
+    summary = {}
     with closing(sqlite3.connect(str(prod_db), timeout=5.0, isolation_level=None)) as pconn:
-        crate_rows = pconn.execute(
+        summary["crates"] = _summarize(pconn.execute(
             "SELECT id, crate_id, shift_id, created_at, timestamp_str, "
             "dominant_id, dominant_name, raw_optical_packets, verified_packets, "
             "expected_packets, total_liters, total_value_rs, is_compensated, "
             "overlap_note, verdict, verdict_level, breakdown_json, "
             "snapshot_url, thumbnail_url "
             "FROM crates ORDER BY id ASC"
-        ).fetchall()
-        shift_rows = pconn.execute(
+        ))
+        summary["shifts"] = _summarize(pconn.execute(
             "SELECT id, started_at, is_active, total_crates, passed_crates, defect_crates, total_packets, total_liters, total_value_rs, crate_variant_counts, variant_counts FROM shifts ORDER BY id ASC"
-        ).fetchall()
-        alert_rows = pconn.execute(
+        ))
+        summary["alerts"] = _summarize(pconn.execute(
             "SELECT id, shift_id, created_at, timestamp_str, message, level, crate_id FROM alerts ORDER BY id ASC"
-        ).fetchall()
-        booth_rows = pconn.execute(
+        ))
+        summary["booth_state"] = _summarize(pconn.execute(
             "SELECT id, booth_id, name, vehicle_no, requirements_json, loaded_json, updated_at FROM booth_state ORDER BY id ASC"
-        ).fetchall()
-        setting_rows = pconn.execute(
+        ), has_id=False)
+        summary["app_settings"] = _summarize(pconn.execute(
             "SELECT key, value, updated_at FROM app_settings ORDER BY key ASC"
-        ).fetchall()
+        ), has_id=False)
 
     with closing(sqlite3.connect(str(outbox_db), timeout=5.0, isolation_level=None)) as oconn:
         pcols = _table_columns(oconn, "pending")
         qcols = _table_columns(oconn, "quarantined_pending")
         p_extra = "snap_jpeg, thumb_jpeg" if "snap_jpeg" in pcols and "thumb_jpeg" in pcols else "NULL, NULL"
         q_extra = "snap_jpeg, thumb_jpeg" if "snap_jpeg" in qcols and "thumb_jpeg" in qcols else "NULL, NULL"
-        pend_rows = oconn.execute(
+        summary["pending"] = _summarize(oconn.execute(
             f"SELECT id, crate_id, shift_id, observed, record, width, height, bgr, {p_extra} FROM pending ORDER BY id ASC"
-        ).fetchall()
-        quar_rows = oconn.execute(
+        ))
+        summary["quarantined_pending"] = _summarize(oconn.execute(
             f"SELECT id, crate_id, shift_id, observed, raw_record, width, height, bgr, {q_extra}, reason, quarantined_at, resolved_at, resolution FROM quarantined_pending ORDER BY id ASC"
-        ).fetchall()
-        unres_rows = oconn.execute(
+        ), resolved=12)
+        summary["unresolved_exits"] = _summarize(oconn.execute(
             "SELECT id, crate_id, shift_id, observed, record, reason, created_at, resolved_at FROM unresolved_exits ORDER BY id ASC"
-        ).fetchall()
+        ), resolved=7)
 
-    summary: Dict[str, Any] = {
-        "crates": {
-            "count": len(crate_rows),
-            "max_id": int(crate_rows[-1][0]) if crate_rows else 0,
-            "digest": _rows_digest(crate_rows),
-        },
-        "shifts": {
-            "count": len(shift_rows),
-            "max_id": int(shift_rows[-1][0]) if shift_rows else 0,
-            "digest": _rows_digest(shift_rows),
-        },
-        "alerts": {
-            "count": len(alert_rows),
-            "max_id": int(alert_rows[-1][0]) if alert_rows else 0,
-            "digest": _rows_digest(alert_rows),
-        },
-        "booth_state": {
-            "count": len(booth_rows),
-            "digest": _rows_digest(booth_rows),
-        },
-        "app_settings": {
-            "count": len(setting_rows),
-            "digest": _rows_digest(setting_rows),
-        },
-        "pending": {
-            "count": len(pend_rows),
-            "max_id": int(pend_rows[-1][0]) if pend_rows else 0,
-            "digest": _rows_digest(pend_rows),
-        },
-        "quarantined_pending": {
-            "count": len(quar_rows),
-            "unresolved_count": sum(1 for r in quar_rows if r[12] is None),
-            "max_id": int(quar_rows[-1][0]) if quar_rows else 0,
-            "digest": _rows_digest(quar_rows),
-        },
-        "unresolved_exits": {
-            "count": len(unres_rows),
-            "unresolved_count": sum(1 for r in unres_rows if r[7] is None),
-            "max_id": int(unres_rows[-1][0]) if unres_rows else 0,
-            "digest": _rows_digest(unres_rows),
-        },
-    }
+        if _table_columns(oconn, "fallback_evidence_v1"):
+            evidence = _summarize(oconn.execute(
+                "SELECT * FROM fallback_evidence_v1 ORDER BY crate_id"), has_id=False)
+            if evidence["count"]:
+                summary["fallback_evidence"] = evidence
     summary["pair_digest"] = hashlib.sha256(
         json.dumps(summary, sort_keys=True, separators=(",", ":")).encode("utf-8")
     ).hexdigest()
@@ -266,65 +246,39 @@ def inspect_pair_state(prod_db: Path, outbox_db: Path) -> Dict[str, Any]:
 
 def _inspect_pair_state_v2(prod_db: Path, outbox_db: Path) -> Dict[str, Any]:
     """Legacy schema_version=2 summary check for validating pre-upgrade backups."""
+    summary = {}
     with closing(sqlite3.connect(str(prod_db), timeout=5.0, isolation_level=None)) as pconn:
-        crate_rows = pconn.execute(
+        summary["crates"] = _summarize(pconn.execute(
             "SELECT id, crate_id, shift_id, created_at, verified_packets, verdict_level FROM crates ORDER BY id ASC"
-        ).fetchall()
-        shift_rows = pconn.execute(
+        ), legacy=True)
+        summary["shifts"] = _summarize(pconn.execute(
             "SELECT id, started_at, is_active, total_crates, passed_crates, defect_crates, total_packets, total_liters, total_value_rs, crate_variant_counts, variant_counts FROM shifts ORDER BY id ASC"
-        ).fetchall()
-        alert_rows = pconn.execute(
+        ), legacy=True)
+        summary["alerts"] = _summarize(pconn.execute(
             "SELECT id, shift_id, created_at, level, crate_id FROM alerts ORDER BY id ASC"
-        ).fetchall()
-        booth_rows = pconn.execute(
+        ), legacy=True)
+        summary["booth_state"] = _summarize(pconn.execute(
             "SELECT id, booth_id, name, vehicle_no, requirements_json, loaded_json, updated_at FROM booth_state ORDER BY id ASC"
-        ).fetchall()
-        setting_rows = pconn.execute(
+        ), legacy=True, has_id=False)
+        summary["app_settings"] = _summarize(pconn.execute(
             "SELECT key, value, updated_at FROM app_settings ORDER BY key ASC"
-        ).fetchall()
+        ), legacy=True, has_id=False)
 
     with closing(sqlite3.connect(str(outbox_db), timeout=5.0, isolation_level=None)) as oconn:
         pcols = _table_columns(oconn, "pending")
         qcols = _table_columns(oconn, "quarantined_pending")
         p_extra = "length(snap_jpeg), length(thumb_jpeg)" if "snap_jpeg" in pcols else "NULL, NULL"
         q_extra = "length(snap_jpeg), length(thumb_jpeg)" if "snap_jpeg" in qcols else "NULL, NULL"
-        pend_rows = oconn.execute(
+        summary["pending"] = _summarize(oconn.execute(
             f"SELECT id, crate_id, shift_id, observed, width, height, length(bgr), {p_extra} FROM pending ORDER BY id ASC"
-        ).fetchall()
-        quar_rows = oconn.execute(
+        ), legacy=True)
+        summary["quarantined_pending"] = _summarize(oconn.execute(
             f"SELECT id, crate_id, shift_id, reason, resolved_at, resolution, {q_extra} FROM quarantined_pending ORDER BY id ASC"
-        ).fetchall()
-        unres_rows = oconn.execute(
+        ), legacy=True, resolved=4)
+        summary["unresolved_exits"] = _summarize(oconn.execute(
             "SELECT id, crate_id, shift_id, reason, created_at, resolved_at FROM unresolved_exits ORDER BY id ASC"
-        ).fetchall()
+        ), legacy=True, resolved=5)
 
-    def _v2_digest(rows: list[tuple[Any, ...]]) -> str:
-        h = hashlib.sha256()
-        for row in rows:
-            h.update(json.dumps(list(row), separators=(",", ":"), sort_keys=True).encode("utf-8"))
-            h.update(b"\n")
-        return h.hexdigest()
-
-    summary: Dict[str, Any] = {
-        "crates": {"count": len(crate_rows), "max_id": int(crate_rows[-1][0]) if crate_rows else 0, "digest": _v2_digest(crate_rows)},
-        "shifts": {"count": len(shift_rows), "max_id": int(shift_rows[-1][0]) if shift_rows else 0, "digest": _v2_digest(shift_rows)},
-        "alerts": {"count": len(alert_rows), "max_id": int(alert_rows[-1][0]) if alert_rows else 0, "digest": _v2_digest(alert_rows)},
-        "booth_state": {"count": len(booth_rows), "digest": _v2_digest(booth_rows)},
-        "app_settings": {"count": len(setting_rows), "digest": _v2_digest(setting_rows)},
-        "pending": {"count": len(pend_rows), "max_id": int(pend_rows[-1][0]) if pend_rows else 0, "digest": _v2_digest(pend_rows)},
-        "quarantined_pending": {
-            "count": len(quar_rows),
-            "unresolved_count": sum(1 for r in quar_rows if r[4] is None),
-            "max_id": int(quar_rows[-1][0]) if quar_rows else 0,
-            "digest": _v2_digest(quar_rows),
-        },
-        "unresolved_exits": {
-            "count": len(unres_rows),
-            "unresolved_count": sum(1 for r in unres_rows if r[5] is None),
-            "max_id": int(unres_rows[-1][0]) if unres_rows else 0,
-            "digest": _v2_digest(unres_rows),
-        },
-    }
     summary["pair_digest"] = hashlib.sha256(
         json.dumps(summary, sort_keys=True, separators=(",", ":")).encode("utf-8")
     ).hexdigest()
@@ -339,47 +293,45 @@ def inspect_unresolved_jsonl(data_dir: Path, prod_db: Path, outbox_db: Path) -> 
     if jsonl_path.is_symlink() or not jsonl_path.is_file():
         raise RuntimeError(f"Refusing non-regular unresolved fallback file: {jsonl_path}")
 
-    raw_lines = [ln.strip() for ln in jsonl_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
-    if not raw_lines:
-        return {"exists": True, "unaccounted_count": 0, "corrupt_count": 0, "total_lines": 0}
+    counts = {"exists": True, "total_lines": 0, "corrupt_count": 0, "unaccounted_count": 0}
+    with closing(sqlite3.connect(prod_db)) as prod, closing(sqlite3.connect(outbox_db)) as outbox, jsonl_path.open("rb") as lines:
+        prod.execute("CREATE TEMP TABLE ids (id TEXT PRIMARY KEY)")
+        for raw in lines:
+            if not raw.strip():
+                continue
+            counts["total_lines"] += 1
+            try:
+                record = json.loads(raw)
+                cid = record.get("crate_id") if isinstance(record, dict) else None
+                if not isinstance(cid, str) or not cid:
+                    raise ValueError("missing crate_id")
+                prod.execute("INSERT OR IGNORE INTO ids VALUES (?)", (cid,))
+            except (ValueError, UnicodeError, RecursionError):
+                counts["corrupt_count"] += 1
+        rows = prod.execute("SELECT id FROM ids WHERE NOT EXISTS(SELECT 1 FROM crates WHERE crate_id=ids.id)")
+        while batch := rows.fetchmany(400):
+            missing = {row[0] for row in batch}
+            for table in ("pending", "quarantined_pending", "unresolved_exits"):
+                if not missing:
+                    break
+                marks = ",".join("?" for _ in missing)
+                missing.difference_update(r[0] for r in outbox.execute(
+                    f"SELECT crate_id FROM {table} WHERE crate_id IN ({marks})", tuple(missing)))
+            counts["unaccounted_count"] += len(missing)
+    return counts
 
-    candidate_ids: set[str] = set()
-    corrupt_count = 0
-    for ln in raw_lines:
-        try:
-            obj = json.loads(ln)
-            cid = obj.get("crate_id") if isinstance(obj, dict) else None
-            if isinstance(cid, str) and cid:
-                candidate_ids.add(cid)
-            else:
-                corrupt_count += 1
-        except Exception:
-            corrupt_count += 1
 
-    accounted_ids: set[str] = set()
-    if candidate_ids:
-        id_list = sorted(candidate_ids)
-        with closing(sqlite3.connect(str(prod_db), timeout=5.0, isolation_level=None)) as pconn:
-            for idx in range(0, len(id_list), 400):
-                chunk = id_list[idx : idx + 400]
-                placeholders = ",".join("?" for _ in chunk)
-                for row in pconn.execute(f"SELECT crate_id FROM crates WHERE crate_id IN ({placeholders})", chunk):
-                    accounted_ids.add(str(row[0]))
-        with closing(sqlite3.connect(str(outbox_db), timeout=5.0, isolation_level=None)) as oconn:
-            for tbl in ("pending", "quarantined_pending", "unresolved_exits"):
-                for idx in range(0, len(id_list), 400):
-                    chunk = id_list[idx : idx + 400]
-                    placeholders = ",".join("?" for _ in chunk)
-                    for row in oconn.execute(f"SELECT crate_id FROM {tbl} WHERE crate_id IN ({placeholders})", chunk):
-                        accounted_ids.add(str(row[0]))
+def _sidecar(path: Path):
+    if not os.path.lexists(path):
+        return None
+    if path.is_symlink() or not path.is_file():
+        raise RuntimeError("Expected a regular fallback journal")
+    return {"bytes": path.stat().st_size, "sha256": sha256_file(path)}
 
-    unaccounted_count = len(candidate_ids - accounted_ids)
-    return {
-        "exists": True,
-        "unaccounted_count": unaccounted_count,
-        "corrupt_count": corrupt_count,
-        "total_lines": len(raw_lines),
-    }
+
+def _require_drained_admissions(data_dir):
+    if any((data_dir / "admission").glob("*.exit")):
+        raise RuntimeError("Unfinished admissions. Restart and drain before backup or restore.")
 
 
 def sqlite_consistent_backup(src_db: Path, dst_db: Path) -> None:
@@ -411,6 +363,7 @@ def _checkpoint_live_db_cleanly(db_path: Path) -> None:
 
 
 def create_archive_pair(data_dir: Path, dest_dir: Path, *, require_idle_journal: bool) -> Dict[str, Any]:
+    _require_drained_admissions(data_dir)
     prod_db = data_dir / "aavin_production.db"
     outbox_db = data_dir / "pending_inspections.db"
 
@@ -434,7 +387,7 @@ def create_archive_pair(data_dir: Path, dest_dir: Path, *, require_idle_journal:
     dest_outbox = dest_dir / "pending_inspections.db"
     sqlite_consistent_backup(prod_db, dest_prod)
     sqlite_consistent_backup(outbox_db, dest_outbox)
-    if jsonl_state["exists"] and jsonl_state["total_lines"] > 0:
+    if jsonl_state["exists"]:
         dst_jsonl = dest_dir / "unresolved_exits.jsonl"
         shutil.copyfile(data_dir / "unresolved_exits.jsonl", dst_jsonl)
         with dst_jsonl.open("rb") as f:
@@ -454,7 +407,9 @@ def create_archive_pair(data_dir: Path, dest_dir: Path, *, require_idle_journal:
         raise RuntimeError("Backed-up database pair digest mismatch")
 
     manifest = {
-        "schema_version": 3,
+        "schema_version": 4,
+        "fallback": _sidecar(dest_dir / "unresolved_exits.jsonl"),
+        "fallback_counts": jsonl_state,
         "created_at": datetime.now().astimezone().isoformat(),
         "production_db_sha256": sha256_file(dest_prod),
         "outbox_db_sha256": sha256_file(dest_outbox),
@@ -465,18 +420,21 @@ def create_archive_pair(data_dir: Path, dest_dir: Path, *, require_idle_journal:
         "state_summary": backup_state,
         "pair_digest": backup_state["pair_digest"],
     }
+    if manifest["fallback"] != _sidecar(data_dir / "unresolved_exits.jsonl"):
+        raise RuntimeError("Fallback journal changed during backup")
     _atomic_write_json(dest_dir / "backup_manifest.json", manifest)
     return manifest
 
 
 def cmd_backup(args: argparse.Namespace) -> int:
-    data_dir = Path(args.data_dir)
+    data_dir = Path(args.data_dir).resolve()
     backup_root = Path(args.backup_root)
     ensure_service_stopped_if_live_dir(data_dir)
     if (data_dir / ".restore_swap_plan.json").exists():
         raise RuntimeError("Incomplete .restore_swap_plan.json exists; recover first")
 
     with DataDirLockGuard(data_dir):
+        _require_drained_admissions(data_dir)
         prod_db = data_dir / "aavin_production.db"
         outbox_db = data_dir / "pending_inspections.db"
         pre_state = inspect_pair_state(prod_db, outbox_db)
@@ -528,6 +486,11 @@ def _verify_backup_manifest(backup_dir: Path, target_backend: str) -> Dict[str, 
 
     actual_state = inspect_pair_state(bak_prod, bak_outbox)
     schema_ver = int(manifest.get("schema_version") or 2)
+    sidecar = _sidecar(backup_dir / "unresolved_exits.jsonl")
+    if schema_ver < 4 and sidecar is not None:
+        raise RuntimeError("Legacy backup has an unmanifested fallback file. Preserve and reconcile separately.")
+    if schema_ver >= 4 and ("fallback" not in manifest or sidecar != manifest["fallback"]):
+        raise RuntimeError("Backup fallback file mismatch")
     expected_digest_state = actual_state if schema_ver >= 3 else _inspect_pair_state_v2(bak_prod, bak_outbox)
     if "pair_digest" in manifest and manifest["pair_digest"] != expected_digest_state["pair_digest"]:
         raise RuntimeError("Backup pair_digest does not match backup DB contents")
@@ -574,9 +537,21 @@ def _execute_swap_plan(data_dir: Path, plan_path: Path) -> None:
 
     live_prod = data_dir / "aavin_production.db"
     live_outbox = data_dir / "pending_inspections.db"
-    staged_prod = Path(plan["staged_prod"])
-    staged_outbox = Path(plan["staged_outbox"])
-    stage_dir = Path(plan["stage_dir"])
+    stage_name = Path(plan["stage_dir"]).name
+    if not stage_name.startswith(".restore_stage_") or not stage_name.removeprefix(".restore_stage_").isdigit():
+        raise RuntimeError("Inconsistent restore swap state, invalid stage name")
+    stage_dir = data_dir.resolve() / stage_name
+    if stage_dir.is_symlink():
+        raise RuntimeError("Invalid restore stage directory")
+    staged_prod = stage_dir / live_prod.name
+    staged_outbox = stage_dir / live_outbox.name
+    expected = plan.get("fallback")
+    staged_journal = stage_dir / "unresolved_exits.jsonl"
+    live_journal = data_dir / staged_journal.name
+    if expected is not None and _sidecar(staged_journal) != expected and not (
+        phase in ("prod_swapped", "committed") and _sidecar(live_journal) == expected
+    ):
+        raise RuntimeError("Fallback journal missing or damaged, retaining swap plan")
     exp_prod = plan.get("expected_prod_sha256")
     exp_outbox = plan.get("expected_outbox_sha256")
     target_backend = str(plan.get("target_backend") or "any")
@@ -636,8 +611,17 @@ def _execute_swap_plan(data_dir: Path, plan_path: Path) -> None:
             plan["phase"] = "committed"
             _atomic_write_json(plan_path, plan)
         check_integrity_and_schema(live_prod, live_outbox, target_backend=target_backend)
-        if plan.get("clear_unresolved_jsonl"):
-            (data_dir / "unresolved_exits.jsonl").unlink(missing_ok=True)
+        if expected is not None:
+            if staged_journal.exists():
+                os.replace(staged_journal, live_journal)
+            _fsync_dir(data_dir)
+            if _sidecar(live_journal) != expected:
+                raise RuntimeError("Fallback installation incomplete")
+        elif plan.get("clear_unresolved_jsonl"):
+            live_journal.unlink(missing_ok=True)
+        _fsync_dir(data_dir)
+        if fault == "after_fallback_install":
+            raise RuntimeError("Simulated interruption after journal installation")
         plan_path.unlink(missing_ok=True)
         shutil.rmtree(stage_dir, ignore_errors=True)
         _fsync_dir(data_dir)
@@ -652,7 +636,7 @@ def _execute_swap_plan(data_dir: Path, plan_path: Path) -> None:
 
 
 def cmd_restore_backup(args: argparse.Namespace) -> int:
-    data_dir = Path(args.data_dir)
+    data_dir = Path(args.data_dir).resolve()
     backup_root = Path(args.backup_root)
     backup_dir = Path(args.backup_dir)
     plan_path = data_dir / ".restore_swap_plan.json"
@@ -664,6 +648,7 @@ def cmd_restore_backup(args: argparse.Namespace) -> int:
 
     ensure_service_stopped_if_live_dir(data_dir)
     with DataDirLockGuard(data_dir):
+        _require_drained_admissions(data_dir)
         if plan_path.exists():
             raise RuntimeError(
                 f"Incomplete restore swap plan present at {plan_path}; run --recover-swap first"
@@ -706,12 +691,22 @@ def cmd_restore_backup(args: argparse.Namespace) -> int:
         sqlite_consistent_backup(backup_dir / "pending_inspections.db", staged_outbox)
         check_integrity_and_schema(staged_prod, staged_outbox, target_backend=args.target_backend)
 
+        fallback = verified["manifest"].get("fallback")
+        if fallback is not None:
+            journal = stage_dir / "unresolved_exits.jsonl"
+            shutil.copyfile(backup_dir / journal.name, journal)
+            with journal.open("rb") as stream:
+                os.fsync(stream.fileno())
+            if _sidecar(journal) != fallback:
+                raise RuntimeError("Staged fallback mismatch")
+        _fsync_dir(stage_dir)
         plan = {
-            "schema_version": 2,
+            "schema_version": 3,
+            "fallback": fallback,
             "phase": "prepared",
             "target_backend": args.target_backend,
             "clear_unresolved_jsonl": bool(jsonl_state.get("exists")),
-            "stage_dir": str(stage_dir),
+            "stage_dir": stage_dir.name,
             "staged_prod": str(staged_prod),
             "staged_outbox": str(staged_outbox),
             "expected_prod_sha256": sha256_file(staged_prod),
@@ -725,10 +720,11 @@ def cmd_restore_backup(args: argparse.Namespace) -> int:
 
 
 def cmd_recover_swap(args: argparse.Namespace) -> int:
-    data_dir = Path(args.data_dir)
+    data_dir = Path(args.data_dir).resolve()
     plan_path = data_dir / ".restore_swap_plan.json"
     ensure_service_stopped_if_live_dir(data_dir)
     with DataDirLockGuard(data_dir):
+        _require_drained_admissions(data_dir)
         if not plan_path.exists():
             print("No pending restore swap plan to recover.")
             return 0

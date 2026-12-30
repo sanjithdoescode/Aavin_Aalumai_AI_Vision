@@ -15,7 +15,11 @@ import ast
 import csv
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
+import heapq
 import json
+import math
+import sqlite3
+from contextlib import closing
 import os
 from pathlib import Path
 import re
@@ -181,11 +185,24 @@ def _quarantine_corrupt_csv(csv_path: Path) -> Optional[Path]:
     if not csv_path.is_file():
         return None
     backup = csv_path.with_name(f"{csv_path.name}.corrupt-{os.getpid()}-{time.time_ns()}")
-    try:
-        shutil.copy2(csv_path, backup)
-        return backup
-    except OSError:
-        return None
+    shutil.copy2(csv_path, backup)
+    with backup.open("rb") as stream:
+        os.fsync(stream.fileno())
+    if os.name == "posix":
+        fd = os.open(backup.parent, os.O_RDONLY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+    return backup
+
+
+def _identity(path):
+    st = path.stat()
+    return (path, st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+
+
+_last_append = None
 
 
 def _inspect_existing_csv(csv_path: Path) -> Tuple[bool, List[List[str]]]:
@@ -215,13 +232,48 @@ def _inspect_existing_csv(csv_path: Path) -> Tuple[bool, List[List[str]]]:
 
 def _parse_salvageable_rows(text: str) -> List[List[str]]:
     lines = list(csv.reader(text.splitlines()))
-    if not lines or lines[0] != CSV_HEADER:
+    if not lines:
         return []
     salvaged: List[List[str]] = []
-    for row in lines[1:]:
-        if len(row) == len(CSV_HEADER) and row[0].strip() and row[1].strip():
+    for row in lines:
+        if len(row) == len(CSV_HEADER) and _parse_timestamp(row[0]) and row[1].strip():
             salvaged.append(row)
     return salvaged
+
+
+# Shared with aavin-store. The CSV remains the source of the row list.
+_COUNT_INDEX = "audit_counts_v1.db"
+_SAVE_COUNTS = """INSERT INTO counts_v1 VALUES(?,?,?,?,?,?,?)
+    ON CONFLICT(ts,cid) DO UPDATE SET packets=excluded.packets, verdict=excluded.verdict,
+    optical=excluded.optical, compensated=excluded.compensated,
+    db_id=COALESCE(excluded.db_id,counts_v1.db_id)"""
+
+
+def _save_counts(csv_path, rows):
+    with closing(sqlite3.connect(csv_path.with_name(_COUNT_INDEX))) as conn, conn:
+        conn.execute("""CREATE TABLE IF NOT EXISTS counts_v1(
+            ts TEXT,cid TEXT,packets INTEGER,verdict TEXT,optical INTEGER,compensated INTEGER,
+            db_id INTEGER,PRIMARY KEY(ts,cid))""")
+        conn.executemany(_SAVE_COUNTS, rows)
+
+
+def _read_counts(csv_path, rows):
+    saved = {}
+    try:
+        uri = csv_path.with_name(_COUNT_INDEX).absolute().as_uri() + "?mode=ro"
+        with closing(sqlite3.connect(uri, uri=True)) as conn:
+            for row in rows:
+                key = (row.get("Timestamp"), row.get("Crate_ID"), int(row["Total_Packets"]), row.get("Verdict"))
+                found = conn.execute("""
+                    SELECT optical,compensated,db_id FROM counts_v1
+                    WHERE ts=? AND cid=? AND packets=? AND verdict=? AND optical>=0 AND compensated IN (0,1)
+                """, key).fetchone()
+                if found and type(found[0]) is int:
+                    saved[key] = found
+    except sqlite3.Error:
+        # Old folders and copied CSVs can lack the optional companion.
+        return {}
+    return saved
 
 
 def append_crate_to_shift_log(
@@ -242,10 +294,18 @@ def append_crate_to_shift_log(
         crate_record.get("total_value_rs", 0.0),
         json.dumps(crate_record.get("breakdown", {}), ensure_ascii=False),
     ]
+    global _last_append
     with _log_write_lock:
         csv_path.parent.mkdir(parents=True, exist_ok=True)
+        raw = crate_record.get("raw_optical_packets")
+        compensated = crate_record.get("is_compensated")
+        if type(raw) is int and raw >= 0 and compensated in (True, False):
+            _save_counts(csv_path, [(new_row[0], new_row[1], new_row[4], new_row[3], raw,
+                                     int(compensated), crate_record.get("db_row_id"))])
         if csv_path.exists() and csv_path.stat().st_size > 0:
-            is_healthy, valid_rows = _inspect_existing_csv(csv_path)
+            known = _last_append == _identity(csv_path)
+            _last_append = None
+            is_healthy, valid_rows = (True, []) if known else _inspect_existing_csv(csv_path)
             if not is_healthy:
                 _quarantine_corrupt_csv(csv_path)
                 _atomic_write_csv(csv_path, [*valid_rows, new_row])
@@ -257,6 +317,7 @@ def append_crate_to_shift_log(
                 os.fsync(f.fileno())
         else:
             _atomic_write_csv(csv_path, [new_row])
+        _last_append = _identity(csv_path)
     return csv_path
 
 
@@ -267,7 +328,9 @@ def _parse_timestamp(ts_str: str) -> Optional[datetime]:
         except ValueError:
             continue
     try:
-        return datetime.fromisoformat(ts_str.strip())
+        stamp = datetime.fromisoformat(ts_str.strip())
+        # Folder names and canonical CSV timestamps are local, without offsets.
+        return stamp.astimezone().replace(tzinfo=None) if stamp.tzinfo else stamp
     except ValueError:
         return None
 
@@ -317,57 +380,80 @@ def _is_recognized_verdict_text(verdict: str) -> bool:
 def sync_db_crates_to_folders(logs_dir: Path, db: Any, shift_id: Optional[int] = None) -> int:
     """Idempotently backfill/repair hierarchical shift CSVs from authoritative SQLite rows."""
     logs_root = Path(logs_dir)
-    rows = db.iter_shift_crates_for_csv(shift_id)
-    if not rows:
-        return 0
-
-    grouped: Dict[Path, List[tuple[str, str, List[Any]]]] = {}
-    for r in rows:
-        dt = _parse_timestamp(str(r.get("created_at", "")))
-        if dt is None:
-            continue
-        ts_str = dt.strftime("%Y-%m-%d %H:%M:%S")
-        cid = str(r.get("crate_id", ""))
-        info = classify_shift(dt)
-        csv_path = logs_root / info.rel_dir / "audit_log.csv"
-        grouped.setdefault(csv_path, []).append((ts_str, cid, [
-            ts_str,
-            cid,
-            info.label,
-            r.get("verdict", ""),
-            r.get("verified_packets", 0),
-            r.get("total_liters", 0.0),
-            r.get("total_value_rs", 0.0),
-            r.get("breakdown_json", "{}"),
-        ]))
-
+    stream = getattr(db, "stream_shift_crates_for_csv", None) or db.iter_shift_crates_for_csv
     written = 0
-    with _log_write_lock:
-        for csv_path, file_rows in grouped.items():
-            is_healthy, valid_rows = _inspect_existing_csv(csv_path)
-            existing_keys: set[tuple[str, str]] = set()
-            merged_rows: List[List[Any]] = []
-            for row in valid_rows:
-                key = (row[0].strip(), row[1].strip())
-                if key[0] and key[1] and key not in existing_keys:
-                    existing_keys.add(key)
-                    merged_rows.append(row)
-
-            added = 0
-            for ts_str, cid, csv_row in file_rows:
-                key = (ts_str.strip(), cid.strip())
-                if key not in existing_keys:
-                    existing_keys.add(key)
-                    merged_rows.append(csv_row)
-                    added += 1
-
-            if is_healthy and added == 0:
-                continue
-            if not is_healthy and csv_path.exists() and csv_path.stat().st_size > 0:
-                _quarantine_corrupt_csv(csv_path)
-            _atomic_write_csv(csv_path, merged_rows)
-            written += added
+    with closing(sqlite3.connect("")) as index:
+        index.execute("PRAGMA cache_size=-2048")
+        index.execute("CREATE TABLE rows(path, ts, cid, payload, seen DEFAULT 0, UNIQUE(path, ts, cid))")
+        index.execute("CREATE TABLE metadata(path,ts,cid,packets,verdict,optical,compensated,db_id)")
+        index.execute("CREATE INDEX metadata_folder ON metadata(path)")
+        for r in stream(shift_id):
+            dt = _parse_timestamp(str(r.get("created_at", "")))
+            if dt is None:
+                raise ValueError("invalid committed timestamp")
+            ts = dt.strftime("%Y-%m-%d %H:%M:%S")
+            cid = str(r["crate_id"])
+            info = classify_shift(dt)
+            path = str(logs_root / info.rel_dir / "audit_log.csv")
+            payload = [ts, cid, info.label, r.get("verdict", ""), r["verified_packets"],
+                       r["total_liters"], r["total_value_rs"], r.get("breakdown_json", "{}")]
+            index.execute("INSERT INTO rows VALUES(?,?,?,?,0)", (path, ts, cid, json.dumps(payload)))
+            if r.get("raw_optical_packets") is not None and r.get("is_compensated") is not None:
+                index.execute("INSERT INTO metadata VALUES(?,?,?,?,?,?,?,?)", (
+                    path,ts,cid,payload[4],payload[3],r["raw_optical_packets"],r["is_compensated"],r.get("id")))
+        for (path,) in index.execute("SELECT DISTINCT path FROM rows ORDER BY path"):
+            with _log_write_lock:
+                target = Path(path)
+                target.parent.mkdir(parents=True, exist_ok=True)
+                _save_counts(target, index.execute("""
+                    SELECT ts,cid,packets,verdict,optical,compensated,db_id FROM metadata WHERE path=?
+                """, (path,)))
+                dirty = False
+                previous = ""
+                if target.exists() and target.stat().st_size:
+                    with target.open("rb") as original:
+                        original.seek(-1, 2)
+                        dirty = original.read() != b"\n"
+                    with target.open(encoding="utf-8", errors="replace", newline="") as source:
+                        for number, row in enumerate(csv.reader(source)):
+                            if not number and row == CSV_HEADER:
+                                continue
+                            if not number or "\ufffd" in "".join(row):
+                                dirty = True
+                            if len(row) != len(CSV_HEADER) or not _parse_timestamp(row[0]) or not row[1]:
+                                dirty = True
+                                continue
+                            dirty |= previous > row[0]
+                            previous = row[0]
+                            key = (path, row[0], row[1])
+                            saved = index.execute("SELECT payload, seen FROM rows WHERE path=? AND ts=? AND cid=?", key).fetchone()
+                            if saved is None:
+                                index.execute("INSERT INTO rows VALUES(?,?,?,?,1)", (*key, json.dumps(row)))
+                                continue
+                            expected = json.loads(saved[0])
+                            dirty |= bool(saved[1]) or row[:4] != expected[:4]
+                            dirty |= _numbers(*row[4:7]) != _numbers(*expected[4:7])
+                            dirty |= _parse_breakdown(row[7]) != _parse_breakdown(expected[7])
+                            index.execute("UPDATE rows SET seen=1 WHERE path=? AND ts=? AND cid=?", key)
+                added = index.execute("SELECT count(*) FROM rows WHERE path=? AND seen=0", (path,)).fetchone()[0]
+                if dirty:
+                    _quarantine_corrupt_csv(target)
+                if added or dirty:
+                    rows = index.execute("SELECT payload FROM rows WHERE path=? ORDER BY ts,rowid", (path,))
+                    _atomic_write_csv(target, (json.loads(row[0]) for row in rows))
+                written += added
     return written
+
+
+def _numbers(packets, liters, value):
+    try:
+        count = int(str(packets))
+        volume, amount = float(liters), float(value)
+        if 0 <= count < 2**63 and all(math.isfinite(v) and v >= 0 for v in (volume, amount)):
+            return count, volume, amount
+    except (ValueError, TypeError, OverflowError):
+        return None
+    return None
 
 
 def _summarize_csv_checked(csv_path: Path) -> Tuple[Dict[str, Any], Optional[str]]:
@@ -383,47 +469,36 @@ def _summarize_csv_checked(csv_path: Path) -> Tuple[Dict[str, Any], Optional[str
     try:
         if csv_path.is_dir():
             raise IsADirectoryError(f"Expected CSV file, found directory: {csv_path}")
-        raw = csv_path.read_bytes()
-        text = raw.decode("utf-8")
-        lines = list(csv.reader(text.splitlines()))
-        if not lines:
-            return {
-                "crate_count": 0,
-                "passed_count": 0,
-                "defect_count": 0,
-                "total_packets": 0,
-                "total_liters": 0.0,
-                "total_value_rs": 0.0,
-                "unrecognized_count": 0,
-            }, None
-        if lines[0] != CSV_HEADER:
-            csv_error = f"Invalid CSV header in {csv_path}"
-        else:
-            for row_num, raw_row in enumerate(lines[1:], start=2):
-                if len(raw_row) != len(CSV_HEADER):
-                    csv_error = csv_error or f"Truncated CSV row {row_num} in {csv_path}"
-                    continue
-                crates += 1
-                verdict = str(raw_row[3])
-                level = _verdict_level_from_text(verdict)
-                if level == "pass":
-                    passed += 1
-                elif level in ("defect", "warn"):
-                    defects += 1
-                elif not _is_recognized_verdict_text(verdict):
-                    unrecognized += 1
-                try:
-                    packets += int(float(raw_row[4] or 0))
-                except ValueError:
-                    pass
-                try:
-                    liters += float(raw_row[5] or 0.0)
-                except ValueError:
-                    pass
-                try:
-                    value_rs += float(raw_row[6] or 0.0)
-                except ValueError:
-                    pass
+        with csv_path.open("r", encoding="utf-8", newline="") as source:
+            lines = csv.reader(source)
+            header = next(lines, None)
+            if header is not None and header != CSV_HEADER:
+                csv_error = f"Invalid CSV header in {csv_path}"
+            else:
+                for row_num, raw_row in enumerate(lines, start=2):
+                    if len(raw_row) != len(CSV_HEADER):
+                        csv_error = csv_error or f"Truncated CSV row {row_num} in {csv_path}"
+                        continue
+                    numbers = _numbers(*raw_row[4:7])
+                    if numbers is None:
+                        csv_error = csv_error or f"Invalid quantities in row {row_num}"
+                        continue
+                    n, volume, amount = numbers
+                    if packets+n >= 2**63 or not math.isfinite(liters+volume) or not math.isfinite(value_rs+amount):
+                        csv_error = csv_error or "Shift totals overflow"
+                        continue
+                    packets += n
+                    liters += volume
+                    value_rs += amount
+                    crates += 1
+                    verdict = str(raw_row[3])
+                    level = _verdict_level_from_text(verdict)
+                    if level == "pass":
+                        passed += 1
+                    elif level in ("defect", "warn"):
+                        defects += 1
+                    elif not _is_recognized_verdict_text(verdict):
+                        unrecognized += 1
     except Exception as exc:
         csv_error = str(exc)
 
@@ -673,15 +748,14 @@ def read_shift_folder_records(
     if csv_path is None or not csv_path.exists():
         return None
 
-    rows: List[Dict[str, str]] = []
-    with open(csv_path, "r", encoding="utf-8", newline="") as f:
-        reader = csv.DictReader(f)
-        for row in reader:
-            rows.append(row)
-
-    rows.reverse()
-    if limit > 0:
-        rows = rows[:limit]
+    with open(csv_path, "r", encoding="utf-8", newline="", errors="replace") as f:
+        valid = (
+            (_parse_timestamp(row.get("Timestamp") or "") or datetime.min, i, row)
+            for i, row in enumerate(csv.DictReader(f))
+            if _numbers(row.get("Total_Packets"), row.get("Liters"), row.get("Value_Rs"))
+        )
+        selected = heapq.nlargest(limit, valid) if limit > 0 else sorted(valid, reverse=True)
+    rows = [row for _, _, row in selected]
 
     crate_ids = [r.get("Crate_ID", "") for r in rows if r.get("Crate_ID")]
     db_grouped: Dict[str, List[Dict[str, Any]]] = {}
@@ -695,12 +769,13 @@ def read_shift_folder_records(
             try:
                 flat = db.get_crates_by_ids(crate_ids)
                 db_grouped = {
-                    k: [{"db_id": idx + 1, "created_at": "", "record": v}]
+                    k: [{"db_id": idx + 1, "created_at": v.get("created_at", ""), "record": v}]
                     for idx, (k, v) in enumerate(flat.items())
                 }
             except Exception:
                 db_grouped = {}
 
+    saved = _read_counts(csv_path, rows)
     used_db_ids: set[int] = set()
     records: List[Dict[str, Any]] = []
     for row in rows:
@@ -708,7 +783,7 @@ def read_shift_folder_records(
         ts_raw = str(row.get("Timestamp", ""))
         dt = _parse_timestamp(ts_raw)
         verdict = str(row.get("Verdict", ""))
-        packets = int(float(row.get("Total_Packets") or 0))
+        packets = int(row["Total_Packets"])
         if cid in db_grouped:
             matched = _match_db_candidate(db_grouped[cid], used_db_ids, dt, day, shift, packets, verdict)
             if matched is not None:
@@ -716,16 +791,24 @@ def read_shift_folder_records(
                 continue
         breakdown = _parse_breakdown(row.get("Breakdown"))
         dominant_id = max(breakdown, key=lambda k: breakdown[k]) if breakdown else "none"
+        dominant_id = {"Purple_Packet_200": "blue_200", "Red_Packet": "red_1000",
+                       "Red_Packet_500": "red_500", "Yellow_Packet": "gold_500",
+                       "Purple_Packet": "blue_500"}.get(dominant_id, dominant_id)
         dominant_name = _VARIANT_DISPLAY_NAMES.get(
             dominant_id,
             dominant_id.replace("_", " ").title() if dominant_id != "none" else "Standard Crate",
         )
+        facts = saved.get((ts_raw, cid, packets, verdict))
         records.append({
             "crate_id": cid,
             "timestamp": dt.strftime("%H:%M:%S") if dt else ts_raw,
             "dominant_name": dominant_name,
             "dominant_id": dominant_id,
-            "raw_optical_packets": packets,
+            "raw_optical_packets": facts[0] if facts else None,
+            "count_provenance": "shift_index" if facts else "legacy_csv",
+            "is_compensated": bool(facts[1]) if facts else None,
+            "db_row_id": facts[2] if facts else None,
+            "overlap_note": "Recovered from shift count index." if facts else "Legacy CSV. Optical count and compensation unavailable.",
             "verified_packets": packets,
             "total_packets": packets,
             "expected_packets": _VARIANT_EXPECTED_PACKETS.get(dominant_id, 24),

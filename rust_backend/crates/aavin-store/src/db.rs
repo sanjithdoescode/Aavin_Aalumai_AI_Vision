@@ -19,6 +19,8 @@ const READER_POOL_SIZE: usize = 4;
 
 #[derive(Debug, Clone)]
 pub struct CsvExportRow {
+    pub raw_optical_packets: i64,
+    pub is_compensated: bool,
     pub created_at: String,
     pub crate_id: String,
     pub verdict: String,
@@ -757,6 +759,8 @@ impl ProductionDB {
             Ok((
                 r.get(0)?,
                 CsvExportRow {
+                    raw_optical_packets: r.get(8)?,
+                    is_compensated: r.get(9)?,
                     created_at: r.get(1)?,
                     crate_id: r.get(2)?,
                     verdict: r.get(3)?,
@@ -771,7 +775,7 @@ impl ProductionDB {
         let mut out = Vec::new();
         if let Some(sid) = shift_id {
             let mut stmt = conn.prepare(
-                "SELECT id, created_at, crate_id, verdict, verified_packets, total_liters, total_value_rs, breakdown_json
+                "SELECT id, created_at, crate_id, verdict, verified_packets, total_liters, total_value_rs, breakdown_json, raw_optical_packets, is_compensated
                  FROM crates WHERE shift_id = ? AND id > ? AND id <= ? ORDER BY id ASC LIMIT ?",
             )?;
             for r in stmt.query_map(params![sid, after_id, max_id, lim], map_row)? {
@@ -779,7 +783,7 @@ impl ProductionDB {
             }
         } else {
             let mut stmt = conn.prepare(
-                "SELECT id, created_at, crate_id, verdict, verified_packets, total_liters, total_value_rs, breakdown_json
+                "SELECT id, created_at, crate_id, verdict, verified_packets, total_liters, total_value_rs, breakdown_json, raw_optical_packets, is_compensated
                  FROM crates WHERE id > ? AND id <= ? ORDER BY id ASC LIMIT ?",
             )?;
             for r in stmt.query_map(params![after_id, max_id, lim], map_row)? {

@@ -1,11 +1,8 @@
 //! FIFO journal independent of the production DB's writer lock. Only the server
 //! process owns this file. Acknowledge after both evidence and totals are durable.
 //!
-//! Durability note: When callers stage exits through an in-memory bounded channel
-//! before the background worker calls `push_entry`, an abrupt process kill (`SIGKILL`)
-//! or power loss before the staging worker flushes the channel can lose exits staged
-//! in the last few milliseconds. Graceful shutdown drains the staging channel into
-//! `pending_inspections.db` before exiting.
+//! The server journals raw automatic exits separately before marking them logged.
+//! The worker removes the raw copy only after a durable handoff to this FIFO.
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -284,6 +281,10 @@ impl InspectionOutbox {
                 resolved_at TEXT,
                 resolution TEXT
              );
+             CREATE TABLE IF NOT EXISTS fallback_evidence_v1 (
+                 crate_id TEXT PRIMARY KEY, line_number INTEGER NOT NULL,
+                 byte_offset INTEGER NOT NULL, raw_line BLOB NOT NULL, error TEXT NOT NULL
+             );
              CREATE TABLE IF NOT EXISTS unresolved_exits (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 crate_id TEXT NOT NULL,
@@ -373,22 +374,37 @@ impl InspectionOutbox {
     }
 
     pub fn push(&self, item: &PendingInspection) -> Result<()> {
+        self.push_raw(
+            item.shift_id,
+            item.observed,
+            &item.record,
+            item.frame.as_ref(),
+        )
+    }
+
+    pub fn push_raw(
+        &self,
+        shift_id: i64,
+        observed: DateTime<Local>,
+        record: &CrateRecord,
+        frame: Option<&BgrImage>,
+    ) -> Result<()> {
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let n = self.depth.load(Ordering::Acquire);
         // Limit disk exposure during an extended outage. The producer must
         // stop advancing at capacity, never evict a previously accepted exit.
         ensure!(n < OUTBOX_CAPACITY, "inspection journal full");
-        let (w, h, bytes) = item.frame.as_ref().map_or((0, 0, None), |frame| {
+        let (w, h, bytes) = frame.map_or((0, 0, None), |frame| {
             (frame.width, frame.height, Some(frame.data.as_slice()))
         });
         let inserted = conn.execute(
             "INSERT INTO pending(crate_id, shift_id, observed, record, width, height, bgr, snap_jpeg, thumb_jpeg)
              VALUES (?, ?, ?, ?, ?, ?, ?, NULL, NULL)",
             params![
-                item.record.crate_id,
-                item.shift_id,
-                item.observed.to_rfc3339(),
-                serde_json::to_string(&item.record)?,
+                record.crate_id,
+                shift_id,
+                observed.to_rfc3339(),
+                serde_json::to_string(record)?,
                 w,
                 h,
                 bytes
@@ -681,6 +697,17 @@ impl InspectionOutbox {
             return Ok(None);
         };
         Self::decode_pending_entry_row(row).map(|e| Some(Self::entry_to_legacy(e)))
+    }
+
+    pub fn contains_history(&self, id: &str) -> Result<bool> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        Ok(conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pending WHERE crate_id=?1
+                  UNION ALL SELECT 1 FROM quarantined_pending WHERE crate_id=?1
+                  UNION ALL SELECT 1 FROM unresolved_exits WHERE crate_id=?1)",
+            [id],
+            |r| r.get(0),
+        )?)
     }
 
     pub fn front_entry(&self) -> Result<Option<PendingOutboxEntry>> {
@@ -982,6 +1009,15 @@ impl InspectionOutbox {
                 row.7,
             ],
         )?;
+        // Commit the resolution only if the ordinary pending reader accepts it.
+        {
+            let mut stmt = tx.prepare("SELECT * FROM pending WHERE crate_id = ?")?;
+            let mut rows = stmt.query([crate_id])?;
+            Self::decode_pending_entry_row(
+                rows.next()?
+                    .ok_or_else(|| anyhow::anyhow!("missing replay row"))?,
+            )?;
+        }
         let updated = tx.execute(
             "UPDATE quarantined_pending SET resolved_at = ?, resolution = 'replayed' WHERE id = ?",
             params![Local::now().to_rfc3339(), row.0],
@@ -1127,18 +1163,35 @@ impl InspectionOutbox {
             jsonl_path.display()
         );
 
-        let content = std::fs::read_to_string(jsonl_path)?;
+        use std::io::{BufRead, BufReader, Read};
+        let mut input = BufReader::new(std::fs::File::open(jsonl_path)?);
+        let mut offset = 0u64;
+        let mut line = Vec::new();
+        let mut rejected = Vec::new();
         let mut deduped: HashMap<String, UnresolvedFallbackEntry> = HashMap::new();
         let mut ordered_ids: Vec<String> = Vec::new();
         let mut corrupt_count = 0usize;
 
-        for (idx, raw_line) in content.lines().enumerate() {
-            let trimmed = raw_line.trim();
-            if trimmed.is_empty() {
+        for idx in 0usize.. {
+            line.clear();
+            let start = offset;
+            let count = input
+                .by_ref()
+                .take(4 * 1024 * 1024 + 1)
+                .read_until(b'\n', &mut line)?;
+            if count == 0 {
+                break;
+            }
+            ensure!(
+                count <= 4 * 1024 * 1024,
+                "oversized fallback line, original retained for manual recovery"
+            );
+            offset += count as u64;
+            if line.iter().all(u8::is_ascii_whitespace) {
                 continue;
             }
             let parsed = (|| -> Result<UnresolvedFallbackEntry> {
-                let val: serde_json::Value = serde_json::from_str(trimmed)?;
+                let val: serde_json::Value = serde_json::from_slice(&line)?;
                 let crate_id = val
                     .get("crate_id")
                     .and_then(|v| v.as_str())
@@ -1190,24 +1243,22 @@ impl InspectionOutbox {
                 }
                 Err(err) => {
                     corrupt_count += 1;
-                    let cid = format!(
-                        "CORRUPT-FALLBACK-L{}-{:08x}",
-                        idx + 1,
-                        fnv1a64(trimmed.as_bytes())
-                    );
+                    let cid = format!("CORRUPT-FALLBACK-L{}-{:08x}", idx + 1, fnv1a64(&line));
+                    rejected.push((cid.clone(), idx + 1, start, line.clone(), err.to_string()));
                     if !deduped.contains_key(&cid) {
                         let now = Local::now();
                         let placeholder = CrateRecord {
                             crate_id: cid.clone(),
                             timestamp: now.format("%H:%M:%S").to_string(),
-                            dominant_name: "Corrupt Fallback Record".to_string(),
+                            dominant_name: "Corrupt Fallback Record (quantities unknown)"
+                                .to_string(),
                             dominant_id: "unknown".to_string(),
                             raw_optical_packets: 0,
                             verified_packets: 0,
                             total_packets: 0,
                             is_compensated: false,
                             overlap_note: String::new(),
-                            expected_packets: 24,
+                            expected_packets: 0,
                             total_liters: 0.0,
                             total_value_rs: 0.0,
                             verdict: "UNRESOLVED CORRUPT FALLBACK".to_string(),
@@ -1223,7 +1274,7 @@ impl InspectionOutbox {
                             cid.clone(),
                             UnresolvedFallbackEntry {
                                 crate_id: cid,
-                                shift_id: 1,
+                                shift_id: 0,
                                 observed: now,
                                 reason: format!(
                                     "Malformed unresolved_exits.jsonl line {}: {err}",
@@ -1248,6 +1299,12 @@ impl InspectionOutbox {
         let committed_ids = lookup_committed(&ordered_ids)?;
         let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let tx = conn.transaction()?;
+        for (id, number, offset, raw, error) in rejected {
+            tx.execute(
+                "INSERT OR IGNORE INTO fallback_evidence_v1 VALUES(?,?,?,?,?)",
+                params![id, number, offset, raw, error],
+            )?;
+        }
         let pending_ids = Self::collect_existing_ids(&tx, "pending", &ordered_ids)?;
         let quar_ids = Self::collect_existing_ids(&tx, "quarantined_pending", &ordered_ids)?;
         let unres_ids = Self::collect_existing_ids(&tx, "unresolved_exits", &ordered_ids)?;
