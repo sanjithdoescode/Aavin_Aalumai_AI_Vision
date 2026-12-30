@@ -113,6 +113,12 @@ export function App() {
   const [authPending, setAuthPending] = useState(false);
 
   useEffect(() => {
+    if (authRequired) {
+      setAuthenticated(false);
+    }
+  }, [authRequired]);
+
+  useEffect(() => {
     const initialAuthGen = getAuthGeneration();
     void getAuthStatus()
       .then(async (res) => {
@@ -267,53 +273,62 @@ export function App() {
           </form>
         </div>
       )}
-      {authRequired && !authenticated && (
-        <div role="status" className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-blue-200 bg-blue-50 p-3 text-sm text-blue-950">
-          <span>Operator authentication is required to stream live production telemetry and camera feeds.</span>
-          <Button variant="secondary" size="sm" onClick={openAuthModal}>Unlock</Button>
-        </div>
-      )}
       {dataFailed && (
         <div role="status" className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-300 bg-amber-50 p-3 text-sm text-amber-950">
           <span>Some dashboard data could not be refreshed.</span>
           <Button variant="secondary" size="sm" onClick={retry}>Retry</Button>
         </div>
       )}
-      <HealthBanners statsStore={statsStore} showTelemetry={showTelemetry} />
-      <Suspense fallback={<p role="status" className="rounded-xl border border-slate-200 bg-white p-5">Loading view…</p>}>
-        {path === '/' && <>
-          <LiveOperations
-            statsStore={statsStore}
-            live={live}
-            cameraReconnectKey={reconnectCount}
-            cameraEnabled={!authRequired || authenticated}
-            onTriggerInspection={inspect}
-            onResetShift={resetShift}
-            onTogglePrecision={handleTogglePrecision}
-          />
-          <section aria-labelledby="shift-summary">
-            <h2 id="shift-summary" className="mb-3 text-lg font-bold">{live ? 'Shift summary' : 'Last reported shift summary'}</h2>
-            <KpiStrip statsStore={statsStore} />
-          </section>
-        </>}
-        {path === '/quality' && <QualityControl statsStore={statsStore} crates={crates} live={live} recordsState={errors.crates ? 'unavailable' : cratesLoaded ? 'loaded' : 'loading'} />}
-        {path === '/audit' && <AuditLog crates={crates} loaded={cratesLoaded} unavailable={Boolean(errors.crates)} />}
-        {path === '/analytics' && <AnalyticsView statsStore={statsStore} live={live} />}
-        {path === '/settings' && <SettingsView statsStore={statsStore} live={live} onUpdateSettings={updateSettings} />}
-      </Suspense>
-      <div className="fixed bottom-4 right-4 z-40 w-[min(22rem,calc(100vw-2rem))]">
-        <Suspense fallback={null}>
-          <NotificationStack
-            items={alertItems}
-            maxVisible={3}
-            collapsedLabel="Recent alerts"
-            expandedLabel="View audit log"
-            emptyLabel={errors.alerts ? 'Alerts unavailable' : 'All caught up'}
-            onViewAll={handleViewAudit}
-            className="shadow-lg"
-          />
-        </Suspense>
-      </div>
+      {authRequired && !authenticated ? (
+        <section aria-labelledby="dashboard-locked-title" className="console-panel mx-auto my-8 max-w-lg space-y-4 p-6 text-center">
+          <div className="mx-auto grid size-12 place-items-center rounded-full bg-blue-50 text-blue-700">
+            <KeyRound aria-hidden="true" className="size-6" />
+          </div>
+          <h2 id="dashboard-locked-title" className="text-lg font-bold text-slate-900">Dashboard Locked</h2>
+          <p className="text-sm text-slate-600">
+            Operator authentication is required to stream live production telemetry, camera feeds, and shift logs.
+          </p>
+          <Button variant="primary" size="sm" onClick={openAuthModal}>Unlock</Button>
+        </section>
+      ) : (
+        <>
+          <HealthBanners statsStore={statsStore} showTelemetry={showTelemetry} />
+          <Suspense fallback={<p role="status" className="rounded-xl border border-slate-200 bg-white p-5">Loading view…</p>}>
+            {path === '/' && <>
+              <LiveOperations
+                statsStore={statsStore}
+                live={live}
+                cameraReconnectKey={reconnectCount}
+                cameraEnabled={!authRequired || authenticated}
+                onTriggerInspection={inspect}
+                onResetShift={resetShift}
+                onTogglePrecision={handleTogglePrecision}
+              />
+              <section aria-labelledby="shift-summary">
+                <h2 id="shift-summary" className="mb-3 text-lg font-bold">{live ? 'Shift summary' : 'Last reported shift summary'}</h2>
+                <KpiStrip statsStore={statsStore} />
+              </section>
+            </>}
+            {path === '/quality' && <QualityControl statsStore={statsStore} crates={crates} live={live} recordsState={errors.crates ? 'unavailable' : cratesLoaded ? 'loaded' : 'loading'} />}
+            {path === '/audit' && <AuditLog crates={crates} loaded={cratesLoaded} unavailable={Boolean(errors.crates)} />}
+            {path === '/analytics' && <AnalyticsView statsStore={statsStore} live={live} />}
+            {path === '/settings' && <SettingsView statsStore={statsStore} live={live} onUpdateSettings={updateSettings} />}
+          </Suspense>
+          <div className="fixed bottom-4 right-4 z-40 w-[min(22rem,calc(100vw-2rem))]">
+            <Suspense fallback={null}>
+              <NotificationStack
+                items={alertItems}
+                maxVisible={3}
+                collapsedLabel="Recent alerts"
+                expandedLabel="View audit log"
+                emptyLabel={errors.alerts ? 'Alerts unavailable' : 'All caught up'}
+                onViewAll={handleViewAudit}
+                className="shadow-lg"
+              />
+            </Suspense>
+          </div>
+        </>
+      )}
       <LazyToaster position="bottom-center" />
     </Navbar>
   );
