@@ -5,6 +5,7 @@ on:
     branches: [main]
   push:
     branches: [main]
+    tags: ["v*"]
   workflow_dispatch:
 
 concurrency:
@@ -103,7 +104,10 @@ jobs:
       - name: Set up Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
-          components: clippy
+          components: clippy, rustfmt
+
+      - name: Check workspace formatting
+        run: cargo fmt --manifest-path rust_backend/Cargo.toml --all --check
 
       - name: Cache Rust build & cargo registry
         uses: Swatinem/rust-cache@v2
@@ -122,14 +126,10 @@ jobs:
           npm --prefix web_dashboard/frontend ci
           npm --prefix web_dashboard/frontend run build
 
-      - name: Prepare synthetic video fixture for replay integration test
+      - name: Set up private GStreamer registry for integration tests
         run: |
           echo "GST_REGISTRY_1_0=${RUNNER_TEMP:-/tmp}/gst-registry-ci.bin" >> "$GITHUB_ENV"
-          if [ ! -f web_dashboard/uploads/conveyor_inspection_demo.mp4 ]; then
-            mkdir -p web_dashboard/uploads
-            ffmpeg -loglevel error -f lavfi -i testsrc=duration=2:size=320x180:rate=15 \
-              -pix_fmt yuv420p -y web_dashboard/uploads/conveyor_inspection_demo.mp4
-          fi
+          ffmpeg -version
 
       - name: Run cargo clippy
         run: |
@@ -183,6 +183,19 @@ jobs:
       - name: Run Vitest suite (including bundle checks)
         run: npm test
 
+  launch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: aavin_launch_video/package-lock.json
+      - run: npm --prefix aavin_launch_video ci
+      - run: npm --prefix aavin_launch_video test
+
   ops-and-config:
     name: Shell, Systemd & Config Validation
     runs-on: ubuntu-latest
@@ -196,17 +209,17 @@ jobs:
         with:
           python-version: "3.11"
 
-      - name: Validate shell script syntax & shellcheck errors
+      - name: Validate shell script syntax and ShellCheck diagnostics
         run: |
           shopt -s nullglob
-          scripts=(*.sh scripts/*.sh)
+          scripts=(./*.sh scripts/*.sh)
           for f in "${scripts[@]}"; do
             bash -n "$f"
           done
           if ! command -v shellcheck >/dev/null 2>&1; then
             sudo apt-get update && sudo apt-get install -y --no-install-recommends shellcheck
           fi
-          shellcheck -S error "${scripts[@]}"
+          shellcheck "${scripts[@]}"
 
       - name: Verify systemd unit file
         run: |
@@ -226,6 +239,10 @@ jobs:
           import glob, json, pathlib
           for p in sorted(glob.glob("rust_backend/fixtures/*.json") + [
               "AAVIN_TRAINED_MODEL_CORE/metadata/model_metadata.json",
+              "aavin_launch_video/package.json",
+              "aavin_launch_video/package-lock.json",
+              "aavin_launch_video/tsconfig.json",
+              "web_dashboard/frontend/package-lock.json",
               "web_dashboard/frontend/package.json",
               "web_dashboard/frontend/tsconfig.json",
               "web_dashboard/frontend/components.json",
@@ -249,7 +266,7 @@ jobs:
   ci-gate:
     name: CI Required Gate
     runs-on: ubuntu-latest
-    needs: [python, rust, frontend, ops-and-config]
+    needs: [python, rust, frontend, launch, ops-and-config]
     if: always()
     steps:
       - name: Verify all CI jobs succeeded
@@ -260,6 +277,7 @@ jobs:
           echo "ops-and-config=${{ needs.ops-and-config.result }}"
           if [[ "${{ needs.python.result }}" != "success" ]] || \
              [[ "${{ needs.rust.result }}" != "success" ]] || \
+             [[ "${{ needs.launch.result }}" != "success" ]] || \
              [[ "${{ needs.frontend.result }}" != "success" ]] || \
              [[ "${{ needs.ops-and-config.result }}" != "success" ]]; then
             echo "One or more CI jobs failed."

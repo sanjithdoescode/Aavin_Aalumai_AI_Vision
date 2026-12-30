@@ -70,10 +70,12 @@ if [[ -z "$OUTPUT_PATH" ]]; then
   OUTPUT_PATH="/tmp/aavin-release-evidence-${GIT_SHORT}.json"
 fi
 
-RESULTS_TSV="$(mktemp /tmp/aavin-release-checks.XXXXXX)"
-FRONTEND_META_JSON="$(mktemp /tmp/aavin-release-fe.XXXXXX)"
+EVIDENCE_DIR="$(mktemp -d "${TMPDIR:-/tmp}/aavin-release-checks.XXXXXX")"
+RESULTS_TSV="$EVIDENCE_DIR/checks"
+: > "$RESULTS_TSV"
+FRONTEND_META_JSON="$EVIDENCE_DIR/frontend.json"
 STAGED_FE_DIR=""
-trap 'rm -f "$RESULTS_TSV" "$FRONTEND_META_JSON"; [[ -n "$STAGED_FE_DIR" ]] && rm -rf "$STAGED_FE_DIR"' EXIT
+trap 'rm -rf "$EVIDENCE_DIR"; if [[ -n "$STAGED_FE_DIR" ]]; then rm -rf "$STAGED_FE_DIR"; fi' EXIT
 
 OVERALL_STATUS="pass"
 
@@ -192,7 +194,10 @@ ensure_frontend_dist() {
 }
 
 if [[ "$RUN_RUST" == true ]]; then
+  run_step "ffmpeg_preflight" ffmpeg -version
   run_step "frontend_dist_sync" ensure_frontend_dist
+  run_step "rust_format" cargo fmt --manifest-path rust_backend/Cargo.toml --all --check
+  run_step "rust_bench_tests" cargo test --manifest-path rust_backend/Cargo.toml --locked -p aavin-bench
   run_step "rust_clippy" cargo clippy --manifest-path rust_backend/Cargo.toml \
     --workspace --all-targets --locked -- -D warnings
   run_step "rust_core_track_store_server_tests" cargo test \
@@ -210,6 +215,9 @@ if [[ "$RUN_RUST" == true ]]; then
     --skip rtsp_reconnect_and_watchdog_stress \
     --skip video_file_5mp_nvdec_multi_loop_soak
 else
+  record_check "ffmpeg_preflight" "skipped" "0"
+  record_check "rust_format" "skipped" "0"
+  record_check "rust_bench_tests" "skipped" "0"
   record_check "frontend_dist_sync" "skipped" "0"
   record_check "rust_clippy" "skipped" "0"
   record_check "rust_core_track_store_server_tests" "skipped" "0"
@@ -230,11 +238,11 @@ run_frontend_build_and_record() {
     mode="staged"
     target_dir="$STAGED_FE_DIR"
     mkdir -p "$target_dir"
-    cp -r "$frontend_dir/src" "$target_dir/src"
+    cp -R "$frontend_dir/src" "$target_dir/src"
     if [[ -d "$frontend_dir/public" ]]; then
-      cp -r "$frontend_dir/public" "$target_dir/public"
+      cp -R "$frontend_dir/public" "$target_dir/public"
     fi
-    cp "$frontend_dir"/*.html "$frontend_dir"/*.json "$frontend_dir"/*.ts "$target_dir/" 2>/dev/null || true
+    cp "$frontend_dir"/*.html "$frontend_dir"/*.json "$frontend_dir"/*.ts "$target_dir/"
     if [[ -d "$frontend_dir/node_modules" ]]; then
       ln -s "$frontend_dir/node_modules" "$target_dir/node_modules"
     else
@@ -297,16 +305,22 @@ if [[ "$RUN_FRONTEND" == true ]]; then
   if [[ -d "$ROOT_DIR/web_dashboard/frontend/dist" ]]; then
     STAGED_FE_DIR="$(mktemp -d "${TMPDIR:-/tmp}/aavin-fe-stage.XXXXXX")"
   fi
+  run_launch_tests() {
+    if [[ ! -d aavin_launch_video/node_modules ]]; then npm --prefix aavin_launch_video ci; fi
+    npm --prefix aavin_launch_video test
+  }
+  run_step "launch_package" run_launch_tests
   run_step "frontend_build" run_frontend_build_and_record
   run_step "frontend_test" run_frontend_tests
 else
+  record_check "launch_package" "skipped" "0"
   record_check "frontend_build" "skipped" "0"
   record_check "frontend_test" "skipped" "0"
 fi
 
 run_ops_checks() {
   shopt -s nullglob
-  local scripts=(*.sh scripts/*.sh)
+  local scripts=(./*.sh scripts/*.sh)
   local f
   if [[ ${#scripts[@]} -eq 0 ]]; then
     echo "ERROR: No shell scripts found to check." >&2
@@ -319,7 +333,7 @@ run_ops_checks() {
     echo "ERROR: shellcheck is required when ops checks are enabled (pass --skip-ops only for non-ops checks)." >&2
     return 1
   fi
-  shellcheck -S error "${scripts[@]}"
+  shellcheck "${scripts[@]}"
 
   "$PYTHON_BIN" - <<'PY'
 import glob, json, pathlib, sys
@@ -331,6 +345,9 @@ except ImportError as exc:
 
 json_targets = sorted(set(glob.glob("rust_backend/fixtures/*.json") + [
     "AAVIN_TRAINED_MODEL_CORE/metadata/model_metadata.json",
+    "aavin_launch_video/package.json",
+    "aavin_launch_video/package-lock.json",
+    "aavin_launch_video/tsconfig.json",
     "web_dashboard/frontend/package.json",
     "web_dashboard/frontend/package-lock.json",
     "web_dashboard/frontend/tsconfig.json",
@@ -360,7 +377,7 @@ for p in yaml_targets:
 PY
 
   local bad_perms
-  bad_perms="$(find *.sh scripts AAVIN_TRAINED_MODEL_CORE rust_backend web_dashboard/frontend/src .github -perm -0002 2>/dev/null || true)"
+  bad_perms="$(find ./*.sh scripts AAVIN_TRAINED_MODEL_CORE rust_backend web_dashboard/frontend/src .github -perm -0002)" || { echo "Failed to enumerate permissions" >&2; return 1; }
   if [[ -n "$bad_perms" ]]; then
     echo "ERROR: World-writable (o+w) tracked directories or files found:" >&2
     echo "$bad_perms" >&2
@@ -379,7 +396,7 @@ verify_gpu_models_present() {
     echo "ERROR: Primary ONNX model missing at resolved path: $PRIMARY_ONNX" >&2
     return 1
   fi
-  if [[ "$BATCHED_TTA_ACTIVE" == true && ! -f "$DYN_ONNX" ]]; then
+  if [[ ! -f "$DYN_ONNX" ]]; then
     echo "ERROR: Batched TTA is enabled, but dynamic Pass-2 ONNX model is missing at: $DYN_ONNX" >&2
     return 1
   fi
@@ -402,10 +419,10 @@ if [[ "$WITH_GPU" == true ]]; then
     video_file_5mp_nvdec_multi_loop_soak
   run_step "gpu_bench_strict_seq" cargo run \
     --manifest-path rust_backend/Cargo.toml --release --locked -p aavin-bench -- \
-    all --strict --no-batched-tta
+    all --strict --no-batched-tta --json-report "$EVIDENCE_DIR/bench-seq.json"
   run_step "gpu_bench_strict_batched" cargo run \
     --manifest-path rust_backend/Cargo.toml --release --locked -p aavin-bench -- \
-    all --strict --batched-tta
+    all --strict --batched-tta --json-report "$EVIDENCE_DIR/bench-batched.json"
 else
   record_check "gpu_model_preflight" "skipped" "0"
   record_check "gpu_infer_kernel_parity" "skipped" "0"
@@ -422,6 +439,9 @@ fi
   "$GIT_SHA" "$GIT_BRANCH" "$GIT_TAG" "$GIT_DIRTY" "$WITH_GPU" "$OVERALL_STATUS" \
   "$PRIMARY_ONNX" "$DYN_ONNX" "$BATCHED_TTA_ACTIVE" "$EXECUTION_MODE" "$FRONTEND_META_JSON" <<'PY'
 import datetime
+import os
+import tempfile
+from scripts.benchmark_evidence import read_benchmarks
 import hashlib
 import json
 import pathlib
@@ -470,7 +490,32 @@ for line in pathlib.Path(results_tsv).read_text(encoding="utf-8").splitlines():
         "duration_seconds": int(duration),
     })
 
+required = set("""python_ruff python_compileall python_pytest ffmpeg_preflight frontend_dist_sync
+    rust_format rust_bench_tests rust_clippy rust_core_track_store_server_tests rust_infer_lib_tests
+    rust_infer_audit_cpu_tests rust_video_lib_tests rust_video_cpu_tests frontend_build frontend_test
+    launch_package ops_shell_and_json""".split())
+if with_gpu == "true":
+    required.update("""gpu_model_preflight gpu_infer_kernel_parity gpu_infer_hardware_tests
+        gpu_video_diagnostics gpu_video_rtsp_watchdog gpu_video_5mp_nvdec_soak
+        gpu_bench_strict_seq gpu_bench_strict_batched""".split())
+statuses = {row["name"]: row["status"] for row in checks}
+benchmarks, errors = read_benchmarks(pathlib.Path(results_tsv).parent,
+    {key: statuses.get("gpu_bench_strict_" + key) for key in ("seq", "batched")})
+incomplete = sorted(k for k in required if statuses.get(k) != "pass")
+if errors or "fail" in statuses.values():
+    overall = "fail"
+elif incomplete:
+    overall = "incomplete"
 manifest = {
+    "schema_version": 2,
+    "profile": "hardware" if with_gpu == "true" else "software",
+    "required_checks": sorted(required),
+    "incomplete_checks": incomplete,
+    "release_eligible": overall == "pass" and git_dirty == "false" and with_gpu == "true",
+    "benchmarks": benchmarks,
+    "evidence_errors": errors,
+    "rustflags": os.environ.get("RUSTFLAGS", ""),
+    "cargo_target": os.environ.get("CARGO_BUILD_TARGET", "default"),
     "timestamp_utc": datetime.datetime.now(datetime.timezone.utc).isoformat(),
     "git": {
         "commit": git_sha,
@@ -488,6 +533,7 @@ manifest = {
         "dyn_pass2_onnx_path": str(dyn_path),
         "dyn_pass2_onnx_sha256": sha256_file(dyn_path),
         "cargo_lock_sha256": sha256_file(pathlib.Path("rust_backend/Cargo.lock")),
+        "launch_lock_sha256": sha256_file(pathlib.Path("aavin_launch_video/package-lock.json")),
         "frontend_lock_sha256": sha256_file(pathlib.Path("web_dashboard/frontend/package-lock.json")),
         "frontend_dist": fe_meta,
         "requirements_sha256": sha256_file(pathlib.Path("requirements.txt")),
@@ -498,12 +544,16 @@ manifest = {
 
 out = pathlib.Path(output_path)
 out.parent.mkdir(parents=True, exist_ok=True)
-out.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
-print(f"Release evidence written to: {out}")
+with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=out.parent, delete=False) as tmp:
+    temp = pathlib.Path(tmp.name)
+    try:
+        json.dump(manifest, tmp, indent=2)
+        tmp.write("\n")
+        tmp.flush()
+        os.fsync(tmp.fileno())
+        os.replace(temp, out)
+    finally:
+        temp.unlink(missing_ok=True)
+print(f"Release readiness {overall.upper()}. Evidence in {out}")
+sys.exit({"pass": 0, "fail": 1, "incomplete": 2}[overall])
 PY
-
-if [[ "$OVERALL_STATUS" != "pass" ]]; then
-  echo "Release readiness check FAILED. See $OUTPUT_PATH for details." >&2
-  exit 1
-fi
-echo "Release readiness check PASSED. Evidence: $OUTPUT_PATH"

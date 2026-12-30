@@ -406,6 +406,8 @@ struct BenchReport {
     provider: Option<String>,
     ort_lib: String,
     onnx: String,
+    onnx_sha256: Option<String>,
+    dyn_pass2_onnx_sha256: Option<String>,
     dyn_pass2_onnx: Option<String>,
     strict_ok: bool,
     raw_exact: bool,
@@ -1252,17 +1254,53 @@ fn run_nvdec_5mp_bench(
     Ok(gate)
 }
 
-fn write_json_report(path: Option<&Path>, report: &BenchReport) {
-    if let Some(p) = path {
-        if let Some(parent) = p.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        if let Ok(json) = serde_json::to_string_pretty(report) {
-            let _ = std::fs::write(p, format!("{json}\n"));
-        }
+fn model_digest(path: &Path) -> Result<String> {
+    let file =
+        std::fs::File::open(path).with_context(|| format!("open model {}", path.display()))?;
+    let output = Command::new("sha256sum")
+        .stdin(file)
+        .output()
+        .context("run sha256sum")?;
+    anyhow::ensure!(output.status.success(), "could not hash {}", path.display());
+    let hex = std::str::from_utf8(&output.stdout)?
+        .split_whitespace()
+        .next()
+        .unwrap_or("");
+    anyhow::ensure!(
+        hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit()),
+        "invalid model digest"
+    );
+    Ok(hex.to_owned())
+}
+
+fn write_json_report(path: Option<&Path>, report: &BenchReport) -> Result<()> {
+    use std::io::Write;
+    let Some(path) = path else { return Ok(()) };
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    std::fs::create_dir_all(parent)?;
+    let temp = parent.join(format!(
+        ".bench-{}-{}.tmp",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_nanos()
+    ));
+    let mut file = std::fs::File::create_new(&temp)?;
+    let result = (|| -> Result<()> {
+        serde_json::to_writer_pretty(&mut file, report)?;
+        file.write_all(b"\n")?;
+        file.sync_all()?;
+        std::fs::rename(&temp, path)?;
+        std::fs::File::open(parent)?.sync_all()?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&temp);
     }
+    result.with_context(|| format!("publish benchmark evidence {}", path.display()))
 }
 
 fn main() -> Result<()> {
@@ -1281,7 +1319,9 @@ fn main() -> Result<()> {
     if let Some(ref p) = cli.trt_cache {
         cfg.trt_cache_dir = p.clone();
     }
-    if let Some(ref p) = cli.dyn_pass2_onnx {
+    if cli.batched_tta_override != Some(false)
+        && let Some(ref p) = cli.dyn_pass2_onnx
+    {
         cfg.dyn_pass2_onnx = Some(p.clone());
     }
     if let Some(ref p) = cli.dyn_pass2_cache {
@@ -1289,7 +1329,7 @@ fn main() -> Result<()> {
     }
 
     let mut report = BenchReport {
-        status: "failed".to_string(),
+        status: "running".to_string(),
         error: None,
         mode: cli.mode.clone(),
         strict: cli.strict,
@@ -1299,149 +1339,122 @@ fn main() -> Result<()> {
         provider: None,
         ort_lib: cfg.ort_lib_path.display().to_string(),
         onnx: cfg.onnx_path.display().to_string(),
+        onnx_sha256: None,
+        dyn_pass2_onnx_sha256: None,
         dyn_pass2_onnx: cfg.dyn_pass2_onnx.as_ref().map(|p| p.display().to_string()),
         strict_ok: false,
         raw_exact: false,
         clips: Vec::new(),
     };
 
-    let oracle: ReplayOracle = match serde_json::from_str(&std::fs::read_to_string(
-        root.join("rust_backend/fixtures/video_replay_oracle.json"),
-    )?) {
-        Ok(o) => o,
-        Err(e) => {
-            report.error = Some(e.to_string());
-            write_json_report(cli.json_report.as_deref(), &report);
-            return Err(e.into());
+    let path = cli.json_report.as_deref();
+    // Invalidate any previous successful run even if this run is interrupted.
+    let initial = write_json_report(path, &report);
+    let run = (|| -> Result<()> {
+        if cli.mode != "replay" {
+            report.onnx_sha256 = Some(model_digest(&cfg.onnx_path)?);
+            report.dyn_pass2_onnx_sha256 = cfg
+                .dyn_pass2_onnx
+                .as_deref()
+                .map(model_digest)
+                .transpose()?;
         }
-    };
-
-    if cli.mode == "replay" {
-        let g1 = run_oracle_clip(None, &root, "demo_720p", &oracle.demo_720p, &cli)?;
-        let g2 = run_oracle_clip(None, &root, "cctv_5mp_mkv", &oracle.cctv_5mp_mkv, &cli)?;
-        report.clips = vec![g1, g2];
-        report.strict_ok = report.clips.iter().all(|g| g.strict_ok);
-        report.raw_exact = report.clips.iter().all(|g| g.raw_exact);
-        report.status = "passed".to_string();
-        write_json_report(cli.json_report.as_deref(), &report);
-        return Ok(());
-    }
-    if !matches!(cli.mode.as_str(), "oracle" | "all" | "nvdec") {
-        let msg = "expected replay, oracle, nvdec or all".to_string();
-        report.error = Some(msg.clone());
-        write_json_report(cli.json_report.as_deref(), &report);
-        bail!("{msg}");
-    }
-    if let Err(e) =
-        validate_requested_tta_config(cli.batched_tta_override, cfg.dyn_pass2_onnx.as_deref())
-    {
-        report.error = Some(e.to_string());
-        write_json_report(cli.json_report.as_deref(), &report);
-        return Err(e);
-    }
-
-    let mut engine = match InferenceEngine::new(&cfg) {
-        Ok(eng) => eng,
-        Err(e) => {
-            report.error = Some(e.to_string());
-            write_json_report(cli.json_report.as_deref(), &report);
-            return Err(e);
+        let oracle: ReplayOracle = serde_json::from_str(&std::fs::read_to_string(
+            root.join("rust_backend/fixtures/video_replay_oracle.json"),
+        )?)?;
+        if cli.mode == "replay" {
+            report.clips.push(run_oracle_clip(
+                None,
+                &root,
+                "demo_720p",
+                &oracle.demo_720p,
+                &cli,
+            )?);
+            report.clips.push(run_oracle_clip(
+                None,
+                &root,
+                "cctv_5mp_mkv",
+                &oracle.cctv_5mp_mkv,
+                &cli,
+            )?);
+            report.strict_ok = report.clips.iter().all(|g| g.strict_ok);
+            report.raw_exact = report.clips.iter().all(|g| g.raw_exact);
+            return Ok(());
         }
-    };
-    report.actual_batched_tta = Some(engine.has_batched_tta());
-    report.provider = Some(engine.provider.display_label().to_string());
-    if let Err(e) = validate_requested_tta_mode(
-        cli.batched_tta_override,
-        engine.has_batched_tta(),
-        cfg.dyn_pass2_onnx.as_deref(),
-    ) {
-        report.error = Some(e.to_string());
-        write_json_report(cli.json_report.as_deref(), &report);
-        return Err(e);
-    }
-
-    println!(
-        "Engine initialized: {} | batched_tta={} | ort={} | onnx={} | cache={} | init={:.3}s",
-        engine.provider.display_label(),
-        engine.has_batched_tta(),
-        cfg.ort_lib_path.display(),
-        cfg.onnx_path.display(),
-        cfg.trt_cache_dir.display(),
-        t_init.elapsed().as_secs_f64()
-    );
-
-    let mut gates = Vec::new();
-    if cli.mode == "oracle" || cli.mode == "all" {
-        match run_oracle_clip(
-            Some(&mut engine),
-            &root,
-            "demo_720p",
-            &oracle.demo_720p,
-            &cli,
-        ) {
-            Ok(g) => gates.push(g),
-            Err(e) => {
-                report.error = Some(e.to_string());
-                report.clips = gates;
-                write_json_report(cli.json_report.as_deref(), &report);
-                return Err(e);
-            }
-        }
-        match run_oracle_clip(
-            Some(&mut engine),
-            &root,
-            "cctv_5mp_mkv",
-            &oracle.cctv_5mp_mkv,
-            &cli,
-        ) {
-            Ok(g) => gates.push(g),
-            Err(e) => {
-                report.error = Some(e.to_string());
-                report.clips = gates;
-                write_json_report(cli.json_report.as_deref(), &report);
-                return Err(e);
-            }
-        }
-    }
-    if cli.mode == "nvdec" || cli.mode == "all" {
-        match run_nvdec_5mp_bench(&mut engine, &root, &oracle.cctv_5mp_mkv, &cli) {
-            Ok(g) => gates.push(g),
-            Err(e) => {
-                report.error = Some(e.to_string());
-                report.clips = gates;
-                write_json_report(cli.json_report.as_deref(), &report);
-                return Err(e);
-            }
-        }
-    }
-
-    let strict_ok = gates.iter().all(|g| g.strict_ok);
-    let raw_exact = gates.iter().all(|g| g.raw_exact);
-    report.clips = gates;
-    report.strict_ok = strict_ok;
-    report.raw_exact = raw_exact;
-
-    if !raw_exact {
-        eprintln!(
-            "Note: raw single-frame optical packet counts differ from batch=1 Python fixture on at least one clip"
+        anyhow::ensure!(
+            matches!(cli.mode.as_str(), "oracle" | "all" | "nvdec"),
+            "expected replay, oracle, nvdec or all"
         );
-    }
-    if cli.strict && !strict_ok {
-        let msg = "strict GPU parity failed (verified outcome or crate log mismatch)".to_string();
-        report.error = Some(msg.clone());
-        write_json_report(cli.json_report.as_deref(), &report);
-        bail!("{msg}");
-    }
-    if cli.strict_raw && !raw_exact {
-        let msg = "strict raw per-frame parity failed".to_string();
-        report.error = Some(msg.clone());
-        write_json_report(cli.json_report.as_deref(), &report);
-        bail!("{msg}");
-    }
+        validate_requested_tta_config(cli.batched_tta_override, cfg.dyn_pass2_onnx.as_deref())?;
+        let mut engine = InferenceEngine::new(&cfg)?;
+        report.actual_batched_tta = Some(engine.has_batched_tta());
+        report.provider = Some(engine.provider.display_label().to_string());
+        validate_requested_tta_mode(
+            cli.batched_tta_override,
+            engine.has_batched_tta(),
+            cfg.dyn_pass2_onnx.as_deref(),
+        )?;
+        println!(
+            "Engine initialized: {} | batched_tta={} | ort={} | onnx={} | cache={} | init={:.3}s",
+            engine.provider.display_label(),
+            engine.has_batched_tta(),
+            cfg.ort_lib_path.display(),
+            cfg.onnx_path.display(),
+            cfg.trt_cache_dir.display(),
+            t_init.elapsed().as_secs_f64()
+        );
 
-    report.status = "passed".to_string();
-    write_json_report(cli.json_report.as_deref(), &report);
-    Ok(())
+        if cli.mode == "oracle" || cli.mode == "all" {
+            report.clips.push(run_oracle_clip(
+                Some(&mut engine),
+                &root,
+                "demo_720p",
+                &oracle.demo_720p,
+                &cli,
+            )?);
+            report.clips.push(run_oracle_clip(
+                Some(&mut engine),
+                &root,
+                "cctv_5mp_mkv",
+                &oracle.cctv_5mp_mkv,
+                &cli,
+            )?);
+        }
+        if cli.mode == "nvdec" || cli.mode == "all" {
+            report.clips.push(run_nvdec_5mp_bench(
+                &mut engine,
+                &root,
+                &oracle.cctv_5mp_mkv,
+                &cli,
+            )?);
+        }
+        let strict_ok = report.clips.iter().all(|g| g.strict_ok);
+        let raw_exact = report.clips.iter().all(|g| g.raw_exact);
+        report.strict_ok = strict_ok;
+        report.raw_exact = raw_exact;
+
+        if !raw_exact {
+            eprintln!(
+                "Note: raw single-frame optical packet counts differ from batch=1 Python fixture on at least one clip"
+            );
+        }
+        anyhow::ensure!(
+            !cli.strict || strict_ok,
+            "strict GPU parity failed (verified outcome or crate log mismatch)"
+        );
+        anyhow::ensure!(
+            !cli.strict_raw || raw_exact,
+            "strict raw per-frame parity failed"
+        );
+        Ok(())
+    })();
+    report.status = if run.is_ok() { "passed" } else { "failed" }.into();
+    report.error = run.as_ref().err().map(|e| format!("{e:#}"));
+    let publication = write_json_report(path, &report).and(initial);
+    match (run, publication) {
+        (Err(e), Err(write)) => bail!("{e:#}, report error: {write:#}"),
+        (result, output) => result.and(output),
+    }
 }
 
 #[cfg(test)]

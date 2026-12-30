@@ -82,25 +82,12 @@ jobs:
           STEP_BENCH_BATCHED: ${{ steps.bench_batched.outcome }}
         run: |
           python3 - <<'PY'
-          import datetime, hashlib, json, os, pathlib
-
-          def file_sha256(path_str: str | None) -> str | None:
-              if not path_str:
-                  return None
-              p = pathlib.Path(path_str)
-              if not p.is_file():
-                  return None
-              h = hashlib.sha256()
-              with p.open("rb") as f:
-                  for chunk in iter(lambda: f.read(1024 * 1024), b""):
-                      h.update(chunk)
-              return h.hexdigest()
-
-          def read_json(name: str):
-              p = pathlib.Path(os.environ.get("RUNNER_TEMP", "/tmp")) / name
-              if not p.is_file():
-                  return None
-              return json.loads(p.read_text(encoding="utf-8"))
+          import datetime, json, os, pathlib
+          from scripts.benchmark_evidence import read_benchmarks
+          benchmarks, errors = read_benchmarks(pathlib.Path(os.environ["RUNNER_TEMP"]), {
+              "seq": os.environ["STEP_BENCH_SEQ"],
+              "batched": os.environ["STEP_BENCH_BATCHED"],
+          })
 
           report = {
               "timestamp_utc": datetime.datetime.now(datetime.timezone.utc).isoformat(),
@@ -120,19 +107,15 @@ jobs:
                   "aavin_5mp_test_mkv_sha256": os.environ.get("AAVIN_5MP_TEST_MKV_SHA256"),
                   "aavin_demo_clip_path": os.environ.get("AAVIN_DEMO_CLIP_PATH"),
                   "aavin_demo_clip_sha256": os.environ.get("AAVIN_DEMO_CLIP_SHA256"),
-                  "primary_onnx_sha256": file_sha256("AAVIN_TRAINED_MODEL_CORE/model/rfdetr-nano-544.onnx")
-                      or file_sha256("model/rfdetr-nano-544.onnx"),
-                  "dyn_pass2_onnx_sha256": file_sha256("AAVIN_TRAINED_MODEL_CORE/model/rfdetr-nano-544-dyn.onnx")
-                      or file_sha256("model/rfdetr-nano-544-dyn.onnx"),
               },
-              "benchmarks": {
-                  "sequential": read_json("bench-seq.json"),
-                  "batched_tta": read_json("bench-batched.json"),
-              },
+              "rustflags": os.environ.get("RUSTFLAGS", ""),
+              "benchmarks": benchmarks,
+              "evidence_errors": errors,
           }
           out = pathlib.Path(os.environ.get("RUNNER_TEMP", "/tmp")) / "hardware-validation-report.json"
           out.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
-          print(out.read_text(encoding="utf-8"))
+          if errors:
+              raise SystemExit("\n".join(errors))
           PY
 
       - name: Upload hardware validation report
@@ -141,4 +124,4 @@ jobs:
         with:
           name: hardware-validation-report
           path: ${{ runner.temp }}/hardware-validation-report.json
-          if-no-files-found: warn
+          if-no-files-found: error
