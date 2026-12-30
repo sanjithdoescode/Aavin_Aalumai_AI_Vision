@@ -107,7 +107,11 @@ fi
 
 echo -e "    ${GREEN}[OK] Package manager ready:${NC} $(uv --version)"
 
-VENV_DIR="$SCRIPT_DIR/.venv_linux"
+case "${AAVIN_OPENCV_PROFILE:-headless}" in
+    desktop) VENV_DIR="$SCRIPT_DIR/.venv_desktop"; OPENCV=opencv-python ;;
+    headless) VENV_DIR="$SCRIPT_DIR/.venv_linux"; OPENCV=opencv-python-headless ;;
+    *) echo "AAVIN_OPENCV_PROFILE must be desktop or headless" >&2; exit 2 ;;
+esac
 if [ ! -f "$VENV_DIR/bin/python" ]; then
     echo -e "    Creating isolated Python 3.11 virtual environment at ${BOLD}$VENV_DIR${NC}..."
     export UV_LINK_MODE=copy
@@ -117,9 +121,9 @@ else
 fi
 
 PYTHON_BIN="$VENV_DIR/bin/python"
-PIP_CMD="uv pip install --python $PYTHON_BIN"
+PIP_CMD=(uv pip install --python "$PYTHON_BIN")
 
-echo -e "    ${GREEN}[OK] Virtual environment ready:${NC} $($PYTHON_BIN --version)"
+echo -e "    ${GREEN}[OK] Virtual environment ready:${NC} $("$PYTHON_BIN" --version)"
 
 # -----------------------------------------------------------------------------
 # Step 3: Install Core Dependencies
@@ -129,17 +133,26 @@ echo -e "${CYAN}[*] Installing Machine Learning & Computer Vision Engines...${NC
 
 if [ "$MODE" = "1" ]; then
     echo -e "    ${BOLD}Installing PyTorch with CUDA support (sm_75 to sm_120 / Blackwell compatible)...${NC}"
-    $PIP_CMD torch torchvision --index-url https://download.pytorch.org/whl/cu130
+    "${PIP_CMD[@]}" torch torchvision --index-url https://download.pytorch.org/whl/cu130
     
     echo -e "    ${BOLD}Installing ONNX Runtime GPU and Application Dependencies...${NC}"
-    $PIP_CMD "opencv-python-headless>=4.8.0" "pillow>=13.0.0" "numpy>=1.24.0,<2.0.0" "scipy>=1.11.0" "supervision>=0.34.2" onnxruntime-gpu rfdetr
+    "${PIP_CMD[@]}" "opencv-python-headless>=4.8.0" "pillow>=13.0.0" "numpy>=1.24.0,<2.0.0" "scipy>=1.17.1" "supervision>=0.34.2" onnxruntime-gpu rfdetr
 else
     echo -e "    ${BOLD}Installing CPU-optimized PyTorch and ONNX Runtime...${NC}"
-    $PIP_CMD torch torchvision --index-url https://download.pytorch.org/whl/cpu
-    $PIP_CMD -r "$SCRIPT_DIR/requirements.txt" rfdetr
+    "${PIP_CMD[@]}" torch torchvision --index-url https://download.pytorch.org/whl/cpu
+    "${PIP_CMD[@]}" -r "$SCRIPT_DIR/requirements.txt" rfdetr
 fi
 
 # -----------------------------------------------------------------------------
+# Several ML packages can install a second wheel sharing the cv2 namespace.
+# Remove competing distributions, then restore the selected wheel's files.
+for wheel in opencv-python opencv-python-headless opencv-contrib-python opencv-contrib-python-headless; do
+    if [[ "$wheel" != "$OPENCV" ]] && uv pip show --python "$PYTHON_BIN" "$wheel" >/dev/null 2>&1; then
+        uv pip uninstall --python "$PYTHON_BIN" "$wheel"
+    fi
+done
+"${PIP_CMD[@]}" --reinstall-package "$OPENCV" "$OPENCV>=4.8,<5" "numpy>=1.26.4,<2"
+
 # Step 4: Validate System Shared Libraries (libGL, libglib)
 # -----------------------------------------------------------------------------
 echo ""
@@ -152,7 +165,7 @@ if ! /usr/bin/python3 -I -c 'import gi; gi.require_version("Gst", "1.0"); from g
     fi
 fi
 
-if ! $PYTHON_BIN -c "import cv2; import PIL" >/dev/null 2>&1; then
+if ! "$PYTHON_BIN" -c "import cv2; import PIL" >/dev/null 2>&1; then
     echo -e "    ${YELLOW}[!] OpenCV system graphics libraries (libGL/libglib) might be missing.${NC}"
     if command -v sudo >/dev/null 2>&1 && sudo -n true 2>/dev/null; then
         echo -e "    Installing libgl1 and libglib2.0-0 via apt..."
@@ -176,7 +189,7 @@ if [ -n "$NV_LIBS" ]; then
     export LD_LIBRARY_PATH="$NV_LIBS:${LD_LIBRARY_PATH:-}"
 fi
 
-$PYTHON_BIN -c "
+"$PYTHON_BIN" -c "
 import sys
 import time
 import torch
@@ -219,9 +232,9 @@ echo -e "${GREEN}${BOLD}========================================================
 echo "   [SUCCESS] AAVIN VISION AI UBUNTU ENVIRONMENT IS READY!"
 echo "===============================================================================${NC}"
 echo ""
-echo "To start the Plant Floor Web Dashboard:"
-echo -e "   Run:  ${CYAN}${BOLD}./launch_dashboard.sh${NC}"
-echo ""
-echo "To run the Live Webcam Inspection Test:"
-echo -e "   Run:  ${CYAN}${BOLD}./launch_webcam_test.sh${NC}"
-echo ""
+if [[ "$OPENCV" == opencv-python ]]; then
+    echo "Start a desktop preview with ./launch_webcam_test.sh"
+else
+    echo "Build the Rust backend and frontend before running ./launch_dashboard.sh"
+    echo "For webcam preview run AAVIN_OPENCV_PROFILE=desktop ./install_dependencies.sh"
+fi

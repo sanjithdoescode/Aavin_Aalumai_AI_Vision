@@ -13,6 +13,8 @@ import argparse
 import csv
 from datetime import datetime
 import math
+import os
+import tempfile
 from pathlib import Path
 import sys
 import time
@@ -379,7 +381,7 @@ def annotate_frame(
         cv2.rectangle(cv_frame, (x1, max(0, y1 - th - 6)), (x1 + tw + 4, y1), color, -1)
         cv2.putText(cv_frame, label, (x1 + 2, max(th + 2, y1 - 4)), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (255, 255, 255), 1, cv2.LINE_AA)
 
-    counts, dominant_sku, verified_count, expected, is_comp, note = evaluate_crate_detections(
+    counts, dominant_sku, verified_count, expected, _is_comp, note = evaluate_crate_detections(
         boxes, scores, classes, w, h
     )
 
@@ -405,7 +407,7 @@ def annotate_frame(
     # Top-right FPS / latency badge
     if fps > 0:
         perf_badge = f"{fps:.1f} FPS | {latency_ms:.0f}ms"
-        (bw, bh), _ = cv2.getTextSize(perf_badge, cv2.FONT_HERSHEY_SIMPLEX, 0.55, 1)
+        (bw, _bh), _ = cv2.getTextSize(perf_badge, cv2.FONT_HERSHEY_SIMPLEX, 0.55, 1)
         cv2.putText(cv_frame, perf_badge, (w - bw - 15, 26), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (255, 255, 255), 1, cv2.LINE_AA)
 
     # Bottom helper bar
@@ -461,14 +463,41 @@ def open_camera(source: str | int):
     return cv2.VideoCapture(str(source))
 
 
-def run_inspection(args: argparse.Namespace) -> None:
+def _save_evidence(folder, stem, suffix, image):
+    fd, name = tempfile.mkstemp(dir=folder, prefix=stem + "_", suffix=suffix)
+    os.close(fd)
+    path = Path(name)
+    try:
+        if not cv2.imwrite(str(path), image):
+            raise OSError("Image encoder failed")
+    except Exception:
+        path.unlink(missing_ok=True)
+        raise
+    return path
+
+
+def _verified_total(counts):
+    sku = min(counts, key=lambda k: (-counts[k], k), default="Unknown")
+    return resolve_crate_capacity(sku, sum(counts.values()))[0]
+
+
+def preview_available() -> bool:
+    if sys.platform.startswith("linux") and not (os.getenv("DISPLAY") or os.getenv("WAYLAND_DISPLAY")):
+        return False
+    for line in cv2.getBuildInformation().splitlines():
+        if line.strip().startswith("GUI:"):
+            return line.partition(":")[2].strip().upper() not in {"", "NONE", "NO"}
+    return False
+
+
+def run_inspection(args: argparse.Namespace) -> int:
     detector = AavinPacketDetector(args.model, confidence_thresh=args.conf)
     out_dir = Path(args.output_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
 
     # Initialize CSV log with guaranteed resource cleanup on every exit path
     csv_log_path = out_dir / "crate_audit_log.csv"
-    write_header = not csv_log_path.exists()
+    write_header = not csv_log_path.exists() or not csv_log_path.stat().st_size
     source = str(args.source)
     safe_source = format_camera_source_for_display(source)
 
@@ -485,9 +514,12 @@ def run_inspection(args: argparse.Namespace) -> None:
             try:
                 if not cap.isOpened():
                     print(f"Error: Could not open video/camera source: {safe_source}")
-                    return
+                    return 1
 
-                print(f"\n[LIVE WEBCAM MODE ACTIVE]")
+                if not preview_available():
+                    print("Live preview requires desktop OpenCV and a display. Use file inputs for headless inspection.")
+                    return 1
+                print("\n[LIVE WEBCAM MODE ACTIVE]")
                 print("  Controls:")
                 print("    'q' : Quit")
                 print("    's' : Save snapshot to inspection_results/")
@@ -499,13 +531,19 @@ def run_inspection(args: argparse.Namespace) -> None:
                 prev_time = time.perf_counter()
                 fps = 0.0
 
+                misses = 0
                 while True:
                     ret, frame = cap.read()
                     if not ret:
-                        print("Warning: Failed to grab frame from camera.")
+                        misses += 1
+                        if gui_opened and cv2.waitKey(1) & 0xFF in (ord("q"), 27):
+                            break
+                        if misses >= 30:
+                            print("Camera unavailable after 30 consecutive failed reads.")
+                            return 1
                         time.sleep(0.1)
                         continue
-
+                    misses = 0
                     t0 = time.perf_counter()
                     frame_rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
                     boxes, scores, classes = detector.infer(frame_rgb)
@@ -533,9 +571,8 @@ def run_inspection(args: argparse.Namespace) -> None:
                         break
                     elif key == ord("s"):
                         ts = datetime.now().strftime("%Y%m%d_%H%M%S")
-                        save_path = out_dir / f"live_crate_snap_{ts}.jpg"
-                        cv2.imwrite(str(save_path), annotated)
-                        total = sum(counts.values())
+                        save_path = _save_evidence(out_dir, f"live_crate_snap_{ts}", ".jpg", annotated)
+                        total = _verified_total(counts)
                         csv_writer.writerow([ts, save_path.name, verdict, total, str(counts)])
                         csv_file.flush()
                         print(f"[SNAPSHOT] Saved -> {save_path.name} | Verdict: {verdict} | Total: {total}")
@@ -575,8 +612,10 @@ def run_inspection(args: argparse.Namespace) -> None:
                 img_list = sorted([p for p in src_path.iterdir() if p.suffix.lower() in {".jpg", ".jpeg", ".png", ".bmp"}])
             else:
                 print(f"Error: Source not found: {safe_source}")
-                return
+                return 1
 
+            if not img_list:
+                return 1
             print(f"\nProcessing {len(img_list)} images from {src_path}...")
             for idx, img_p in enumerate(img_list, start=1):
                 t0 = time.perf_counter()
@@ -585,25 +624,23 @@ def run_inspection(args: argparse.Namespace) -> None:
 
                 cv_frame = cv2.imread(str(img_p))
                 if cv_frame is None:
-                    continue
+                    return 1
 
                 annotated, counts, verdict = annotate_frame(cv_frame, boxes, scores, classes, image_name=img_p.name)
                 t_ms = (time.perf_counter() - t0) * 1000.0
 
-                out_name = f"inspected_{img_p.name}"
-                out_file = out_dir / out_name
-                cv2.imwrite(str(out_file), annotated)
-
+                out_file = _save_evidence(out_dir, f"inspected_{img_p.stem}", img_p.suffix, annotated)
                 ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-                total = sum(counts.values())
+                total = _verified_total(counts)
                 breakdown_str = ", ".join(f"{k}: {v}" for k, v in counts.items()) or "None"
-                csv_writer.writerow([ts, img_p.name, verdict, total, breakdown_str])
+                csv_writer.writerow([ts, out_file.name, verdict, total, breakdown_str])
                 csv_file.flush()
 
                 status_symbol = "[OK]" if "PASSED" in verdict else "[WARN]"
                 print(f"[{idx}/{len(img_list)}] {status_symbol} {img_p.name}: {total} packets ({breakdown_str}) -> {verdict} ({t_ms:.1f}ms)")
 
     print(f"\nInspection results and audit log saved to: {out_dir}")
+    return 0
 
 
 def main() -> None:
@@ -624,7 +661,7 @@ def main() -> None:
     parser.add_argument("--output-dir", type=Path, default=Path("inspection_results"), help="Directory for output images and CSV log.")
     parser.add_argument("--conf", type=float, default=0.40, help="Confidence threshold (default: 0.40).")
     args = parser.parse_args()
-    run_inspection(args)
+    raise SystemExit(run_inspection(args))
 
 
 if __name__ == "__main__":

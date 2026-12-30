@@ -19,6 +19,9 @@ def enforce_limits(base: Path, cap: int, reserve: int, live: Path | None) -> boo
         total += st.st_size
         if path.suffix == ".mkv" and path != live:
             candidates.append((st.st_mtime_ns, path, st.st_size))
+    if total - sum(size for _, _, size in candidates) > cap:
+        print("Active recording and non-media files alone exceed quota.", file=sys.stderr)
+        return False
     for _, path, size in sorted(candidates):
         if total <= cap and shutil.disk_usage(base).free >= reserve:
             return True
@@ -36,6 +39,22 @@ def enforce_limits(base: Path, cap: int, reserve: int, live: Path | None) -> boo
         path.unlink()
         total -= size
     return total <= cap and shutil.disk_usage(base).free >= reserve
+
+
+def finalize(pipeline, bus, gst, prior: int) -> int:
+    """A clean stop requires both EOS acceptance and bus confirmation."""
+    deadline = time.monotonic() + 5
+    reason = "rejected"
+    if pipeline.send_event(gst.Event.new_eos()):
+        remaining = max(0, deadline - time.monotonic())
+        message = bus.timed_pop_filtered(
+            int(remaining * gst.SECOND), gst.MessageType.EOS | gst.MessageType.ERROR
+        )
+        if message is not None and message.type == gst.MessageType.EOS:
+            return prior
+        reason = "timeout" if message is None else "pipeline error"
+    print(f"Recording EOS failed ({reason}).", file=sys.stderr)
+    return prior or 3
 
 
 def record(pattern: Path, seconds: int, cap: int, reserve: int) -> int:
@@ -63,12 +82,12 @@ def record(pattern: Path, seconds: int, cap: int, reserve: int) -> int:
     signal.signal(signal.SIGINT, stop)
     signal.signal(signal.SIGTERM, stop)
     base = pattern.parent.parent
-    if not enforce_limits(base, cap, reserve, None):
-        return 2
     live = None
     next_check = time.monotonic() + 5
     result = 0
     try:
+        if not enforce_limits(base, cap, reserve, None):
+            return 2
         if pipeline.set_state(Gst.State.PLAYING) == Gst.StateChangeReturn.FAILURE:
             return 1
         while not stopping:
@@ -76,7 +95,7 @@ def record(pattern: Path, seconds: int, cap: int, reserve: int) -> int:
                 Gst.MessageType.ERROR | Gst.MessageType.EOS | Gst.MessageType.ELEMENT)
             if msg:
                 if msg.type in (Gst.MessageType.ERROR, Gst.MessageType.EOS):
-                    return 1
+                    return 0 if stopping and msg.type == Gst.MessageType.EOS else 1
                 structure = msg.get_structure()
                 if structure and structure.get_name() == "splitmuxsink-fragment-opened":
                     live = Path(structure.get_string("location"))
@@ -90,9 +109,7 @@ def record(pattern: Path, seconds: int, cap: int, reserve: int) -> int:
                     result = 2
                     break
                 next_check = time.monotonic() + 5
-        if pipeline.send_event(Gst.Event.new_eos()):
-            bus.timed_pop_filtered(5 * Gst.SECOND, Gst.MessageType.EOS | Gst.MessageType.ERROR)
-        return result
+        return finalize(pipeline, bus, Gst, result)
     finally:
         pipeline.set_state(Gst.State.NULL)
 
