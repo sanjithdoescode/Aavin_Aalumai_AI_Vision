@@ -693,7 +693,7 @@ pub fn reconcile_db_to_shift_logs_scoped(
         None => db.list_shift_ids_with_crates()?,
     };
     let mut folders = std::collections::BTreeSet::new();
-    let mut insert = index.prepare("INSERT INTO rows VALUES(?,?,?,?,1,0)")?;
+    let mut insert = index.prepare("INSERT OR IGNORE INTO rows VALUES(?,?,?,?,1,0)")?;
     let mut metadata = index.prepare("INSERT INTO metadata VALUES(?,?,?,?,?,?,?,?)")?;
     for sid in shifts {
         let Some(max_id) = db.max_crate_rowid(Some(sid))? else {
@@ -722,22 +722,24 @@ pub fn reconcile_db_to_shift_logs_scoped(
                     r.total_value_rs.to_string(),
                     r.breakdown_json,
                 ];
-                metadata.execute(rusqlite::params![
-                    path.to_string_lossy(),
-                    row[0],
-                    row[1],
-                    r.verified_packets,
-                    row[3],
-                    r.raw_optical_packets,
-                    r.is_compensated,
-                    id
-                ])?;
-                insert.execute(rusqlite::params![
+                let inserted = insert.execute(rusqlite::params![
                     path.to_string_lossy(),
                     row[0],
                     row[1],
                     serde_json::to_string(&row)?
                 ])?;
+                if inserted > 0 {
+                    metadata.execute(rusqlite::params![
+                        path.to_string_lossy(),
+                        row[0],
+                        row[1],
+                        r.verified_packets,
+                        row[3],
+                        r.raw_optical_packets,
+                        r.is_compensated,
+                        id
+                    ])?;
+                }
                 folders.insert(path);
             }
         }

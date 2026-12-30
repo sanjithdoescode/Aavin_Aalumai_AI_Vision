@@ -426,3 +426,31 @@ def test_shift_count_index_is_optional_and_checks_identity(tmp_path):
     assert read()["db_row_id"] == 99
     file.write_text(file.read_text().replace("CR-TEST", "CR-OTHER"))
     assert read()["raw_optical_packets"] is None
+
+
+def test_sync_ignores_legacy_same_second_duplicate_id(tmp_path):
+    dt = datetime(2026, 11, 29, 10, 15, 0)
+    rec = dict(
+        crate_id="CR-DUP-SEC",
+        created_at=str(dt),
+        verdict="PASSED",
+        verified_packets=60,
+        raw_optical_packets=3,
+        is_compensated=1,
+        total_liters=12.0,
+        total_value_rs=600.0,
+        breakdown_json=json.dumps({"Purple_Packet_200": 3}),
+        id=1,
+    )
+
+    class LegacyDupDB:
+        def stream_shift_crates_for_csv(self, sid=None):
+            return [rec, dict(rec, id=2, raw_optical_packets=4)]
+
+    added = shift_logs.sync_db_crates_to_folders(tmp_path, LegacyDupDB())
+    assert added == 1
+    rows = shift_logs.read_shift_folder_records(
+        tmp_path, "2026-11", "Week-48", "2026-11-29", "Morning_Shift"
+    )
+    assert len(rows) == 1
+    assert rows[0]["raw_optical_packets"] == 3

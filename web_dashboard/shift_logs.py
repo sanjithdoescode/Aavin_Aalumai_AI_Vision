@@ -397,11 +397,11 @@ def sync_db_crates_to_folders(logs_dir: Path, db: Any, shift_id: Optional[int] =
             path = str(logs_root / info.rel_dir / "audit_log.csv")
             payload = [ts, cid, info.label, r.get("verdict", ""), r["verified_packets"],
                        r["total_liters"], r["total_value_rs"], r.get("breakdown_json", "{}")]
-            index.execute("INSERT INTO rows VALUES(?,?,?,?,0)", (path, ts, cid, json.dumps(payload)))
-            if r.get("raw_optical_packets") is not None and r.get("is_compensated") is not None:
-                index.execute("INSERT INTO metadata VALUES(?,?,?,?,?,?,?,?)", (
-                    path,ts,cid,payload[4],payload[3],r["raw_optical_packets"],r["is_compensated"],r.get("id")))
-        for (path,) in index.execute("SELECT DISTINCT path FROM rows ORDER BY path"):
+            if index.execute("INSERT OR IGNORE INTO rows VALUES(?,?,?,?,0)", (path, ts, cid, json.dumps(payload))).rowcount:
+                if r.get("raw_optical_packets") is not None and r.get("is_compensated") is not None:
+                    index.execute("INSERT INTO metadata VALUES(?,?,?,?,?,?,?,?)", (
+                        path,ts,cid,payload[4],payload[3],r["raw_optical_packets"],r["is_compensated"],r.get("id")))
+        for (path,) in index.execute("SELECT DISTINCT path FROM rows ORDER BY path").fetchall():
             with _log_write_lock:
                 target = Path(path)
                 target.parent.mkdir(parents=True, exist_ok=True)

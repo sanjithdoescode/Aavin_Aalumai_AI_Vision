@@ -83,3 +83,71 @@ fn repair_preserves_history_and_restores_canonical_counts() {
     drop(db);
     fs::remove_dir_all(&tmp).unwrap();
 }
+
+#[test]
+fn reconcile_ignores_legacy_same_second_duplicate_id() {
+    let tmp = std::env::temp_dir().join(format!(
+        "aavin_csv_dup_sec_{}_{}",
+        std::process::id(),
+        chrono::Utc::now().timestamp_nanos_opt().unwrap()
+    ));
+    fs::create_dir(&tmp).unwrap();
+    let db_path = tmp.join("test.db");
+    let db = ProductionDB::open(&db_path).unwrap();
+    let (c, v) = ProductionDB::default_crate_and_variant_maps();
+    let sid = db.get_or_create_active_shift(&c, &v).unwrap().shift_id;
+    let rec = CrateRecord {
+        crate_id: "CR-DUP-SEC".into(),
+        timestamp: "10:15:00".into(),
+        dominant_name: "Aavin Delite 200ml".into(),
+        dominant_id: "blue_200".into(),
+        raw_optical_packets: 3,
+        verified_packets: 60,
+        total_packets: 60,
+        is_compensated: true,
+        overlap_note: "Layer Stack".into(),
+        expected_packets: 60,
+        total_liters: 12.,
+        total_value_rs: 600.,
+        verdict: "PASSED".into(),
+        verdict_level: "pass".into(),
+        breakdown: BTreeMap::from([("blue_200".into(), 3)]),
+        snapshot_url: String::new(),
+        thumbnail_url: String::new(),
+        db_row_id: None,
+        id_ambiguous: None,
+    };
+    let totals = ShiftTotalsUpdate {
+        total_crates: 1,
+        passed_crates: 1,
+        defect_crates: 0,
+        total_packets: 60,
+        total_liters: 12.,
+        total_value_rs: 600.,
+        crate_variant_counts: c,
+        variant_counts: v,
+    };
+    let dt = parse_timestamp("2026-11-29 10:15:00").unwrap();
+    let local_dt = dt.and_local_timezone(chrono::Local).unwrap();
+    db.persist_inspection_at(sid, &rec, &totals, &default_booth_state(), None, local_dt)
+        .unwrap();
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute("DROP TRIGGER IF EXISTS trg_crates_unique_new_id", [])
+            .unwrap();
+    }
+    let mut rec2 = rec.clone();
+    rec2.raw_optical_packets = 4;
+    db.persist_inspection_at(sid, &rec2, &totals, &default_booth_state(), None, local_dt)
+        .unwrap();
+
+    let added = reconcile_db_to_shift_logs(&tmp, &db, None).unwrap();
+    assert_eq!(added, 1);
+    let si = classify_shift(dt);
+    let rows = read_shift_folder_records(&tmp, &si.month, &si.week, &si.day, &si.folder, None, 500)
+        .unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].raw_optical_packets, 3);
+    drop(db);
+    fs::remove_dir_all(&tmp).unwrap();
+}
