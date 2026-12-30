@@ -5,7 +5,7 @@ import {
 } from 'lucide-react';
 import logo from '../assets/aavin_aalumai_logo.jpg';
 import { AnimatedCounter } from '@/components/ui/animated-counter';
-import { getAuthStatus, loginOperator, logoutOperator } from '../lib/api';
+import { getAuthGeneration, getAuthStatus, loginOperator, logoutOperator, tryAutoLoginOperator } from '../lib/api';
 import {
   deriveConnectionInfo,
   isFrameAgeStale,
@@ -320,13 +320,27 @@ export function KioskApp({ reloadPage }: { reloadPage?: () => void } = {}) {
   const [authPending, setAuthPending] = useState(false);
 
   useEffect(() => {
+    if (authRequired) {
+      setAuthenticated(false);
+    }
+  }, [authRequired]);
+
+  useEffect(() => {
+    const initialAuthGen = getAuthGeneration();
     void getAuthStatus()
-      .then((res) => {
-        if (typeof res?.authenticated === 'boolean') {
-          setAuthenticated(res.authenticated);
-        }
+      .then(async (res) => {
+        if (getAuthGeneration() !== initialAuthGen) return;
         if (typeof res?.kiosk_public_reads === 'boolean') {
           setKioskPublicReads(res.kiosk_public_reads);
+        }
+        if (res?.authenticated) {
+          setAuthenticated(true);
+          return;
+        }
+        const unlocked = await tryAutoLoginOperator();
+        if (getAuthGeneration() === initialAuthGen && unlocked) {
+          setAuthenticated(true);
+          retry();
         }
       })
       .catch(() => {});
@@ -338,7 +352,7 @@ export function KioskApp({ reloadPage }: { reloadPage?: () => void } = {}) {
     };
     window.addEventListener('aavin-auth-changed', onAuthChanged);
     return () => window.removeEventListener('aavin-auth-changed', onAuthChanged);
-  }, []);
+  }, [retry]);
 
   const kioskLocked = (authRequired || !kioskPublicReads) && !authenticated;
   const cameraTelemetry = useStatsSelector(statsStore, selectKioskCameraTelemetry);
