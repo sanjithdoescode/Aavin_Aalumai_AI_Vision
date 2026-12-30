@@ -137,11 +137,11 @@ Each crate passing through the virtual conveyor gate is evaluated against these 
 - **OS:** Ubuntu 20.04 / 22.04 / 24.04 LTS (primary production target) or Windows 10/11
 - **Python:** 3.11 (managed automatically on Linux via `uv` in `./install_dependencies.sh`)
 - **Node.js & npm:** Required to build the React + Vite frontend (`web_dashboard/frontend/`)
-- **Dashboard backend** requires a Rust `aavin-server` executable. Build from the locked Rust 2024 workspace or supply a compatible executable with `AAVIN_RUST_BIN`. Standalone Python utilities run separately.
-- **NVIDIA GPU (optional, recommended):** CUDA-capable GPU with current drivers for real-time FP16/TensorRT inference. Rust inference requires CUDA. CPU-only ONNX Runtime is available through the Python backend.
+- **Dashboard backend** requires a Rust `aavin-server` executable (`rust_backend/`). Build from the locked Rust 2024 workspace or supply a compatible executable with `AAVIN_RUST_BIN`. There is no Python/Flask fallback (`--python` and `--dev` are rejected by `launch_dashboard.sh`). Standalone Python utilities run separately.
+- **NVIDIA GPU (optional, recommended):** CUDA-capable GPU with current drivers for real-time FP16/TensorRT inference. Rust inference requires CUDA; for UI/API testing without GPU inference, pass `--no-infer` (or set `AAVIN_NO_INFER=1`). CPU-only ONNX Runtime is available only through standalone Python utilities (`scripts/aavin_inspector.py`, `AAVIN_TRAINED_MODEL_CORE/minimal_inference_example/run_inference_standalone.py`), not as a dashboard backend fallback.
 - **System libraries (Linux):**
   - OpenCV / GUI: `libgl1`, `libglib2.0-0`, `libsm6`, `libxext6`, `libxrender-dev`
-  - Rust backend build: `pkg-config`, GStreamer development libraries (`gstreamer`, `gstreamer-app`, `gstreamer-video`), and `turbojpeg` development libraries
+  - Rust backend build & runtime: `pkg-config`, GStreamer development/plugin libraries (`libgstreamer1.0-dev`, `libgstreamer-plugins-base1.0-dev`, `gstreamer1.0-plugins-{base,good,bad}`, `gstreamer1.0-libav`), `libturbojpeg0-dev` (`libturbojpeg >= 3.0`), `fonts-dejavu-core`, and `ffmpeg`
   - The Linux recorder requires the system Python interpreter with Debian packages `python3-gi` and `gir1.2-gstreamer-1.0`.
   - Utilities: `curl` (or `wget`) for installing `uv`
 
@@ -242,13 +242,13 @@ This outputs the production bundle to `web_dashboard/frontend/dist/`, serving bo
 
 ### 5. Build or provision the Rust dashboard backend
 
-The launcher requires the built frontend and an executable server. Build from the repository root with the following command.
+Building (or provisioning) `aavin-server` is mandatory; `./launch_dashboard.sh` does not fall back to Python/Flask. Build from the repository root with:
 
 ```bash
 cargo build --manifest-path rust_backend/Cargo.toml --locked --release --bin aavin-server
 ```
 
-The launcher defaults to `rust_backend/target/release/aavin-server`. Set `AAVIN_RUST_BIN` for a separately provisioned executable. If either frontend page is absent, rebuild both with the npm commands above. Python dependencies support tools and inference libraries only.
+The launcher defaults to `rust_backend/target/release/aavin-server` (override with `AAVIN_RUST_BIN`) and rebuilds `web_dashboard/frontend/dist/` automatically if missing or stale when `npm` is installed. If either frontend page (`index.html`, `monitor.html`) is absent and `npm` is unavailable, build both with the npm commands above. Python dependencies support standalone tools, training/export, and inference libraries only.
 
 Rust uses the selected target’s portable baseline from either directory. For local profiling only, opt into `RUSTFLAGS="-C target-cpu=native"`. Clear that setting before building deployment artifacts.
 
@@ -272,7 +272,7 @@ Open:
 
 ## Setup Instructions (Windows)
 
-The repository root does not include an automated `install_dependencies.bat`. To run on Windows 10/11:
+The production web dashboard (`launch_dashboard.sh` / `aavin-server`) targets Ubuntu/Linux; Windows does not include `install_dependencies.bat` or a dashboard server launcher. Supported Windows workflows are **standalone Python/ONNX inspection** (`launch_webcam_test.bat`, `launch_webcam_test.ps1`, `scripts/aavin_inspector.py`, and `AAVIN_TRAINED_MODEL_CORE/minimal_inference_example/run_inference_standalone.py`) and optional frontend UI development:
 
 1. Clone the repository and download the weights:
 
@@ -294,7 +294,7 @@ The repository root does not include an automated `install_dependencies.bat`. To
 
    For NVIDIA GPU acceleration, install the CUDA-enabled PyTorch wheel and `onnxruntime-gpu` instead of the CPU packages.
 
-3. Build the frontend (if Node.js is installed):
+3. (Optional) Build or test the React frontend UI (if Node.js is installed):
 
    ```bat
    cd web_dashboard\frontend
@@ -314,7 +314,12 @@ On Linux:
 ```bash
 # Builds web_dashboard/frontend/dist automatically if missing or stale and launches aavin-server
 ./launch_dashboard.sh
+
+# Launch without CUDA inference for UI/API verification
+./launch_dashboard.sh --no-infer
 ```
+
+(`--python` and `--dev` are retired and rejected; Rust `aavin-server` is the sole dashboard backend.)
 
 Features:
 - Live video feed with crate isolation zones, confidence scores, and conveyor gate state.
@@ -541,7 +546,11 @@ Aavin-RFDETR/
 
 4. **Rust backend fails to launch (`aavin-server` missing):**
 
-   Verify `rust_backend/target/release/aavin-server` exists and is executable. If not, build it with `cargo build --release --bin aavin-server --locked` inside `rust_backend/`.
+   Verify `rust_backend/target/release/aavin-server` (or `AAVIN_RUST_BIN`) exists and is executable. If not, build it from the repository root with:
+
+   ```bash
+   cargo build --manifest-path rust_backend/Cargo.toml --locked --release --bin aavin-server
+   ```
 
 ---
 
