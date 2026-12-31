@@ -1,14 +1,8 @@
 import { memo, useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react';
-import { Camera, ChevronDown, RefreshCw, Save, Terminal, Upload } from 'lucide-react';
+import '../styles/settings.css';
+import { Camera, ChevronRight, SlidersHorizontal, RefreshCw, Save, Terminal, Upload } from 'lucide-react';
 import { Button } from '@/components/motion/button/base';
 import { AnimatedCounter } from '@/components/ui/animated-counter';
-import {
-  DropdownMenu,
-  DropdownMenuContent,
-  DropdownMenuRadioGroup,
-  DropdownMenuRadioItem,
-  DropdownMenuTrigger,
-} from '@/components/motion/dropdown-menu';
 import { toast } from '@/lib/toast';
 import { selectSettingsSlice, useStatsSelector, type StatsStore } from '../hooks/useSSE';
 import { getJson, postForm, type MutationResult } from '../lib/api';
@@ -41,8 +35,8 @@ const LiveFrameDiagnostics = memo(function LiveFrameDiagnostics({ statsStore, li
   return (
     <>
       {rows.map(([label, value]) => (
-        <div key={label} className="min-w-0 rounded-lg border border-slate-200 bg-slate-50 p-2.5">
-          <dt className="text-sm text-slate-700">{label}</dt><dd className="break-words text-sm font-bold">{value ?? '—'}</dd>
+        <div key={label}>
+          <dt>{label}</dt><dd>{value ?? '—'}</dd>
         </div>
       ))}
     </>
@@ -231,121 +225,106 @@ export const SettingsView = memo(function SettingsView({ statsStore, live, onUpd
     ['App version', diagnostics?.app_version ?? stats.app_version],
   ];
 
+  const dirty = confidenceValue !== stats.confidence_threshold
+    || autoLogValue !== stats.auto_log_enabled
+    || errorCorrectionValue !== (stats.error_correction_enabled ?? true);
+  const cameraChanged = selectedCamera !== undefined && String(activeCamera) !== selectedCamera;
+  const inspectionUnavailable = confidenceValue == null || autoLogValue == null;
+
+  function discardChanges() {
+    setConfidence(undefined);
+    setAutoLog(undefined);
+    setErrorCorrection(undefined);
+    setSettingsError('');
+  }
+
   return (
-    <div className="space-y-5">
-      <div className="grid gap-4 lg:grid-cols-2">
-        <section aria-labelledby="camera-settings" className="console-panel min-w-0 p-4 sm:p-5">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <h2 id="camera-settings" className="flex items-center gap-2 text-lg font-bold"><Camera aria-hidden="true" className="size-5 text-blue-700" />Camera source</h2>
-            <Button variant="secondary" size="sm" disabled={loadingCameras || Boolean(pending)} onClick={() => void fetchCameras(undefined, { promptAuth: true })}>
-              <RefreshCw aria-hidden="true" className="size-4" />{loadingCameras ? 'Refreshing…' : 'Refresh sources'}
-            </Button>
-          </div>
-          <form onSubmit={changeSource} className="mt-4 space-y-3">
-            <div className="space-y-1">
-              <label htmlFor="video-input-trigger" className="block text-sm font-semibold">
-                Video input
-              </label>
-              <DropdownMenu>
-                <DropdownMenuTrigger disabled={Boolean(pending) || !cameras.length}>
-                  <Button
-                    variant="outline"
-                    size="md"
-                    id="video-input-trigger"
-                    disabled={Boolean(pending) || !cameras.length}
-                    className="w-full justify-between rounded-[0.55rem] border-[#a9b9cc] bg-white px-2.5 text-left text-base font-normal hover:bg-white disabled:cursor-not-allowed disabled:opacity-55"
-                  >
-                    <span className={currentCamera ? 'truncate' : 'truncate text-slate-500'}>
-                      {currentCamera ? currentCamera.name : 'Choose a source'}
-                    </span>
-                    <ChevronDown
-                      aria-hidden="true"
-                      className="size-4 shrink-0 text-slate-600 transition-transform [[data-state=open]>&]:rotate-180"
-                    />
-                  </Button>
-                </DropdownMenuTrigger>
-                <DropdownMenuContent className="min-w-64 max-w-[min(24rem,calc(100vw-2rem))]">
-                  <DropdownMenuRadioGroup value={currentCameraId} onValueChange={setSelectedCamera}>
-                    {cameras.map((camera) => (
-                      <DropdownMenuRadioItem key={camera.id} value={camera.id} closeOnSelect>
-                        <span className="truncate">{camera.name}</span>
-                      </DropdownMenuRadioItem>
-                    ))}
-                  </DropdownMenuRadioGroup>
-                </DropdownMenuContent>
-              </DropdownMenu>
-            </div>
-            {cameraListError && <p role="alert" className="text-sm text-rose-800">{cameraListError}</p>}
-            {!cameras.length && !loadingCameras && !cameraListError && <p className="text-sm text-slate-600">No camera sources found.</p>}
-            <Button type="submit" variant="primary" size="md" disabled={Boolean(pending) || selectedCamera === undefined || String(activeCamera) === selectedCamera}>
-              {pending === 'camera' ? 'Switching…' : 'Apply camera source'}
-            </Button>
-          </form>
-          <div className="mt-4 border-t border-slate-200 pt-4">
-            <label className="space-y-2 text-sm font-semibold">
-              <span className="flex items-center gap-2"><Upload aria-hidden="true" className="size-4 text-blue-700" />Upload a conveyor test video</span>
-              <input className="block w-full text-sm file:mr-2 file:rounded-md file:border file:border-slate-300 file:bg-white file:px-3 file:py-2 file:font-semibold" type="file" accept="video/*,.mkv" disabled={Boolean(pending)} onChange={upload} />
-            </label>
-            {pending === 'upload' && <p role="status" className="mt-2 text-sm">Uploading and activating video…</p>}
-          </div>
-          {cameraError && <p role="alert" className="mt-3 text-sm font-medium text-rose-800">{cameraError}</p>}
-        </section>
-        <form onSubmit={saveInspection} aria-labelledby="inspection-settings" className="console-panel min-w-0 p-4 sm:p-5">
-          <h2 id="inspection-settings" className="text-lg font-bold">Inspection settings</h2>
-          <fieldset className="mt-4 space-y-4" disabled={Boolean(pending) || confidenceValue == null || autoLogValue == null}>
-            <label className="block space-y-2 text-sm font-semibold">
-              <span className="flex justify-between gap-2">Confidence threshold <span>{confidenceValue == null ? '—' : <AnimatedCounter value={Math.round(confidenceValue * 100)} suffix="%" />}</span></span>
-              <input className="block w-full accent-blue-700" type="range" min={0.1} max={0.9} step={0.05} value={confidenceValue ?? 0.4} onChange={(event) => setConfidence(Number(event.target.value))} />
-            </label>
-            <label className="flex items-start gap-3 rounded-lg border border-slate-200 bg-slate-50 p-3 text-sm">
-              <input className="mt-1 size-4 accent-blue-700" type="checkbox" checked={autoLogValue ?? false} onChange={(event) => setAutoLog(event.target.checked)} />
-              <span><span className="block font-bold">Automatically log inspected crates</span>Record each crate as it passes the inspection boundary.</span>
-            </label>
-            <label className="flex items-start gap-3 rounded-lg border border-slate-200 bg-slate-50 p-3 text-sm">
-              <input className="mt-1 size-4 accent-blue-700" type="checkbox" checked={errorCorrectionValue} onChange={(event) => setErrorCorrection(event.target.checked)} />
-              <span><span className="block font-bold">±1 Precision error correction</span>Pass crates within ±1 packet of target and lock passed crates early; uncheck for strict Pure Vision counting.</span>
-            </label>
-            {settingsError && <p role="alert" className="text-sm font-medium text-rose-800">{settingsError}</p>}
-            <Button
-              type="submit"
-              variant="primary"
-              size="md"
-              disabled={
-                confidenceValue === stats.confidence_threshold
-                && autoLogValue === stats.auto_log_enabled
-                && errorCorrectionValue === (stats.error_correction_enabled ?? true)
-                && !settingsError
-              }
-            >
-              <Save aria-hidden="true" className="size-4" />{pending === 'inspection' ? 'Saving…' : 'Save inspection settings'}
-            </Button>
-          </fieldset>
-        </form>
-      </div>
-      <section aria-labelledby="diagnostics" className="console-panel p-4 sm:p-5">
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <h2 id="diagnostics" className="flex items-center gap-2 text-lg font-bold"><Terminal aria-hidden="true" className="size-5 text-blue-700" />Pipeline diagnostics</h2>
-          <Button type="button" variant="secondary" size="sm" disabled={loadingDiagnostics} onClick={() => void fetchDiagnostics(undefined, { promptAuth: true })}>
-            <RefreshCw aria-hidden="true" className="size-4" />{loadingDiagnostics ? 'Refreshing…' : 'Refresh diagnostics'}
+    <div className="settings-grid">
+      <section aria-labelledby="camera-settings" className="console-panel">
+        <div className="panel-heading">
+          <h2 id="camera-settings"><Camera aria-hidden="true" />Camera source</h2>
+          <Button variant="ghost" size="sm" disabled={loadingCameras || Boolean(pending)} onClick={() => void fetchCameras(undefined, { promptAuth: true })}>
+            <RefreshCw aria-hidden="true" size={15} className={loadingCameras ? 'animate-spin' : ''} />
+            <span>{loadingCameras ? 'Refreshing…' : 'Refresh sources'}</span>
           </Button>
         </div>
-        {diagnosticsError && <p role="alert" className="mt-2 text-sm text-rose-800">{diagnosticsError}</p>}
-        <dl className="mt-4 grid grid-cols-2 gap-2 sm:grid-cols-3 xl:grid-cols-5">
-          {leadingStatus.map(([label, value]) => (
-            <div key={label} className="min-w-0 rounded-lg border border-slate-200 bg-slate-50 p-2.5">
-              <dt className="text-sm text-slate-700">{label}</dt><dd className="break-words text-sm font-bold">{value ?? '—'}</dd>
+        <form onSubmit={changeSource} className="settings-body">
+          <label htmlFor="video-input-trigger">Video input</label>
+          <select id="video-input-trigger" className="console-input" value={currentCamera ? currentCameraId : ''}
+            disabled={Boolean(pending) || !cameras.length} onChange={event => setSelectedCamera(event.target.value)}>
+            <option value="" disabled>Choose a source</option>
+            {cameras.map(camera => <option key={camera.id} value={camera.id}>{camera.name}{camera.active ? ' (active)' : ''}</option>)}
+          </select>
+          {cameraListError && <p role="alert" className="field-error">{cameraListError}</p>}
+          {!cameras.length && !loadingCameras && !cameraListError && <p>No camera sources found.</p>}
+          <Button type="submit" variant="primary" disabled={Boolean(pending) || !currentCamera || !cameraChanged}>
+            {pending === 'camera' ? 'Switching…' : 'Apply camera source'}
+          </Button>
+        </form>
+        <div className="video-upload">
+          <Upload size={20} aria-hidden="true" />
+          <strong>Upload a conveyor test video</strong>
+          <p id="upload-help">The video replaces the active camera feed as soon as the upload finishes.</p>
+          <label className="control control-secondary control-sm">
+            {pending === 'upload' ? 'Uploading and activating video…' : 'Choose video'}
+            <input type="file" accept="video/*,.mkv" aria-label="Upload a conveyor test video" aria-describedby="upload-help" disabled={Boolean(pending)} onChange={upload} />
+          </label>
+        </div>
+        {cameraError && <p role="alert" className="field-error mx-5 mb-4">{cameraError}</p>}
+      </section>
+      <form onSubmit={saveInspection} aria-labelledby="inspection-settings" className="console-panel flex flex-col">
+        <div className="panel-heading">
+          <h2 id="inspection-settings"><SlidersHorizontal aria-hidden="true" />Inspection settings</h2>
+          <span role="status" className="draft-status">{dirty && 'Unsaved changes'}</span>
+        </div>
+        <fieldset className="settings-body grow" disabled={Boolean(pending) || inspectionUnavailable}>
+          <div>
+            <div className="flex items-center justify-between gap-3">
+              <label htmlFor="confidence">Confidence threshold</label>
+              <span className="threshold-value">{confidenceValue == null ? '—' : Math.round(confidenceValue * 100) + '%'}</span>
             </div>
-          ))}
-          <LiveFrameDiagnostics statsStore={statsStore} live={live} />
-          {trailingStatus.map(([label, value]) => (
-            <div key={label} className="min-w-0 rounded-lg border border-slate-200 bg-slate-50 p-2.5">
-              <dt className="text-sm text-slate-700">{label}</dt><dd className="break-words text-sm font-bold">{value ?? '—'}</dd>
-            </div>
+            <input id="confidence" type="range" min={0.1} max={0.9} step={0.05} value={confidenceValue ?? 0.4}
+              aria-valuetext={confidenceValue == null ? 'Unavailable' : Math.round(confidenceValue * 100) + '%'}
+              style={{ backgroundSize: (confidenceValue == null ? 0 : (confidenceValue - .1) * 125) + '% 5px, 100% 5px' }}
+              onChange={event => setConfidence(Number(event.target.value))} />
+            <p aria-hidden="true" className="flex justify-between"><span>10%</span><span>90%</span></p>
+          </div>
+          <label className="setting-option">
+            <span>Automatically log inspected crates<small>Record each crate as it crosses the inspection boundary.</small></span>
+            <input type="checkbox" checked={autoLogValue ?? false} onChange={event => setAutoLog(event.target.checked)} />
+          </label>
+          <label className="setting-option">
+            <span>±1 Precision error correction<small>Pass and lock crates within one pouch of the target. Turn off for strict Pure Vision counting.</small></span>
+            <input type="checkbox" checked={errorCorrectionValue} onChange={event => setErrorCorrection(event.target.checked)} />
+          </label>
+          {inspectionUnavailable && <p role="status">Waiting for inspection settings…</p>}
+          {settingsError && <p role="alert" className="field-error">{settingsError}</p>}
+        </fieldset>
+        <div className="dialog-actions">
+          {(dirty || settingsError) && <Button type="button" disabled={Boolean(pending)} variant="ghost" onClick={discardChanges}>Discard changes</Button>}
+          <Button type="submit" variant="primary" disabled={Boolean(pending) || inspectionUnavailable || (!dirty && !settingsError)}>
+            <Save aria-hidden="true" size={16} />{pending === 'inspection' ? 'Saving…' : 'Save inspection settings'}
+          </Button>
+        </div>
+      </form>
+      <section aria-labelledby="diagnostics" className="console-panel col-span-full">
+        <div className="panel-heading">
+          <h2 id="diagnostics"><Terminal aria-hidden="true" />Pipeline diagnostics</h2>
+          <Button type="button" variant="ghost" size="sm" disabled={loadingDiagnostics} onClick={() => void fetchDiagnostics(undefined, { promptAuth: true })}>
+            <RefreshCw aria-hidden="true" size={15} className={loadingDiagnostics ? 'animate-spin' : ''} />
+            <span>{loadingDiagnostics ? 'Refreshing…' : 'Refresh diagnostics'}</span>
+          </Button>
+        </div>
+        {diagnosticsError && <p role="alert" className="field-error mx-5 mt-4">{diagnosticsError}</p>}
+        <dl className="diagnostic-metrics"><LiveFrameDiagnostics statsStore={statsStore} live={live} /></dl>
+        <dl className="diagnostic-list">
+          {[...leadingStatus, ...trailingStatus].map(([label, value]) => (
+            <div key={label}><dt>{label}</dt><dd>{value ?? '—'}</dd></div>
           ))}
         </dl>
-        <details className="mt-4">
-          <summary className="cursor-pointer py-2 text-sm font-bold">GStreamer logs</summary>
-          <pre className="mt-2 max-h-52 overflow-auto whitespace-pre-wrap break-words rounded-lg bg-slate-950 p-3 text-sm text-slate-100">{diagnostics?.gstreamer_logs.join('\n') || (diagnostics ? 'No log entries.' : 'Logs unavailable.')}</pre>
+        <details className="pipeline-logs">
+          <summary><ChevronRight aria-hidden="true" size={16} />GStreamer logs</summary>
+          <pre>{diagnostics?.gstreamer_logs.join('\n') || (diagnostics ? 'No log entries.' : 'Logs unavailable.')}</pre>
         </details>
       </section>
     </div>

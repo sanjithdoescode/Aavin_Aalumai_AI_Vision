@@ -368,6 +368,26 @@ describe('statsStore and dashboard memoization', () => {
     expect(scanCount).toBe(scansAfterMount * 2);
   });
 
+  it('clears stale live readings and keeps replay inspections read-only', () => {
+    const store = createStatsStore(makeStats());
+    const noop = async () => {};
+    render(<LiveOperations statsStore={store} live onTriggerInspection={noop} onResetShift={noop} />);
+    const panel = screen.getByRole('region', { name: 'Crate inspection' });
+    expect(panel.textContent).toContain('24 / 24');
+    expect(panel.textContent).toContain('PASSED');
+
+    act(() => store.set(makeStats({}, { frame_age_ms: 5100 })));
+    expect(panel.textContent).toContain('Camera feed paused');
+    expect(panel.textContent).not.toContain('24 / 24');
+    expect(panel.textContent).not.toContain('PASSED');
+    expect(panel.textContent).not.toContain('Pass Locked');
+    expect((screen.getByRole('button', { name: 'Inspect crate' }) as HTMLButtonElement).disabled).toBe(true);
+
+    act(() => store.set(makeStats({}, { pipeline_status: 'REPLAY', logging_eligible: false })));
+    expect(screen.getByText('Replay (read-only)')).toBeTruthy();
+    expect((screen.getByRole('button', { name: 'Replay mode' }) as HTMLButtonElement).disabled).toBe(true);
+  });
+
   it('updates LiveOperations and KioskApp verdict panels on current_frame changes without re-rendering shift KPI cards', async () => {
     // Part A: LiveOperations + KpiStrip
     const store = createStatsStore(makeStats({}, { verdict: 'PASSED (24/24)', verified_packets: 24, verdict_level: 'pass' }));

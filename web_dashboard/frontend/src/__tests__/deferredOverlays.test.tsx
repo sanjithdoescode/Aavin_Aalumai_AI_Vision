@@ -1,6 +1,7 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { render, act, cleanup, fireEvent, waitFor } from '@testing-library/react';
 import { LazyToaster, toast, __resetToastFacadeForTests } from '@/lib/toast';
+import { SettingsView } from '@/views/SettingsView';
 import { LiveOperations } from '@/views/LiveOperations';
 import { createStatsStore } from '@/hooks/useSSE';
 import type { ProductionStats } from '@/types';
@@ -168,4 +169,37 @@ describe('deferred toast facade and shift-reset dialog', () => {
     expect(document.activeElement).toBe(resetButton);
     expect(onResetShift).not.toHaveBeenCalled();
   });
+});
+
+
+it('keeps inspection drafts local and discards them against the latest settings', async () => {
+  const store = createStatsStore(sampleStats);
+  const update = vi.fn(async () => ({ ok: true as const }));
+  vi.stubGlobal('fetch', vi.fn(async () => Response.json([], { status: 503 })));
+  try {
+    const { getByRole, queryByText, findByText } = render(
+      <SettingsView statsStore={store} live onUpdateSettings={update} />,
+    );
+    await findByText('Unable to refresh diagnostics.');
+    const threshold = getByRole('slider', { name: 'Confidence threshold' }) as HTMLInputElement;
+    const autoLog = getByRole('checkbox', { name: /Automatically log/ }) as HTMLInputElement;
+    const save = getByRole('button', { name: 'Save inspection settings' }) as HTMLButtonElement;
+    expect(save.disabled).toBe(true);
+    fireEvent.change(threshold, { target: { value: '0.7' } });
+    fireEvent.click(autoLog);
+    expect(queryByText('Unsaved changes')).toBeTruthy();
+    expect(threshold.getAttribute('aria-valuetext')).toBe('70%');
+    expect(save.disabled).toBe(false);
+    act(() => store.set({ ...sampleStats, confidence_threshold: 0.5 }));
+    expect(threshold.value).toBe('0.7');
+    fireEvent.click(getByRole('button', { name: 'Discard changes' }));
+    expect(threshold.value).toBe('0.5');
+    expect(autoLog.checked).toBe(true);
+    expect(queryByText('Unsaved changes')).toBeNull();
+    expect(save.disabled).toBe(true);
+    expect(update).not.toHaveBeenCalled();
+  } finally {
+    cleanup();
+    vi.unstubAllGlobals();
+  }
 });

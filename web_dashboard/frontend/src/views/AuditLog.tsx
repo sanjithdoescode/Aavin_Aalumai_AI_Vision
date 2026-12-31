@@ -1,11 +1,10 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import * as Dialog from '@radix-ui/react-dialog';
-import { ArrowLeft, ChevronRight, Clock, Download, FolderOpen, ImageOff, RefreshCw, X } from 'lucide-react';
-import { DashboardFilterMenu } from '@/components/block/dashboard-filter-menu';
-import { DiscoverButton } from '@/components/block/discover-button';
+import '../styles/audit.css';
+import { EmptyState, Meter, Verdict } from '@/components/ui/operations';
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { showDialog } from '@/components/ui/dialog';
+import { ArrowLeft, ChevronLeft, ChevronRight, Search, History, Clock, Download, FolderOpen, ImageOff, RefreshCw, X } from 'lucide-react';
 import { Button } from '@/components/motion/button/base';
 import { AnimatedCounter } from '@/components/ui/animated-counter';
-import { Folder } from '@/components/ui/folder-component';
 import { getAuthGeneration, getJson } from '../lib/api';
 import { count, currency, volume } from '../lib/format';
 import type {
@@ -16,6 +15,9 @@ import type {
   ShiftFolderNode,
   WeekFolderNode,
 } from '../types';
+
+const DashboardFilterMenu = lazy(() => import('@/components/block/dashboard-filter-menu')
+  .then(menu => ({ default: menu.DashboardFilterMenu })));
 
 const pageSize = 15;
 const verdictOptions = [
@@ -54,14 +56,6 @@ function Snapshot({ src, detail = false }: { src?: string; detail?: boolean }) {
   );
 }
 
-function Verdict({ crate }: { crate: CrateRecord }) {
-  const tone = crate.verdict_level === 'pass' ? 'border-emerald-200 bg-emerald-50 text-emerald-900'
-    : crate.verdict_level === 'warn' ? 'border-amber-200 bg-amber-50 text-amber-900'
-    : crate.verdict_level === 'defect' ? 'border-rose-200 bg-rose-50 text-rose-900'
-    : 'border-slate-200 bg-slate-50 text-slate-800';
-  return <span className={`inline-flex rounded-md border px-2 py-1 text-xs font-semibold ${tone}`}>{crate.verdict}</span>;
-}
-
 function FolderCard({
   title,
   subtitle,
@@ -86,52 +80,25 @@ function FolderCard({
   onSelect: () => void;
 }) {
   return (
-    <div
-      className={`group flex flex-col items-center rounded-xl border p-4 text-center transition-colors ${
-        selected
-          ? 'border-[#165bbb] bg-blue-50/50 ring-2 ring-[#165bbb]/20'
-          : 'border-[#dce3eb] bg-slate-50/60 hover:border-[#165bbb]/50 hover:bg-blue-50/30'
-      }`}
-    >
-      <div className="flex min-h-[190px] w-full items-center justify-center pt-5">
-        <Folder
-          color={active || selected ? 'blue' : 'white'}
-          size="sm"
-          onClick={onSelect}
-          role="button"
-          tabIndex={0}
-          aria-label={`Open ${title}`}
-          onKeyDown={(event) => {
-            if (event.key === 'Enter' || event.key === ' ') {
-              event.preventDefault();
-              onSelect();
-            }
-          }}
-        />
-      </div>
-      <Button
-        variant="ghost"
-        size="md"
-        onClick={onSelect}
-        className="mt-2 h-auto w-full flex-col gap-0 rounded-lg px-2 py-1.5 text-center font-normal"
-      >
-        <span className="flex flex-wrap items-center justify-center gap-1.5 text-base font-bold text-[#142d4b]">
-          <span>{title}</span>
-          {badge && (
-            <span className="inline-flex items-center rounded-md border border-blue-200 bg-blue-100 px-1.5 py-0.5 text-xs font-semibold text-[#165bbb]">
-              {badge}
-            </span>
-          )}
-        </span>
-        {subtitle && <span className="mt-0.5 block text-xs font-semibold text-[#475b71]">{subtitle}</span>}
-        <span className="mt-2 flex flex-wrap items-center justify-center gap-x-3 gap-y-1 text-xs font-medium text-[#475b71]">
-          <span><AnimatedCounter value={crateCount} grouping="indian" /> crates</span>
-          <span><AnimatedCounter value={totalLiters} decimals={1} grouping="indian" suffix=" L" /></span>
-          <span className="text-emerald-800"><AnimatedCounter value={passedCount} grouping="indian" /> pass</span>
-          {defectCount > 0 && <span className="text-rose-800"><AnimatedCounter value={defectCount} grouping="indian" /> issue</span>}
-        </span>
-      </Button>
-    </div>
+    <button type="button" aria-label={`Open ${title}, ${subtitle}, ${count(crateCount)} crates, ${count(passedCount)} passed, ${count(defectCount)} issues, ${volume(totalLiters)} L`}
+      aria-current={selected || undefined} onClick={onSelect}
+      className="shift-folder" data-active={active}>
+      <span className="folder-title">
+        <FolderOpen aria-hidden="true" size={21} />
+        <span>{title}<small>{subtitle}</small></span>
+        {badge && <span className="active-folder">{badge}</span>}
+        <ChevronRight size={16} aria-hidden="true" />
+      </span>
+      <span className="folder-totals">
+        <span><strong>{count(crateCount)}</strong> crates</span>
+        <span>{volume(totalLiters)} L</span>
+      </span>
+      <Meter tone="pass" percent={crateCount ? 100 * passedCount / crateCount : 0} />
+      <span className="folder-results">
+        <span>{count(passedCount)} passed</span>
+        <span className={defectCount ? 'field-error' : ''}>{count(defectCount)} issues</span>
+      </span>
+    </button>
   );
 }
 
@@ -153,7 +120,8 @@ export function AuditLog({ crates, unavailable, loaded }: { crates: CrateRecord[
   const [weekId, setWeekId] = useState<string | null>(null);
   const [dayId, setDayId] = useState<string | null>(null);
   const [selectedShift, setSelectedShift] = useState<FolderSelection | null>(null);
-  const [showRecords, setShowRecords] = useState(false);
+  const [showRecords, setShowRecords] = useState(() => new URLSearchParams(window.location.search).has('recent'));
+  const [foldersExpanded, setFoldersExpanded] = useState(!showRecords);
   const [folderRetryCount, setFolderRetryCount] = useState(0);
   const [folderState, setFolderState] = useState<{
     key: string | null;
@@ -189,6 +157,7 @@ export function AuditLog({ crates, unavailable, loaded }: { crates: CrateRecord[
           setWeekId(curWeek.id);
           setDayId(curDay.id);
           if (jumpToCurrent && curShift) {
+            setShowRecords(true);
             setSelectedShift({
               month: curMonth.id,
               week: curWeek.id,
@@ -222,6 +191,7 @@ export function AuditLog({ crates, unavailable, loaded }: { crates: CrateRecord[
         setAuthRequired(true);
         setHierarchy(null);
         setSelectedShift(null);
+        setSelected(null);
         setFolderState({ key: null, status: 'idle', rows: [], error: '' });
         setHierarchyLoading(false);
         setHierarchyError('Operator authentication required to view shift logs.');
@@ -378,47 +348,74 @@ export function AuditLog({ crates, unavailable, loaded }: { crates: CrateRecord[
     }
   }
 
+  function closeSnapshot() {
+    setSelected(null);
+    // The original row may have rotated out while the snapshot was open.
+    requestAnimationFrame(() => (opener.current?.isConnected ? opener.current : searchInput.current)?.focus());
+  }
+
+  function closeRecords() {
+    setShowRecords(false);
+    setFoldersExpanded(true);
+    setSelectedShift(null);
+  }
+
+  const logErrors = hierarchy?.error_count ?? hierarchy?.errors?.length ?? 1;
   const level = activeDay ? 'shifts' : activeWeek ? 'days' : activeMonth ? 'weeks' : 'months';
 
   return (
     <div className="space-y-5">
       <section className="console-panel overflow-hidden" aria-labelledby="shift-folders">
-        <div className="space-y-3 border-b border-slate-200 p-4 sm:p-5">
-          <div className="flex flex-wrap items-center justify-between gap-3">
-            <div>
-              <h2 id="shift-folders" className="flex items-center gap-2 text-lg font-bold">
-                <FolderOpen aria-hidden="true" className="size-5 text-[#165bbb]" />
-                Shift &amp; archive folders
-              </h2>
-              <p className="mt-0.5 text-sm text-[#475b71]">
-                Logs are organized by Month &rarr; Week &rarr; Day &rarr; Shift (Morning 09:00–14:00, Evening 14:00–21:00, Night 21:00–06:00).
-              </p>
-            </div>
-            <div className="flex flex-wrap items-center gap-2">
-              {hierarchy?.current_shift && (
-                <span className="inline-flex items-center gap-1.5 rounded-lg border border-blue-200 bg-blue-50 px-3 py-1.5 text-xs font-semibold text-[#165bbb]">
-                  <Clock aria-hidden="true" className="size-3.5" />
-                  Active: {hierarchy.current_shift.label} ({hierarchy.current_shift.window})
-                </span>
-              )}
+        <div className="panel-heading">
+          <h2 id="shift-folders"><FolderOpen aria-hidden="true" />Shift &amp; archive folders</h2>
+          <div className="flex flex-wrap items-center gap-2">
+            {hierarchy?.current_shift && (
+              <span className="archive-current">
+                <Clock aria-hidden="true" size={15} />{hierarchy.current_shift.label} · {hierarchy.current_shift.window}
+              </span>
+            )}
+            <Button
+              variant="secondary"
+              size="sm"
+              onClick={() => void fetchHierarchy(true, { promptAuth: true })}
+              disabled={hierarchyLoading}
+            >
+              <RefreshCw aria-hidden="true" className={`size-4 ${hierarchyLoading ? 'animate-spin' : ''}`} />
+              Current shift
+            </Button>
+            {showRecords ? (
+              <Button variant="secondary" size="sm" aria-controls="archive-browser" aria-expanded={foldersExpanded && !hierarchyError} disabled={Boolean(hierarchyError)}
+                onClick={() => setFoldersExpanded(!foldersExpanded)}>
+                {foldersExpanded ? 'Hide folders' : 'Browse folders'}
+              </Button>
+            ) : (
+              <Button variant="primary" size="sm" onClick={() => { setShowRecords(true); setFoldersExpanded(false); setPage(1); }}>
+                <History size={16} aria-hidden="true" />Recent crate inspections
+              </Button>
+            )}
+          </div>
+        </div>
+        {(hierarchy?.partial || hierarchy?.degraded) && (
+          <p role="status" className="notice is-warning m-4">
+            Some shift logs could not be repaired or read. Folder totals may be incomplete. The system reported {logErrors} log {logErrors === 1 ? 'error' : 'errors'}.
+          </p>
+        )}
+        {hierarchyError && (
+          <div role="alert" className="notice is-defect m-4">
+            <span>{hierarchyError}</span>
+            {authRequired && (
               <Button
                 variant="secondary"
                 size="sm"
-                onClick={() => void fetchHierarchy(true, { promptAuth: true })}
-                disabled={hierarchyLoading}
+                onClick={() => window.dispatchEvent(new CustomEvent('aavin-auth-required', { detail: { generation: getAuthGeneration() } }))}
               >
-                <RefreshCw aria-hidden="true" className={`size-4 ${hierarchyLoading ? 'animate-spin' : ''}`} />
-                Current shift
+                Unlock
               </Button>
-              <DiscoverButton
-                label={showRecords ? 'Hide inspections' : 'Recent crate inspections'}
-                onClick={() => setShowRecords((prev) => !prev)}
-                className="[--obsidian-discover-surface:#e6eef9] [--obsidian-discover-text:#142d4b] [--obsidian-discover-fill:#165bbb] [--obsidian-discover-active-text:#fff]"
-              />
-            </div>
+            )}
           </div>
-
-          <nav aria-label="Log folder breadcrumbs" className="flex flex-wrap items-center gap-1.5 text-sm">
+        )}
+        <div id="archive-browser" hidden={!foldersExpanded || Boolean(hierarchyError)}>
+          <nav aria-label="Log folder breadcrumbs" className="folder-path">
             {monthId && (
               <Button variant="secondary" size="sm" className="mr-1" onClick={goBack} aria-label="Go up one folder level">
                 <ArrowLeft aria-hidden="true" className="size-4" />
@@ -428,7 +425,7 @@ export function AuditLog({ crates, unavailable, loaded }: { crates: CrateRecord[
             <Button
               variant="ghost"
               size="sm"
-              className={`rounded-md px-2 py-1 font-semibold ${!monthId ? 'bg-blue-50 text-[#165bbb]' : 'text-[#475b71] hover:bg-slate-100'}`}
+              aria-current={!monthId ? 'location' : undefined}
               onClick={() => { setSelectedShift(null); setMonthId(null); setWeekId(null); setDayId(null); }}
             >
               All Months
@@ -439,7 +436,7 @@ export function AuditLog({ crates, unavailable, loaded }: { crates: CrateRecord[
                 <Button
                   variant="ghost"
                   size="sm"
-                  className={`rounded-md px-2 py-1 font-semibold ${monthId && !weekId ? 'bg-blue-50 text-[#165bbb]' : 'text-[#475b71] hover:bg-slate-100'}`}
+                  aria-current={monthId && !weekId ? 'location' : undefined}
                   onClick={() => { setSelectedShift(null); setWeekId(null); setDayId(null); }}
                 >
                   {activeMonth.label}
@@ -452,7 +449,7 @@ export function AuditLog({ crates, unavailable, loaded }: { crates: CrateRecord[
                 <Button
                   variant="ghost"
                   size="sm"
-                  className={`rounded-md px-2 py-1 font-semibold ${weekId && !dayId ? 'bg-blue-50 text-[#165bbb]' : 'text-[#475b71] hover:bg-slate-100'}`}
+                  aria-current={weekId && !dayId ? 'location' : undefined}
                   onClick={() => { setSelectedShift(null); setDayId(null); }}
                 >
                   {activeWeek.label}
@@ -462,39 +459,18 @@ export function AuditLog({ crates, unavailable, loaded }: { crates: CrateRecord[
             {activeDay && (
               <>
                 <ChevronRight aria-hidden="true" className="size-4 text-slate-400" />
-                <span className="rounded-md bg-blue-50 px-2 py-1 font-semibold text-[#165bbb]">
+                <span aria-current="location">
                   {activeDay.label}
                 </span>
               </>
             )}
           </nav>
-        </div>
-
-        <div className="p-4 sm:p-5">
-          {(hierarchy?.partial || hierarchy?.degraded) && (
-            <p role="status" className="mb-3 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-sm font-medium text-amber-900">
-              Some shift logs could not be repaired or read ({hierarchy.error_count ?? hierarchy.errors?.length ?? 1} issue(s)); displayed folder totals may be partial.
-            </p>
-          )}
-          {hierarchyError ? (
-            <div role="alert" className="flex flex-wrap items-center justify-between gap-3 text-sm font-medium text-rose-800">
-              <span>{hierarchyError}</span>
-              {authRequired && (
-                <Button
-                  variant="secondary"
-                  size="sm"
-                  onClick={() => window.dispatchEvent(new CustomEvent('aavin-auth-required', { detail: { generation: getAuthGeneration() } }))}
-                >
-                  Unlock
-                </Button>
-              )}
-            </div>
-          ) : hierarchyLoading && !hierarchy ? (
-            <p role="status" className="text-sm text-slate-700">Loading shift folders…</p>
+          {hierarchyLoading && !hierarchy ? (
+            <EmptyState busy>Loading shift folders…</EmptyState>
           ) : !hierarchy?.months.length ? (
-            <p role="status" className="text-sm text-slate-700">No shift log folders recorded yet.</p>
+            <EmptyState>No shift log folders recorded yet.</EmptyState>
           ) : (
-            <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4">
+            <div className="archive-folders">
               {level === 'months' && hierarchy.months.map((month) => (
                 <FolderCard
                   key={month.id}
@@ -575,10 +551,10 @@ export function AuditLog({ crates, unavailable, loaded }: { crates: CrateRecord[
 
       {showRecords && (
       <section className="console-panel overflow-hidden" aria-labelledby="audit-records">
-        <div className="space-y-3 border-b border-slate-200 p-4 sm:p-5">
-          <div className="flex flex-wrap items-center justify-between gap-3">
+        <div>
+          <div className="panel-heading">
             <div>
-              <h2 id="audit-records" className="text-lg font-bold">
+              <h2 id="audit-records"><History aria-hidden="true" />
                 {activeShiftNode && activeDay
                   ? `${activeShiftNode.label} inspections · ${activeDay.label}`
                   : 'Recent crate inspections'}
@@ -590,47 +566,52 @@ export function AuditLog({ crates, unavailable, loaded }: { crates: CrateRecord[
                     <AnimatedCounter value={activeShiftNode.crate_count} grouping="indian" /> logged crates
                   </p>
                   {isTruncatedShift && (
-                    <p role="status" className="text-xs font-semibold text-amber-900">
-                      Showing latest {count(folderRows.length)} of {count(activeShiftNode.crate_count)} crates (view truncated; export shift CSV for full history).
+                    <p role="status" className="notice is-warning">
+                      Showing latest {count(folderRows.length)} of {count(activeShiftNode.crate_count)} crates (view truncated). Export shift CSV for full history.
                     </p>
                   )}
                 </div>
               )}
             </div>
-            <div className="flex flex-wrap items-center gap-2">
-              <Button variant="primary" size="sm" onClick={exportShift} disabled={exporting}>
-                <Download aria-hidden="true" className="size-4" />{exporting ? 'Preparing CSV…' : 'Export shift CSV'}
-              </Button>
-              <Button variant="secondary" size="sm" onClick={() => setShowRecords(false)} aria-label="Hide crate inspections">
-                <X aria-hidden="true" className="size-4" />
-                Close
-              </Button>
-            </div>
+            <Button variant="ghost" size="icon" onClick={closeRecords} aria-label="Hide crate inspections">
+              <X aria-hidden="true" size={18} />
+            </Button>
           </div>
-          {exportError && <p role="alert" className="text-sm font-medium text-rose-800">{exportError}</p>}
-          <div className="flex flex-wrap items-center gap-3">
-            <label className="w-full space-y-1 text-sm font-semibold sm:max-w-xs">
+          {exportError && <p role="alert" className="field-error mx-5 mt-3">{exportError}</p>}
+          <div className="audit-toolbar">
+            <label>
+              <Search aria-hidden="true" size={17} />
               <span className="sr-only">Search crate ID or milk variant</span>
               <input
                 ref={searchInput}
                 type="search"
                 className="console-input"
-                placeholder="Search crate ID or milk variant"
+                placeholder="Crate ID or milk variant"
                 value={search}
                 onChange={(event) => { setSearch(event.target.value); setPage(1); }}
               />
             </label>
-            <DashboardFilterMenu
-              label="Verdict"
-              value={verdict}
-              options={verdictOptions}
-              onValueChange={(value) => { setVerdict(value); setPage(1); }}
-            />
+            <Suspense fallback={<Button size="sm" variant="secondary" disabled>Verdict</Button>}>
+              <DashboardFilterMenu
+                label="Verdict"
+                value={verdict}
+                options={verdictOptions}
+                onValueChange={(value) => { setVerdict(value); setPage(1); }}
+              />
+            </Suspense>
+            {(search || verdict !== 'all') && (
+              <Button variant="ghost" size="sm" onClick={() => { setVerdict('all'); setSearch(''); setPage(1); searchInput.current?.focus(); }}>
+                Clear filters
+              </Button>
+            )}
+            <Button variant="primary" className="export-button" onClick={exportShift} disabled={exporting}>
+              <Download aria-hidden="true" size={16} />{exporting ? 'Preparing CSV…' : 'Export shift CSV'}
+            </Button>
           </div>
         </div>
 
         {folderLoading ? (
-          <p role="status" className="px-4 py-8 text-sm text-slate-700">Loading shift records…</p>
+          <EmptyState busy>Loading shift records…</EmptyState>
         ) : folderError ? (
           <div role="alert" className="flex flex-wrap items-center justify-between gap-3 px-4 py-8 text-sm text-rose-800">
             <span>{folderError}</span>
@@ -640,101 +621,88 @@ export function AuditLog({ crates, unavailable, loaded }: { crates: CrateRecord[
             </Button>
           </div>
         ) : visible.length ? (
-          <div className="overflow-x-auto" role="region" aria-label="Crate inspection table" tabIndex={0}>
-            <table className="w-full min-w-195 text-left text-sm">
-              <thead className="bg-slate-50 text-slate-700">
+          <div>
+            <table className="records-table audit-table" aria-labelledby="audit-records">
+              <thead>
                 <tr>
                   {['Snapshot', 'Crate ID', 'Time', 'Milk variant', 'Pouches', 'Volume', 'Value', 'Verdict'].map((label) => (
-                    <th key={label} scope="col" className="px-3 py-2 first:pl-4">{label}</th>
+                    <th key={label} scope="col">{label}</th>
                   ))}
                 </tr>
               </thead>
-              <tbody className="divide-y divide-slate-200">
+              <tbody>
                 {visible.map((crate, idx) => (
-                  <tr key={`${crate.crate_id}-${crate.timestamp}-${firstIndex + idx}`} className="hover:bg-blue-50/40">
-                    <td className="py-2 pl-4 pr-2">
+                  <tr key={`${crate.crate_id}-${crate.timestamp}-${firstIndex + idx}`}>
+                    <td>
                       <Button
                         variant="ghost"
                         size="icon"
                         aria-label={`View snapshot for ${crate.crate_id}`}
-                        className="h-auto w-auto rounded p-0"
+                        className="snapshot-preview"
                         onClick={(event) => { opener.current = event.currentTarget; setSelected(crate); }}
                       >
                         <Snapshot key={crate.thumbnail_url || crate.snapshot_url} src={crate.thumbnail_url || crate.snapshot_url} />
                       </Button>
                     </td>
-                    <th scope="row" className="whitespace-nowrap px-3 py-2 font-semibold">{crate.crate_id}</th>
-                    <td className="px-3 py-2 text-slate-700">{crate.timestamp}</td>
-                    <td className="px-3 py-2">{crate.dominant_name}</td>
-                    <td className="whitespace-nowrap px-3 py-2">{count(crate.total_packets)} / {count(crate.expected_packets)}</td>
-                    <td className="whitespace-nowrap px-3 py-2">{volume(crate.total_liters)} L</td>
-                    <td className="px-3 py-2">{currency(crate.total_value_rs)}</td>
-                    <td className="px-3 py-2"><Verdict crate={crate} /></td>
+                    <th scope="row">{crate.crate_id}</th>
+                    <td>{crate.timestamp}</td>
+                    <td>{crate.dominant_name}</td>
+                    <td>{count(crate.total_packets)} / {count(crate.expected_packets)}</td>
+                    <td>{volume(crate.total_liters)} L</td>
+                    <td>{currency(crate.total_value_rs)}</td>
+                    <td><Verdict crate={crate} /></td>
                   </tr>
                 ))}
               </tbody>
             </table>
           </div>
         ) : (
-          <p role="status" className="px-4 py-8 text-sm text-slate-700">
+          <EmptyState error={!selectedShift && unavailable} busy={!selectedShift && !loaded && !unavailable}>
             {selectedShift
               ? (displayedCrates.length ? 'No inspections match these filters.' : 'No shift inspection records found.')
               : unavailable ? 'Inspection records could not be refreshed.' : !loaded ? 'Loading inspection records…' : displayedCrates.length ? 'No inspections match these filters.' : 'No inspected crates recorded.'}
-          </p>
+          </EmptyState>
         )}
 
-        <div className="flex flex-wrap items-center justify-between gap-3 border-t border-slate-200 p-4 text-sm">
+        <div className="audit-pagination">
           <p>{filtered.length ? `${count(firstIndex + 1)}–${count(firstIndex + visible.length)} of ${count(filtered.length)} records` : '0 records shown'}</p>
           <div className="flex flex-wrap items-center gap-2">
-            <Button variant="secondary" size="sm" disabled={currentPage <= 1} onClick={() => setPage(currentPage - 1)}>Previous</Button>
+            <Button variant="secondary" size="sm" disabled={currentPage <= 1} onClick={() => setPage(currentPage - 1)}><ChevronLeft size={15} aria-hidden="true" />Previous</Button>
             <span>{currentPage} / {totalPages}</span>
-            <Button variant="secondary" size="sm" disabled={currentPage >= totalPages} onClick={() => setPage(currentPage + 1)}>Next</Button>
+            <Button variant="secondary" size="sm" disabled={currentPage >= totalPages} onClick={() => setPage(currentPage + 1)}>Next<ChevronRight size={15} aria-hidden="true" /></Button>
           </div>
         </div>
 
-        <Dialog.Root open={Boolean(selected)} onOpenChange={(open) => { if (!open) setSelected(null); }}>
-          <Dialog.Portal>
-            <Dialog.Overlay className="fixed inset-0 z-50 bg-slate-950/65" />
-            <Dialog.Content
-              aria-describedby={undefined}
-              className="fixed inset-x-4 top-1/2 z-50 mx-auto max-h-[calc(100dvh-2rem)] max-w-3xl -translate-y-1/2 overflow-auto rounded-xl bg-white p-4 shadow-xl sm:p-6"
-              onCloseAutoFocus={(event) => {
-                event.preventDefault();
-                (opener.current?.isConnected ? opener.current : searchInput.current)?.focus();
-              }}
-            >
-              {selected && (
-                <div className="space-y-4">
-                  <div className="flex items-start justify-between gap-4">
-                    <div>
-                      <Dialog.Title className="mb-2 text-xl font-bold">Crate {selected.crate_id}</Dialog.Title>
-                      <Verdict crate={selected} />
-                    </div>
-                    <Dialog.Close asChild>
-                      <Button variant="secondary" size="icon" aria-label="Close snapshot"><X aria-hidden="true" className="size-4" /></Button>
-                    </Dialog.Close>
-                  </div>
-                  <div className="overflow-hidden rounded-lg bg-slate-950">
-                    <Snapshot key={selected.crate_id} src={selected.snapshot_url} detail />
-                  </div>
-                  <dl className="grid grid-cols-2 gap-3 sm:grid-cols-4">
-                    {Object.entries({
-                      'Inspection time': selected.timestamp,
-                      'Verified pouches': `${count(selected.verified_packets ?? selected.total_packets)} / ${count(selected.expected_packets)}`,
-                      'Crate volume': `${volume(selected.total_liters)} L`,
-                      'Retail value': currency(selected.total_value_rs),
-                    }).map(([label, value]) => (
-                      <div key={label} className="rounded-lg border border-slate-200 bg-slate-50 p-3 text-sm">
-                        <dt className="text-slate-700">{label}</dt><dd className="font-bold">{value}</dd>
-                      </div>
-                    ))}
-                  </dl>
-                  {selected.overlap_note && <p className="rounded-lg border border-blue-200 bg-blue-50 p-3 text-sm">{selected.overlap_note}</p>}
+        {selected && (
+          <dialog ref={showDialog} aria-labelledby="snapshot-title" className="dialog-card snapshot-card m-auto"
+            onCancel={closeSnapshot} onClick={event => { if (event.target === event.currentTarget) closeSnapshot(); }}>
+            <div className="panel-heading">
+              <h2 id="snapshot-title">Crate {selected.crate_id}</h2>
+              <Verdict crate={selected} />
+              <Button variant="ghost" size="icon" aria-label="Close snapshot" onClick={closeSnapshot}>
+                <X aria-hidden="true" size={16} />
+              </Button>
+            </div>
+            <div className="bg-slate-950">
+              <Snapshot key={selected.crate_id} src={selected.snapshot_url} detail />
+            </div>
+            <dl className="snapshot-details">
+              {Object.entries({
+                'Inspection time': selected.timestamp,
+                'Milk variant': selected.dominant_name,
+                'Optical count': count(selected.raw_optical_packets),
+                'Verified pouches': `${count(selected.verified_packets ?? selected.total_packets)} / ${count(selected.expected_packets)}`,
+                'Crate volume': `${volume(selected.total_liters)} L`,
+                'Retail value': currency(selected.total_value_rs),
+              }).map(([label, value]) => (
+                <div key={label}>
+                  <dt>{label}</dt><dd>{value}</dd>
                 </div>
-              )}
-            </Dialog.Content>
-          </Dialog.Portal>
-        </Dialog.Root>
+              ))}
+            </dl>
+            {selected.overlap_note && <p className="notice is-warning m-4">{selected.overlap_note}</p>}
+          </dialog>
+        )}
       </section>
       )}
     </div>

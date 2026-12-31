@@ -1,9 +1,11 @@
 import { memo, useMemo } from 'react';
-import { Clock, Droplets, Gauge } from 'lucide-react';
-import { AnimatedCounter } from '@/components/ui/animated-counter';
+import { ChartPie, Clock, Droplets, Gauge, Timer } from 'lucide-react';
+import '../styles/reports.css';
+import { EmptyState } from '@/components/ui/operations';
+import { count, volume } from '@/lib/format';
 import { KpiStrip } from '../components/KpiStrip';
 import { selectAnalyticsShift, useStatsSelector, type StatsStore } from '../hooks/useSSE';
-import { milkVariantBarColors, milkVariantName } from '../lib/variants';
+import { milkVariantColors, milkVariantName } from '../lib/variants';
 
 function parsePlantTime(value: string) {
   return Date.parse(value.replace(' ', 'T') + '+05:30');
@@ -13,72 +15,85 @@ export const AnalyticsView = memo(function AnalyticsView({ statsStore, live }: {
   const stats = useStatsSelector(statsStore, selectAnalyticsShift);
   const variantCounts = stats?.variant_counts;
 
-  const { variants, variantTotal } = useMemo(() => {
-    if (!variantCounts) return { variants: [] as [string, number][], variantTotal: 0 };
+  const { variants, variantTotal, chart } = useMemo(() => {
+    if (!variantCounts) return { variants: [] as [string, number][], variantTotal: 0, chart: null };
     const entries = Object.entries(variantCounts).filter(([, packets]) => packets > 0).sort((a, b) => b[1] - a[1]);
     const total = entries.reduce((sum, [, packets]) => sum + packets, 0);
-    return { variants: entries, variantTotal: total };
+    let offset = 0;
+    const chart = entries.map(([sku, packets]) => {
+      const share = 100 * packets / total;
+      const start = offset;
+      offset += share;
+      return (
+        <circle key={sku} cx="60" cy="60" r="50" pathLength="100" strokeWidth="17" fill="none"
+          strokeDasharray={`${share} 100`} strokeDashoffset={-start} className={milkVariantColors(sku).ring} />
+      );
+    });
+    return { variants: entries, variantTotal: total, chart };
   }, [variantCounts]);
 
-  if (!stats) return <p role="status" className="console-panel p-5">Shift metrics are unavailable.</p>;
+  if (!stats) return <EmptyState error>Shift metrics are unavailable.</EmptyState>;
 
   const started = parsePlantTime(stats.shift_start);
   const observed = parsePlantTime(stats.server_time);
   const elapsedHours = (observed - started) / 3_600_000;
   const hasDuration = Number.isFinite(elapsedHours) && elapsedHours > 0;
 
+  const elapsedMinutes = Math.floor(elapsedHours * 60);
   return (
-    <div className="space-y-5">
-      <section aria-labelledby="analytics-summary">
-        <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
-          <h2 id="analytics-summary" className="text-lg font-bold">{live ? 'Current shift summary' : 'Last reported shift summary'}</h2>
-          <p className="flex items-center gap-2 text-sm text-slate-700">
-            <Clock aria-hidden="true" className="size-4 text-blue-700" />Shift started {Number.isFinite(started) ? stats.shift_start : 'at an unavailable time'}
+    <div className="report-grid analytics">
+      <section aria-labelledby="analytics-summary" className="col-span-full">
+        <div className="summary-heading">
+          <h2 id="analytics-summary">{live ? 'Current shift summary' : 'Last reported shift summary'}</h2>
+          <p className="flex items-center gap-2"><Clock aria-hidden="true" size={15} />
+            {Number.isFinite(started) ? 'Started ' + stats.shift_start + ' IST' : 'Start time unavailable'}
           </p>
         </div>
         <KpiStrip statsStore={statsStore} />
       </section>
-      <div className="grid gap-4 lg:grid-cols-[minmax(0,2fr)_minmax(0,3fr)]">
-        <section aria-labelledby="throughput" className="console-panel p-4 sm:p-5">
-          <h2 id="throughput" className="text-lg font-bold">Average shift throughput</h2>
-          <p className="mt-1 text-sm text-slate-600">Based on elapsed shift time.</p>
-          <dl className="mt-4 grid grid-cols-2 gap-3">
-            <div className="rounded-lg border border-slate-200 bg-slate-50 p-3">
-              <dt className="flex items-center gap-2 text-sm font-semibold"><Gauge aria-hidden="true" className="size-4 text-blue-700" />Crates per hour</dt>
-              <dd className="mt-2 text-2xl font-bold">{hasDuration ? <AnimatedCounter value={Math.round(stats.total_crates / elapsedHours)} grouping="indian" /> : '—'}</dd>
+      <section aria-labelledby="throughput" className="console-panel">
+        <div className="panel-heading">
+          <h2 id="throughput"><Timer aria-hidden="true" />Average shift throughput</h2>
+        </div>
+        <dl className="throughput">
+          <div>
+            <dt><Gauge aria-hidden="true" size={20} />Crates per hour</dt>
+            <dd className="metric-value">{hasDuration ? count(Math.round(stats.total_crates / elapsedHours)) : '—'}</dd>
+          </div>
+          <div>
+            <dt><Droplets aria-hidden="true" size={20} />Litres per hour</dt>
+            <dd className="metric-value">{hasDuration ? volume(stats.total_liters / elapsedHours) : '—'}</dd>
+          </div>
+          <div>
+            <dt>Elapsed shift time</dt>
+            <dd>{hasDuration ? Math.floor(elapsedMinutes / 60) + 'h ' + elapsedMinutes % 60 + 'm' : '—'}</dd>
+          </div>
+        </dl>
+      </section>
+      <section aria-labelledby="sku-mix" className="console-panel">
+        <div className="panel-heading">
+          <h2 id="sku-mix"><ChartPie aria-hidden="true" />Pouches by milk variant</h2>
+        </div>
+        {variants.length ? (
+          <div className="variant-mix">
+            <div className="mix-chart">
+              <svg viewBox="0 0 120 120" aria-hidden="true" className="-rotate-90">{chart}</svg>
+              <div><strong>{count(variantTotal)}</strong>Pouches</div>
             </div>
-            <div className="rounded-lg border border-slate-200 bg-slate-50 p-3">
-              <dt className="flex items-center gap-2 text-sm font-semibold"><Droplets aria-hidden="true" className="size-4 text-blue-700" />Litres per hour</dt>
-              <dd className="mt-2 text-2xl font-bold">{hasDuration ? <AnimatedCounter value={stats.total_liters / elapsedHours} decimals={1} grouping="indian" /> : '—'}</dd>
-            </div>
-          </dl>
-        </section>
-        <section aria-labelledby="sku-mix" className="console-panel p-4 sm:p-5">
-          <h2 id="sku-mix" className="text-lg font-bold">Pouches by milk variant</h2>
-          {variants.length ? (
-            <ul className="mt-4 space-y-4">
-              {variants.map(([sku, packets]) => {
-                const share = 100 * packets / variantTotal;
-                const barColors = milkVariantBarColors(sku);
-                return (
-                  <li key={sku}>
-                    <div className="flex flex-wrap justify-between gap-2 text-sm">
-                      <span className="font-semibold">{milkVariantName(sku)}</span>
-                      <span>
-                        <AnimatedCounter value={packets} grouping="indian" /> pouches ·{' '}
-                        <AnimatedCounter value={share} decimals={1} grouping="indian" suffix="%" />
-                      </span>
-                    </div>
-                    <div aria-hidden="true" className={`mt-1.5 h-2 overflow-hidden rounded-full ${barColors.track}`}>
-                      <div className={`h-full rounded-full ${barColors.fill}`} style={{ width: `${share}%` }} />
-                    </div>
-                  </li>
-                );
-              })}
-            </ul>
-          ) : <p className="mt-3 text-sm text-slate-600">No pouches recorded this shift.</p>}
-        </section>
-      </div>
+            <dl>
+              {variants.map(([sku, packets]) => (
+                <div key={sku}>
+                  <dt>
+                    <span className={milkVariantColors(sku).fill} aria-hidden="true" />{milkVariantName(sku)}
+                  </dt>
+                  <dd>{count(packets)} pouches</dd>
+                  <dd>{volume(100 * packets / variantTotal)}%</dd>
+                </div>
+              ))}
+            </dl>
+          </div>
+        ) : <EmptyState>No pouches recorded this shift.</EmptyState>}
+      </section>
     </div>
   );
 });
