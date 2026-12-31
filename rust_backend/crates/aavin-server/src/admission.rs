@@ -112,9 +112,15 @@ impl Journal {
         record: &CrateRecord,
         frame: Option<&BgrImage>,
     ) -> Result<()> {
-        let mut files = self.files.lock().unwrap_or_else(|e| e.into_inner());
+        // The admission mutex serializes producers. A writer can only retire
+        // entries already published to staging, after this method returns.
+        let retry = self
+            .files
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key(&record.crate_id);
         let mut elapsed = Duration::ZERO;
-        if !files.contains_key(&record.crate_id) {
+        if !retry {
             let seq = self.sequence.fetch_add(1, Ordering::Relaxed);
             let path = self.dir.join(format!("{seq:020}.exit"));
             let temp = self.dir.join("incomplete");
@@ -141,7 +147,10 @@ impl Journal {
             f.sync_all()?;
             fs::rename(temp, &path)?;
             elapsed = start.elapsed();
-            files.insert(record.crate_id.clone(), path);
+            self.files
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(record.crate_id.clone(), path);
         }
         let start = Instant::now();
         File::open(&self.dir)?.sync_all()?;
@@ -152,14 +161,49 @@ impl Journal {
     }
 
     pub fn acknowledge_batch(&self, ids: &[&str]) -> Result<()> {
-        let mut files = self.files.lock().unwrap_or_else(|e| e.into_inner());
         for &id in ids {
-            if let Some(path) = files.get(id) {
+            // Unlinking a multi-megabyte frame and syncing the directory
+            // can stall. Keep the entry counted until unlink succeeds.
+            let path = self
+                .files
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(id)
+                .cloned();
+            if let Some(path) = path {
                 fs::remove_file(path)?;
-                files.remove(id);
+                self.files
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(id);
             }
         }
         File::open(&self.dir)?.sync_all()?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn failed_unlink_keeps_journal_entry_counted_until_retry() {
+        let dir = std::env::temp_dir().join(format!("journal-retry-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("0001.exit");
+        let journal = Journal {
+            dir: dir.clone(),
+            files: Mutex::new(HashMap::from([("crate".to_owned(), path.clone())])),
+            sequence: 2.into(),
+            write_ns: 0.into(),
+        };
+        assert!(journal.acknowledge_batch(&["crate"]).is_err());
+        assert_eq!(journal.depth(), 1);
+        File::create(&path).unwrap();
+        journal.acknowledge_batch(&["crate", "crate"]).unwrap();
+        assert_eq!(journal.depth(), 0);
+        assert!(!path.exists());
+        fs::remove_dir(dir).unwrap();
     }
 }

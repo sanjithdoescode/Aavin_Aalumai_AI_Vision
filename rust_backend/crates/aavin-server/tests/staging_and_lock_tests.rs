@@ -225,10 +225,12 @@ async fn bench_flush_auto_log_exits_50_crates_concurrent_load() {
         let mut tid = 10_000i64;
         while r_trig.load(Ordering::Acquire) {
             tid += 1;
+            // Match the pipeline: prepare the frame before taking the runtime lock.
+            let annotated = Arc::new(trig_frame.clone());
             {
                 let mut rt = st_trig.runtime.lock().unwrap();
                 rt.source_logging_eligible = true;
-                rt.annotated_frame = Some(Arc::new(trig_frame.clone()));
+                rt.annotated_frame = Some(annotated);
                 rt.active_track_id = Some(tid);
                 rt.active_track_logged = false;
                 rt.captured_at = Some(Instant::now());

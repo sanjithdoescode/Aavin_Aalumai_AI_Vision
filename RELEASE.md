@@ -27,6 +27,7 @@ Use the first three gates on the exact release commit. The fourth provides suppl
      - `aavin-infer`: `kernel_parity` and `gpu_hardware_tests` (`m5_invalid_cached_ptx_recovers_via_atomic_recompile_and_reuses_valid_cache`, `perf04_scoped_bgr_upload_reuses_pass1_transfer_and_fences_dimension_change`, `perf05_bgr_upload_fault_fences_stale_handle_and_recovers_cleanly`)
      - `aavin-video`: `diagnostics_masking_parsing_and_ring_bound`, `rtsp_reconnect_and_watchdog_stress`, `video_file_5mp_nvdec_multi_loop_soak` (warm & cold GStreamer registry)
      - `aavin-bench`: `all --strict --no-batched-tta` and `all --strict --batched-tta`
+       Inspect `batched_pairs` and `primary_rechecks` in the benchmark JSON. Strict batched runs must exercise at least one pair. When the original, mirrored and fused SKU counts disagree, the primary model repeats the crop and supplies all packet boxes and scores. This can add latency on every ambiguous crop. Compare both modes on the target GPU before enabling batching. The strict gate requires verified outcomes and crate logs to match with zero drops. Use `--strict-raw` separately to require exact single-frame counts.
    - Uploads the `hardware-validation-report` workflow artifact containing the
      git SHA, fixture checksums, and per-check pass/fail results.
 4. **Local Release Evidence (optional on deployment workstation)**

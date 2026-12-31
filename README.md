@@ -1,550 +1,303 @@
-<p align="left">
-  <img src="Aavin_dairy_logo.svg" alt="Aavin Logo" height="64" />
+<p align="center">
+  <img src="Aavin_dairy_logo.svg" alt="Aavin" width="108">
 </p>
 
-# Aavin Vision AI
+<h1 align="center">Aavin Aalumai</h1>
 
-Real-time milk packet and crate inspection system built for the Tamil Nadu Co-operative Milk Producers' Federation Limited (AAVIN).
+<p align="center">
+  <strong>Milk crate inspection for Aavin dairy conveyors</strong><br>
+  <a href="docs/handover/Aavin_Aalumai_Operator_Manual.pdf">Operator manual</a> ·
+  <a href="docs/handover/Aavin_Aalumai_Engineering_Handover.pdf">Engineering handover</a> ·
+  <a href="#live-deployment">Deployment</a> ·
+  <a href="#troubleshooting">Troubleshooting</a> ·
+  <a href="#development">Development</a>
+</p>
 
-It uses a fine-tuned **RF-DETR Nano** (544x544) object detector to classify milk packets and plastic crates on a conveyor line, enforce 12-liter crate capacity rules, flag shortages/overfills/mismatches, and record dispatch audits through a web dashboard and overhead kiosk display.
+Aavin Aalumai uses an overhead camera and RF-DETR Nano to count milk pouches as each crate passes the inspection zone. It checks each crate against a **12 L target** and flags shortages, overfills and mixed varieties. Operators can review the photos behind a verdict and export the shift audit as CSV.
 
-### Project Resources
+![A 12 L crate holds 60 × 200 mL, 24 × 500 mL or 12 × 1000 mL pouches. The grids illustrate counts, not packing layouts.](docs/images/crate-capacity.svg)
 
-| Resource | Location |
+| Start here | What you can do |
 | :--- | :--- |
-| **Source Code (GitHub)** | [sanjithdoescode/Aavin_Aalumai_AI_Vision](https://github.com/sanjithdoescode/Aavin_Aalumai_AI_Vision) |
-| **Trained Model Weights (Hugging Face)** | [sanjithkarthik/aavin-detr-nano-544](https://huggingface.co/sanjithkarthik/aavin-detr-nano-544) |
-| **Dataset (Hugging Face)** | [sanjithkarthik/aavin-detr-nano-544-dataset](https://huggingface.co/datasets/sanjithkarthik/aavin-detr-nano-544-dataset) |
+| [Sample inspection](#inspect-a-sample-image) | Run the model on a CPU and save an annotated photo and CSV. |
+| [Dashboard demo](#run-the-dashboard) | Try the Linux dashboard and kiosk without a camera or GPU. |
+| [Counting rules](#read-an-inspection) | See why the verified count can differ from the camera count. |
+| [Model and dataset](#model-and-dataset) | Review the V3 results, train a model or export a checkpoint. |
 
-### Tech Stack
+## Inspect a sample image
 
-<p align="left">
-  <img src="https://cdn.simpleicons.org/rust/CE422B" alt="Rust" title="Rust" height="32" />&nbsp;&nbsp;
-  <img src="https://cdn.jsdelivr.net/gh/devicons/devicon@latest/icons/python/python-original.svg" alt="Python" title="Python" height="32" />&nbsp;&nbsp;
-  <img src="https://cdn.jsdelivr.net/gh/devicons/devicon@latest/icons/pytorch/pytorch-original.svg" alt="PyTorch" title="PyTorch" height="32" />&nbsp;&nbsp;
-  <img src="https://cdn.simpleicons.org/onnx/005CED" alt="ONNX Runtime" title="ONNX Runtime" height="32" />&nbsp;&nbsp;
-  <img src="https://cdn.simpleicons.org/nvidia/76B900" alt="NVIDIA CUDA / TensorRT" title="NVIDIA CUDA / TensorRT" height="32" />&nbsp;&nbsp;
-  <img src="https://cdn.jsdelivr.net/gh/devicons/devicon@latest/icons/opencv/opencv-original.svg" alt="OpenCV" title="OpenCV" height="32" />&nbsp;&nbsp;
-  <img src="https://cdn.simpleicons.org/gstreamer/2C6EB5" alt="GStreamer" title="GStreamer" height="32" />&nbsp;&nbsp;
-  <img src="https://cdn.jsdelivr.net/gh/devicons/devicon@latest/icons/typescript/typescript-original.svg" alt="TypeScript" title="TypeScript" height="32" />&nbsp;&nbsp;
-  <img src="https://cdn.jsdelivr.net/gh/devicons/devicon@latest/icons/react/react-original.svg" alt="React" title="React" height="32" />&nbsp;&nbsp;
-  <img src="https://cdn.jsdelivr.net/gh/devicons/devicon@latest/icons/vitejs/vitejs-original.svg" alt="Vite" title="Vite" height="32" />&nbsp;&nbsp;
-  <img src="https://cdn.jsdelivr.net/gh/devicons/devicon@latest/icons/tailwindcss/tailwindcss-original.svg" alt="Tailwind CSS" title="Tailwind CSS" height="32" />&nbsp;&nbsp;
-  <img src="https://cdn.simpleicons.org/rust/000000" alt="Rust" title="Rust" height="32" />&nbsp;&nbsp;
-  <img src="https://cdn.jsdelivr.net/gh/devicons/devicon@latest/icons/sqlite/sqlite-original.svg" alt="SQLite" title="SQLite" height="32" />&nbsp;&nbsp;
-  <img src="https://cdn.simpleicons.org/huggingface/FFD21E" alt="Hugging Face" title="Hugging Face" height="32" />&nbsp;&nbsp;
-  <img src="https://cdn.jsdelivr.net/gh/devicons/devicon@latest/icons/linux/linux-original.svg" alt="Linux" title="Linux" height="32" />
-</p>
-
-## Table of Contents
-
-1. [Model & Weights](#model--weights)
-2. [Dataset](#dataset)
-3. [Class Definitions & 12L Crate Rules](#class-definitions--12l-crate-rules)
-4. [Dependencies & Requirements](#dependencies--requirements)
-5. [Setup Instructions (Linux)](#setup-instructions-linux)
-6. [Setup Instructions (Windows)](#setup-instructions-windows)
-7. [Running the Application](#running-the-application)
-8. [Configuration & Environment Variables](#configuration--environment-variables)
-9. [Training, Evaluation & Export](#training-evaluation--export)
-10. [Repository Layout](#repository-layout)
-11. [Hardware Requirements & Benchmarking](#hardware-requirements--benchmarking)
-12. [Troubleshooting](#troubleshooting)
-13. [License & Compliance](#license--compliance)
-
----
-
-## Model & Weights
-
-Trained weights (`.onnx`, `.pth`) are not committed to Git. The production model (`Aavin_RFDETR_Nano_544_CCTV_V3`) is hosted on Hugging Face:
-
-- **Repository:** [sanjithkarthik/aavin-detr-nano-544](https://huggingface.co/sanjithkarthik/aavin-detr-nano-544)
-- **Architecture:** RF-DETR Nano (DINOv2 backbone, multi-scale deformable attention, DETR decoder)
-- **Input:** `input.1` — `[1, 3, 544, 544]` (`float32`, NCHW, RGB scaled `[0.0, 1.0]`, ImageNet mean/std normalized)
-- **Outputs:**
-  - `dets` — `[1, 300, 4]` (normalized `[cx, cy, w, h]`)
-  - `labels` — `[1, 300, 8]` (logits for 7 classes plus background at index `7`)
-
-### Published Artifacts
-
-| File | Format | Size | Purpose |
-| :--- | :--- | :---: | :--- |
-| `model/rfdetr-nano-544.onnx` | ONNX (Opset 17) | ~109 MB | CPU, CUDA, TensorRT, or DirectML inference |
-| `model/checkpoint_best_total.pth` | PyTorch `.pth` | ~117 MB | PyTorch GPU inference and fine-tuning |
-| `model/checkpoint_best_ema.pth` | PyTorch `.pth` | ~117 MB | Exponential Moving Average weights |
-| `metadata/model_metadata.json` | JSON | ~3.4 KB | Tensor shapes, SKU pricing, V3 benchmarks |
-| `metadata/class_labels.yaml` | YAML | ~1 KB | Class index mapping and 12L crate rules |
-
-### V3 Evaluation Benchmarks (158-Image Unseen Test Split)
-
-| Metric | Score |
-| :--- | :---: |
-| mAP @ 50 | 89.26% (`0.8926`) |
-| mAP @ 50:95 | 65.34% (`0.6534`) |
-| mAP @ 75 | 69.37% (`0.6937`) |
-| Precision / Recall / F1 | 86.37% / 86.62% / 86.31% |
-| Crate Exact Frame Rate | 97.32% (0 empty false positives) |
-| ONNX DirectML Latency | 20.57 ms (~48.6 FPS) |
-
----
-
-## Dataset
-
-The annotated milk packet and crate dataset is hosted on Hugging Face:
-
-- **Repository:** [sanjithkarthik/aavin-detr-nano-544-dataset](https://huggingface.co/datasets/sanjithkarthik/aavin-detr-nano-544-dataset)
-- **Format:** YOLO detection format (`images/` + `labels/` splits with `data.yaml`)
-- **Classes:** 7 (matching the model class table below)
-- **Local split counts (`dataset/`):**
-  - `train`: 1,371 images
-  - `valid`: 103 images
-  - `test`: 53 images
-- **License (upstream export):** CC BY 4.0
-
-### Downloading the Dataset
-
-Required only for training, fine-tuning, or evaluation (not needed to run inference with the pre-trained model):
-
-```bash
-pip install -U huggingface_hub
-hf download sanjithkarthik/aavin-detr-nano-544-dataset \
-    --repo-type dataset \
-    --local-dir ./dataset
-```
-
----
-
-## Class Definitions & 12L Crate Rules
-
-| Class ID | Model Label | Commercial Name | Volume | MRP | 12L Standard Crate Capacity |
-| :---: | :--- | :--- | :---: | :---: | :---: |
-| 0 | `Blue_Crater` | Blue Plastic Crate (Outer Box) | — | — | 1 Container Unit |
-| 1 | `Orange_Crater` | Orange Plastic Crate (Outer Box) | — | — | 1 Container Unit |
-| 2 | `Purple_Packet` | Blue (Standard Toned Milk) | 500 ml | Rs. 22 | 24 packets (12.0 L) |
-| 3 | `Purple_Packet_200` | Blue (Standard Toned Milk) | 200 ml | Rs. 10 | 60 packets (12.0 L) |
-| 4 | `Red_Packet` | Red (Full Cream Milk 1L) | 1000 ml | Rs. 68 | 12 packets (12.0 L) |
-| 5 | `Red_Packet_500` | Red (Full Cream Milk 500ml) | 500 ml | Rs. 34 | 24 packets (12.0 L) |
-| 6 | `Yellow_Packet` | Gold (Rich Special Milk) | 500 ml | Rs. 28 | 24 packets (12.0 L) |
-
-Each crate passing through the virtual conveyor gate is evaluated against these rules and marked `PASS`, `SHORTAGE`, `OVERFILLED`, or `MISMATCH`.
-
----
-
-## Dependencies & Requirements
-
-### System Prerequisites
-
-- **OS:** Ubuntu 20.04 / 22.04 / 24.04 LTS (primary production target) or Windows 10/11
-- **Python:** 3.11 (managed automatically on Linux via `uv` in `./install_dependencies.sh`)
-- **Node.js & npm:** Required to build the React + Vite frontend (`web_dashboard/frontend/`)
-- **Dashboard backend** requires a Rust `aavin-server` executable. Build from the locked Rust 2024 workspace or supply a compatible executable with `AAVIN_RUST_BIN`. Standalone Python utilities run separately.
-- **NVIDIA GPU (optional, recommended):** CUDA-capable GPU with current drivers for real-time FP16/TensorRT inference. Rust inference requires CUDA. CPU-only ONNX Runtime is available through the Python backend.
-- **System libraries (Linux):**
-  - OpenCV / GUI: `libgl1`, `libglib2.0-0`, `libsm6`, `libxext6`, `libxrender-dev`
-  - Rust backend build: `pkg-config`, GStreamer development libraries (`gstreamer`, `gstreamer-app`, `gstreamer-video`), and `turbojpeg` development libraries
-  - The Linux recorder requires the system Python interpreter with Debian packages `python3-gi` and `gir1.2-gstreamer-1.0`.
-  - Utilities: `curl` (or `wget`) for installing `uv`
-
-### Python Packages
-
-Installed by `./install_dependencies.sh` into `.venv_linux/` for offline evaluation, training, ONNX export, standalone inspection, and CUDA/TensorRT runtime libraries:
-
-- `torch`, `torchvision` (CUDA `cu130` index for GPU mode, or CPU index for CPU mode)
-- `onnxruntime-gpu` (GPU mode) or `onnxruntime` (CPU mode)
-- `rfdetr`
-- `opencv-python-headless>=4.8.0`
-- `pillow>=13.0.0`
-- `numpy>=1.24.0,<2.0.0`
-- `scipy>=1.11.0`, `supervision>=0.34.2`
-- `huggingface_hub` (for downloading the model and dataset)
-
-### Rust Backend Crates
-
-Key workspace dependencies in `rust_backend/Cargo.toml` (edition 2024):
-
-- Web & async runtime: `axum 0.8`, `tokio 1`, `tower-http 0.6`, `futures-util 0.3`
-- Inference & GPU: `ort 2.0.0-rc.15` (CUDA + TensorRT, dynamic loading), `cudarc 0.19` (`cuda-13000`), `nvml-wrapper 0.11`
-- Video & imaging: `gstreamer 0.25`, `gstreamer-app 0.25`, `gstreamer-video 0.25`, `turbojpeg 1.6`, `fast_image_resize 5`, `image 0.25`, `imageproc 0.25`
-- Tracking & storage: `nalgebra 0.33`, `rusqlite 0.32` (bundled SQLite), `csv 1`, `serde 1`, `serde_json 1`
-
-### Frontend Packages
-
-Key packages in `web_dashboard/frontend/package.json`:
-
-- `react 19`, `react-dom 19`
-- `typescript 7`
-- `vite 8`, `@vitejs/plugin-react`
-- `tailwindcss 4`, `@tailwindcss/vite`
-- `@radix-ui/*`, `lucide-react`, `motion`, `sonner`
-
----
-
-## Setup Instructions (Linux)
-
-### 1. Clone the repository
+Clone the repository and run the examples from its root. The sample photo is included. You only need the dataset for training or evaluation. Windows users can follow the PowerShell steps below.
 
 ```bash
 git clone https://github.com/sanjithdoescode/Aavin_Aalumai_AI_Vision.git
 cd Aavin_Aalumai_AI_Vision
-chmod +x *.sh scripts/*.sh
 ```
 
-### 2. Download the model weights (and optional dataset)
-
-Download the published model artifacts from Hugging Face into `AAVIN_TRAINED_MODEL_CORE/`:
+On Linux with [uv](https://docs.astral.sh/uv/), download just the [V3 ONNX model](https://huggingface.co/sanjithkarthik/aavin-detr-nano-544) (114 MB). The same file works with the Linux dashboard.
 
 ```bash
-pip install -U huggingface_hub
-hf download sanjithkarthik/aavin-detr-nano-544 --local-dir ./AAVIN_TRAINED_MODEL_CORE
+uvx --from huggingface_hub hf download sanjithkarthik/aavin-detr-nano-544 \
+  model/rfdetr-nano-544.onnx --revision 099893daf9f8f7dbea83bcb74d3c26fe72e6a544 \
+  --local-dir AAVIN_TRAINED_MODEL_CORE
 ```
 
-The Python scripts automatically find weights in `AAVIN_TRAINED_MODEL_CORE/model/`.
-
-The Rust backend looks for `model/rfdetr-nano-544.onnx` by default. Symlink or copy the ONNX file into `model/` (or set `AAVIN_MODEL_PATH`):
+Run the [standalone inspector](scripts/aavin_inspector.py) on the [sample photo](AAVIN_TRAINED_MODEL_CORE/minimal_inference_example/sample_crate.jpg). This runs on the CPU without a camera, display, PyTorch or the dashboard.
 
 ```bash
-mkdir -p model
-ln -s "$(pwd)/AAVIN_TRAINED_MODEL_CORE/model/rfdetr-nano-544.onnx" model/rfdetr-nano-544.onnx
+uv run --no-project --python 3.11 --with onnxruntime --with opencv-python-headless \
+  --with numpy --with pillow python scripts/aavin_inspector.py \
+  --model AAVIN_TRAINED_MODEL_CORE/model/rfdetr-nano-544.onnx \
+  --source AAVIN_TRAINED_MODEL_CORE/minimal_inference_example/sample_crate.jpg \
+  --output-dir inspection_results
 ```
 
-Direct download URLs:
-- ONNX: `https://huggingface.co/sanjithkarthik/aavin-detr-nano-544/resolve/main/model/rfdetr-nano-544.onnx`
-- PyTorch: `https://huggingface.co/sanjithkarthik/aavin-detr-nano-544/resolve/main/model/checkpoint_best_total.pth`
+The centre crate should pass with **12 of 12 pouches**. Check the result in three places.
 
-If you plan to train or evaluate the model, also download the dataset:
+- **Terminal** — `12 packets (Red_Packet: 12) -> PASSED (12/12)`
+- **Photo** — Compare the JPEG in `inspection_results/` with the [annotated reference](docs/handover/source/screens/inspected_sample_crate.jpg).
+- **Audit** — Each run appends a row to `inspection_results/crate_audit_log.csv`.
 
-```bash
-hf download sanjithkarthik/aavin-detr-nano-544-dataset \
-    --repo-type dataset \
-    --local-dir ./dataset
+The [minimal ONNX example](AAVIN_TRAINED_MODEL_CORE/minimal_inference_example/run_inference_standalone.py) counts detections across the entire photo, including neighbouring crates. Use the inspector above to check the centre crate.
+
+<details>
+<summary><strong>Windows and desktop webcam inspection</strong></summary>
+
+On Windows, use PowerShell with Python 3.11 from the repository root. The webcam launcher looks for the local `.venv` interpreter.
+
+```powershell
+py -3.11 -m venv .venv
+$python = ".\.venv\Scripts\python.exe"
+& $python -m pip install huggingface_hub onnxruntime opencv-python numpy pillow
+.\.venv\Scripts\hf.exe download sanjithkarthik/aavin-detr-nano-544 `
+  model/rfdetr-nano-544.onnx --revision 099893daf9f8f7dbea83bcb74d3c26fe72e6a544 `
+  --local-dir AAVIN_TRAINED_MODEL_CORE
+& $python scripts/aavin_inspector.py `
+  --model AAVIN_TRAINED_MODEL_CORE/model/rfdetr-nano-544.onnx `
+  --source AAVIN_TRAINED_MODEL_CORE/minimal_inference_example/sample_crate.jpg
 ```
 
-### 3. Install Python dependencies
+For a webcam, run `.\launch_webcam_test.bat` and select **2** for ONNX.
 
-Run the automated installer. It creates `.venv_linux/` with Python 3.11 (via `uv`), detects NVIDIA GPUs, installs PyTorch (CUDA or CPU), ONNX Runtime, headless OpenCV, and `rfdetr`, and runs a quick self-test.
+On Linux with a display, install the desktop OpenCV profile and choose **2** for ONNX, then **0** for the first webcam or **s** for the sample.
 
 ```bash
-./install_dependencies.sh
+AAVIN_OPENCV_PROFILE=desktop ./install_dependencies.sh
+./launch_webcam_test.sh
 ```
 
-Pass `--auto` to skip the interactive hardware mode prompt.
+Press `s` to save a snapshot, `c` to switch cameras, `+` or `-` to change confidence, or **Esc** to exit.
 
-### 4. Build the web frontend
+</details>
+
+## Run the dashboard
+
+After [cloning the repository](#inspect-a-sample-image), you can run the Linux dashboard in simulation without a GPU, model download or camera. The Rust binary `aavin-server` hosts both React pages. Live inference requires CUDA.
+
+### Build both pages and the server
+
+Use stable Rust with edition 2024 support, Node.js 22 with npm, a C compiler and `pkg-config`. Install GStreamer development libraries and plugins, FFmpeg, DejaVu fonts and libjpeg-turbo 3 or newer.
+
+<details>
+<summary><strong>Ubuntu packages and library checks</strong></summary>
 
 ```bash
-cd web_dashboard/frontend
-npm ci
-npm run build
-cd ../..
+sudo apt-get update
+sudo apt-get install -y build-essential pkg-config curl ffmpeg fonts-dejavu-core \
+  libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev libturbojpeg0-dev \
+  gstreamer1.0-plugins-base gstreamer1.0-plugins-good gstreamer1.0-plugins-bad \
+  gstreamer1.0-libav
+pkg-config --modversion gstreamer-1.0 gstreamer-app-1.0 libturbojpeg
+pkg-config --atleast-version=3.0 libturbojpeg
 ```
 
-This outputs the production bundle to `web_dashboard/frontend/dist/`, serving both `/` (operator dashboard) and `/monitor` (overhead kiosk). For active frontend development, run `npm run dev` alongside the backend on port `5000`.
+If the last check fails, follow the verified libjpeg-turbo fallback in the [Rust CI job](.github/workflows/ci.yml) and set `PKG_CONFIG_PATH` in your build shell. The Linux recorder also requires `python3-gi` and `gir1.2-gstreamer-1.0` for the system Python interpreter.
 
-### 5. Build or provision the Rust dashboard backend
-
-The launcher requires the built frontend and an executable server. Build from the repository root with the following command.
+</details>
 
 ```bash
+npm --prefix web_dashboard/frontend ci
+npm --prefix web_dashboard/frontend run build
 cargo build --manifest-path rust_backend/Cargo.toml --locked --release --bin aavin-server
 ```
 
-The launcher defaults to `rust_backend/target/release/aavin-server`. Set `AAVIN_RUST_BIN` for a separately provisioned executable. If either frontend page is absent, rebuild both with the npm commands above. Python dependencies support tools and inference libraries only.
+The [launcher](launch_dashboard.sh) can rebuild missing or stale web pages when npm is available. It expects an executable at `rust_backend/target/release/aavin-server` or `AAVIN_RUST_BIN`.
 
-Rust uses the selected target’s portable baseline from either directory. For local profiling only, opt into `RUSTFLAGS="-C target-cpu=native"`. Clear that setting before building deployment artifacts.
+### Start an isolated simulation
 
-### 6. Run diagnostics (optional)
+This command skips the site environment files, binds to loopback and creates a private data directory. Keep the printed path for sign-in. Use a free port if 58146 is taken.
 
 ```bash
-./system_doctor.sh
+LAB=$(mktemp -d) || exit 1
+printf 'Demo data directory: %s\n' "$LAB"
+env -i PATH="$PATH" HOME="$HOME" AAVIN_ENV_FILE=/dev/null \
+  AAVIN_DATA_DIR="$LAB" AAVIN_PORT=58146 AAVIN_KIOSK_PUBLIC_READS=0 \
+  ./launch_dashboard.sh --source -1 --no-infer --max-fps 6
 ```
 
-### 7. Start the dashboard
+1. Open the [operator dashboard](http://127.0.0.1:58146/) and unlock it with the token in `.aavin_api_token` inside the printed directory. Keep the token private.
+2. Open the [overhead kiosk](http://127.0.0.1:58146/monitor) and check that the simulated feed advances.
+3. Check [health](http://127.0.0.1:58146/healthz) twice. Expect `source_kind=sim`, `pipeline_status=SIM` and an increasing `source_frame_id`. Both `inference_ready` and `logging_eligible` should be `false`.
+4. Press **Ctrl+C** in the launcher terminal to stop. The temporary directory retains the demo databases and token until removed.
+
+> [!IMPORTANT]
+> `--no-infer` disables detection. Use `--source -1` to select simulation. A plain `./launch_dashboard.sh` defaults to CCTV. Keep simulation and recorded video separate from live data and leave `AAVIN_ALLOW_REPLAY_PERSISTENCE` unset on production hosts.
+
+## Read an inspection
+
+![Live Operations shows a tracked Delite crate, 23 optical detections and a verified count of 24 after correction.](docs/images/user_manual/02_live_operations.png)
+
+In this example, **Pure Vision** counted 23 Delite pouches. With **±1 Precision** enabled, the system recorded 24 × 500 mL and passed the crate at 12 L. Review the optical count, adjustment note and snapshot together when investigating a disputed pass.
+
+| Pouch size | Target per crate | Dashboard variety | Detector class and label |
+| --- | ---: | --- | --- |
+| 200 mL | **60** | Delite | 3 · `Purple_Packet_200` |
+| 500 mL | **24** | Delite | 2 · `Purple_Packet` |
+| 500 mL | **24** | TeaMate | 5 · `Red_Packet_500` |
+| 500 mL | **24** | Gold | 6 · `Yellow_Packet` |
+| 1000 mL | **12** | TeaMate | 4 · `Red_Packet` |
+
+Classes 0 and 1 identify blue and orange crates. Only pouch classes contribute to the volume. The [counting rules](rust_backend/crates/aavin-core/src/lib.rs) distinguish underfills, overfills and mixed varieties.
+
+> [!NOTE]
+> Strict counting disables the one-pouch correction. The **200 mL** rule is separate. Once the system selects Delite 200 mL, any positive count resolves to 60, even in strict mode. The camera cannot confirm every pouch in hidden layers.
+
+For shift review, open **Audit Log**, select the date and shift, then inspect the [saved record and photos](docs/images/user_manual/06_audit_snapshot_modal.png) before exporting CSV. For night shifts, use the date the shift started. The [operator guide](docs/USER_MANUAL.md) covers alerts, shift handover and resets.
+
+## Live deployment
+
+Use a qualified Linux workstation with an NVIDIA GPU, compatible drivers, CUDA and ONNX Runtime GPU. The server tries TensorRT FP16 first and can fall back to CUDA. The [release checklist](RELEASE.md) covers storage timing, NVDEC, RTSP recovery and the 5 MP video tests.
+
+1. **Build a matching release.** [Build the frontend and server](#build-both-pages-and-the-server), then run `./install_dependencies.sh` in GPU mode. It creates `.venv_linux/` with Python 3.11 and the ML dependencies. Provision the matching TensorRT libraries for FP16 inference.
+2. **Stage the model.** Use the [ONNX download](#inspect-a-sample-image) above. Set `AAVIN_MODEL_PATH` to the absolute path of the downloaded file, or put it at the server default `model/rfdetr-nano-544.onnx`. Record its checksum with the release.
+3. **Configure the host.** Adapt [the systemd unit](aavin-vision.service) to the service account and installation paths. Use [the environment template](.env.example) for `/etc/aavin-vision/aavin-vision.env` with mode `0600`. Use the [CCTV network specification](Aavin_Aalumai_CCTV_Network_Spec.pdf) to configure the camera. Keep credentials out of commands, logs and screenshots.
+4. **Configure HTTPS.** The template selects a Unix socket and secure cookies. Use the [Nginx](deploy/nginx-aavin-vision.conf) or [Caddy](deploy/Caddyfile) example and preserve the original `Host` header. Review [access controls](SECURITY.md) before enabling kiosk access.
+5. **Verify before cutover.** Follow the [engineering handover](docs/handover/Aavin_Aalumai_Engineering_Handover.pdf) for backup, commissioning and rollback. For an existing installation, run `./scripts/backup_and_cutover.sh --dry-run` with the intended paths exported in the shell. It expects an existing database and creates no backup.
+
+<details>
+<summary><strong>Configuration reference</strong></summary>
+
+The launcher reads the file named by `AAVIN_ENV_FILE` (default `/etc/aavin-vision/aavin-vision.env`). If that file is missing or unreadable, it tries the repository `.env`. It sources the file as shell code. Use trusted files only. Set `AAVIN_ENV_FILE=/dev/null` to skip both.
+
+| Setting | Default or behaviour |
+| --- | --- |
+| `AAVIN_DATA_DIR` | `web_dashboard/` holds databases, snapshots, logs and uploads. |
+| `AAVIN_FRONTEND_DIST` | `web_dashboard/frontend/dist/` must contain both `index.html` and `monitor.html`. |
+| `AAVIN_CAMERA_SOURCE` | Launcher defaults to `cctv`. Use `-1` for simulation or a numeric webcam index. Set `AAVIN_CCTV_RTSP` or the separate camera fields from the template. |
+| `AAVIN_HOST`, `AAVIN_PORT` | TCP defaults to `127.0.0.1:5000`. The operator page is at `/` and the kiosk at `/monitor`. |
+| `AAVIN_USE_SOCKET`, `AAVIN_SOCKET_PATH` | The service uses `/run/aavin-vision/gunicorn.sock`. TCP settings apply when socket mode is off. |
+| `AAVIN_API_TOKEN` | If unset, the server uses a private `.aavin_api_token` in the data directory and creates it if absent. |
+| `AAVIN_COOKIE_SECURE`, `AAVIN_KIOSK_PUBLIC_READS` | Set secure cookies to `1` behind HTTPS. Kiosk reads default to public only on loopback TCP. Set public reads to `0` to require kiosk sign-in. |
+| `AAVIN_ORT_LIB`, `AAVIN_TRT_CACHE` | The engine looks for ONNX Runtime under `.venv_linux/` and uses `model/trt_cache/` for TensorRT. |
+| `AAVIN_BATCHED_TTA`, `AAVIN_DYN_PASS2_ONNX` | The second pass uses batching by default when `model/dyn_test/rfdetr-nano-544-dyn.onnx` exists. Set batching to `0` for sequential inference. |
+| `AAVIN_CUDA_DEVICE_ID` | Only logical device `0` is supported. |
+| `AAVIN_MAX_FPS`, `AAVIN_JPEG_QUALITY` | Capture polling has no configured limit by default. Preview JPEG quality defaults to `82`. |
+| `AAVIN_NO_BROWSER`, `AAVIN_NO_INFER` | Set to `1` to suppress automatic browser launch or disable inference, respectively. |
+
+See the [server configuration](rust_backend/crates/aavin-server/src/config.rs) for CLI flags and [inference engine](rust_backend/crates/aavin-infer/src/engine.rs) for model and library discovery.
+
+</details>
+
+### Health and recovery
+
+When a tracked crate exits, the server stages the inspection on disk before handing it to the [SQLite journal](rust_backend/crates/aavin-store/src/outbox.rs). The worker saves the available evidence and commits the inspection and totals together. Recovery skips IDs already committed, so retrying a saved exit does not count it twice.
+
+| Check | What to verify |
+| --- | --- |
+| `/livez` | The process and pipeline are running. |
+| `/readyz` or `/healthz` | For CCTV, look for `LIVE`, advancing frame IDs, `inference_ready=true` and a provider of `TensorRtFp16` or `Cuda`. |
+| `/healthz` | Check `persistence_ok`, `journal_paused` and `pending_inspections` separately. Video can continue while logging is paused. |
+| `/metrics` | Prometheus metrics require operator authentication. |
+
+The [cutover verifier](scripts/backup_and_cutover.sh) checks two health samples six seconds apart by default. Run `./scripts/backup_and_cutover.sh --verify rust` for CCTV. Set `AAVIN_VERIFY_SOURCE_KIND=video` only for an explicit recorded-video test.
+
+> [!WARNING]
+> If logging pauses, persistence fails or the queue reaches 128 inspections, have the operator stop the conveyor under the site procedure. Record the last confirmed crate ID and time. Preserve outstanding work and reconcile the gap before resuming.
+
+- **One writer per data directory.** The server holds an exclusive `flock` on `.aavin_data_dir.lock`. Never remove an active lock.
+- **Before backup or rollback**, stop capture, let pending work drain to zero and stop the service. Keep `aavin_production.db` and `pending_inspections.db` together with their backup manifest. Preserve `admission/`, `unresolved_exits.jsonl`, snapshots and audit logs, including each `audit_counts_v1.db`.
+- **After an interrupted restore**, follow the [recovery procedure](RELEASE.md#recovery-and-recording) and use `./scripts/backup_and_cutover.sh --recover-swap` against the affected directory before restarting. Leave unfinished admission files in place for startup recovery.
+
+## Model and dataset
+
+The [RF-DETR Nano V3 model](AAVIN_TRAINED_MODEL_CORE/README.md) accepts 544 × 544 RGB images. The [tensor specification and evaluation record](AAVIN_TRAINED_MODEL_CORE/metadata/model_metadata.json) describe seven foreground classes and a background slot. The [published YOLO split](https://huggingface.co/datasets/sanjithkarthik/aavin-detr-nano-544-dataset/blob/35677ec42095efa2098ff8d3d16d39fae4d5627e/dataset_stats.json) contains **826 training**, **157 validation** and **158 test** images.
+
+| Detection metric | V3 test result |
+| :--- | ---: |
+| mAP@50 | **89.26%** |
+| mAP@50–95 | **65.34%** |
+| mAP@75 | 69.37% |
+| Precision | 86.37% |
+| Recall | 86.62% |
+| F1 | 86.31% |
+
+These figures measure detection on held-out images. Use the [hardware workflow](.github/workflows/gpu-hardware-tests.yml) to validate conveyor tracking, inference parity and storage on the target machine.
+
+<details>
+<summary><strong>Train, evaluate and export a checkpoint</strong></summary>
+
+Run `./install_dependencies.sh` in GPU mode first. Training requires CUDA. Download the [dataset](https://huggingface.co/datasets/sanjithkarthik/aavin-detr-nano-544-dataset) into a fresh `dataset/` directory. Check `data.yaml` against the [class map](AAVIN_TRAINED_MODEL_CORE/metadata/class_labels.yaml).
 
 ```bash
-./launch_dashboard.sh
+uvx --from huggingface_hub hf download sanjithkarthik/aavin-detr-nano-544-dataset \
+  --repo-type dataset --revision 35677ec42095efa2098ff8d3d16d39fae4d5627e \
+  --local-dir dataset
 ```
 
-Open:
-- **Operator Dashboard:** `http://localhost:5000`
-- **Overhead Kiosk View:** `http://localhost:5000/monitor`
-
----
-
-## Setup Instructions (Windows)
-
-The repository root does not include an automated `install_dependencies.bat`. To run on Windows 10/11:
-
-1. Clone the repository and download the weights:
-
-   ```bat
-   git clone https://github.com/sanjithdoescode/Aavin_Aalumai_AI_Vision.git
-   cd Aavin_Aalumai_AI_Vision
-   pip install -U huggingface_hub
-   hf download sanjithkarthik/aavin-detr-nano-544 --local-dir .\AAVIN_TRAINED_MODEL_CORE
-   ```
-
-2. Create a Python 3.11 virtual environment and install dependencies:
-
-   ```bat
-   py -3.11 -m venv .venv
-   .venv\Scripts\activate
-   pip install --upgrade pip
-   pip install torch torchvision opencv-python pillow "numpy<2.0" onnxruntime rfdetr
-   ```
-
-   For NVIDIA GPU acceleration, install the CUDA-enabled PyTorch wheel and `onnxruntime-gpu` instead of the CPU packages.
-
-3. Build the frontend (if Node.js is installed):
-
-   ```bat
-   cd web_dashboard\frontend
-   npm ci
-   npm run build
-   cd ..\..
-   ```
-
----
-
-## Running the Application
-
-### 1. Web Dashboard
-
-On Linux:
+The V2 training script writes a new run under `runs/rfdetr_nano_v2/`. Choose a fresh `--output-dir` or use `--resume PATH` for an existing run.
 
 ```bash
-# Builds web_dashboard/frontend/dist automatically if missing or stale and launches aavin-server
-./launch_dashboard.sh
-```
+./.venv_linux/bin/python scripts/train_rfdetr_nano_v2.py --epochs 30 --batch-size 8
 
-Features:
-- Live video feed with crate isolation zones, confidence scores, and conveyor gate state.
-- On-the-fly camera source switching (RTSP CCTV, USB/UVC webcams, uploaded MP4 files).
-- Vehicle number and milk booth route dispatch assignment.
-- Shift audit log with pass/fail verdicts, snapshot previews, and CSV export.
-
-### 2. Live Webcam & CCTV RTSP Tester
-
-Lightweight OpenCV desktop utility for quick camera or sample image checks:
-
-- Linux: `./launch_webcam_test.sh`
-- Windows: `launch_webcam_test.bat` or `launch_webcam_test.ps1`. Both use PowerShell and the project’s `.venv` interpreter.
-- Linux live preview requires a display. Run `AAVIN_OPENCV_PROFILE=desktop ./install_dependencies.sh` to create `.venv_desktop` before using `launch_webcam_test.sh`. Use image or directory inputs in the headless environment.
-
-Keyboard controls:
-
-| Key | Action |
-| :---: | :--- |
-| `q` or `ESC` | Exit inspection window |
-| `s` | Save full-resolution snapshot and log to CSV |
-| `c` | Switch active camera source |
-| `+` / `-` | Adjust confidence threshold (`0.1` to `0.9`) |
-
-### 3. Standalone Minimal ONNX Inference
-
-Run inference without PyTorch or CUDA:
-
-```bash
-pip install onnxruntime opencv-python numpy pillow
-python AAVIN_TRAINED_MODEL_CORE/minimal_inference_example/run_inference_standalone.py
-```
-
-Or inspect a specific image/video with `scripts/aavin_inspector.py`:
-
-```bash
-python scripts/aavin_inspector.py \
-    --model AAVIN_TRAINED_MODEL_CORE/model/rfdetr-nano-544.onnx \
-    --source AAVIN_TRAINED_MODEL_CORE/minimal_inference_example/sample_crate.jpg \
-    --conf 0.50
-```
-
-### 4. Systemd Service & TLS Reverse Proxy (Linux Production)
-
-`aavin-vision.service` provides a template systemd unit that runs `launch_dashboard.sh` in Unix socket mode (`/run/aavin-vision/gunicorn.sock`). Reference reverse-proxy configs for TLS termination (preserving `Host`, emitting HSTS, and setting `AAVIN_COOKIE_SECURE=1`) live in `deploy/nginx-aavin-vision.conf` and `deploy/Caddyfile`. Update `User`, `Group`, `WorkingDirectory`, `ExecStart`, and `AAVIN_DATA_DIR` to match your host before installing:
-
-```bash
-sudo cp aavin-vision.service /etc/systemd/system/
-sudo systemctl daemon-reload
-sudo systemctl enable --now aavin-vision.service
-```
-
----
-
-## Inspection recovery and release checks
-
-Run one backend per data directory. Rust and Python share the inspection journal
-`pending_inspections.db` alongside the production database. Keep the two databases
-together across upgrades and rollbacks. For a consistent pair, take the SQLite
-online backups while the conveyor is idle and pending inspections are zero.
-
-The tracker releases an automatic exit after the journal stores its original
-time, shift, ID and available BGR evidence. A worker saves the JPEG pair, then
-commits the crate, totals, booth and alert in one SQLite transaction. Replaying
-a committed ID skips the count. Shift reset requires an empty journal. Check
-`pending_inspections` and `persistence_ok` on `/healthz`. If storage is unavailable
-or 128 records accumulate, stop the conveyor and restore storage. Tracking pauses
-when a new exit cannot be journaled. A camera can keep moving while tracking is
-paused. An exit still in memory at shutdown cannot be recovered.
-
-Build the frontend and server together. The manual inspection control needs the
-server's `inspection_ready` field. Login throttling uses transport peers, so clients
-behind one proxy or Unix socket share a bucket. The cutover script expects live CCTV
-by default. Set `AAVIN_VERIFY_SOURCE_KIND=video` for an explicit recorded-video test.
-It checks two health samples six seconds apart for advancing source frames.
-
-From `rust_backend`, run `cargo run --release -p aavin-bench -- replay` for the
-recorded Python detection gate with FFmpeg and the two reference clips. Use
-`all --strict` to additionally require frame-level inference parity on GPU.
-The regular GPU run reports frame differences and fails on changed logged crates.
-
-## Configuration & Environment Variables
-
-### Rust backend (`aavin-server`)
-
-| Variable | Default | Description |
-| :--- | :--- | :--- |
-| `AAVIN_BACKEND` | `rust` | Used by `launch_dashboard.sh` (only `rust` is supported) |
-| `AAVIN_PROJECT_ROOT` | Auto-detected | Repository root path |
-| `AAVIN_DATA_DIR` | `web_dashboard/` | Directory for SQLite DB (`aavin_production.db`), snapshots, uploads, logs |
-| `AAVIN_FRONTEND_DIST` | `web_dashboard/frontend/dist` | Built frontend directory |
-| `AAVIN_MODEL_PATH` | `model/rfdetr-nano-544.onnx` | Path to ONNX model |
-| `AAVIN_TRT_CACHE` | `model/trt_cache` | TensorRT engine cache directory |
-| `AAVIN_ORT_LIB` | `.venv_linux/.../libonnxruntime.so.1.31.0` | Path to `libonnxruntime` shared library |
-| `AAVIN_HOST` | `127.0.0.1` | Bind host |
-| `AAVIN_PORT` | `5000` | HTTP port |
-| `AAVIN_USE_SOCKET` | `0` | Set `1` to listen on a Unix domain socket |
-| `AAVIN_SOCKET_PATH` | `/run/aavin-vision/gunicorn.sock` (or `<data_dir>/aavin_vision.sock`) | Unix socket path |
-| `AAVIN_CAMERA_SOURCE` | `cctv` (in launcher) / `-1` (binary default) | Initial camera source (`cctv`, webcam index, or path) |
-| `AAVIN_NO_BROWSER` | `0` | Set `1` to skip auto-opening the browser on launch |
-| `AAVIN_NO_INFER` | `0` | Set `1` to disable inference (UI/API testing) |
-| `AAVIN_BATCHED_TTA` | Auto | Uses the resolved dynamic ONNX file when present. Set `0` to disable or `1` to request batching. CLI `--batched-tta` and `--no-batched-tta` override the environment. |
-| `AAVIN_DYN_PASS2_ONNX` | `model/dyn_test/rfdetr-nano-544-dyn.onnx` | Dynamic Pass-2 model. Use `aavin-bench --json-report PATH` to record requested and actual mode and active model hashes. |
-| `AAVIN_CUDA_DEVICE_ID` | `0` | Only logical device zero is supported. Avoid CUDA ordinal remapping. GPU telemetry is unknown when NVML cannot unambiguously identify a single device. |
-| `AAVIN_MAX_FPS` | Unset | Positive, finite capture-loop limit. Real inputs are polled at up to the selected rate (0.1–1000 Hz). Decoder ingestion runs independently. Simulation is paced at 1–60 Hz. |
-| `AAVIN_JPEG_QUALITY` | `82` | Preview JPEG quality |
-| `AAVIN_COOKIE_SECURE` | `0` | Set `1` behind HTTPS/TLS reverse proxy (`deploy/nginx-aavin-vision.conf` or `deploy/Caddyfile`) |
-| `AAVIN_KIOSK_PUBLIC_READS` | Auto (`1` on loopback TCP, `0` on Unix socket or non-loopback host) | Set `1` only to opt in to unauthenticated kiosk reads (`/api/stats`, `/api/crates`, `/api/alerts`, `/api/v1/stream`, `/video_feed`) on non-loopback/socket listeners |
-
-CLI flags accepted by `aavin-server`: `--host`, `--port`, `--socket [path]`, `--source`, `--no-infer`, `--batched-tta`, `--no-batched-tta`, `--max-fps`.
-
-Operational endpoints: `/livez`, `/readyz`, `/healthz`, and Prometheus `/metrics` (operator-authenticated).
-
----
-
-## Training, Evaluation & Export
-
-Ensure the dataset is downloaded into `dataset/` before running training or evaluation.
-
-### Train RF-DETR Nano V2
-
-```bash
-./.venv_linux/bin/python scripts/train_rfdetr_nano_v2.py \
-    --epochs 30 \
-    --batch-size 8
-```
-
-The script configures the Nano model and requires CUDA. Checkpoints and metrics are written to `runs/rfdetr_nano_v2/`. Supply `--resume PATH` for an existing run.
-
-### Evaluate on Test Split
-
-Evaluation uses the project’s `dataset/` YOLO directory. Choose `--split test`, `val` or `all`. If the selected checkpoint is absent the evaluator tries the sibling `checkpoint_best_ema.pth`.
-
-```bash
 ./.venv_linux/bin/python scripts/evaluate_rfdetr.py \
-    --checkpoint runs/rfdetr_nano_v2/checkpoint_best_total.pth \
-    --split test
-```
+  --checkpoint runs/rfdetr_nano_v2/checkpoint_best_total.pth --split test
 
-### Export Checkpoint to ONNX
-
-```bash
 ./.venv_linux/bin/python scripts/export_rfdetr.py \
-    --checkpoint runs/rfdetr_nano_v2/checkpoint_best_total.pth \
-    --output-dir runs/rfdetr_nano_v2/exported_onnx \
-    --opset 17 \
-    --size 544
+  --checkpoint runs/rfdetr_nano_v2/checkpoint_best_total.pth \
+  --output-dir runs/rfdetr_nano_v2/exported_onnx --opset 17 --size 544
 ```
 
----
+Evaluation accepts `val`, `test` or `all`. Evaluation and export try the sibling `checkpoint_best_ema.pth` if the requested checkpoint is missing. Record the file actually loaded. The dynamic graph for batched inference is a separate artifact.
 
-## Repository Layout
-
-```text
-Aavin-RFDETR/
-├── rust_backend/                  # Default production backend (Rust / Axum / ORT / GStreamer)
-│   ├── Cargo.toml                 # Workspace definition
-│   └── crates/                    # aavin-core, aavin-track, aavin-store, aavin-infer,
-│                                  # aavin-video, aavin-server, aavin-bench, phase0-spikes
-├── web_dashboard/                 # React frontend + SQLite/CSV storage utilities & runtime data
-│   ├── db.py                      # SQLite schema, outbox journal, and restore safety
-│   ├── shift_logs.py              # Shift audit CSV hierarchy and reconciliation
-│   └── frontend/                  # React + Vite + TypeScript dashboard and /monitor UI (dist/ built automatically)
-├── deploy/                        # Production TLS reverse-proxy examples (Nginx, Caddy)
-├── scripts/                       # Training, evaluation, export, inspection, cutover tools
-│   ├── aavin_inspector.py         # Standalone OpenCV/ONNX inspector
-│   ├── conveyor_crate_tracker.py  # Tracking, spatial clustering, and gate logic
-│   ├── cctv_stream.py             # RTSP capture worker
-│   ├── train_rfdetr_nano_v2.py    # RF-DETR training script
-│   ├── evaluate_rfdetr.py         # mAP evaluation utility
-│   └── export_rfdetr.py           # PyTorch-to-ONNX exporter
-├── model/                         # Default ONNX & TensorRT cache path for Rust backend
-├── AAVIN_TRAINED_MODEL_CORE/      # Model metadata, standalone example, downloaded weights
-│   ├── model/                     # Gitignored; populated via Hugging Face download
-│   ├── metadata/                  # model_metadata.json, class_labels.yaml
-│   └── minimal_inference_example/ # Minimal standalone ONNX inference script
-├── dataset/                       # Annotated dataset (YOLO format; also on Hugging Face)
-├── install_dependencies.sh        # Automated Linux Python/ML environment installer
-├── launch_dashboard.sh            # Linux dashboard launcher (Rust backend + auto frontend build)
-├── launch_webcam_test.sh          # Linux webcam/CCTV interactive test launcher
-├── launch_webcam_test.bat         # Windows webcam/CCTV interactive test launcher
-├── aavin-vision.service           # Sample systemd unit file
-└── system_doctor.sh               # Pre-flight system diagnostics
-```
-
----
-
-## Hardware Requirements & Benchmarking
-
-| Target | Minimum | Recommended | Typical Inference Speed |
-| :--- | :--- | :--- | :---: |
-| GPU Acceleration | NVIDIA GTX 1060 / 1650 (4 GB VRAM) | NVIDIA RTX 3050 / 3060 / 4060 / 5060 Ti | ~16 ms (60–200 FPS) |
-| CPU / Edge PC | Intel Core i3 / AMD Ryzen 3 (8 GB RAM) | Intel Core i5 / AMD Ryzen 5 5500 (16 GB RAM) | ~35–50 ms (20–30 FPS) |
-
-- Default input resolution: `544 x 544` pixels.
-- Tested network camera: Hi-Focus `HIPC-T4515-ADLS-I2` over RTSP (`rtsp://192.168.1.2:554`).
-- Health endpoint: `/healthz` reports active inference provider, pipeline mode, source/processed FPS, skipped frames, and stage timings; `/metrics` exports Prometheus metrics (operator-authenticated).
-
----
+</details>
 
 ## Troubleshooting
 
-1. **Run diagnostics:**
+| Symptom | First check |
+| --- | --- |
+| Dashboard does not open on localhost | Check the selected port and `AAVIN_USE_SOCKET`. The site template enables socket mode. Try the [isolated simulation](#start-an-isolated-simulation). |
+| Server binary or page missing | [Rebuild both components](#build-both-pages-and-the-server). The launcher cannot compile Rust. |
+| Sample works but live inference is unavailable | Check `AAVIN_MODEL_PATH`, GPU drivers and `AAVIN_ORT_LIB`. The CPU inspector and Rust server use different default model paths. |
+| Webcam preview fails | Check access to `/dev/video*`, a graphical display and the desktop OpenCV profile. Headless OpenCV supports image inspection. |
+| Data directory is busy | Identify the owning service. Give the test process a fresh directory and leave the live lock untouched. |
 
-   ```bash
-   ./system_doctor.sh
-   ```
+**Keep [system_doctor.sh](system_doctor.sh) off a running line.** It can install packages, copy weights and forcibly stop the process on port 5000 if its prompt times out after five seconds.
 
-   Checks GPU drivers (`nvidia-smi`), CUDA/cuDNN visibility, Python virtual environment, `/dev/video*` devices, RTSP camera reachability, and OpenCV GUI bindings.
+## Development
 
-2. **OpenCV / GUI library errors (`libGL.so.1` or `libgthread`):**
+The [engineering guide](docs/ENGINEERING_MAINTAINER_GUIDE.md) maps the path from camera frames to audit records and documents the HTTP API.
 
-   ```bash
-   sudo apt update
-   sudo apt install -y libgl1 libglib2.0-0 libsm6 libxext6 libxrender-dev
-   ```
+| Area | Entry points |
+| --- | --- |
+| Capture and inference | [GStreamer and NVDEC](rust_backend/crates/aavin-video) · [ONNX Runtime and CUDA](rust_backend/crates/aavin-infer) |
+| Inspection | [Tracking and gate logic](rust_backend/crates/aavin-track) · [Capacity and verdicts](rust_backend/crates/aavin-core) |
+| Persistence and serving | [SQLite and journal](rust_backend/crates/aavin-store) · [Axum server](rust_backend/crates/aavin-server) · [React dashboard](web_dashboard/frontend) |
+| Verification | [Python tests](tests) · [Replay benchmarks](rust_backend/crates/aavin-bench) · [Software CI](.github/workflows/ci.yml) |
 
-3. **Webcam permission denied:**
+Follow [CONTRIBUTING.md](CONTRIBUTING.md) for prerequisites and individual checks. Run `./scripts/verify_release_readiness.sh` for the local software checks. For CUDA, TensorRT, ONNX inference, NVDEC, RTSP or 5 MP pipeline changes, also run [hardware validation](RELEASE.md#mandatory-release-gates) on the GPU runner or use `./scripts/verify_release_readiness.sh --with-gpu` on a qualified workstation.
 
-   ```bash
-   sudo usermod -aG video "$USER"
-   # Log out and log back in for the group change to take effect
-   ```
+<details>
+<summary><strong>Replay a tracking regression</strong></summary>
 
-4. **Rust backend fails to launch (`aavin-server` missing):**
+Use FFmpeg and the two approved clips to check tracking and crate decisions independently of GPU inference. In a test checkout, put `conveyor_inspection_demo.mp4` and `part001_170914_00000.mkv` in `web_dashboard/uploads/`. The [replay fixture](rust_backend/fixtures/video_replay_oracle.json) supplies the recorded detections and expected outcomes.
 
-   Verify `rust_backend/target/release/aavin-server` exists and is executable. If not, build it with `cargo build --release --bin aavin-server --locked` inside `rust_backend/`.
+```bash
+cargo run --manifest-path rust_backend/Cargo.toml --release --locked -p aavin-bench -- replay
+```
+
+Expect `outcome_exact=120/120` for the demo and `90/90` for the 5 MP clip. Use the [hardware workflow](.github/workflows/gpu-hardware-tests.yml) for strict inference comparisons in both sequential and batched modes.
+
+</details>
 
 ---
 
-## License & Compliance
-
-Developed for internal deployment across Aavin milk processing dairies and packing plants under the authority of the Department of Dairy Development, Government of Tamil Nadu.
+**Internal use only.** The [proprietary licence](LICENSE) covers authorised deployment and maintenance for Aavin and the Department of Dairy Development, Government of Tamil Nadu. Model weights and datasets have separate terms. Report security issues [privately](SECURITY.md#reporting-a-vulnerability).

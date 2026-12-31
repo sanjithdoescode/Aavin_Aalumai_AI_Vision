@@ -276,6 +276,16 @@ def _identity(path):
 _last_append = None
 
 
+def _is_valid_csv_row(row: List[str]) -> bool:
+    return (
+        len(row) == len(CSV_HEADER)
+        and _parse_timestamp(row[0]) is not None
+        and bool(row[1].strip())
+        and _numbers(*row[4:7]) is not None
+        and _try_parse_breakdown(row[7]) is not None
+    )
+
+
 def _inspect_existing_csv(csv_path: Path) -> Tuple[bool, List[List[str]]]:
     """Validate canonical header, fixed 8-column records, UTF-8, and trailing newline."""
     if not csv_path.exists():
@@ -295,8 +305,8 @@ def _inspect_existing_csv(csv_path: Path) -> Tuple[bool, List[List[str]]]:
     lines = list(csv.reader(text.splitlines()))
     if not lines or lines[0] != CSV_HEADER:
         return False, rows
-    all_fixed_width = all(len(r) == len(CSV_HEADER) for r in lines[1:])
-    if not ends_with_nl or not all_fixed_width:
+    all_rows_valid = len(rows) == max(len(lines) - 1, 0)
+    if not ends_with_nl or not all_rows_valid:
         return False, rows
     return True, rows
 
@@ -305,11 +315,7 @@ def _parse_salvageable_rows(text: str) -> List[List[str]]:
     lines = list(csv.reader(text.splitlines()))
     if not lines:
         return []
-    salvaged: List[List[str]] = []
-    for row in lines:
-        if len(row) == len(CSV_HEADER) and _parse_timestamp(row[0]) and row[1].strip():
-            salvaged.append(row)
-    return salvaged
+    return [row for row in lines if _is_valid_csv_row(row)]
 
 
 # Shared with aavin-store. The CSV remains the source of the row list.
@@ -380,6 +386,7 @@ def append_crate_to_shift_log(
             if not is_healthy:
                 _quarantine_corrupt_csv(csv_path)
                 _atomic_write_csv(csv_path, [*valid_rows, new_row])
+                _last_append = _identity(csv_path)
                 return csv_path
             with open(csv_path, "a", newline="", encoding="utf-8") as f:
                 writer = csv.writer(f, lineterminator="\n")
@@ -407,27 +414,50 @@ def _parse_timestamp(ts_str: str) -> Optional[datetime]:
         return None
 
 
-def _parse_breakdown(raw: Any) -> Dict[str, int]:
+def _normalize_breakdown_dict(parsed: Any) -> Optional[Dict[str, int]]:
+    if not isinstance(parsed, dict):
+        return None
+    out: Dict[str, int] = {}
+    for k, v in parsed.items():
+        if not isinstance(k, str) or not k.strip():
+            return None
+        if type(v) is bool:
+            return None
+        if isinstance(v, int):
+            if v < 0:
+                return None
+            out[k] = v
+        elif isinstance(v, float) and math.isfinite(v) and v >= 0 and v.is_integer():
+            out[k] = int(v)
+        else:
+            return None
+    return out
+
+
+def _try_parse_breakdown(raw: Any) -> Optional[Dict[str, int]]:
     if isinstance(raw, dict):
-        return {str(k): int(v) for k, v in raw.items()}
+        return _normalize_breakdown_dict(raw)
     if not raw:
-        return {}
+        return None
     text = str(raw).strip()
     if not text:
-        return {}
+        return None
     try:
         parsed = json.loads(text)
-        if isinstance(parsed, dict):
-            return {str(k): int(v) for k, v in parsed.items()}
+        res = _normalize_breakdown_dict(parsed)
+        if res is not None:
+            return res
     except Exception:
         pass
     try:
         parsed = ast.literal_eval(text)
-        if isinstance(parsed, dict):
-            return {str(k): int(v) for k, v in parsed.items()}
+        return _normalize_breakdown_dict(parsed)
     except Exception:
-        pass
-    return {}
+        return None
+
+
+def _parse_breakdown(raw: Any) -> Dict[str, int]:
+    return _try_parse_breakdown(raw) or {}
 
 
 def _verdict_level_from_text(verdict: str) -> str:
@@ -492,7 +522,7 @@ def sync_db_crates_to_folders(logs_dir: Path, db: Any, shift_id: Optional[int] =
                                 continue
                             if not number or "\ufffd" in "".join(row):
                                 dirty = True
-                            if len(row) != len(CSV_HEADER) or not _parse_timestamp(row[0]) or not row[1]:
+                            if not _is_valid_csv_row(row):
                                 dirty = True
                                 continue
                             dirty |= previous > row[0]
@@ -503,9 +533,10 @@ def sync_db_crates_to_folders(logs_dir: Path, db: Any, shift_id: Optional[int] =
                                 index.execute("INSERT INTO rows VALUES(?,?,?,?,1)", (*key, json.dumps(row)))
                                 continue
                             expected = json.loads(saved[0])
-                            dirty |= bool(saved[1]) or row[:4] != expected[:4]
+                            parsed_bd = _try_parse_breakdown(row[7])
+                            dirty |= bool(saved[1]) or row[:4] != expected[:4] or str(row[4]) != str(expected[4])
                             dirty |= _numbers(*row[4:7]) != _numbers(*expected[4:7])
-                            dirty |= _parse_breakdown(row[7]) != _parse_breakdown(expected[7])
+                            dirty |= parsed_bd is None or parsed_bd != _parse_breakdown(expected[7])
                             index.execute("UPDATE rows SET seen=1 WHERE path=? AND ts=? AND cid=?", key)
                 added = index.execute("SELECT count(*) FROM rows WHERE path=? AND seen=0", (path,)).fetchone()[0]
                 if dirty:
@@ -552,9 +583,15 @@ def _summarize_csv_checked(csv_path: Path) -> Tuple[Dict[str, Any], Optional[str
                     if len(raw_row) != len(CSV_HEADER):
                         csv_error = csv_error or f"Truncated CSV row {row_num} in {csv_path}"
                         continue
+                    if _parse_timestamp(raw_row[0]) is None or not raw_row[1].strip():
+                        csv_error = csv_error or f"Invalid timestamp or crate id in row {row_num}"
+                        continue
                     numbers = _numbers(*raw_row[4:7])
                     if numbers is None:
                         csv_error = csv_error or f"Invalid quantities in row {row_num}"
+                        continue
+                    if _try_parse_breakdown(raw_row[7]) is None:
+                        csv_error = csv_error or f"Invalid breakdown in row {row_num}"
                         continue
                     n, volume, amount = numbers
                     if packets+n >= 2**63 or not math.isfinite(liters+volume) or not math.isfinite(value_rs+amount):

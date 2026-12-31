@@ -333,5 +333,7 @@ def test_o05_shadow_run_rejects_wrong_source_static_fid_and_bad_sigterm(tmp_path
     assert run_shadow("static_fid", seconds=4, interval=1).returncode != 0
     # Fewer than 2 settled samples (single initial sample only) must fail active source check
     assert run_shadow("good", seconds=1, interval=5).returncode != 0
-    assert run_shadow("nonzero_term", seconds=4, interval=1).returncode != 0
+    bad_stop = run_shadow("nonzero_term", seconds=4, interval=1)
+    assert bad_stop.returncode != 0
+    assert "exited non-zero on SIGTERM (exit=2)" in bad_stop.stderr
     assert run_shadow("ignore_term", seconds=4, interval=1, stop_timeout=1).returncode != 0
