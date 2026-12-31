@@ -2,7 +2,7 @@
 
 > **Audience:** Software, ML, DevOps, and Sustaining Engineers taking over ownership of the **Aavin Aalumai AI Vision** codebase (`sanjithdoescode/Aavin_Aalumai_AI_Vision`).  
 > **System Version:** `2.1.0-rs` (Rust production server + React 19 / TypeScript frontend + Python ML/Ops tooling).  
-> **For Plant-Floor Operators:** See the separate [User Manual](USER_MANUAL.md).
+> **For Plant-Floor Operators:** See the separate [User Manual](USER_MANUAL.md). Find the release process and other guides in the [documentation index](README.md).
 
 ---
 
@@ -27,7 +27,7 @@
 
 Aavin Vision AI is a **single-camera 5MP real-time industrial inspection system** running in production on Ubuntu Linux with an NVIDIA GPU (primary target: RTX 3050 8 GB / RTX 5060 Ti 16 GB).
 
-Originally prototyped as a Python/Flask/Gunicorn server (`web_dashboard/app.py`), the serving stack was completely rewritten in **Rust (Edition 2024)** for deterministic low-latency zero-copy GPU decoding, lock-free tracking, and crash-safe persistence. The legacy Python web server has been retired and removed from `main` (see [REPO_HYGIENE_AND_LEGACY_RETIREMENT.md](REPO_HYGIENE_AND_LEGACY_RETIREMENT.md)).
+Originally prototyped as a Python/Flask/Gunicorn server (`web_dashboard/app.py`), the serving stack was completely rewritten in **Rust (Edition 2024)** for deterministic low-latency zero-copy GPU decoding, lock-free tracking, and crash-safe persistence. The legacy Python web server has been retired and removed from `main` (see [REPO_HYGIENE_AND_LEGACY_RETIREMENT.md](archive/REPO_HYGIENE_AND_LEGACY_RETIREMENT.md)).
 
 ### End-to-End Runtime Pipeline
 
@@ -116,6 +116,11 @@ Aavin-RFDETR/
 │   ├── uploads/                   # Uploaded test videos (bounded by AAVIN_MAX_UPLOAD_DIR_BYTES)
 │   └── logs/                      # Hierarchical shift CSVs: YYYY-MM/Week-WW/YYYY-MM-DD/<Shift>/
 ├── scripts/                       # Training, export, backup/cutover, soak, verification scripts
+│   ├── install_dependencies.sh    # Linux Python environment setup
+│   ├── launch_dashboard.sh        # Dashboard launcher implementation
+│   ├── launch_webcam_test.sh      # Desktop OpenCV preview
+│   ├── render_launch_video.sh     # Remotion render entry point
+│   ├── system_doctor.sh           # Interactive maintenance tool
 │   ├── backup_and_cutover.sh      # Safe DB backup, frontend check, systemd cutover & /healthz verify
 │   ├── db_backup_tool.py          # Crash-recoverable SQLite online backup, watermark & swap restore
 │   ├── verify_release_readiness.sh# Unified CI/local gate + JSON evidence manifest generator
@@ -134,25 +139,20 @@ Aavin-RFDETR/
 │   ├── metadata/                  # class_labels.yaml, model_metadata.json, aavin_logo.jpg
 │   └── minimal_inference_example/ # run_inference_standalone.py + sample_crate.jpg
 ├── model/                         # Default runtime location for rfdetr-nano-544.onnx & trt_cache/
-├── deploy/                        # Production TLS reverse-proxy templates (nginx, Caddyfile)
+├── deploy/                        # systemd, desktop shortcut and TLS proxy templates
 ├── tests/                         # Python pytest suite (parity, security, shift logs, ops)
-├── docs/                          # Engineering, audit, CCTV spec, and user manual docs
+├── docs/                          # Documentation index and current guides
+│   ├── README.md                  # Entry points by task
 │   ├── USER_MANUAL.md             # Operator-facing manual with UI screenshots
 │   ├── ENGINEERING_MAINTAINER_GUIDE.md # This document
-│   ├── PRODUCTION_READINESS_AUDIT.md
-│   ├── PRODUCTION_REMEDIATION_REPORT.md
-│   ├── REPO_HYGIENE_AND_LEGACY_RETIREMENT.md
-│   ├── DEEP_AUDIT_AND_IMPROVEMENT_HANDOFF.md
-│   └── cctv_network_spec/         # HTML/PDF spec builder for dairy CCTV network
+│   ├── archive/                   # Historical audits, mitigation notes and earlier PDF editions
+│   ├── handover/                  # Revisioned offline operator and engineering books with sources
+│   └── cctv_network_spec/         # CCTV specification, HTML and PDF builder
 ├── aavin_launch_video/            # Remotion promo/launch video project (React + MP3 generator)
 ├── .github/workflows/             # ci.yml, security.yml, codeql.yml, gpu-hardware-tests.yml
-├── launch_dashboard.sh            # Primary Linux launcher (builds frontend dist + execs aavin-server)
-├── install_dependencies.sh        # Automated Linux Python 3.11 + CUDA/CPU venv setup via uv
-├── system_doctor.sh               # Interactive pre-flight diagnostics & auto-fix script
-├── launch_webcam_test.sh          # Desktop OpenCV quick-test launcher
-├── aavin-vision.service           # Production systemd unit (Unix socket mode)
+├── launch_dashboard.sh            # Stable entry point for the installed service and desktop shortcut
 ├── .env.example                   # Template for /etc/aavin-vision/aavin-vision.env
-├── CONTRIBUTING.md / SECURITY.md / RELEASE.md / SYSTEM_MITIGATIONS.md
+└── CONTRIBUTING.md / SECURITY.md / RELEASE.md
 ```
 
 ---
@@ -359,7 +359,7 @@ An in-memory `CSV_SUMMARY_CACHE` keyed by `(path, mtime, size)` prevents rescann
 
 - **Rust:** Stable toolchain (`edition = "2024"`, `clippy` component).
 - **Node.js:** v22+ with `npm`.
-- **Python:** 3.11 managed via `uv` (`./install_dependencies.sh --auto`), plus system `/usr/bin/python3` with `python3-gi` and `gir1.2-gstreamer-1.0` for `scripts/recorder.py`.
+- **Python:** 3.11 managed via `uv` (`./scripts/install_dependencies.sh --auto`), plus system `/usr/bin/python3` with `python3-gi` and `gir1.2-gstreamer-1.0` for `scripts/recorder.py`.
 - **Native Libraries:** `pkg-config`, `libgstreamer1.0-dev`, `libgstreamer-plugins-base1.0-dev`, `gstreamer1.0-plugins-{base,good,bad}`, `gstreamer1.0-libav`, `fonts-dejavu-core`, `ffmpeg`, and **`libturbojpeg0-dev >= 3.0`** (Ubuntu 22.04/24.04 ships 2.x; CI installs `libjpeg-turbo-official_3.1.3_amd64.deb` to `/opt/libjpeg-turbo/lib64` if `< 3.0`).
 - **Build Target Warning:** `rust_backend/.cargo/config.toml` sets `-C target-cpu=native`. **Compile `aavin-server` on the target deployment CPU** (or override `RUSTFLAGS` when cross-building).
 
@@ -456,7 +456,7 @@ After updating `model/rfdetr-nano-544.onnx`, clear `model/trt_cache/` so TensorR
 
 ### A. Production Service Management & Reverse Proxy
 
-- **Systemd Unit:** [aavin-vision.service](../aavin-vision.service) executes `launch_dashboard.sh` in Unix socket mode (`AAVIN_USE_SOCKET=1`, `/run/aavin-vision/gunicorn.sock`, `UMask=0007`, `TimeoutStopSec=10`).
+- **Systemd Unit:** [aavin-vision.service](../deploy/aavin-vision.service) executes `launch_dashboard.sh` in Unix socket mode (`AAVIN_USE_SOCKET=1`, `/run/aavin-vision/gunicorn.sock`, `UMask=0007`, `TimeoutStopSec=10`).
 - **Reverse Proxy:** Reference configs live in [deploy/nginx-aavin-vision.conf](../deploy/nginx-aavin-vision.conf) and [deploy/Caddyfile](../deploy/Caddyfile). Ensure `www-data` (or `caddy`) is in the `aavin` group, `proxy_buffering off` is set for `/api/v1/stream` and `/video_feed`, `client_max_body_size 520M` is set for `/api/upload_video`, and `AAVIN_COOKIE_SECURE=1` is set when TLS is enabled.
 
 ```bash
@@ -528,7 +528,7 @@ To record raw H.265 MKV segments without re-encoding (enforces `recorder.lock`, 
 | :--- | :--- | :--- |
 | `launch_dashboard.sh` exits citing `.restore_swap_plan.json` | Interrupted DB restore | Run `./scripts/backup_and_cutover.sh --recover-swap` |
 | `/healthz` shows `journal_blocked: true` or `pending_inspections >= 128` | Disk full, permission error, or DB lock | Stop conveyor immediately! Check `df -h`, permissions on `web_dashboard/`, and `journalctl -u aavin-vision.service` |
-| `Camera standby` / RTSP reconnect loop | Camera IP unreachable (`192.168.1.2:554`) or bad creds in `.env` | Test ping/RTSP, run `./system_doctor.sh`, inspect `/api/v1/diagnostics` GStreamer logs |
+| `Camera standby` / RTSP reconnect loop | Camera IP unreachable (`192.168.1.2:554`) or bad creds in `.env` | Test ping/RTSP, run `./scripts/system_doctor.sh`, inspect `/api/v1/diagnostics` GStreamer logs |
 | `aavin-server` crashes on startup in ORT/TensorRT | Stale `model/trt_cache/` or wrong `AAVIN_ORT_LIB` | Clear `model/trt_cache/*` and verify `.venv_linux` CUDA/TensorRT libs |
 | `reset_shift` returns busy / conflict | Unflushed items in `pending_inspections.db` | Wait for `pending_inspections == 0` on `/healthz` before resetting shift |
 
@@ -536,9 +536,6 @@ To record raw H.265 MKV segments without re-encoding (enforces `recorder.lock`, 
 
 ## 12. Known Technical Debt, Documentation Drift & Handover Notes
 
-1. **Documentation Drift in [SYSTEM_MITIGATIONS.md](../SYSTEM_MITIGATIONS.md):** That document still cites `web_dashboard/app.py` (the retired Python server) for function names. The canonical implementations now live in `rust_backend/crates/aavin-infer/src/engine.rs`, `aavin-track/src/segment.rs`, `aavin-track/src/regulator.rs`, and `aavin-core/src/lib.rs`.
-2. **Audit & Handoff Trails in `docs/`:**
-   - [PRODUCTION_READINESS_AUDIT.md](PRODUCTION_READINESS_AUDIT.md) & [PRODUCTION_REMEDIATION_REPORT.md](PRODUCTION_REMEDIATION_REPORT.md) document the 30 production readiness findings (`C1`–`C5`, `H1`–`H11`, `M1`–`M15`, `L1`–`L3`) and their implemented fixes.
-   - [DEEP_AUDIT_AND_IMPROVEMENT_HANDOFF.md](DEEP_AUDIT_AND_IMPROVEMENT_HANDOFF.md) (audit handoff note) catalogs deep reliability/perf/code-health follow-ups (`BUG-*`, `SEC-*`, `PERF-*`, `HEALTH-*`); recent commits (`1c805be`–`3eb9dca`) have already addressed several (`H01`, crash-safe restore, GPU qualification, deterministic Vite build ID, SQLite shutdown bounds). Check git log before picking up items from it.
-3. **Media & Git LFS Consideration:** Promotional Remotion launch video sources (`aavin_launch_video/`) and `Aavin_Aalumai_CCTV_Network_Spec.pdf` (`docs/cctv_network_spec/`) remain in Git because `git-lfs` is not installed on the host. See [REPO_HYGIENE_AND_LEGACY_RETIREMENT.md](REPO_HYGIENE_AND_LEGACY_RETIREMENT.md) Section 4 if moving large media to Git LFS later.
-4. **Pillow Security Waiver:** `.github/workflows/security.yml` currently ignores `CVE-2026-137940` (`ImageMath`, unused in codebase). Re-test `pip-audit` periodically and remove the `--ignore-vuln` flag once an upstream Pillow fix is released.
+- The [archive](archive/README.md) contains the original mitigation notes, production-readiness audit, remediation report and deep audit. Use their linked revisions for historical evidence and check current source or issues before reopening a finding.
+- For the running system, start with the [server pipeline](../rust_backend/crates/aavin-server/src/pipeline.rs), [durable admission](../rust_backend/crates/aavin-server/src/admission.rs), [outbox recovery](../rust_backend/crates/aavin-store/src/outbox.rs) and [capacity rules](../rust_backend/crates/aavin-core/src/lib.rs).
+- The [security workflow](../.github/workflows/security.yml) records the Pillow waiver for `CVE-2026-137940`. Follow the [release exception policy](../RELEASE.md#skipped-tests--exception-policy) when reviewing it.

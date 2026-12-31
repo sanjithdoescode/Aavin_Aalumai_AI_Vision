@@ -14,7 +14,7 @@ RED='\033[0;31m'
 BOLD='\033[1m'
 NC='\033[0m' # No Color
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$SCRIPT_DIR"
 
 echo -e "${CYAN}${BOLD}"
@@ -224,8 +224,7 @@ except Exception as e:
 # -----------------------------------------------------------------------------
 # Step 6: Make All Launcher Scripts Executable
 # -----------------------------------------------------------------------------
-chmod +x "$SCRIPT_DIR"/launch_*.sh 2>/dev/null || true
-chmod +x "$SCRIPT_DIR"/scripts/*.sh 2>/dev/null || true
+chmod +x "$SCRIPT_DIR"/launch_dashboard.sh "$SCRIPT_DIR"/scripts/*.sh 2>/dev/null || true
 
 echo ""
 echo -e "${GREEN}${BOLD}==============================================================================="
@@ -233,8 +232,8 @@ echo "   [SUCCESS] AAVIN VISION AI UBUNTU ENVIRONMENT IS READY!"
 echo "===============================================================================${NC}"
 echo ""
 if [[ "$OPENCV" == opencv-python ]]; then
-    echo "Start a desktop preview with ./launch_webcam_test.sh"
+    echo "Start a desktop preview with ./scripts/launch_webcam_test.sh"
 else
     echo "Build the Rust backend and frontend before running ./launch_dashboard.sh"
-    echo "For webcam preview run AAVIN_OPENCV_PROFILE=desktop ./install_dependencies.sh"
+    echo "For webcam preview run AAVIN_OPENCV_PROFILE=desktop ./scripts/install_dependencies.sh"
 fi

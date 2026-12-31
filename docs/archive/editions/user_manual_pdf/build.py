@@ -4,19 +4,20 @@
 Usage:
     python3 docs/user_manual_pdf/build.py
 Output:
-    Aavin_Aalumai_User_Manual.pdf (written to repository root)
+    Aavin_Aalumai_User_Manual.pdf (written beside this script)
 """
 
 from __future__ import annotations
 
 import html
+import os
 from pathlib import Path
 import subprocess
 import sys
 
 HERE = Path(__file__).resolve().parent
-ROOT = HERE.parent.parent
-OUT_PDF = ROOT / "Aavin_Aalumai_User_Manual.pdf"
+ROOT = HERE.parents[3]
+OUT_PDF = HERE / "Aavin_Aalumai_User_Manual.pdf"
 OUT_HTML = HERE / "manual.html"
 LOGO = ROOT / "web_dashboard" / "frontend" / "src" / "assets" / "aavin_aalumai_logo.jpg"
 IMG_DIR = ROOT / "docs" / "images" / "user_manual"
@@ -210,7 +211,7 @@ h1 {
 
 
 def img_uri(path: Path) -> str:
-    return "file://" + str(path.resolve())
+    return Path(os.path.relpath(path, HERE)).as_posix()
 
 
 def shot_block(filename: str, caption_title: str, caption_desc: str, max_h_mm: float | None = None) -> str:

@@ -223,11 +223,11 @@ jobs:
 
       - name: Verify systemd unit file
         run: |
-          test -x launch_dashboard.sh
+          test -x launch_dashboard.sh && test -x scripts/launch_dashboard.sh
           if command -v systemd-analyze >/dev/null 2>&1; then
             tmp_unit="$(mktemp --suffix=.service /tmp/aavin-vision-ci.XXXXXX)"
             trap 'rm -f "$tmp_unit"' EXIT
-            sed "s|/home/aavin/Projects/Aavin-RFDETR|${GITHUB_WORKSPACE:-$PWD}|g" ./aavin-vision.service > "$tmp_unit"
+            sed "s|/home/aavin/Projects/Aavin-RFDETR|${GITHUB_WORKSPACE:-$PWD}|g" ./deploy/aavin-vision.service > "$tmp_unit"
             systemd-analyze verify "$tmp_unit"
           else
             echo "systemd-analyze not installed on runner; skipping unit verify"

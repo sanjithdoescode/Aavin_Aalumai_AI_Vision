@@ -2,6 +2,8 @@
 
 These two A4 books describe the Madurai inspection system at revision `3eb9dca`, application `2.1.0-rs`. Each PDF works offline. Use the linked contents on page 2 or the PDF bookmarks. Print the last page of each book as a worksheet.
 
+Paths and screenshots reflect that edition. Consult the [documentation index](../README.md) for the current repository layout and release procedure.
+
 - [Operator manual](Aavin_Aalumai_Operator_Manual.pdf) covers routine inspections, reports, settings, shift handover and fault escalation. Start on page 3.
 - [Engineering handover](Aavin_Aalumai_Engineering_Handover.pdf) covers ownership, simulation, the vision and storage pipelines, deployment, maintenance and recovery. Page 31 starts incident response. Page 43 distinguishes local checks from the hardware and site checks still needed.
 
@@ -9,7 +11,7 @@ Keep the operator copy at the line and the engineering copy with the release rec
 
 ## Rebuild from this repository
 
-Use Node 22, npm, Google Chrome or Chromium and a system fallback font with the rupee sign, such as Noto Sans. The default browser path is `/usr/bin/google-chrome`. Set `CHROME` to a different executable if needed. The build reads the repository's `Aavin_dairy_logo.svg`. The other artwork, screenshots and pinned font packages are part of the documentation project.
+Use Node 22, npm, Google Chrome or Chromium and a system fallback font with the rupee sign, such as Noto Sans. The default browser path is `/usr/bin/google-chrome`. Set `CHROME` to a different executable if needed. The build reads the [repository logo](../images/Aavin_dairy_logo.svg). The other artwork, screenshots and pinned font packages are part of the documentation project.
 
 ```sh
 cd docs/handover/source

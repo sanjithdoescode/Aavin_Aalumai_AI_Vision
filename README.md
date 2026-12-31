@@ -1,13 +1,13 @@
 <p align="center">
-  <img src="Aavin_dairy_logo.svg" alt="Aavin" width="108">
+  <img src="docs/images/Aavin_dairy_logo.svg" alt="Aavin" width="108">
 </p>
 
 <h1 align="center">Aavin Aalumai</h1>
 
 <p align="center">
   <strong>Milk crate inspection for Aavin dairy conveyors</strong><br>
-  <a href="docs/handover/Aavin_Aalumai_Operator_Manual.pdf">Operator manual</a> ·
-  <a href="docs/handover/Aavin_Aalumai_Engineering_Handover.pdf">Engineering handover</a> ·
+  <a href="docs/README.md">Documentation</a> ·
+  <a href="docs/USER_MANUAL.md">Operator guide</a> ·
   <a href="#live-deployment">Deployment</a> ·
   <a href="#troubleshooting">Troubleshooting</a> ·
   <a href="#development">Development</a>
@@ -23,8 +23,9 @@ Linux is the supported platform for running and developing Aavin Aalumai.
 | :--- | :--- |
 | [Sample inspection](#inspect-a-sample-image) | Run the model on a CPU and save an annotated photo and CSV. |
 | [Dashboard demo](#run-the-dashboard) | Try the Linux dashboard and kiosk without a camera or GPU. |
-| [Counting rules](#read-an-inspection) | See why the verified count can differ from the camera count. |
-| [Model and dataset](#model-and-dataset) | Review the V3 results, train a model or export a checkpoint. |
+| [Operate the line](docs/USER_MANUAL.md) | Read verdicts, review shift records and respond to alerts. |
+| [Deploy a release](#live-deployment) | Configure the Linux host, camera and model, then verify before cutover. |
+| [Maintain the repository](#development) | Find the engineering guide, local checks and release gates. |
 
 ## Inspect a sample image
 
@@ -67,8 +68,8 @@ The [minimal ONNX example](AAVIN_TRAINED_MODEL_CORE/minimal_inference_example/ru
 On Linux with a display, install the desktop OpenCV profile and choose **2** for ONNX, then **0** for the first webcam or **s** for the sample.
 
 ```bash
-AAVIN_OPENCV_PROFILE=desktop ./install_dependencies.sh
-./launch_webcam_test.sh
+AAVIN_OPENCV_PROFILE=desktop ./scripts/install_dependencies.sh
+./scripts/launch_webcam_test.sh
 ```
 
 Press `s` to save a snapshot, `c` to switch cameras, `+` or `-` to change confidence, or **Esc** to exit.
@@ -106,7 +107,7 @@ npm --prefix web_dashboard/frontend run build
 cargo build --manifest-path rust_backend/Cargo.toml --locked --release --bin aavin-server
 ```
 
-The [launcher](launch_dashboard.sh) can rebuild missing or stale web pages when npm is available. It expects an executable at `rust_backend/target/release/aavin-server` or `AAVIN_RUST_BIN`.
+The [launcher](scripts/launch_dashboard.sh) can rebuild missing or stale web pages when npm is available. It expects an executable at `rust_backend/target/release/aavin-server` or `AAVIN_RUST_BIN`.
 
 ### Start an isolated simulation
 
@@ -153,9 +154,9 @@ For shift review, open **Audit Log**, select the date and shift, then inspect th
 
 Use a qualified Linux workstation with an NVIDIA GPU, compatible drivers, CUDA and ONNX Runtime GPU. The server tries TensorRT FP16 first and can fall back to CUDA. The [release checklist](RELEASE.md) covers storage timing, NVDEC, RTSP recovery and the 5 MP video tests.
 
-1. **Build a matching release.** [Build the frontend and server](#build-both-pages-and-the-server), then run `./install_dependencies.sh` in GPU mode. It creates `.venv_linux/` with Python 3.11 and the ML dependencies. Provision the matching TensorRT libraries for FP16 inference.
+1. **Build a matching release.** [Build the frontend and server](#build-both-pages-and-the-server), then run `./scripts/install_dependencies.sh` in GPU mode. It creates `.venv_linux/` with Python 3.11 and the ML dependencies. Provision the matching TensorRT libraries for FP16 inference.
 2. **Stage the model.** Use the [ONNX download](#inspect-a-sample-image) above. Set `AAVIN_MODEL_PATH` to the absolute path of the downloaded file, or put it at the server default `model/rfdetr-nano-544.onnx`. Record its checksum with the release.
-3. **Configure the host.** Adapt [the systemd unit](aavin-vision.service) to the service account and installation paths. Use [the environment template](.env.example) for `/etc/aavin-vision/aavin-vision.env` with mode `0600`. Use the [CCTV network specification](Aavin_Aalumai_CCTV_Network_Spec.pdf) to configure the camera. Keep credentials out of commands, logs and screenshots.
+3. **Configure the host.** Adapt [the systemd unit](deploy/aavin-vision.service) to the service account and installation paths. Use [the environment template](.env.example) for `/etc/aavin-vision/aavin-vision.env` with mode `0600`. Use the [CCTV network specification](docs/cctv_network_spec/Aavin_Aalumai_CCTV_Network_Spec.pdf) to configure the camera. Keep credentials out of commands, logs and screenshots.
 4. **Configure HTTPS.** The template selects a Unix socket and secure cookies. Use the [Nginx](deploy/nginx-aavin-vision.conf) or [Caddy](deploy/Caddyfile) example and preserve the original `Host` header. Review [access controls](SECURITY.md) before enabling kiosk access.
 5. **Verify before cutover.** Follow the [engineering handover](docs/handover/Aavin_Aalumai_Engineering_Handover.pdf) for backup, commissioning and rollback. For an existing installation, run `./scripts/backup_and_cutover.sh --dry-run` with the intended paths exported in the shell. It expects an existing database and creates no backup.
 
@@ -221,7 +222,7 @@ These figures measure detection on held-out images. Use the [hardware workflow](
 <details>
 <summary><strong>Train, evaluate and export a checkpoint</strong></summary>
 
-Run `./install_dependencies.sh` in GPU mode first. Training requires CUDA. Download the [dataset](https://huggingface.co/datasets/sanjithkarthik/aavin-detr-nano-544-dataset) into a fresh `dataset/` directory. Check `data.yaml` against the [class map](AAVIN_TRAINED_MODEL_CORE/metadata/class_labels.yaml).
+Run `./scripts/install_dependencies.sh` in GPU mode first. Training requires CUDA. Download the [dataset](https://huggingface.co/datasets/sanjithkarthik/aavin-detr-nano-544-dataset) into a fresh `dataset/` directory. Check `data.yaml` against the [class map](AAVIN_TRAINED_MODEL_CORE/metadata/class_labels.yaml).
 
 ```bash
 uvx --from huggingface_hub hf download sanjithkarthik/aavin-detr-nano-544-dataset \
@@ -256,7 +257,7 @@ Evaluation accepts `val`, `test` or `all`. Evaluation and export try the sibling
 | Webcam preview fails | Check access to `/dev/video*`, a graphical display and the desktop OpenCV profile. Headless OpenCV supports image inspection. |
 | Data directory is busy | Identify the owning service. Give the test process a fresh directory and leave the live lock untouched. |
 
-**Keep [system_doctor.sh](system_doctor.sh) off a running line.** It can install packages, copy weights and forcibly stop the process on port 5000 if its prompt times out after five seconds.
+**Keep [system_doctor.sh](scripts/system_doctor.sh) off a running line.** It can install packages, copy weights and forcibly stop the process on port 5000 if its prompt times out after five seconds.
 
 ## Development
 
