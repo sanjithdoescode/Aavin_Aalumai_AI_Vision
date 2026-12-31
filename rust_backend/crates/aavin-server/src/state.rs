@@ -495,7 +495,6 @@ pub struct AppState {
     csv_reconcile_reconciled_gen: AtomicU64,
     dirty_reconcile_shifts: Mutex<BTreeSet<i64>>,
     dirty_reconcile_full: AtomicBool,
-    csv_reconcile_lock: Mutex<()>,
     pub(crate) export_semaphore: Arc<tokio::sync::Semaphore>,
     alert_tx: Mutex<Option<Sender<AlertCmd>>>,
     alert_dropped: AtomicU64,
@@ -785,7 +784,6 @@ impl AppState {
             csv_reconcile_reconciled_gen: AtomicU64::new(0),
             dirty_reconcile_shifts: Mutex::new(BTreeSet::new()),
             dirty_reconcile_full: AtomicBool::new(startup_csv_reconcile_failed),
-            csv_reconcile_lock: Mutex::new(()),
             export_semaphore: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_CSV_EXPORTS)),
             alert_tx: Mutex::new(Some(alert_tx)),
             alert_dropped: AtomicU64::new(0),
@@ -973,10 +971,10 @@ impl AppState {
         if !self.is_csv_reconcile_needed() {
             return Ok(0);
         }
-        let _guard = self
-            .csv_reconcile_lock
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        // Keep the repair's DB scan and CSV writes outside the gap between
+        // an inspection commit and its CSV append. Both persistence paths
+        // hold this lock across that entire interval.
+        let _persist = self.persist_lock.lock().unwrap_or_else(|e| e.into_inner());
         let target_gen = self.csv_reconcile_dirty_gen.load(Ordering::Acquire);
         let done_gen = self.csv_reconcile_reconciled_gen.load(Ordering::Acquire);
         if target_gen == done_gen {
@@ -3938,6 +3936,26 @@ mod tests {
             .unwrap();
         assert_eq!(repaired, 0);
         assert_eq!(calls.load(Ordering::SeqCst), 0);
+        drop(state);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reconcile_helper_excludes_inspection_commit_and_csv_append() {
+        let (state, dir) = test_state("persist_exclusion");
+        state.mark_csv_reconcile_needed();
+
+        state
+            .reconcile_shift_logs_if_needed_with(|| {
+                assert!(matches!(
+                    state.persist_lock.try_lock(),
+                    Err(std::sync::TryLockError::WouldBlock)
+                ));
+                Ok(0)
+            })
+            .unwrap();
+        assert!(!state.is_csv_reconcile_needed());
+
         drop(state);
         let _ = std::fs::remove_dir_all(&dir);
     }
