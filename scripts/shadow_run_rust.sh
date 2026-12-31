@@ -2,11 +2,10 @@
 # ===============================================================================
 #   AAVIN VISION AI - RUST SHADOW RUN / OVERNIGHT SOAK HARNESS (PORT 5001)
 # ===============================================================================
-# Runs `aavin-server` against an isolated AAVIN_DATA_DIR so live :5000 Python
-# production and web_dashboard/aavin_production.db remain completely untouched.
+# Runs `aavin-server` against an isolated AAVIN_DATA_DIR on a separate port.
 #
 # Examples:
-#   ./scripts/shadow_run_rust.sh --seconds 30 --source file:part001_170914_00000.mkv
+#   ./scripts/shadow_run_rust.sh --seconds 30 --sample-interval 5 --source file:part001_170914_00000.mkv
 #   ./scripts/shadow_run_rust.sh --hours 8    --source file:part001_170914_00000.mkv
 #   ./scripts/shadow_run_rust.sh --hours 24   --source cctv --port 5001
 
@@ -20,7 +19,7 @@ PORT="${AAVIN_SHADOW_PORT:-5001}"
 HOST="127.0.0.1"
 SOURCE="file:part001_170914_00000.mkv"
 DURATION_SECS=28800 # 8 hours default
-SAMPLE_SECS=60
+SAMPLE_SECS=auto
 DATA_DIR=""
 KEEP_DATA=0
 
@@ -29,7 +28,10 @@ while [[ $# -gt 0 ]]; do
         --port) PORT="$2"; shift 2 ;;
         --host) HOST="$2"; shift 2 ;;
         --source) SOURCE="$2"; shift 2 ;;
-        --hours) DURATION_SECS="$(awk "BEGIN { printf \"%d\", $2 * 3600 }")"; shift 2 ;;
+        --hours)
+            [[ "$2" =~ ^[0-9]+([.][0-9]+)?$ ]] || { echo "Invalid hours" >&2; exit 2; }
+            DURATION_SECS="$(awk -v hours="$2" 'BEGIN { printf "%d", hours * 3600 }')"
+            shift 2 ;;
         --seconds) DURATION_SECS="$2"; shift 2 ;;
         --sample-interval) SAMPLE_SECS="$2"; shift 2 ;;
         --data-dir) DATA_DIR="$2"; KEEP_DATA=1; shift 2 ;;
@@ -44,6 +46,19 @@ while [[ $# -gt 0 ]]; do
             ;;
     esac
 done
+
+if [[ ! "$DURATION_SECS" =~ ^[1-9][0-9]{0,9}$ ]]; then
+    echo "[ERROR] Invalid duration" >&2
+    exit 2
+fi
+if [[ "$SAMPLE_SECS" == auto ]]; then
+    SAMPLE_SECS=$(( DURATION_SECS < 60 ? DURATION_SECS : 60 ))
+fi
+if [[ ! "$SAMPLE_SECS" =~ ^[1-9][0-9]{0,9}$ ]] ||
+   (( SAMPLE_SECS > DURATION_SECS )); then
+    echo "[ERROR] A positive duration covering at least one full sample interval is required" >&2
+    exit 2
+fi
 
 if [[ ! -x "$BIN" ]]; then
     echo "[ERROR] Missing release binary: $BIN" >&2
@@ -161,8 +176,16 @@ if ! curl -sf --connect-timeout 2 --max-time 3 "http://$HOST:$PORT/healthz" >/de
     exit 1
 fi
 
-START_TS=$(date +%s)
-END_TS=$((START_TS + DURATION_SECS))
+# Startup settling must not consume the sampling window. /proc/uptime
+# is monotonic across wall-clock corrections on this Linux host.
+uptime_cs() {
+    local uptime
+    read -r uptime _ < /proc/uptime
+    printf '%s\n' "${uptime/./}"
+}
+sleep 2
+START_CS=$(uptime_cs)
+END_CS=$((START_CS + DURATION_SECS * 100))
 FIRST_RSS=""
 LAST_RSS=""
 
@@ -174,7 +197,7 @@ sample_once() {
         return 1
     fi
     now=$(date +%Y-%m-%dT%H:%M:%S)
-    elapsed=$(( $(date +%s) - START_TS ))
+    elapsed=$(( ( $(uptime_cs) - START_CS ) / 100 ))
     curl_rc=0
     health=$(curl -sS --connect-timeout 2 --max-time 5 "http://$HOST:$PORT/healthz") || curl_rc=$?
     if ! kill -0 "$SRV_PID" 2>/dev/null; then
@@ -287,13 +310,14 @@ PY
     fi
 }
 
-sleep 2
 sample_once || true
-while [[ $(date +%s) -lt "$END_TS" ]]; do
-    remaining=$(( END_TS - $(date +%s) ))
-    wait_s="$SAMPLE_SECS"
-    [[ "$remaining" -lt "$wait_s" ]] && wait_s="$remaining"
-    [[ "$wait_s" -gt 0 ]] && sleep "$wait_s"
+while true; do
+    remaining=$(( END_CS - $(uptime_cs) ))
+    (( remaining > 0 )) || break
+    wait_cs=$(( SAMPLE_SECS * 100 ))
+    if (( remaining < wait_cs )); then wait_cs=$remaining; fi
+    printf -v delay '%d.%02d' "$((wait_cs / 100))" "$((wait_cs % 100))"
+    sleep "$delay"
     if ! kill -0 "$SRV_PID" 2>/dev/null; then
         echo "[ERROR] Shadow server exited unexpectedly!" >&2
         tail -n 40 "$SRV_LOG" >&2
@@ -333,9 +357,9 @@ fi
 STOP_DEADLINE_SECS="${AAVIN_SHADOW_STOP_TIMEOUT_SECS:-10}"
 echo "[*] Requesting clean SIGTERM shutdown (budget=${STOP_DEADLINE_SECS}s)..."
 kill -TERM "$SRV_PID" 2>/dev/null || true
-STOP_DEADLINE=$(( $(date +%s) + STOP_DEADLINE_SECS ))
+STOP_DEADLINE_CS=$(( $(uptime_cs) + STOP_DEADLINE_SECS * 100 ))
 while kill -0 "$SRV_PID" 2>/dev/null; do
-    if [[ $(date +%s) -ge "$STOP_DEADLINE" ]]; then
+    if (( $(uptime_cs) >= STOP_DEADLINE_CS )); then
         echo "[ERROR] Shadow server did not exit within ${STOP_DEADLINE_SECS}s on SIGTERM; sending SIGKILL" >&2
         kill -KILL "$SRV_PID" 2>/dev/null || true
         wait "$SRV_PID" 2>/dev/null || true
@@ -343,8 +367,9 @@ while kill -0 "$SRV_PID" 2>/dev/null; do
     fi
     sleep 0.1
 done
-if ! wait "$SRV_PID"; then
-    STOP_RC=$?
+STOP_RC=0
+wait "$SRV_PID" || STOP_RC=$?
+if (( STOP_RC != 0 )); then
     echo "[ERROR] Shadow server exited non-zero on SIGTERM (exit=$STOP_RC)" >&2
     tail -n 40 "$SRV_LOG" >&2
     exit 1

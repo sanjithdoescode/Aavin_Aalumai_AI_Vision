@@ -607,6 +607,8 @@ pub struct InferenceEngine {
     active_bgr_upload: Option<UploadedBgrFrame>,
     bgr_upload_calls: u64,
     bgr_upload_bytes: u64,
+    tta_pairs: u64,
+    tta_rechecks: u64,
     dev_bgr_out: Option<CudaSlice<u8>>,
     host_bgr_out: Option<PinnedHostSlice<u8>>,
     dev_gray_160: CudaSlice<u8>,
@@ -735,12 +737,24 @@ impl InferenceEngine {
             active_bgr_upload: None,
             bgr_upload_calls: 0,
             bgr_upload_bytes: 0,
+            tta_pairs: 0,
+            tta_rechecks: 0,
             dev_bgr_out: None,
             host_bgr_out: None,
             dev_gray_160,
             host_gray_160,
             readback: Nv12ReadbackTracker::default(),
         })
+    }
+
+    pub(crate) fn record_tta_check(&mut self, rechecked: bool) {
+        self.tta_pairs = self.tta_pairs.saturating_add(1);
+        self.tta_rechecks = self.tta_rechecks.saturating_add(u64::from(rechecked));
+    }
+
+    /// Successful batched refinement pairs and the subset checked on the primary model.
+    pub fn tta_stats(&self) -> (u64, u64) {
+        (self.tta_pairs, self.tta_rechecks)
     }
 
     pub fn has_batched_tta(&self) -> bool {
