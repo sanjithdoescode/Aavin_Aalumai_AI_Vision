@@ -13,7 +13,7 @@ use aavin_store::{
     AsyncSnapshotWriter, DEFAULT_SHUTDOWN_SQL_SAFETY_MARGIN, DataDirLock, InspectionOutbox,
     OUTBOX_CAPACITY, OUTBOX_WARN_THRESHOLD, OutboxFrame, PendingOutboxEntry, ProductionDB,
     ShutdownControl, SnapshotBatchItem, SnapshotEncoder, SnapshotPayload, UnresolvedFallbackEntry,
-    append_crate_to_shift_log, classify_shift_now, reconcile_db_to_shift_logs,
+    append_crates_to_shift_logs, classify_shift_now, reconcile_db_to_shift_logs,
     reconcile_db_to_shift_logs_scoped, sync_dir_best_effort,
 };
 use aavin_video::{
@@ -78,6 +78,12 @@ pub const RECENT_CRATES_CAP: usize = 50;
 pub const RECENT_ALERTS_CAP: usize = 40;
 const ALERT_QUEUE_CAPACITY: usize = 256;
 pub(crate) const MAX_CONCURRENT_CSV_EXPORTS: usize = 4;
+
+struct CommittedInspection {
+    observed: chrono::NaiveDateTime,
+    record: CrateRecord,
+    alert: Option<AlertRecord>,
+}
 
 enum AlertCmd {
     Write {
@@ -489,7 +495,6 @@ pub struct AppState {
     csv_reconcile_reconciled_gen: AtomicU64,
     dirty_reconcile_shifts: Mutex<BTreeSet<i64>>,
     dirty_reconcile_full: AtomicBool,
-    csv_reconcile_lock: Mutex<()>,
     pub(crate) export_semaphore: Arc<tokio::sync::Semaphore>,
     alert_tx: Mutex<Option<Sender<AlertCmd>>>,
     alert_dropped: AtomicU64,
@@ -779,7 +784,6 @@ impl AppState {
             csv_reconcile_reconciled_gen: AtomicU64::new(0),
             dirty_reconcile_shifts: Mutex::new(BTreeSet::new()),
             dirty_reconcile_full: AtomicBool::new(startup_csv_reconcile_failed),
-            csv_reconcile_lock: Mutex::new(()),
             export_semaphore: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_CSV_EXPORTS)),
             alert_tx: Mutex::new(Some(alert_tx)),
             alert_dropped: AtomicU64::new(0),
@@ -967,10 +971,10 @@ impl AppState {
         if !self.is_csv_reconcile_needed() {
             return Ok(0);
         }
-        let _guard = self
-            .csv_reconcile_lock
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        // Keep the repair's DB scan and CSV writes outside the gap between
+        // an inspection commit and its CSV append. Both persistence paths
+        // hold this lock across that entire interval.
+        let _persist = self.persist_lock.lock().unwrap_or_else(|e| e.into_inner());
         let target_gen = self.csv_reconcile_dirty_gen.load(Ordering::Acquire);
         let done_gen = self.csv_reconcile_reconciled_gen.load(Ordering::Acquire);
         if target_gen == done_gen {
@@ -2195,17 +2199,12 @@ impl AppState {
                 }
             }
             match result {
-                Ok((Some(r), csv_ok)) => {
+                Ok(inspection) => {
+                    let csv_ok = self.publish_committed(std::slice::from_ref(&inspection));
                     if let Some(slot) = manual_slot {
                         slot.resolve(ManualSlotOutcome::Committed);
                     }
-                    (Ok(Some(r)), csv_ok)
-                }
-                Ok((None, csv_ok)) => {
-                    if let Some(slot) = manual_slot {
-                        slot.resolve(ManualSlotOutcome::Committed);
-                    }
-                    (Ok(None), csv_ok)
+                    (Ok(inspection.record), csv_ok)
                 }
                 Err(e) => {
                     if let Some(slot) = manual_slot {
@@ -2218,10 +2217,7 @@ impl AppState {
         if should_reconcile && let Err(e) = self.reconcile_shift_logs_if_needed() {
             eprintln!("[Shift CSV Reconcile Note]: {e}");
         }
-        Ok(match result? {
-            Some(r) => AdmissionOutcome::Admitted(Box::new(r)),
-            None => AdmissionOutcome::DuplicateTrack,
-        })
+        Ok(AdmissionOutcome::Admitted(Box::new(result?)))
     }
 
     fn write_evidence(&self, id: &str, frame: Option<Arc<BgrImage>>) -> Result<()> {
@@ -2831,7 +2827,7 @@ impl AppState {
             }
 
             let mut committed_ids: Vec<String> = Vec::with_capacity(to_process.len());
-            let mut any_csv_ok = false;
+            let mut committed = Vec::with_capacity(to_process.len());
             let mut first_err: Option<anyhow::Error> = None;
 
             for item in to_process {
@@ -2842,8 +2838,8 @@ impl AppState {
                     continue;
                 }
                 match self.commit_record(item.record, item.observed, None) {
-                    Ok((_, appended)) => {
-                        any_csv_ok |= appended;
+                    Ok(inspection) => {
+                        committed.push(inspection);
                         committed_ids.push(id);
                     }
                     Err(e) => {
@@ -2853,6 +2849,8 @@ impl AppState {
                 }
             }
 
+            // Publish the committed prefix even when a later DB write failed.
+            let csv_ok = !committed.is_empty() && self.publish_committed(&committed);
             if !committed_ids.is_empty() {
                 self.outbox.acknowledge_batch(&committed_ids)?;
                 self.update_journal_flags_after_ack();
@@ -2861,7 +2859,7 @@ impl AppState {
             (
                 committed_ids.len(),
                 quarantined_count,
-                any_csv_ok,
+                csv_ok,
                 first_err.or(shift_err),
             )
         };
@@ -3011,7 +3009,7 @@ impl AppState {
         rec: CrateRecord,
         now_dt: chrono::DateTime<Local>,
         track_session_key: Option<(u64, i64)>,
-    ) -> Result<(Option<CrateRecord>, bool)> {
+    ) -> Result<CommittedInspection> {
         let crate_id = &rec.crate_id;
         let verdict = &rec.verdict;
         let verdict_level = &rec.verdict_level;
@@ -3104,28 +3102,36 @@ impl AppState {
             }
         }
 
-        let csv_append_ok =
-            match append_crate_to_shift_log(&self.cfg.logs_dir, now_dt.naive_local(), &rec) {
-                Ok(_) => true,
-                Err(e) => {
-                    self.mark_csv_reconcile_shift(shift_id);
-                    let mut rt = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
-                    rt.audit_errors += 1;
-                    eprintln!("[Shift CSV Log Note]: {e}");
-                    false
-                }
-            };
+        Ok(CommittedInspection {
+            observed: now_dt.naive_local(),
+            record: rec,
+            alert,
+        })
+    }
 
-        if let Ok(json) = serde_json::to_string(&rec) {
-            let _ = self.sse_tx.send(SseEvent::crate_event(json));
+    fn publish_committed(&self, committed: &[CommittedInspection]) -> bool {
+        let rows = committed.iter().map(|item| (item.observed, &item.record));
+        let result = append_crates_to_shift_logs(&self.cfg.logs_dir, rows);
+        if let Err(e) = &result {
+            let mut rt = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
+            rt.audit_errors += 1;
+            let shift_id = rt.shift_id;
+            drop(rt);
+            self.mark_csv_reconcile_shift(shift_id);
+            eprintln!("[Shift CSV Log Note]: {e}");
         }
-        if let Some(ref al) = alert
-            && let Ok(json) = serde_json::to_string(al)
-        {
-            let _ = self.sse_tx.send(SseEvent::alert(json));
+        // Notify clients only after the corresponding audit append was attempted.
+        for item in committed {
+            if let Ok(json) = serde_json::to_string(&item.record) {
+                let _ = self.sse_tx.send(SseEvent::crate_event(json));
+            }
+            if let Some(alert) = &item.alert
+                && let Ok(json) = serde_json::to_string(alert)
+            {
+                let _ = self.sse_tx.send(SseEvent::alert(json));
+            }
         }
-
-        Ok((Some(rec), csv_append_ok))
+        result.is_ok()
     }
 
     pub fn build_stats_payload(&self) -> ProductionStats {
@@ -3930,6 +3936,26 @@ mod tests {
             .unwrap();
         assert_eq!(repaired, 0);
         assert_eq!(calls.load(Ordering::SeqCst), 0);
+        drop(state);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reconcile_helper_excludes_inspection_commit_and_csv_append() {
+        let (state, dir) = test_state("persist_exclusion");
+        state.mark_csv_reconcile_needed();
+
+        state
+            .reconcile_shift_logs_if_needed_with(|| {
+                assert!(matches!(
+                    state.persist_lock.try_lock(),
+                    Err(std::sync::TryLockError::WouldBlock)
+                ));
+                Ok(0)
+            })
+            .unwrap();
+        assert!(!state.is_csv_reconcile_needed());
+
         drop(state);
         let _ = std::fs::remove_dir_all(&dir);
     }

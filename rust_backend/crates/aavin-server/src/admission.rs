@@ -131,8 +131,9 @@ impl Journal {
                     "invalid admission frame"
                 );
             }
-            let header = serde_json::to_vec(&(shift, observed, record, w, h))?;
+            let mut header = serde_json::to_vec(&(shift, observed, record, w, h))?;
             ensure!(header.len() < 1 << 20, "oversized admission record");
+            header.push(b'\n');
             // Keep mutex contention and serialization outside the storage timer.
             let start = Instant::now();
             if temp.try_exists()? {
@@ -140,11 +141,12 @@ impl Journal {
             }
             let mut f = File::create_new(&temp)?;
             f.write_all(&header)?;
-            f.write_all(b"\n")?;
             if let Some(im) = frame {
                 f.write_all(&im.data)?;
             }
-            f.sync_all()?;
+            // fdatasync includes the length and all bytes needed for recovery.
+            // The directory sync below commits the rename before publication.
+            f.sync_data()?;
             fs::rename(temp, &path)?;
             elapsed = start.elapsed();
             self.files

@@ -376,3 +376,49 @@ fn append_handles_external_edits_truncation_and_warm_scaling() {
 
     let _ = fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn batched_shift_append_keeps_night_rows_ordered_and_metadata_aligned() {
+    let logs = scratch_dir("batch_boundary");
+    let night = parse_timestamp("2026-12-15 23:59:00").unwrap();
+    let midnight = parse_timestamp("2026-12-16 00:01:00").unwrap();
+    let morning = parse_timestamp("2026-12-16 10:00:00").unwrap();
+    let night_path = append_crate_to_shift_log(&logs, night, &make_rec("prior")).unwrap();
+    let mut corrected = make_rec("corrected");
+    corrected.raw_optical_packets = 23;
+    corrected.is_compensated = true;
+    aavin_store::append_crates_to_shift_logs(
+        &logs,
+        [
+            (night, &make_rec("first")),
+            (midnight, &corrected),
+            (morning, &make_rec("next")),
+        ],
+    )
+    .unwrap();
+
+    let ids = |path: &std::path::Path| {
+        csv::Reader::from_path(path)
+            .unwrap()
+            .into_records()
+            .map(|row| row.unwrap()[1].to_owned())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(ids(&night_path), ["prior", "first", "corrected"]);
+    let morning_path = logs
+        .join(aavin_store::shift_rel_dir(&classify_shift(morning)))
+        .join("audit_log.csv");
+    assert_eq!(ids(&morning_path), ["next"]);
+    let index =
+        rusqlite::Connection::open(night_path.with_file_name("audit_counts_v1.db")).unwrap();
+    let values: (i64, bool) = index
+        .query_row(
+            "SELECT optical, compensated FROM counts_v1 WHERE cid = 'corrected'",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(values, (23, true));
+    drop(index);
+    fs::remove_dir_all(logs).unwrap();
+}
