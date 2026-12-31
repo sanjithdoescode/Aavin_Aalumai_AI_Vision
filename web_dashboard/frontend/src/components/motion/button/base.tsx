@@ -15,7 +15,7 @@ import {
 } from "react";
 import { useSound } from "@/lib/sound";
 import { pressSound } from "@/lib/sounds/press";
-import { cn } from "@/lib/utils";
+import { clsx } from "clsx";
 
 export type ButtonVariant = "primary" | "secondary" | "ghost" | "outline" | "danger";
 export type ButtonSize = "sm" | "md" | "lg" | "icon";
@@ -158,7 +158,7 @@ export const Button = forwardRef<HTMLButtonElement, ButtonProps>(
         onPointerDown={handlePointerDown}
         onClick={handleClick}
         style={mergedStyle}
-        className={cn(
+        className={clsx(
           "control select-none",
           PRESS_CLASS,
 
@@ -215,7 +215,7 @@ export const ButtonLink = forwardRef<HTMLAnchorElement, ButtonLinkProps>(
       <a
         ref={ref}
         style={mergedStyle}
-        className={cn(
+        className={clsx(
           "control select-none",
           PRESS_CLASS,
           VARIANT_CLASS[variant],

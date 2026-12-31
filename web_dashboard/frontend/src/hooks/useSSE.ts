@@ -262,17 +262,6 @@ export function selectQualityShift(stats: ProductionStats | null) {
   };
 }
 
-export function selectAnalyticsShift(stats: ProductionStats | null) {
-  if (!stats) return null;
-  return {
-    shift_start: stats.shift_start,
-    server_time: stats.server_time,
-    total_crates: stats.total_crates,
-    total_liters: stats.total_liters,
-    variant_counts: stats.variant_counts,
-  };
-}
-
 export function selectSettingsSlice(stats: ProductionStats | null) {
   return {
     camera_index: stats?.camera_index,

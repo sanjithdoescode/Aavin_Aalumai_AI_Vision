@@ -12,7 +12,7 @@ import {
   type ToasterProps,
 } from "sonner";
 import { Button } from "@/components/motion/button/base";
-import { cn } from "@/lib/utils";
+import { clsx } from "clsx";
 
 export type ToastType =
   | "default"
@@ -79,7 +79,7 @@ export function ToastCard({
 }: ToastCardProps) {
   const Icon = toastIcons[type];
   return (
-    <div data-slot="toast" data-type={type} className={cn("toast-card", className)} {...props}>
+    <div data-slot="toast" data-type={type} className={clsx("toast-card", className)} {...props}>
       <Icon size={20} aria-hidden="true" className={type === "loading" ? "animate-spin" : undefined} />
       <div>
         <div data-slot="toast-title">{title}</div>
@@ -191,7 +191,7 @@ export function Toaster({
         ...toastOptions,
         classNames: {
           ...toastOptions?.classNames,
-          toast: cn("group/toast w-full", toastOptions?.classNames?.toast),
+          toast: clsx("group/toast w-full", toastOptions?.classNames?.toast),
         },
       }}
     />,

@@ -1,6 +1,6 @@
 import { Profiler, useState } from 'react';
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
-import { render, act, cleanup, screen } from '@testing-library/react';
+import { render, act, cleanup, screen, fireEvent, within } from '@testing-library/react';
 import { App } from '../App';
 import { KioskApp, KioskShiftTotals } from '../kiosk/KioskApp';
 import { KpiStrip } from '../components/KpiStrip';
@@ -605,4 +605,65 @@ describe('statsStore and dashboard memoization', () => {
     expect(footerList?.textContent).toContain('31.4 fps');
     expect(footerList?.textContent).toContain('11.7 ms');
   });
+});
+
+it('skips analytics commits until a displayed shift value changes', () => {
+  const shift = { shift_start: '2026-12-24T06:00:00.000000', total_crates: 2, total_liters: 24 };
+  const store = createStatsStore(makeStats(shift));
+  let commits = 0;
+  render(
+    <Profiler id="analytics" onRender={() => { commits++; }}>
+      <AnalyticsView statsStore={store} live />
+    </Profiler>,
+  );
+  commits = 0;
+  for (let second = 1; second <= 20; second++) {
+    act(() => store.set(makeStats({ ...shift, server_time: `2026-12-24 08:00:${String(second).padStart(2, '0')}` })));
+  }
+  expect(commits).toBe(0);
+  act(() => store.set(makeStats({ ...shift, server_time: '2026-12-24 08:01:00' })));
+  expect(screen.getByText('2h 1m')).toBeTruthy();
+  expect(commits).toBe(1);
+});
+
+it('switches between independent shift counts and reflects updates and empty results', () => {
+  const shift = {
+    variant_counts: { blue_200: 60, gold_500: 24 },
+    crate_variant_counts: { blue_200: 1, gold_500: 1 },
+  };
+  const store = createStatsStore(makeStats(shift));
+  render(<AnalyticsView statsStore={store} live />);
+  const mix = within(screen.getByRole('region', { name: 'Milk variant mix' }));
+  expect(mix.getByText('71.4%')).toBeTruthy();
+  fireEvent.click(mix.getByRole('radio', { name: 'Crates' }));
+  expect(mix.getAllByText('50.0%')).toHaveLength(2);
+  act(() => store.set(makeStats({ ...shift, crate_variant_counts: { blue_200: 3, gold_500: 1 } })));
+  expect(mix.getByText('75.0%')).toBeTruthy();
+  act(() => store.set(makeStats({ ...shift, crate_variant_counts: {} })));
+  expect(mix.getByRole('status').textContent).toBe('No crates recorded this shift.');
+  fireEvent.click(mix.getByRole('radio', { name: 'Pouches' }));
+  expect(mix.getByText('60 pouches')).toBeTruthy();
+});
+
+it('removes stale recent issues and passes from quality reports when history is unavailable', () => {
+  const statsStore = createStatsStore(makeStats());
+  const crates = [{ ...makeCrates(1)[0], dominant_id: 'gold_500', verdict: 'UNDERFILLED', verdict_level: 'defect' }];
+  const { rerender } = render(<QualityControl statsStore={statsStore} crates={crates} recordsState="loaded" live />);
+  expect(screen.getByText('Underfilled')).toBeTruthy();
+  rerender(<QualityControl statsStore={statsStore} crates={crates} recordsState="unavailable" live />);
+  expect(screen.queryByText('Underfilled')).toBeNull();
+  expect(screen.queryByText('0 / 1')).toBeNull();
+  expect(screen.getByRole('status').textContent).toContain('unavailable');
+});
+
+it('hides and restores the desktop sidebar without resetting its width', () => {
+  render(<Navbar path="/" live connectionLabel="Live data"><div>Dashboard</div></Navbar>);
+  const separator = screen.getByRole('separator', { name: 'Resize sidebar' });
+  fireEvent.keyDown(separator, { key: 'ArrowRight' });
+  const width = separator.getAttribute('aria-valuenow');
+  fireEvent.click(screen.getByRole('button', { name: 'Hide sidebar' }));
+  expect(screen.queryByRole('navigation')).toBeNull();
+  fireEvent.click(screen.getByRole('button', { name: 'Show sidebar' }));
+  expect(screen.getByRole('navigation')).toBeTruthy();
+  expect(screen.getByRole('separator').getAttribute('aria-valuenow')).toBe(width);
 });

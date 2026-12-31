@@ -55,7 +55,10 @@ export const QualityControl = memo(function QualityControl({ statsStore, crates,
 }) {
   const stats = useStatsSelector(statsStore, selectQualityShift);
   const recordsMessage = recordsState === 'unavailable' ? 'Recent inspections unavailable.' : 'Loading recent inspections…';
-  const { defectCount, sortedReasons, byVariant } = useMemo(() => summarizeCrates(crates), [crates]);
+  const { defectCount, sortedReasons, byVariant } = useMemo(
+    () => summarizeCrates(recordsState === 'loaded' ? crates : []),
+    [crates, recordsState],
+  );
 
   return (
     <div className="report-grid">
@@ -115,7 +118,7 @@ export const QualityControl = memo(function QualityControl({ statsStore, crates,
               <dl>
                 <div><dt>Shift crates</dt><dd>{stats ? count(stats.crate_variant_counts[sku.id] ?? 0) : '—'}</dd></div>
                 <div><dt>Shift pouches</dt><dd>{stats ? count(stats.variant_counts[sku.id] ?? 0) : '—'}</dd></div>
-                <div><dt>Recent issues</dt><dd className={issues ? 'with-issues' : ''}>{recordsState === 'loaded' || total ? count(issues) : '—'}</dd></div>
+                <div><dt>Recent issues</dt><dd className={issues ? 'with-issues' : ''}>{recordsState === 'loaded' ? count(issues) : '—'}</dd></div>
                 <div>
                   <dt>Recent passes</dt>
                   <dd>

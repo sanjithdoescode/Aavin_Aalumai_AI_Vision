@@ -4,7 +4,7 @@
 import * as DropdownMenuPrimitive from "@radix-ui/react-dropdown-menu";
 import { Check, ChevronDown, ListFilter } from "lucide-react";
 import { Button } from "@/components/motion/button/base";
-import { cn } from "@/lib/utils";
+import { clsx } from "clsx";
 
 export type DashboardFilterOption = { value: string; label: string };
 
@@ -24,7 +24,7 @@ export function DashboardFilterMenu({ label, value, options, onValueChange, alig
   return (
     <DropdownMenuPrimitive.Root modal={false}>
       <DropdownMenuPrimitive.Trigger asChild>
-        <Button variant="secondary" className={cn("filter-trigger", className)} aria-label={label ? `${label}: ${currentLabel}` : undefined}>
+        <Button variant="secondary" className={clsx("filter-trigger", className)} aria-label={label ? `${label}: ${currentLabel}` : undefined}>
           <ListFilter size={16} aria-hidden="true" />
           {label && <span>{label}</span>}
           {currentLabel}

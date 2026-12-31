@@ -2,7 +2,7 @@
 "use client";
 
 import { cva, type VariantProps } from "class-variance-authority";
-import { Menu, X } from "lucide-react";
+import { Menu, PanelLeftClose, PanelLeftOpen, X } from "lucide-react";
 import {
   createContext,
   createElement,
@@ -20,7 +20,7 @@ import {
 } from "react";
 import type { ComponentProps, CSSProperties, ElementType, KeyboardEvent, PointerEvent, ReactNode, Ref, RefObject } from "react";
 import { Button, type ButtonProps, type ButtonVariant } from "@/components/motion/button/base";
-import { cn } from "@/lib/utils";
+import { clsx } from "clsx";
 import "./dashboard-shell.css";
 
 const DashboardShellTabs = lazy(() => import("./dashboard-shell-tabs").then((mod) => ({ default: mod.DashboardShellTabs })));
@@ -93,7 +93,7 @@ export const DashboardButton = forwardRef<HTMLButtonElement, DashboardButtonProp
       type={type}
       variant={BASE_VARIANT_MAP[variant ?? "secondary"]}
       size={size ?? "sm"}
-      className={cn(dashboardButtonVariants({ variant, size }), className)}
+      className={clsx(dashboardButtonVariants({ variant, size }), className)}
       {...props}
     />
   );
@@ -269,6 +269,7 @@ export function DashboardShell({
   const [activeTab, setActiveTab] = useControllableState(tab, defaultTab ?? tabs?.[0]?.value ?? "", onTabChange);
   const [committedWidth, setCommittedWidth] = useControllableState(sidebarWidth, defaultSidebarWidth, onSidebarWidthChange);
   const [dragWidth, setDragWidth] = useState<number | null>(null);
+  const [sidebarHidden, setSidebarHidden] = useState(false);
   const [isDrawerOpen, setIsDrawerOpen] = useState(false);
   const [drawerRendered, setDrawerRendered] = useState(false);
   const [drawerVisible, setDrawerVisible] = useState(false);
@@ -414,12 +415,22 @@ export function DashboardShell({
           >
             <Menu aria-hidden />
           </DashboardButton>
+          <button
+            type="button"
+            className="sidebar-toggle hidden @5xl/dashboard-shell:grid"
+            aria-label={sidebarHidden ? "Show sidebar" : "Hide sidebar"}
+            aria-expanded={!sidebarHidden}
+            aria-controls={sidebarId}
+            onClick={() => setSidebarHidden(hidden => !hidden)}
+          >
+            {sidebarHidden ? <PanelLeftOpen aria-hidden size={19} /> : <PanelLeftClose aria-hidden size={19} />}
+          </button>
           <Heading id={titleId} className="truncate text-base font-medium leading-none tracking-normal">
             {title}
           </Heading>
           {status && (
             <span className="inline-flex shrink-0 items-center gap-1 rounded-md border border-(--obsidian-dashboard-shell-border-strong) bg-(--obsidian-dashboard-shell-muted) py-[3px] pl-[3px] pr-[6px] text-xs leading-none">
-              <span aria-hidden className={cn("relative flex size-3 items-center justify-center", statusToneClasses[statusTone])}>
+              <span aria-hidden className={clsx("relative flex size-3 items-center justify-center", statusToneClasses[statusTone])}>
                 <span className="absolute inset-0 rounded-full bg-current opacity-25" />
                 <span className="size-1.5 rounded-full bg-current" />
               </span>
@@ -454,7 +465,7 @@ export function DashboardShell({
           ref={rootRef}
           {...props}
           data-resizing={dragWidth !== null ? "" : undefined}
-          className={cn(
+          className={clsx(
             "obsidian-dashboard-shell @container/dashboard-shell relative flex h-full min-h-0 w-full overflow-hidden bg-(--obsidian-dashboard-shell-background) text-(--obsidian-dashboard-shell-foreground)",
             className,
           )}
@@ -462,6 +473,7 @@ export function DashboardShell({
         >
           <aside
             id={sidebarId}
+            hidden={sidebarHidden}
             className="relative hidden w-(--obsidian-dashboard-shell-sidebar-width) shrink-0 flex-col border-r border-(--obsidian-dashboard-shell-border) bg-(--obsidian-dashboard-shell-sidebar) @5xl/dashboard-shell:flex"
           >
             <SidebarContent {...sidebarProps} onSelect={selectItem} />
@@ -518,7 +530,8 @@ export function DashboardShell({
 
           {drawerRendered && (
             <div
-              className={cn(
+              inert={!isDrawerOpen}
+              className={clsx(
                 "absolute inset-0 z-30 transition-opacity duration-200 ease-[cubic-bezier(0.25,1,0.5,1)] motion-reduce:transition-none @5xl/dashboard-shell:hidden",
                 drawerVisible ? "opacity-100" : "pointer-events-none opacity-0",
               )}
@@ -537,7 +550,7 @@ export function DashboardShell({
                     keepFocusInside(event);
                   }
                 }}
-                className={cn(
+                className={clsx(
                   "absolute inset-y-0 left-0 flex w-[254px] max-w-[85%] flex-col border-r border-(--obsidian-dashboard-shell-border) bg-(--obsidian-dashboard-shell-sidebar) shadow-[0_16px_40px_rgb(0_0_0/0.35)] transition-transform duration-[280ms] ease-[cubic-bezier(0.25,1,0.5,1)] motion-reduce:transition-none",
                   drawerVisible ? "translate-x-0" : "-translate-x-full",
                 )}
@@ -613,10 +626,10 @@ export function HoverHighlightList({
 
   return (
     <HoverHighlightContext.Provider value={highlight}>
-      <div ref={listRef} className={cn("relative", className)} onPointerLeave={hide}>
+      <div ref={listRef} className={clsx("relative", className)} onPointerLeave={hide}>
         <span
           aria-hidden
-          className={cn(
+          className={clsx(
             "pointer-events-none absolute left-0 top-0 motion-reduce:transition-none",
             highlightClassName,
           )}
@@ -726,7 +739,7 @@ function NavSection({ title, items, activeItemId, onSelect, isQuiet = false, cla
   const titleId = useId();
 
   return (
-    <div className={cn("flex flex-col gap-1 p-3", className)}>
+    <div className={clsx("flex flex-col gap-1 p-3", className)}>
       {title && (
         <span id={titleId} className="block py-1 text-xs font-medium uppercase leading-none tracking-[1px] text-(--obsidian-dashboard-shell-text-subtle)">
           {title}
@@ -760,7 +773,7 @@ function NavItem({ item, isActive, isQuiet, onSelect }: NavItemProps) {
     onPointerEnter: (event: PointerEvent<HTMLElement>) => {
       if (event.pointerType !== "touch") highlight?.show(event.currentTarget);
     },
-    className: cn(
+    className: clsx(
       "group relative flex h-8 w-full cursor-pointer select-none items-center gap-2 rounded-lg px-2 text-sm font-medium leading-none outline-none",
       "transition-[color,scale] duration-150 hover:text-(--obsidian-dashboard-shell-foreground) active:scale-[0.98] active:duration-75 focus-visible:ring-2 focus-visible:ring-(--obsidian-dashboard-shell-ring) data-[active=true]:text-(--obsidian-dashboard-shell-foreground)",
       isQuiet ? "text-(--obsidian-dashboard-shell-text-subtle)" : "text-(--obsidian-dashboard-shell-text-muted)",

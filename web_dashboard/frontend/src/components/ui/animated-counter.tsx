@@ -3,7 +3,7 @@
 import { memo } from "react";
 import type { ComponentProps, ReactNode } from "react";
 
-import { cn } from "@/lib/utils";
+import { clsx } from "clsx";
 
 const MAX_DECIMALS = 15;
 const MAX_PAD = 24;
@@ -114,7 +114,7 @@ export const AnimatedCounter = memo(function AnimatedCounter({
   return (
     <span
       data-slot="animated-counter"
-      className={cn("inline-flex items-center tabular-nums", className)}
+      className={clsx("inline-flex items-center tabular-nums", className)}
       {...props}
     >
       {prefix != null ? prefix : null}

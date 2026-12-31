@@ -254,7 +254,7 @@ export function App() {
             </>}
             {path === '/quality' && <QualityControl statsStore={statsStore} crates={crates} live={live} recordsState={errors.crates ? 'unavailable' : cratesLoaded ? 'loaded' : 'loading'} />}
             {path === '/audit' && <AuditLog crates={crates} loaded={cratesLoaded} unavailable={Boolean(errors.crates)} />}
-            {path === '/analytics' && <AnalyticsView statsStore={statsStore} live={live} />}
+            {path === '/analytics' && <AnalyticsView statsStore={statsStore} live={live} unavailable={Boolean(errors.stats)} />}
             {path === '/settings' && <SettingsView statsStore={statsStore} live={live} onUpdateSettings={updateSettings} />}
           </Suspense>
         </>
