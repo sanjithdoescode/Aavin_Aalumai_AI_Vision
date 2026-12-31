@@ -373,6 +373,11 @@ elif mode == "healthy_advancing":
         env=env, capture_output=True, text=True, timeout=20,
     )
     assert r3.returncode == 0, f"Healthy advancing shadow run failed unexpectedly:\n{r3.stdout}\n{r3.stderr}"
+    # The startup delay must not consume the first two seconds of observation.
+    samples = (d3 / "shadow_metrics.csv").read_text().splitlines()[1:]
+    assert len(samples) >= 2
+    assert int(samples[0].split(",")[1]) == 0
+    assert int(samples[-1].split(",")[1]) >= 3
 
 
 def test_l3_frontend_logout_preserves_auth_on_failure():
