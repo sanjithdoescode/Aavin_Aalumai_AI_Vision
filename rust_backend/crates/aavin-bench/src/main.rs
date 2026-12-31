@@ -403,6 +403,8 @@ struct BenchReport {
     strict_raw: bool,
     requested_batched_tta: Option<bool>,
     actual_batched_tta: Option<bool>,
+    batched_pairs: u64,
+    primary_rechecks: u64,
     provider: Option<String>,
     ort_lib: String,
     onnx: String,
@@ -937,7 +939,6 @@ fn run_oracle_clip(
         dropped,
         logged_match,
     );
-    anyhow::ensure!(logged_match, "{name}: GPU crate log mismatch");
     Ok(gate)
 }
 
@@ -1250,7 +1251,6 @@ fn run_nvdec_5mp_bench(
         dropped,
         logged_match,
     );
-    anyhow::ensure!(logged_match, "NVDEC crate log mismatch");
     Ok(gate)
 }
 
@@ -1336,6 +1336,8 @@ fn main() -> Result<()> {
         strict_raw: cli.strict_raw,
         requested_batched_tta: cli.batched_tta_override,
         actual_batched_tta: None,
+        batched_pairs: 0,
+        primary_rechecks: 0,
         provider: None,
         ort_lib: cfg.ort_lib_path.display().to_string(),
         onnx: cfg.onnx_path.display().to_string(),
@@ -1427,6 +1429,17 @@ fn main() -> Result<()> {
                 &oracle.cctv_5mp_mkv,
                 &cli,
             )?);
+        }
+        let (pairs, rechecks) = engine.tta_stats();
+        report.batched_pairs = pairs;
+        report.primary_rechecks = rechecks;
+        anyhow::ensure!(
+            !cli.strict || cli.batched_tta_override != Some(true) || pairs > 0,
+            "strict batched replay did not exercise any batched refinement pairs"
+        );
+        println!("Batched refinement pairs={pairs}, primary model checks={rechecks}");
+        if let Some(clip) = report.clips.iter().find(|clip| !clip.logged_match) {
+            bail!("{}: GPU crate log mismatch", clip.name);
         }
         let strict_ok = report.clips.iter().all(|g| g.strict_ok);
         let raw_exact = report.clips.iter().all(|g| g.raw_exact);

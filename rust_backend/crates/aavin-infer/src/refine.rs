@@ -163,6 +163,83 @@ fn filter_high_conf(raw: &Detections, crop_conf: f32) -> Detections {
     dedup_packet_detections(&b, &s, &c, 0.58, 0.80)
 }
 
+type Packet = ([f32; 4], f32, i32);
+
+fn sku_counts(packets: &[Packet]) -> [usize; aavin_core::VARIANTS.len()] {
+    let mut counts = [0; aavin_core::VARIANTS.len()];
+    // map_and_filter has rejected unknown classes and crate boxes.
+    for &(_, _, class) in packets {
+        counts[class as usize] += 1;
+    }
+    counts
+}
+
+fn can_fuse(packets: &[Packet]) -> bool {
+    let counts = sku_counts(packets);
+    counts[4] < 6 && counts[3] < 6 && (15..24).contains(&packets.len())
+}
+
+/// Dynamic FP16 and primary exports can straddle different confidence and
+/// overlap thresholds. A change in the SKU histogram from fusion needs
+/// confirmation before it becomes a temporal observation. Never choose a
+/// result based on which count is larger or closer to a passing crate.
+fn resolve_crop(
+    pair: Option<(Detections, Detections)>,
+    may_tta: bool,
+    crop_conf: f32,
+    rescue_conf: f32,
+    map: impl Fn(&Detections) -> Vec<Packet>,
+    mut primary: impl FnMut(bool) -> Result<Detections>,
+) -> Result<(Vec<Packet>, bool)> {
+    let high = |raw: &Detections| map(&filter_high_conf(raw, crop_conf));
+    let fuse = |raw: &Detections, flip: &Detections, original: Vec<Packet>| {
+        let merged = map(&fuse_tta_packet_views(
+            raw,
+            flip,
+            MODEL_IN_W as f32,
+            crop_conf,
+            rescue_conf,
+            0.35,
+        ));
+        if merged.len() >= original.len() {
+            merged
+        } else {
+            original
+        }
+    };
+
+    let batched = pair.is_some();
+    if let Some((raw, flip)) = pair {
+        let original = high(&raw);
+        let before = sku_counts(&original);
+        let selected = if can_fuse(&original) {
+            fuse(&raw, &flip, original)
+        } else {
+            original
+        };
+        // Reflect the second view back before checking crate membership.
+        let mut mirrored = flip;
+        for b in &mut mirrored.boxes {
+            (b[0], b[2]) = (MODEL_IN_W as f32 - b[2], MODEL_IN_W as f32 - b[0]);
+        }
+        if before == sku_counts(&selected) && before == sku_counts(&high(&mirrored)) {
+            return Ok((selected, false));
+        }
+    }
+
+    // Use the very same crop, thresholds and frame as sequential mode.
+    let raw = primary(false)?;
+    let original = high(&raw);
+    let reference = if may_tta && can_fuse(&original) {
+        fuse(&raw, &primary(true)?, original)
+    } else {
+        original
+    };
+    // Keep the reference geometry and scores too. Even matching totals
+    // can assign packets differently at the tracking boundary.
+    Ok((reference, batched))
+}
+
 fn is_candidate_in_roi(
     cb: [f32; 4],
     img_w: usize,
@@ -519,8 +596,8 @@ pub fn refine_small_crates_bgr_with_upload(
             && rank_idx == 0
             && !matches!(dom_hint.as_deref(), Some("red_1000") | Some("blue_200"));
 
-        let (raw, tta_flip_opt) = if may_tta && engine.has_batched_tta() {
-            let (orig, flip) = engine.predict_bgr_crop_tta_pair_with_upload(
+        let pair = if may_tta && engine.has_batched_tta() {
+            Some(engine.predict_bgr_crop_tta_pair_with_upload(
                 active_img,
                 active_upload.as_ref(),
                 ax1,
@@ -528,33 +605,25 @@ pub fn refine_small_crates_bgr_with_upload(
                 aw,
                 ah,
                 rescue_conf,
-            )?;
-            (orig, Some(flip))
+            )?)
         } else {
-            let orig = engine.predict_bgr_crop_with_upload(
-                active_img,
-                active_upload.as_ref(),
-                ax1,
-                ay1,
-                aw,
-                ah,
-                rescue_conf,
-            )?;
-            (orig, None)
+            None
         };
-        let hi = filter_high_conf(&raw, crop_conf);
-        let mut valid_p2 = map_and_filter(&hi, src_cw, src_ch, sx1, sy1, scale_x, scale_y, cb);
-
-        let p2_r1l_pre = valid_p2.iter().filter(|x| x.2 == 4).count();
-        let p2_b200_pre = valid_p2.iter().filter(|x| x.2 == 3).count();
-        let p1_list = &crate_p1_pkts[&ci];
-        let p1_count = p1_list.len();
-
-        if may_tta && p2_r1l_pre < 6 && p2_b200_pre < 6 && (15..24).contains(&valid_p2.len()) {
-            let flip = if let Some(precomputed) = tta_flip_opt {
-                precomputed
-            } else {
-                engine.predict_bgr_crop_flipped_with_upload(
+        let batched = pair.is_some();
+        let (valid_p2, rechecked) = resolve_crop(
+            pair,
+            may_tta,
+            crop_conf,
+            rescue_conf,
+            |dets| map_and_filter(dets, src_cw, src_ch, sx1, sy1, scale_x, scale_y, cb),
+            |flip| {
+                let predict = if flip {
+                    InferenceEngine::predict_bgr_crop_flipped_with_upload
+                } else {
+                    InferenceEngine::predict_bgr_crop_with_upload
+                };
+                predict(
+                    engine,
                     active_img,
                     active_upload.as_ref(),
                     ax1,
@@ -562,15 +631,14 @@ pub fn refine_small_crates_bgr_with_upload(
                     aw,
                     ah,
                     rescue_conf,
-                )?
-            };
-            let fused =
-                fuse_tta_packet_views(&raw, &flip, MODEL_IN_W as f32, crop_conf, rescue_conf, 0.35);
-            let valid_tta = map_and_filter(&fused, src_cw, src_ch, sx1, sy1, scale_x, scale_y, cb);
-            if valid_tta.len() >= valid_p2.len() {
-                valid_p2 = valid_tta;
-            }
+                )
+            },
+        )?;
+        if batched {
+            engine.record_tta_check(rechecked);
         }
+        let p1_list = &crate_p1_pkts[&ci];
+        let p1_count = p1_list.len();
 
         let p1_r1l = p1_list.iter().filter(|&&pi| pass1.classes[pi] == 4).count();
         let p2_r1l = valid_p2.iter().filter(|x| x.2 == 4).count();
@@ -600,8 +668,7 @@ pub fn refine_small_crates_bgr_with_upload(
 }
 
 /// Zero-copy 5MP NV12 VRAM refinement using `GstCudaMemory` pointers directly.
-/// When `engine.has_batched_tta()` is enabled, Pass-2 + H-flip TTA execute in a single
-/// `batch=2` TensorRT call directly from NV12 VRAM planes.
+/// Batched crops and any required primary-model checks use the same NV12 planes.
 #[allow(clippy::too_many_arguments)]
 pub fn refine_small_crates_nv12(
     engine: &mut InferenceEngine,
@@ -672,8 +739,8 @@ pub fn refine_small_crates_nv12(
             && rank_idx == 0
             && !matches!(dom_hint.as_deref(), Some("red_1000") | Some("blue_200"));
 
-        let (raw, tta_flip_opt) = if may_tta && engine.has_batched_tta() {
-            let (orig, flip) = engine.predict_nv12_crop_tta_pair_raw(
+        let pair = if may_tta && engine.has_batched_tta() {
+            Some(engine.predict_nv12_crop_tta_pair_raw(
                 y_ptr,
                 y_stride,
                 uv_ptr,
@@ -686,39 +753,25 @@ pub fn refine_small_crates_nv12(
                 src_ch as i32,
                 color,
                 rescue_conf,
-            )?;
-            (orig, Some(flip))
+            )?)
         } else {
-            let orig = engine.predict_nv12_crop_raw(
-                y_ptr,
-                y_stride,
-                uv_ptr,
-                uv_stride,
-                src_w as i32,
-                src_h as i32,
-                sx1 as i32,
-                sy1 as i32,
-                src_cw as i32,
-                src_ch as i32,
-                color,
-                rescue_conf,
-            )?;
-            (orig, None)
+            None
         };
-
-        let hi = filter_high_conf(&raw, crop_conf);
-        let mut valid_p2 = map_and_filter(&hi, src_cw, src_ch, sx1, sy1, scale_x, scale_y, cb);
-        let p2_r1l_pre = valid_p2.iter().filter(|x| x.2 == 4).count();
-        let p2_b200_pre = valid_p2.iter().filter(|x| x.2 == 3).count();
-        let p1_list = &crate_p1_pkts[&ci];
-        let p1_count = p1_list.len();
-
-        if may_tta && p2_r1l_pre < 6 && p2_b200_pre < 6 && (15..24).contains(&valid_p2.len()) {
-            let flip = if let Some(precomputed) = tta_flip_opt {
-                precomputed
-            } else {
-                // Flip after resizing directly from NV12 CUDA memory without host roundtrips.
-                engine.predict_nv12_crop_flipped_raw(
+        let batched = pair.is_some();
+        let (valid_p2, rechecked) = resolve_crop(
+            pair,
+            may_tta,
+            crop_conf,
+            rescue_conf,
+            |dets| map_and_filter(dets, src_cw, src_ch, sx1, sy1, scale_x, scale_y, cb),
+            |flip| {
+                let predict = if flip {
+                    InferenceEngine::predict_nv12_crop_flipped_raw
+                } else {
+                    InferenceEngine::predict_nv12_crop_raw
+                };
+                predict(
+                    engine,
                     y_ptr,
                     y_stride,
                     uv_ptr,
@@ -731,15 +784,14 @@ pub fn refine_small_crates_nv12(
                     src_ch as i32,
                     color,
                     rescue_conf,
-                )?
-            };
-            let fused =
-                fuse_tta_packet_views(&raw, &flip, MODEL_IN_W as f32, crop_conf, rescue_conf, 0.35);
-            let valid_tta = map_and_filter(&fused, src_cw, src_ch, sx1, sy1, scale_x, scale_y, cb);
-            if valid_tta.len() >= valid_p2.len() {
-                valid_p2 = valid_tta;
-            }
+                )
+            },
+        )?;
+        if batched {
+            engine.record_tta_check(rechecked);
         }
+        let p1_list = &crate_p1_pkts[&ci];
+        let p1_count = p1_list.len();
 
         let p1_r1l = p1_list.iter().filter(|&&pi| pass1.classes[pi] == 4).count();
         let p2_r1l = valid_p2.iter().filter(|x| x.2 == 4).count();
@@ -770,6 +822,72 @@ pub fn refine_small_crates_nv12(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn packets(count: usize, class: i32, flipped: bool) -> Detections {
+        let boxes = (0..count)
+            .map(|i| {
+                let x = 10.0 + 20.0 * i as f32;
+                let left = if flipped {
+                    MODEL_IN_W as f32 - x - 10.0
+                } else {
+                    x
+                };
+                [left, 20.0, left + 10.0, 32.0]
+            })
+            .collect();
+        Detections {
+            boxes,
+            scores: vec![0.9; count],
+            classes: vec![class; count],
+        }
+    }
+
+    fn map_test_crop(d: &Detections) -> Vec<Packet> {
+        map_and_filter(d, 544, 544, 0, 0, 1.0, 1.0, [0., 0., 544., 544.])
+    }
+
+    #[test]
+    fn agreeing_views_use_the_batch_without_primary_inference() {
+        let pair = (packets(19, 2, false), packets(19, 2, true));
+        let (chosen, checked) = resolve_crop(Some(pair), true, 0.5, 0.3, map_test_crop, |_| {
+            panic!("unexpected primary inference")
+        })
+        .unwrap();
+        assert!(!checked);
+        assert_eq!(chosen.len(), 19);
+    }
+
+    #[test]
+    fn conflicting_views_keep_primary_geometry_even_when_counts_match() {
+        for expected in [19, 24] {
+            let pair = (packets(19, 2, false), packets(24, 2, true));
+            let primary = |flip| {
+                let mut d = packets(expected, 2, flip);
+                for b in &mut d.boxes {
+                    b[1] += 3.;
+                    b[3] += 3.;
+                }
+                Ok(d)
+            };
+            let (chosen, checked) =
+                resolve_crop(Some(pair), true, 0.5, 0.3, map_test_crop, primary).unwrap();
+            let (reference, _) =
+                resolve_crop(None, true, 0.5, 0.3, map_test_crop, primary).unwrap();
+            assert!(checked);
+            assert_eq!(chosen.len(), expected);
+            assert_eq!(chosen, reference);
+        }
+    }
+
+    #[test]
+    fn same_total_different_skus_propagates_primary_failure() {
+        let pair = (packets(24, 2, false), packets(24, 5, true));
+        let err = resolve_crop(Some(pair), true, 0.5, 0.3, map_test_crop, |_| {
+            anyhow::bail!("primary failed")
+        })
+        .unwrap_err();
+        assert_eq!(err.to_string(), "primary failed");
+    }
 
     fn crate_det(boxes: Vec<[f32; 4]>) -> Detections {
         let n = boxes.len();
