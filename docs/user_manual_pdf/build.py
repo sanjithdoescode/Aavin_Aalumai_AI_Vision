@@ -598,7 +598,7 @@ def build() -> None:
         '<h2><span class="num">9</span>Desktop Quick-Test Tool &amp; Operator Action Guide</h2>'
         '<h3>9.1&nbsp; Standalone Desktop Camera Tester (Outside Browser)</h3>'
         '<p>For quick camera aiming or offline checks without starting the web dashboard, run <code>./launch_webcam_test.sh</code> '
-        '(Linux) or <code>launch_webcam_test.bat</code> (Windows) and use these keyboard shortcuts inside the video window:</p>'
+        'on a Linux desktop and use these keyboard shortcuts inside the video window:</p>'
         '<table class="grid">'
         '<thead><tr><th style="width:28mm">Key</th><th>Action</th><th style="width:28mm">Key</th><th>Action</th></tr></thead>'
         '<tbody>'
