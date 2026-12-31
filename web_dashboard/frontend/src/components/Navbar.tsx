@@ -1,25 +1,29 @@
-import { memo, useCallback, useEffect, useState, type ReactNode } from 'react';
-import { Tv } from 'lucide-react';
+import { memo, useEffect, useState, type ReactNode } from 'react';
+import { AlertTriangle, ArrowRight, ArrowUpRight, Bell, BellOff, CircleAlert, Info, X, ChartColumn, ClipboardList, ScanLine, Settings2, ShieldCheck, Tv } from 'lucide-react';
 import { DashboardShell } from '@/components/block/dashboard-shell';
-import { RailToc, type RailTocItem } from '@/components/ui/rail-toc';
-import logo from '../assets/aavin_aalumai_logo.jpg';
-
-const railItems: RailTocItem[] = [
-  { id: '/', label: 'Live Operations', depth: 0 },
-  { id: '/quality', label: 'Quality & 12 L Compliance', depth: 1 },
-  { id: '/audit', label: 'Audit Log', depth: 1 },
-  { id: '/analytics', label: 'Shift Analytics', depth: 1 },
-  { id: '/settings', label: 'Settings & Diagnostics', depth: 0 },
-];
+import { EmptyState } from '@/components/ui/operations';
+import { alertKey } from '@/lib/format';
+import type { AlertItem } from '@/types';
+import logo from '../assets/aavin-mark.jpg';
+import '../styles/console.css';
 
 const navigation = [
-  { id: 'console', title: 'Console', items: railItems.map((item) => ({ id: item.id, label: item.label, href: item.id })) },
+  { id: 'production', title: 'Production', items: [
+    { id: '/', label: 'Live Operations', icon: ScanLine },
+    { id: '/quality', label: 'Quality Control', icon: ShieldCheck },
+    { id: '/audit', label: 'Audit Log', icon: ClipboardList },
+    { id: '/analytics', label: 'Shift Analytics', icon: ChartColumn },
+  ] },
+  { id: 'system', title: 'System', items: [
+    { id: '/settings', label: 'Settings & Diagnostics', icon: Settings2 },
+  ] },
 ];
+const routes = navigation.flatMap(group => group.items);
 
 const brand = {
   name: 'Aavin Aalumai',
   description: 'Aavin Madurai',
-  logo: <img src={logo} alt="" className="size-10 rounded-lg object-contain" />,
+  logo: <img src={logo} alt="" width="42" height="42" className="rounded-full" />,
 };
 
 export function useDashboardPath() {
@@ -29,39 +33,91 @@ export function useDashboardPath() {
     window.addEventListener('popstate', syncPath);
     return () => window.removeEventListener('popstate', syncPath);
   }, []);
-  return railItems.some((item) => item.id === path) ? path : '/';
+  return routes.some((item) => item.id === path) ? path : '/';
 }
 
 export function navigateTo(href: string) {
-  if (window.location.pathname !== href) {
+  if (window.location.pathname + window.location.search !== href) {
     window.history.pushState(null, '', href);
     window.dispatchEvent(new PopStateEvent('popstate'));
   }
 }
 
-export const Navbar = memo(function Navbar({ path, live, degraded = false, connectionLabel, authControls, children }: {
+function renderNavigation({ activeItemId, onSelect }: { activeItemId?: string; onSelect: (id: string) => void }) {
+  return (
+    <div className="site-nav">
+      {navigation.map(group => (
+        <div key={group.id}>
+          <p>{group.title}</p>
+          {group.items.map(({ id, label, icon: Icon }) => (
+            <a key={id} href={id} aria-current={activeItemId === id ? 'page' : undefined}
+              onClick={event => {
+                if (event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
+                event.preventDefault();
+                navigateTo(id);
+                onSelect(id);
+              }}>
+              <Icon aria-hidden="true" size={19} />{id === '/settings' ? 'Settings' : label}
+            </a>
+          ))}
+        </div>
+      ))}
+    </div>
+  );
+}
+
+export const Alerts = memo(function Alerts({ alerts, unavailable }: { alerts: AlertItem[]; unavailable: boolean }) {
+  const [open, setOpen] = useState(false);
+  return (
+    <>
+      <button type="button" popoverTarget="recent-alerts" className="alert-trigger"
+        aria-label={unavailable ? 'Alerts unavailable' : `Recent alerts (${alerts.length})`}>
+        <Bell aria-hidden="true" size={19} />
+        {(!!alerts.length || unavailable) && <span>{unavailable ? '!' : alerts.length}</span>}
+      </button>
+      <span className="sr-only" role="status">{unavailable ? 'Alerts unavailable' : alerts[0]?.message}</span>
+      <section id="recent-alerts" popover="auto" onToggle={event => setOpen(event.newState === 'open')}
+        aria-labelledby="alerts-heading" className="console-panel">
+        <div className="panel-heading">
+          <h2 id="alerts-heading">Recent alerts</h2>
+          <button type="button" aria-label="Close alerts" className="control control-ghost control-icon"
+            popoverTarget="recent-alerts" popoverTargetAction="hide"><X aria-hidden="true" size={17} /></button>
+        </div>
+        {unavailable && <EmptyState error>Alerts unavailable</EmptyState>}
+        {!unavailable && !alerts.length && (
+          <div className="empty-state"><BellOff aria-hidden="true" size={20} />All caught up</div>
+        )}
+        <ul>
+          {open && alerts.map(alert => {
+            const error = ['error', 'defect', 'critical'].includes(alert.level);
+            const warning = ['warn', 'warning'].includes(alert.level);
+            const Icon = error ? CircleAlert : warning ? AlertTriangle : Info;
+            return (
+              <li key={alertKey(alert)} data-level={error ? 'defect' : warning ? 'warn' : undefined}>
+                <Icon aria-hidden="true" size={18} />
+                <div><strong>{alert.message}</strong>
+                  <p>{alert.crate_id && alert.crate_id !== 'N/A' && `Crate ${alert.crate_id} · `}{alert.timestamp}</p>
+                </div>
+              </li>
+            );
+          })}
+        </ul>
+        <button type="button" popoverTarget="recent-alerts" popoverTargetAction="hide"
+          onClick={() => navigateTo('/audit')} className="audit-link">View audit log <ArrowRight aria-hidden="true" size={15} /></button>
+      </section>
+    </>
+  );
+});
+
+export const Navbar = memo(function Navbar({ path, live, degraded = false, connectionLabel, authControls, alerts, children }: {
   path: string;
   live: boolean;
   degraded?: boolean;
   connectionLabel: string;
   authControls?: ReactNode;
+  alerts?: ReactNode;
   children: ReactNode;
 }) {
-  const renderNavigation = useCallback(({ activeItemId, onSelect }: { activeItemId?: string; onSelect: (id: string) => void }) => (
-    <div className="px-4 py-4">
-      <RailToc
-        title="Operations Rail"
-        items={railItems}
-        activeId={activeItemId}
-        className="w-full [--rail:#165bbb]"
-        onSelectItem={(item) => {
-          navigateTo(item.id);
-          onSelect(item.id);
-        }}
-      />
-    </div>
-  ), []);
-
   return (
     <div className="dashboard-frame h-dvh">
       <a className="sr-only focus:not-sr-only focus:absolute focus:z-50 focus:bg-white focus:p-3" href="#dashboard-content">Skip to content</a>
@@ -70,28 +126,26 @@ export const Navbar = memo(function Navbar({ path, live, degraded = false, conne
         navigation={navigation}
         activeItemId={path}
         renderNavigation={renderNavigation}
-        title={<>
-          <span className="mobile-site-label">Aavin Madurai</span>
-          {railItems.find((item) => item.id === path)?.label}
-        </>}
-        defaultSidebarWidth={252}
-        minSidebarWidth={236}
+        title={routes.find((item) => item.id === path)?.label}
+        defaultSidebarWidth={224}
+        minSidebarWidth={216}
         maxSidebarWidth={320}
         headerActions={
-          <div className="flex shrink-0 items-center gap-2 sm:gap-3">
-            {authControls}
+          <div className="site-actions">
             <span role="status" className={`connection-badge ${live && !degraded ? 'connection-live' : 'connection-waiting'}`}>
-              <span aria-hidden="true" />
-              {connectionLabel}
+              <span aria-hidden="true" />{connectionLabel}
             </span>
+            {alerts}
+            {authControls}
             <a href="/monitor" target="_blank" rel="noreferrer" className="console-button" aria-label="Open overhead kiosk in a new tab">
-              <Tv aria-hidden="true" className="size-4" />
-              <span className="hidden lg:inline">Overhead kiosk</span>
+              <Tv aria-hidden="true" size={17} />
+              <span className="hidden sm:inline">Overhead kiosk</span>
+              <ArrowUpRight aria-hidden="true" size={15} className="hidden sm:inline" />
             </a>
           </div>
         }
       >
-        <main id="dashboard-content" tabIndex={-1} className="mx-auto w-full max-w-[100rem] space-y-5 px-4 pt-4 pb-28 sm:px-6 sm:pt-6 sm:pb-28">
+        <main id="dashboard-content" tabIndex={0} className="mx-auto w-full max-w-[100rem] space-y-5">
           {children}
         </main>
       </DashboardShell>

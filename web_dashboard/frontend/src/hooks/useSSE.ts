@@ -211,21 +211,16 @@ export function deriveConnectionInfo(
   receivedTick: boolean,
 ) {
   const { persistenceOk, journalPaused, pipelineError, cameraStalled, cameraStandby, countingActiveOverride } = slice;
-  const countingActive = live && (countingActiveOverride ?? (
-    persistenceOk && !journalPaused && !pipelineError && !cameraStalled && !cameraStandby
-  ));
-  const connectionLabel = !live
-    ? (streamError ? 'Reconnecting' : receivedTick ? 'Data delayed' : 'Connecting')
-    : !persistenceOk || journalPaused
-      ? 'Persistence degraded'
-      : pipelineError
-        ? 'Pipeline error'
-        : cameraStalled
-          ? 'Camera paused'
-          : cameraStandby
-            ? 'Camera standby'
-            : 'Live data';
-  return { countingActive, connectionLabel };
+  // A live event stream can still be reporting a paused camera or an unhealthy journal.
+  if (!live) {
+    return { countingActive: false, connectionLabel: streamError ? 'Reconnecting' : receivedTick ? 'Data delayed' : 'Connecting' };
+  }
+  if (!persistenceOk || journalPaused) return { countingActive: false, connectionLabel: 'Persistence degraded' };
+  if (pipelineError) return { countingActive: false, connectionLabel: 'Pipeline error' };
+  if (cameraStalled) return { countingActive: false, connectionLabel: 'Camera paused' };
+  if (cameraStandby) return { countingActive: false, connectionLabel: 'Camera standby' };
+  if (countingActiveOverride === false) return { countingActive: false, connectionLabel: 'Counting paused' };
+  return { countingActive: true, connectionLabel: 'Live data' };
 }
 
 export function selectHealthBannerState(stats: ProductionStats | null) {

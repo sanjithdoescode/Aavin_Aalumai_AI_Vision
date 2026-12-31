@@ -1,5 +1,5 @@
 import { lazy, memo, Suspense, useCallback, useEffect, useRef, useState } from 'react';
-import { AlertOctagon, AlertTriangle, Camera, CameraOff, CheckCircle2, Eye, Lock, PlayCircle, RotateCcw, ScanLine, Sparkles } from 'lucide-react';
+import { AlertOctagon, AlertTriangle, CameraOff, CheckCircle2, Clock, Eye, Maximize, Minimize, Lock, RotateCcw, ScanLine, Focus, Database, Activity, Video } from 'lucide-react';
 import { Button } from '@/components/motion/button/base';
 import { AnimatedCounter } from '@/components/ui/animated-counter';
 import { useCameraFeed } from '../hooks/useCameraFeed';
@@ -11,15 +11,28 @@ import {
   useStatsSelector,
   type StatsStore,
 } from '../hooks/useSSE';
+import { toast } from '@/lib/toast';
+import { KpiStrip } from '@/components/KpiStrip';
+import { PouchGauge } from '@/components/PouchGauge';
+import { Meter, VariantMark } from '@/components/ui/operations';
 import { milkVariantName } from '../lib/variants';
 import type { ProductionStats } from '../types';
 
 const verdictStyles = {
-  pass: { icon: CheckCircle2, style: 'border-emerald-200 bg-emerald-50 text-emerald-950', label: 'Inspection passed' },
-  warn: { icon: AlertTriangle, style: 'border-amber-200 bg-amber-50 text-amber-950', label: 'Inspection warning' },
-  defect: { icon: AlertOctagon, style: 'border-rose-200 bg-rose-50 text-rose-950', label: 'Quality defect' },
-  normal: { icon: ScanLine, style: 'border-slate-200 bg-white text-slate-900', label: 'Crate inspection' },
+  pass: { icon: CheckCircle2, style: 'is-pass' },
+  warn: { icon: AlertTriangle, style: 'is-warning' },
+  defect: { icon: AlertOctagon, style: 'is-defect' },
+  normal: { icon: ScanLine, style: 'is-waiting' },
 };
+
+const ShiftWindow = memo(function ShiftWindow({ statsStore }: { statsStore: StatsStore }) {
+  const shift = useStatsSelector(statsStore, stats => stats?.current_shift);
+  return shift?.label ? (
+    <p className="flex items-center gap-2 text-sm text-slate-600">
+      <Clock aria-hidden="true" size={15} />{shift.label} · {shift.window}
+    </p>
+  ) : null;
+});
 
 function getCameraStatus(
   cameraUnavailable: boolean,
@@ -118,7 +131,8 @@ const ConveyorBeltBadge = memo(function ConveyorBeltBadge({
   const isReplay = belt.pipeline_status === 'REPLAY';
 
   return (
-    <span className="rounded-md bg-slate-100 px-2.5 py-1 text-sm font-semibold text-slate-700">
+    <span className="belt-state">
+      <Activity size={16} aria-hidden="true" />
       {isSimulation ? 'Simulation · ' : isReplay ? 'Replay · ' : ''}{!cameraStatus && belt.conveyor_state ? `Belt ${belt.conveyor_state.toLowerCase()}` : 'Belt status unavailable'}
     </span>
   );
@@ -142,13 +156,12 @@ const PrecisionModeToggle = memo(function PrecisionModeToggle({
   }
 
   return (
-    <div role="group" aria-label="Counting precision mode" className="inline-flex rounded-lg border border-slate-200 bg-slate-100 p-0.5 text-xs font-semibold">
+    <div role="group" aria-label="Counting precision mode" className="precision-control">
       <button
         type="button"
         aria-pressed={!errorCorrection}
         disabled={!hasStats || togglingPrecision || !onTogglePrecision}
         onClick={() => void setPrecisionMode(false)}
-        className={`inline-flex items-center gap-1.5 rounded-md px-2.5 py-1.5 transition ${!errorCorrection ? 'bg-white text-slate-900 shadow-xs' : 'text-slate-600 hover:text-slate-900'} disabled:opacity-60`}
       >
         <Eye aria-hidden="true" className="size-3.5" />Pure Vision
       </button>
@@ -158,9 +171,8 @@ const PrecisionModeToggle = memo(function PrecisionModeToggle({
         disabled={!hasStats || togglingPrecision || strictCounting || !onTogglePrecision}
         onClick={() => void setPrecisionMode(true)}
         title={strictCounting ? 'Locked off while strict counting policy is active' : undefined}
-        className={`inline-flex items-center gap-1.5 rounded-md px-2.5 py-1.5 transition ${errorCorrection ? 'bg-blue-700 text-white shadow-xs' : 'text-slate-600 hover:text-slate-900'} disabled:opacity-60`}
       >
-        <Sparkles aria-hidden="true" className="size-3.5" />±1 Precision
+        <Focus aria-hidden="true" className="size-3.5" />±1 Precision
       </button>
     </div>
   );
@@ -179,7 +191,8 @@ const AutoLogStatusLabel = memo(function AutoLogStatusLabel({
   const nonProductionSource = (isSimulation || isReplay) && info.logging_eligible === false;
 
   return (
-    <span className="text-xs font-medium text-slate-600">
+    <span className="log-state">
+      <Database size={15} aria-hidden="true" />
       {nonProductionSource ? (isReplay ? 'Replay (read-only)' : 'Simulation (read-only)') : info.hasStats ? (info.auto_log_enabled ? 'Auto-log ON' : 'Auto-log OFF') : 'Settings unavailable'}
     </span>
   );
@@ -213,8 +226,8 @@ const InspectCrateButton = memo(function InspectCrateButton({
   }
 
   return (
-    <Button variant="primary" size="md" onClick={inspect} disabled={triggering || countingPaused || nonProductionSource || !inspectionReady || activeIsLogged}>
-      <PlayCircle aria-hidden="true" className="size-4" />{triggering ? 'Inspecting…' : activeIsLogged ? 'Already logged' : nonProductionSource ? (isReplay ? 'Replay mode' : 'Sim mode') : 'Inspect crate'}
+    <Button variant="primary" size="md" className="inspect-action" onClick={inspect} disabled={triggering || countingPaused || nonProductionSource || !inspectionReady || activeIsLogged}>
+      <ScanLine aria-hidden="true" className="size-4" />{triggering ? 'Inspecting…' : activeIsLogged ? 'Already logged' : nonProductionSource ? (isReplay ? 'Replay mode' : 'Sim mode') : 'Inspect crate'}
     </Button>
   );
 });
@@ -223,10 +236,12 @@ const LiveVerdictPanel = memo(function LiveVerdictPanel({
   statsStore,
   live,
   cameraUnavailable,
+  onTriggerInspection,
 }: {
   statsStore: StatsStore;
   live: boolean;
   cameraUnavailable: boolean;
+  onTriggerInspection: () => Promise<void>;
 }) {
   const data = useStatsSelector(statsStore, selectLiveVerdict);
   const precisionLabel = data.strictCounting ? 'Strict Pure Vision' : data.errorCorrection ? '±1 Precision' : 'Pure Vision';
@@ -245,63 +260,62 @@ const LiveVerdictPanel = memo(function LiveVerdictPanel({
     ? 'Waiting for live data'
     : cameraStatus ?? (data.persistenceDegraded ? 'Persistence degraded — logging paused' : (hasInspection ? data.verdict : undefined) ?? 'Awaiting crate');
 
+  const actual = hasInspection ? data.verified_packets ?? data.total_packets : undefined;
+  const breakdown = hasInspection ? Object.entries(data.breakdown ?? {}) : [];
+
+  const showDominant = hasInspection && data.dominant_name &&
+    (breakdown.length !== 1 || milkVariantName(breakdown[0][0]) !== data.dominant_name);
+
   return (
-    <section aria-labelledby="live-verdict" className={`console-panel min-w-0 p-5 sm:p-6 ${verdict.style}`}>
-      <div className="flex flex-wrap items-center justify-between gap-2">
-        <h2 id="live-verdict" className="flex items-center gap-2 text-sm font-bold">
-          <verdict.icon aria-hidden="true" className="size-5 shrink-0" />{hasInspection ? verdict.label : 'Crate inspection'}
-        </h2>
-        <div className="flex flex-wrap items-center gap-1.5">
-          {hasInspection && data.active_is_passed_locked && (
-            <span className="inline-flex items-center gap-1 rounded-full bg-emerald-700 px-2.5 py-0.5 text-xs font-bold text-white">
-              <Lock aria-hidden="true" className="size-3" />Pass Locked
-            </span>
-          )}
-          <span className={`rounded-full border px-2 py-0.5 text-xs font-semibold ${data.errorCorrection ? 'border-blue-300 bg-blue-100/80 text-blue-900' : 'border-slate-300 bg-white/80 text-slate-700'}`}>
-            {precisionLabel}
-          </span>
-        </div>
-      </div>
-      <p role="status" className="mt-3 wrap-break-word text-2xl font-bold leading-tight tracking-tight xl:text-3xl">{verdictText}</p>
-      <dl className="mt-5 grid grid-cols-2 gap-3">
-        <div className="min-w-0 rounded-lg border border-current/15 bg-white/70 p-3">
-          <dt className="text-sm font-semibold">Verified pouches</dt>
-          <dd className="mt-1 text-2xl font-bold">
-            {hasInspection && (data.verified_packets ?? data.total_packets) != null
-              ? <AnimatedCounter value={(data.verified_packets ?? data.total_packets)!} grouping="indian" />
-              : '—'}
-            {hasInspection && data.expected_packets != null && (
-              <span className="text-sm font-medium">
-                {' '}/ <AnimatedCounter value={data.expected_packets} grouping="indian" />
-              </span>
-            )}
-          </dd>
-          {hasInspection && data.raw_optical_packets !== data.verified_packets && (
-            <dd className="mt-1 text-xs font-semibold opacity-80">
-              Optical pouches: {data.raw_optical_packets ?? "Unavailable"}
+    <section aria-labelledby="live-verdict" className={`console-panel inspection ${verdict.style}`}>
+      <header className="panel-heading">
+        <h2 id="live-verdict"><ScanLine aria-hidden="true" />Crate inspection</h2>
+        {hasInspection && data.active_is_passed_locked ? (
+          <span className="pass-lock"><Lock aria-hidden="true" size={13} />{data.strictCounting && 'Strict Pure Vision · '}Pass Locked</span>
+        ) : <span className="precision-label">{precisionLabel}</span>}
+      </header>
+      <div className="inspection-body">
+        <p role="status" className="inspection-result">
+          <verdict.icon aria-hidden="true" size={24} />
+          <span>{verdictText}</span>
+        </p>
+        <div className="inspection-readings">
+          <PouchGauge actual={actual} expected={hasInspection ? data.expected_packets : undefined} />
+          <dl>
+            <dt>Crate volume</dt>
+            <dd className="volume-reading">
+              {hasInspection && data.total_liters != null ? <AnimatedCounter value={data.total_liters} decimals={1} grouping="indian" /> : '—'} <span>L</span>
             </dd>
-          )}
-        </div>
-        <div className="min-w-0 rounded-lg border border-current/15 bg-white/70 p-3">
-          <dt className="text-sm font-semibold">Crate volume</dt>
-          <dd className="mt-1 text-2xl font-bold">
-            {hasInspection && data.total_liters != null ? <AnimatedCounter value={data.total_liters} decimals={1} grouping="indian" /> : '—'}{' '}
-            <span className="text-sm font-medium">L</span>
-          </dd>
-          <dd className="text-sm">12.0 L target</dd>
-        </div>
-      </dl>
-      {hasInspection && <>
-        <p className="mt-4 text-sm font-bold">{data.dominant_name}</p>
-        {data.overlap_note && <p className="mt-1 text-sm">{data.overlap_note}</p>}
-        {!!Object.keys(data.breakdown ?? {}).length && (
-          <dl aria-label="Detected pouch breakdown" className="mt-3 divide-y divide-current/15 border-t border-current/15 text-sm">
-            {Object.entries(data.breakdown ?? {}).map(([sku, total]) => (
-              <div key={sku} className="flex justify-between gap-3 py-1.5"><dt>{milkVariantName(sku)}</dt><dd className="font-semibold"><AnimatedCounter value={total} grouping="indian" /></dd></div>
-            ))}
+            <dd className="volume-target">
+              <Meter percent={hasInspection ? (data.total_liters ?? 0) / 12 * 100 : undefined} />
+              12.0 L target
+            </dd>
+            {hasInspection && data.raw_optical_packets !== data.verified_packets && (
+              <dd className="mt-1 font-semibold">Optical pouches: {data.raw_optical_packets ?? 'Unavailable'}</dd>
+            )}
           </dl>
-        )}
-      </>}
+        </div>
+        <div className="inspection-variants">
+          <h3 className="eyebrow">Milk variant</h3>
+          {showDominant && <p className="font-bold">{data.dominant_name}</p>}
+          {!showDominant && !breakdown.length && <p>—</p>}
+          {breakdown.length > 0 && (
+            <dl aria-label="Detected pouch breakdown">
+              {breakdown.map(([sku, total]) => (
+                <div key={sku} className="variant-reading">
+                  <dt className="flex items-center gap-2">
+                    <VariantMark sku={sku} />
+                    {milkVariantName(sku)}
+                  </dt>
+                  <dd className="shrink-0"><AnimatedCounter value={total} grouping="indian" /> pouches</dd>
+                </div>
+              ))}
+            </dl>
+          )}
+          {hasInspection && data.overlap_note && <p className="mt-1 text-sm">{data.overlap_note}</p>}
+        </div>
+        <InspectCrateButton statsStore={statsStore} live={live} cameraUnavailable={cameraUnavailable} onTriggerInspection={onTriggerInspection} />
+      </div>
     </section>
   );
 });
@@ -337,6 +351,12 @@ const ShiftResetControls = memo(function ShiftResetControls({
     setDialogLoading(false);
   }, []);
 
+  useEffect(() => {
+    if (!dialogMounted || confirmReset) return;
+    if (resetButton.current?.disabled) document.getElementById('dashboard-content')?.focus();
+    else resetButton.current?.focus();
+  }, [dialogMounted, confirmReset]);
+
   function openConfirmReset() {
     if (resetting || !hasStats || confirmReset || dialogLoading) return;
     if (!dialogMounted) {
@@ -354,11 +374,11 @@ const ShiftResetControls = memo(function ShiftResetControls({
 
   return (
     <>
-      <div className="flex flex-wrap items-center justify-end gap-3">
+      <div className="reset-control">
         <Button
           ref={resetButton}
-          variant="secondary"
-          size="md"
+          variant="ghost"
+          size="sm"
           onClick={openConfirmReset}
           disabled={resetting || !hasStats || dialogLoading}
           aria-busy={dialogLoading || undefined}
@@ -371,11 +391,6 @@ const ShiftResetControls = memo(function ShiftResetControls({
           <LazyDashboardConfirmDialog
             open={confirmReset}
             onOpenChange={setConfirmReset}
-            onCloseAutoFocus={(event) => {
-              event.preventDefault();
-              if (resetButton.current?.disabled) document.getElementById('dashboard-content')?.focus();
-              else resetButton.current?.focus();
-            }}
             tone="danger"
             title="Reset shift counters?"
             description="This starts a new shift and clears the current production counters. Export the current shift audit first if you need a copy."
@@ -418,17 +433,40 @@ export const LiveOperations = memo(function LiveOperations({ statsStore, live, c
     unavailable: cameraRaw.unavailable || cameraRaw.stale,
   };
 
+  const cameraPanel = useRef<HTMLElement>(null);
+  const [expanded, setExpanded] = useState(false);
+  useEffect(() => {
+    const sync = () => setExpanded(document.fullscreenElement === cameraPanel.current);
+    document.addEventListener('fullscreenchange', sync);
+    return () => document.removeEventListener('fullscreenchange', sync);
+  }, []);
+
+  async function toggleFullscreen() {
+    try {
+      if (expanded) await document.exitFullscreen();
+      else await cameraPanel.current?.requestFullscreen();
+    } catch {
+      toast.error('Camera fullscreen is unavailable in this browser.');
+    }
+  }
+
   return (
-    <div className="space-y-4">
-      <div className="grid gap-4 lg:grid-cols-[minmax(0,3fr)_minmax(0,2fr)]">
-        <section aria-labelledby="live-camera" className="console-panel flex min-w-0 flex-col overflow-hidden">
-          <header className="flex flex-wrap items-center justify-between gap-2 px-4 py-3 sm:px-5">
-            <h2 id="live-camera" className="flex items-center gap-2 text-base font-bold">
-              <Camera aria-hidden="true" className="size-5 text-blue-700" />Conveyor camera
-            </h2>
-            <ConveyorBeltBadge statsStore={statsStore} live={live} cameraUnavailable={camera.unavailable} />
+    <>
+      <div className="live-grid">
+        <section ref={cameraPanel} aria-labelledby="live-camera" className="console-panel camera-panel">
+          <header className="panel-heading">
+            <h2 id="live-camera"><Video aria-hidden="true" />Conveyor camera</h2>
+            <div className="flex items-center gap-2">
+              <ConveyorBeltBadge statsStore={statsStore} live={live} cameraUnavailable={camera.unavailable} />
+              {document.fullscreenEnabled && (
+                <button type="button" className="camera-expand"
+                  aria-label={expanded ? 'Exit fullscreen' : 'View camera fullscreen'} onClick={toggleFullscreen}>
+                  {expanded ? <Minimize aria-hidden="true" size={17} /> : <Maximize aria-hidden="true" size={17} />}
+                </button>
+              )}
+            </div>
           </header>
-          <div className="relative aspect-video min-h-52 flex-1 bg-slate-950 lg:max-h-[60dvh]">
+          <div className="camera-image">
             <img {...camera.imageProps} alt="Live view of the conveyor inspection zone" className={`absolute inset-0 h-full w-full object-contain ${camera.unavailable ? 'invisible' : ''}`} />
             {camera.unavailable && (
               <div role="status" className="absolute inset-0 grid content-center justify-items-center gap-2 px-4 text-center text-white">
@@ -437,23 +475,21 @@ export const LiveOperations = memo(function LiveOperations({ statsStore, live, c
               </div>
             )}
           </div>
-          <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-3 sm:px-5">
-            <div className="flex flex-wrap items-center gap-3">
-              <PrecisionModeToggle statsStore={statsStore} onTogglePrecision={onTogglePrecision} />
-              <AutoLogStatusLabel statsStore={statsStore} live={live} />
-            </div>
-            <InspectCrateButton
-              statsStore={statsStore}
-              live={live}
-              cameraUnavailable={camera.unavailable}
-              onTriggerInspection={onTriggerInspection}
-            />
+          <div className="camera-controls">
+            <PrecisionModeToggle statsStore={statsStore} onTogglePrecision={onTogglePrecision} />
+            <AutoLogStatusLabel statsStore={statsStore} live={live} />
           </div>
         </section>
-        <LiveVerdictPanel statsStore={statsStore} live={live} cameraUnavailable={camera.unavailable} />
+        <LiveVerdictPanel statsStore={statsStore} live={live} cameraUnavailable={camera.unavailable} onTriggerInspection={onTriggerInspection} />
       </div>
-
-      <ShiftResetControls statsStore={statsStore} onResetShift={onResetShift} />
-    </div>
+      <section aria-labelledby="shift-summary">
+        <div className="summary-heading">
+          <h2 id="shift-summary">{live ? 'Shift summary' : 'Last reported shift summary'}</h2>
+          <ShiftWindow statsStore={statsStore} />
+          <ShiftResetControls statsStore={statsStore} onResetShift={onResetShift} />
+        </div>
+        <KpiStrip statsStore={statsStore} />
+      </section>
+    </>
   );
 });

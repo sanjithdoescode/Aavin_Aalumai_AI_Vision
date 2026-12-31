@@ -17,7 +17,7 @@ import { useSound } from "@/lib/sound";
 import { pressSound } from "@/lib/sounds/press";
 import { cn } from "@/lib/utils";
 
-export type ButtonVariant = "primary" | "secondary" | "ghost" | "outline";
+export type ButtonVariant = "primary" | "secondary" | "ghost" | "outline" | "danger";
 export type ButtonSize = "sm" | "md" | "lg" | "icon";
 
 export interface ButtonProps extends Omit<
@@ -28,7 +28,7 @@ export interface ButtonProps extends Omit<
   variant?: ButtonVariant;
   /** Height and padding; "icon" is a square icon-only button. Default: "md" */
   size?: ButtonSize;
-  /** Scale while pressed. Default 0.97: subtle, so the press reads as feedback, not a squash. */
+  /** Scale while pressed. Default 0.985: subtle, so the press reads as feedback, not a squash. */
   pressScale?: number;
   /** Spawn a Material-style ripple from the press point. Off by default. */
   ripple?: boolean;
@@ -45,7 +45,7 @@ export interface ButtonLinkProps extends Omit<
   variant?: ButtonVariant;
   /** Height and padding; "icon" is a square icon-only link. Default: "md" */
   size?: ButtonSize;
-  /** Scale while pressed. Default 0.97. */
+  /** Scale while pressed. Default 0.985. */
   pressScale?: number;
   children?: ReactNode;
 }
@@ -53,22 +53,22 @@ export interface ButtonLinkProps extends Omit<
 type Ripple = { id: number; x: number; y: number; size: number };
 
 const VARIANT_CLASS: Record<ButtonVariant, string> = {
-  primary: "bg-primary text-primary-foreground hover:bg-primary/90",
-  secondary: "border border-border bg-card text-foreground hover:border-border",
-  ghost: "text-muted-foreground hover:text-foreground hover:bg-muted/60",
-  outline:
-    "border border-border bg-transparent text-foreground hover:bg-muted/60",
+  primary: "control-primary",
+  secondary: "control-secondary",
+  ghost: "control-ghost",
+  outline: "control-outline",
+  danger: "control-danger",
 };
 
 const SIZE_CLASS: Record<ButtonSize, string> = {
-  sm: "h-8 px-3 text-xs gap-1.5 rounded-full",
-  md: "h-10 px-5 text-sm gap-2 rounded-full",
-  lg: "h-12 px-6 text-base gap-2 rounded-full",
-  icon: "h-8 w-8 rounded-full",
+  sm: "control-sm",
+  md: "control-md",
+  lg: "control-lg",
+  icon: "control-icon",
 };
 
 const PRESS_CLASS =
-  "transition-[color,background-color,border-color,transform] duration-150 ease-[cubic-bezier(0.16,1,0.3,1)] active:scale-[var(--btn-press-scale,0.97)] motion-reduce:transition-none motion-reduce:active:scale-100";
+  "transition-[color,background-color,border-color,transform] duration-150 ease-[cubic-bezier(0.16,1,0.3,1)] active:scale-[var(--btn-press-scale,0.985)] motion-reduce:transition-none motion-reduce:active:scale-100";
 
 function prefersReducedMotion(): boolean {
   if (typeof window === "undefined" || typeof window.matchMedia !== "function") {
@@ -82,7 +82,7 @@ export const Button = forwardRef<HTMLButtonElement, ButtonProps>(
     {
       variant = "primary",
       size = "md",
-      pressScale = 0.97,
+      pressScale = 0.985,
       ripple = false,
       sound = false,
       className,
@@ -145,7 +145,7 @@ export const Button = forwardRef<HTMLButtonElement, ButtonProps>(
     );
 
     const mergedStyle: CSSProperties =
-      pressScale !== 0.97
+      pressScale !== 0.985
         ? ({ ...style, "--btn-press-scale": String(pressScale) } as CSSProperties)
         : (style ?? {});
 
@@ -159,9 +159,9 @@ export const Button = forwardRef<HTMLButtonElement, ButtonProps>(
         onClick={handleClick}
         style={mergedStyle}
         className={cn(
-          "inline-flex items-center justify-center font-medium select-none",
+          "control select-none",
           PRESS_CLASS,
-          "disabled:pointer-events-none disabled:opacity-50",
+
           ripple && "relative overflow-hidden",
           VARIANT_CLASS[variant],
           SIZE_CLASS[size],
@@ -198,7 +198,7 @@ export const ButtonLink = forwardRef<HTMLAnchorElement, ButtonLinkProps>(
     {
       variant = "primary",
       size = "md",
-      pressScale = 0.97,
+      pressScale = 0.985,
       className,
       style,
       children,
@@ -207,7 +207,7 @@ export const ButtonLink = forwardRef<HTMLAnchorElement, ButtonLinkProps>(
     ref,
   ) {
     const mergedStyle: CSSProperties =
-      pressScale !== 0.97
+      pressScale !== 0.985
         ? ({ ...style, "--btn-press-scale": String(pressScale) } as CSSProperties)
         : (style ?? {});
 
@@ -216,7 +216,7 @@ export const ButtonLink = forwardRef<HTMLAnchorElement, ButtonLinkProps>(
         ref={ref}
         style={mergedStyle}
         className={cn(
-          "inline-flex items-center justify-center font-medium select-none",
+          "control select-none",
           PRESS_CLASS,
           VARIANT_CLASS[variant],
           SIZE_CLASS[size],

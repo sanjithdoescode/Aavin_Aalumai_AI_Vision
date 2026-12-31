@@ -1,6 +1,8 @@
+import '../styles/reports.css';
+import { EmptyState, Meter, VariantMark } from '@/components/ui/operations';
 import { memo, useMemo } from 'react';
-import { AlertTriangle, CheckCircle2, ShieldCheck } from 'lucide-react';
-import { AnimatedCounter } from '@/components/ui/animated-counter';
+import { AlertTriangle, Layers, ShieldCheck } from 'lucide-react';
+import { count, passRate } from '@/lib/format';
 import { selectQualityShift, useStatsSelector, type StatsStore } from '../hooks/useSSE';
 import { milkVariants } from '../lib/variants';
 import type { CrateRecord } from '../types';
@@ -56,67 +58,79 @@ export const QualityControl = memo(function QualityControl({ statsStore, crates,
   const { defectCount, sortedReasons, byVariant } = useMemo(() => summarizeCrates(crates), [crates]);
 
   return (
-    <div className="space-y-5">
-      <section aria-labelledby="quality-shift" className="console-panel p-4 sm:p-5">
-        <h2 id="quality-shift" className="flex items-center gap-2 text-lg font-bold">
-          <ShieldCheck aria-hidden="true" className="size-5 text-blue-700" />{live ? 'Shift compliance' : 'Last reported shift compliance'}
-        </h2>
-        <dl className="mt-4 grid grid-cols-3 gap-2 sm:gap-3">
-          {[
-            ['Pass rate', stats?.total_crates ? <AnimatedCounter value={stats.pass_rate_pct} decimals={1} grouping="indian" suffix="%" /> : '—'],
-            ['Passed', stats ? <AnimatedCounter value={stats.passed_crates} grouping="indian" /> : '—'],
-            ['Defects', stats ? <AnimatedCounter value={stats.defect_crates} grouping="indian" /> : '—'],
-          ].map(([label, value]) => (
-            <div key={String(label)} className="rounded-lg border border-slate-200 bg-slate-50 p-2.5 sm:p-3">
-              <dt className="text-sm font-semibold text-slate-700">{label}</dt>
-              <dd className="text-xl font-bold sm:text-2xl">{value}</dd>
-            </div>
-          ))}
-        </dl>
-      </section>
-      <section aria-labelledby="variant-compliance">
-        <h2 id="variant-compliance" className="mb-3 text-lg font-bold">12 L crate targets by variant</h2>
-        <div className="grid gap-3 md:grid-cols-2 xl:grid-cols-3">
-          {milkVariants.map((sku) => {
-            const pouches = stats ? stats.variant_counts[sku.id] ?? 0 : undefined;
-            const totalCrates = stats ? stats.crate_variant_counts[sku.id] ?? 0 : undefined;
-            const variantStats = byVariant[sku.id];
-            const recentCount = variantStats?.total ?? 0;
-            const passed = variantStats?.passed ?? 0;
-            const issues = variantStats?.issues ?? 0;
-            return (
-              <article key={sku.id} className={`rounded-xl border p-4 ${sku.color}`}>
-                <h3 className="text-base font-bold text-slate-900">{sku.name}</h3>
-                <p className={`mt-2 inline-flex rounded-md border px-2 py-1 text-sm font-semibold ${sku.tagColor}`}>{sku.targetPkts} pouches / 12 L</p>
-                <dl className="mt-3 grid grid-cols-3 gap-2 border-t border-slate-200 pt-3 text-sm text-slate-700">
-                  <div><dt>Crates</dt><dd className="font-bold">{totalCrates != null ? <AnimatedCounter value={totalCrates} grouping="indian" /> : '—'}</dd></div>
-                  <div><dt>Pouches</dt><dd className="font-bold">{pouches != null ? <AnimatedCounter value={pouches} grouping="indian" /> : '—'}</dd></div>
-                  <div><dt>Recent issues</dt><dd className="font-bold">{(recordsState === 'loaded' || recentCount) ? <AnimatedCounter value={issues} grouping="indian" /> : '—'}</dd></div>
-                </dl>
-                <p className="mt-3 flex items-center gap-2 border-t border-slate-200 pt-3 text-sm text-slate-700">
-                  <CheckCircle2 aria-hidden="true" className="size-4 shrink-0 text-emerald-800" />
-                  {recentCount ? (
-                    <>
-                      <AnimatedCounter value={passed} grouping="indian" /> of <AnimatedCounter value={recentCount} grouping="indian" /> recent inspections passed
-                    </>
-                  ) : recordsState === 'loaded' ? 'No recent inspections for this variant' : recordsMessage}
-                </p>
-              </article>
-            );
-          })}
+    <div className="report-grid">
+      <section aria-labelledby="quality-shift" className="console-panel">
+        <div className="panel-heading">
+          <h2 id="quality-shift"><ShieldCheck aria-hidden="true" />{live ? 'Shift compliance' : 'Last reported shift compliance'}</h2>
+        </div>
+        <div className="compliance">
+          <dl>
+            <div><dt>Pass rate</dt><dd className="metric-value">{passRate(stats)}</dd></div>
+            <div><dt>Passed</dt><dd className="metric-value">{count(stats?.passed_crates)}</dd></div>
+            <div><dt>Defects</dt><dd className="metric-value">{count(stats?.defect_crates)}</dd></div>
+          </dl>
+          <Meter tone="pass" percent={stats?.total_crates ? stats.pass_rate_pct : 0} />
+          <p>{stats ? count(stats.total_crates) + ' crates inspected this shift' : 'No shift data available'}</p>
         </div>
       </section>
-      <section aria-labelledby="quality-defects" className="console-panel p-4 sm:p-5">
-        <h2 id="quality-defects" className="flex items-center gap-2 text-lg font-bold">
-          <AlertTriangle aria-hidden="true" className="size-5 text-amber-800" />Warnings and defects in recent inspections
-        </h2>
+      <section aria-labelledby="quality-defects" className="console-panel">
+        <div className="panel-heading">
+          <h2 id="quality-defects"><AlertTriangle aria-hidden="true" />Recent warnings and defects</h2>
+          {recordsState === 'loaded' && <p>{count(defectCount)} of {count(crates.length)} inspections</p>}
+        </div>
         {defectCount ? (
-          <dl className="mt-2 divide-y divide-slate-200">
+          <dl className="reason-list">
             {sortedReasons.map(([reason, total]) => (
-              <div key={reason} className="flex justify-between gap-3 py-2 text-sm"><dt>{reason}</dt><dd className="font-bold"><AnimatedCounter value={total} grouping="indian" /></dd></div>
+              <div key={reason}>
+                <dt>{reason}</dt>
+                <dd><Meter tone="warn" percent={100 * total / crates.length} />{count(total)}</dd>
+              </div>
             ))}
           </dl>
-        ) : <p className="mt-2 text-sm text-slate-600">{recordsState === 'loaded' ? 'No warnings or defects in the recent records shown.' : recordsMessage}</p>}
+        ) : (
+          <EmptyState busy={recordsState === 'loading'} error={recordsState === 'unavailable'}>
+            {recordsState !== 'loaded' ? recordsMessage : crates.length ? 'No warnings or defects in recent inspections.' : 'No recent inspections.'}
+          </EmptyState>
+        )}
+      </section>
+      <section aria-labelledby="variant-compliance" className="console-panel col-span-full">
+        <div className="panel-heading">
+          <h2 id="variant-compliance"><Layers aria-hidden="true" />12 L crate targets by variant</h2>
+          <p>{recordsState === 'loaded' ? 'Recent results cover ' + count(crates.length) + ' inspections' : recordsMessage}</p>
+        </div>
+        <div className="variant-columns" aria-hidden="true">
+          <span>Milk variant</span><span>Shift crates</span><span>Shift pouches</span><span>Recent issues</span><span>Recent passes</span>
+        </div>
+        {milkVariants.map(sku => {
+          const { total = 0, passed = 0, issues = 0 } = byVariant[sku.id] ?? {};
+          return (
+            <article key={sku.id} className="variant-columns">
+              <div className="flex items-center gap-3">
+                <VariantMark sku={sku.id} />
+                <div>
+                  <h3>{sku.name}</h3>
+                  <p>{sku.targetPkts} pouches / 12 L</p>
+                </div>
+              </div>
+              <dl>
+                <div><dt>Shift crates</dt><dd>{stats ? count(stats.crate_variant_counts[sku.id] ?? 0) : '—'}</dd></div>
+                <div><dt>Shift pouches</dt><dd>{stats ? count(stats.variant_counts[sku.id] ?? 0) : '—'}</dd></div>
+                <div><dt>Recent issues</dt><dd className={issues ? 'with-issues' : ''}>{recordsState === 'loaded' || total ? count(issues) : '—'}</dd></div>
+                <div>
+                  <dt>Recent passes</dt>
+                  <dd>
+                    {total ? (
+                      <>
+                        <span>{count(passed)} / {count(total)}</span>
+                        <Meter tone="pass" percent={100 * passed / total} />
+                      </>
+                    ) : <p>{recordsState === 'loaded' ? 'No recent inspections' : '—'}</p>}
+                  </dd>
+                </div>
+              </dl>
+            </article>
+          );
+        })}
       </section>
     </div>
   );

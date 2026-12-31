@@ -31,15 +31,15 @@ describe('production dist bundle checks', () => {
     }
   });
 
-  it('defers domMax motion features into an async chunk not preloaded by dist/index.html', () => {
-    const indexHtmlPath = path.join(distDir, 'index.html');
-    expect(fs.existsSync(indexHtmlPath)).toBe(true);
-    const indexHtml = fs.readFileSync(indexHtmlPath, 'utf8');
-
-    const assets = fs.readdirSync(path.join(distDir, 'assets'));
-    const motionFeaturesChunk = assets.find((f) => /^motion-features-.*\.js$/.test(f));
-    expect(motionFeaturesChunk).toBeDefined();
-    expect(indexHtml).not.toContain(motionFeaturesChunk);
+  it('keeps the motion runtime out of all production chunks, including lazy overlays and audit filters', () => {
+    const assetsDir = path.join(distDir, 'assets');
+    const scripts = fs.readdirSync(assetsDir).filter((f) => f.endsWith('.js'));
+    expect(scripts.length).toBeGreaterThan(0);
+    for (const script of scripts) {
+      expect(script).not.toMatch(/^motion-features-/);
+      const content = fs.readFileSync(path.join(assetsDir, script), 'utf8');
+      expect(content).not.toMatch(/framer-motion|LazyMotion|AnimatePresence|whileTap|layoutDependency|useMotionValue/);
+    }
   });
 
   it('keeps initial JS in dist/index.html within the 400 KB budget and excludes deferred UI and motion runtimes', () => {

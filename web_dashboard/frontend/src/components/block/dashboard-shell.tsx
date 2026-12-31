@@ -26,8 +26,8 @@ import "./dashboard-shell.css";
 const DashboardShellTabs = lazy(() => import("./dashboard-shell-tabs").then((mod) => ({ default: mod.DashboardShellTabs })));
 
 const RESIZE_STEP = 10;
-/** The sidebar docks beside the content from this container width, in rem. Keep in sync with `@2xl/dashboard-shell`. */
-const DOCKED_SIDEBAR_REM = 42;
+/** The sidebar docks beside the content from this container width, in rem. Keep in sync with `@5xl/dashboard-shell`. */
+const DOCKED_SIDEBAR_REM = 64;
 
 function usePrefersReducedMotion(): boolean {
   const [reduced, setReduced] = useState(() => {
@@ -78,7 +78,7 @@ const BASE_VARIANT_MAP: Record<NonNullable<VariantProps<typeof dashboardButtonVa
   secondary: "secondary",
   muted: "secondary",
   ghost: "ghost",
-  danger: "primary",
+  danger: "danger",
 };
 
 export type DashboardButtonProps = Omit<ButtonProps, "variant" | "size"> & VariantProps<typeof dashboardButtonVariants>;
@@ -399,14 +399,14 @@ export function DashboardShell({
   const sidebarProps = { brand, navigation, secondaryNavigation, footer: sidebarFooter, activeItemId: activeItem, navigationLabel, renderNavigation };
 
   const renderHeader = (tabList?: ReactNode) => (
-    <header className="shrink-0">
+    <header className="site-header shrink-0">
       <div className="flex items-center justify-between gap-2 px-4 py-3.5">
         <div className="flex min-w-0 items-center gap-2">
           <DashboardButton
             ref={menuButtonRef}
             variant="secondary"
             size="icon"
-            className="@2xl/dashboard-shell:hidden"
+            className="@5xl/dashboard-shell:hidden"
             aria-label="Open navigation"
             aria-expanded={isDrawerOpen}
             aria-controls={isDrawerOpen ? drawerId : undefined}
@@ -462,7 +462,7 @@ export function DashboardShell({
         >
           <aside
             id={sidebarId}
-            className="relative hidden w-(--obsidian-dashboard-shell-sidebar-width) shrink-0 flex-col border-r border-(--obsidian-dashboard-shell-border) bg-(--obsidian-dashboard-shell-sidebar) @2xl/dashboard-shell:flex"
+            className="relative hidden w-(--obsidian-dashboard-shell-sidebar-width) shrink-0 flex-col border-r border-(--obsidian-dashboard-shell-border) bg-(--obsidian-dashboard-shell-sidebar) @5xl/dashboard-shell:flex"
           >
             <SidebarContent {...sidebarProps} onSelect={selectItem} />
             <div
@@ -489,7 +489,7 @@ export function DashboardShell({
             </div>
           </aside>
 
-          <section aria-labelledby={titleId} inert={isDrawerOpen} className="flex min-h-0 min-w-0 flex-1 flex-col">
+          <div inert={isDrawerOpen} className="flex min-h-0 min-w-0 flex-1 flex-col">
             {tabs?.length ? (
               <Suspense
                 fallback={
@@ -514,12 +514,12 @@ export function DashboardShell({
                 {body}
               </>
             )}
-          </section>
+          </div>
 
           {drawerRendered && (
             <div
               className={cn(
-                "absolute inset-0 z-30 transition-opacity duration-200 ease-[cubic-bezier(0.25,1,0.5,1)] motion-reduce:transition-none @2xl/dashboard-shell:hidden",
+                "absolute inset-0 z-30 transition-opacity duration-200 ease-[cubic-bezier(0.25,1,0.5,1)] motion-reduce:transition-none @5xl/dashboard-shell:hidden",
                 drawerVisible ? "opacity-100" : "pointer-events-none opacity-0",
               )}
             >
@@ -662,9 +662,9 @@ const SidebarContent = memo(function SidebarContent({
   closeButtonRef,
 }: SidebarContentProps) {
   return (
-    <div className="flex h-full min-h-0 flex-col">
-      <div className="flex shrink-0 items-center gap-2 border-b border-(--obsidian-dashboard-shell-border) bg-(--obsidian-dashboard-shell-panel) p-3">
-        {brand.logo && <span className="flex size-8 shrink-0 items-center justify-center overflow-hidden">{brand.logo}</span>}
+    <div className="site-sidebar flex h-full min-h-0 flex-col">
+      <div className="site-brand flex shrink-0 items-center gap-2 border-b border-(--obsidian-dashboard-shell-border) bg-(--obsidian-dashboard-shell-panel) p-3">
+        {brand.logo && <span className="flex shrink-0 items-center justify-center overflow-hidden">{brand.logo}</span>}
         <div className="flex min-w-0 flex-1 flex-col gap-1">
           <span className="block truncate text-sm font-medium leading-none tracking-[-0.01em]">{brand.name}</span>
           {brand.description && (

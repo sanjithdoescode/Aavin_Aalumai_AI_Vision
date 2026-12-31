@@ -1,0 +1,22 @@
+.toast-card {
+  --stripe: var(--action);
+  width: 100%;
+  display: flex;
+  gap: .7rem;
+  align-items: center;
+  padding: .75rem .6rem .75rem 1rem;
+  border: 1px solid var(--rule);
+  border-left: 4px solid var(--stripe);
+  border-radius: 10px;
+  background: white;
+  color: var(--foreground);
+  box-shadow: var(--floating-shadow);
+  font: 560 .85rem/1.5 "Inter Variable", system-ui, sans-serif;
+}
+.toast-card[data-type=error] { --stripe: var(--danger-ink); }
+.toast-card[data-type=success] { --stripe: var(--success-ink); }
+.toast-card[data-type=warning] { --stripe: var(--warning-ink); }
+.toast-card > svg { color: var(--stripe); flex: none; }
+.toast-card > div { flex: 1; overflow-wrap: anywhere; }
+.toast-card [data-slot=toast-description] { color: var(--ink-muted); font-weight: 450; margin-top: .2rem; }
+.toast-card .control-secondary { margin-top: .6rem; }

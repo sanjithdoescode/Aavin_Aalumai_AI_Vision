@@ -1,10 +1,12 @@
+import { showDialog } from '@/components/ui/dialog';
+import { OperatorForm } from '@/components/ui/OperatorForm';
+import { EmptyState } from '@/components/ui/operations';
 import { lazy, memo, Suspense, useCallback, useEffect, useMemo, useState, type FormEvent } from 'react';
-import { KeyRound, LogOut } from 'lucide-react';
-import { Navbar, navigateTo, useDashboardPath } from './components/Navbar';
-import { KpiStrip } from './components/KpiStrip';
+import { AlertTriangle, KeyRound, LockKeyhole } from 'lucide-react';
+import { Alerts, Navbar, useDashboardPath } from './components/Navbar';
+import { RecentInspections } from './components/RecentInspections';
 import { LiveOperations } from './views/LiveOperations';
 import { Button } from '@/components/motion/button/base';
-import type { NotificationStackItem } from '@/components/motion/notification-stack';
 import { LazyToaster, toast } from '@/lib/toast';
 import {
   deriveConnectionInfo,
@@ -15,40 +17,12 @@ import {
   type StatsStore,
 } from './hooks/useSSE';
 import { getAuthGeneration, getAuthStatus, loginOperator, logoutOperator, postJson, tryAutoLoginOperator } from './lib/api';
-import { alertKey } from './lib/format';
 import type { CrateRecord } from './types';
 
-const loadMotionProvider = () =>
-  import('@/components/motion/motion-provider').then(async (mod) => {
-    await mod.loadMotionFeatures();
-    return mod;
-  });
-
-const QualityControl = lazy(() =>
-  Promise.all([import('./views/QualityControl'), loadMotionProvider()]).then(
-    ([module, { withMotion }]) => ({ default: withMotion(module.QualityControl) }),
-  ),
-);
-const AuditLog = lazy(() =>
-  Promise.all([import('./views/AuditLog'), loadMotionProvider()]).then(
-    ([module, { withMotion }]) => ({ default: withMotion(module.AuditLog) }),
-  ),
-);
-const AnalyticsView = lazy(() =>
-  Promise.all([import('./views/AnalyticsView'), loadMotionProvider()]).then(
-    ([module, { withMotion }]) => ({ default: withMotion(module.AnalyticsView) }),
-  ),
-);
-const SettingsView = lazy(() =>
-  Promise.all([import('./views/SettingsView'), loadMotionProvider()]).then(
-    ([module, { withMotion }]) => ({ default: withMotion(module.SettingsView) }),
-  ),
-);
-const NotificationStack = lazy(() =>
-  Promise.all([import('@/components/motion/notification-stack'), loadMotionProvider()]).then(
-    ([module, { withMotion }]) => ({ default: withMotion(module.NotificationStack) }),
-  ),
-);
+const QualityControl = lazy(() => import('./views/QualityControl').then(mod => ({ default: mod.QualityControl })));
+const AuditLog = lazy(() => import('./views/AuditLog').then(mod => ({ default: mod.AuditLog })));
+const AnalyticsView = lazy(() => import('./views/AnalyticsView').then(mod => ({ default: mod.AnalyticsView })));
+const SettingsView = lazy(() => import('./views/SettingsView').then(mod => ({ default: mod.SettingsView })));
 
 async function mutate<T>(request: Promise<T>, pending: string, success: string | ((data: T) => string)) {
   const id = toast.loading(pending);
@@ -81,7 +55,8 @@ const HealthBanners = memo(function HealthBanners({
   return (
     <>
       {persistenceDegraded && (
-        <div role="alert" className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-rose-300 bg-rose-50 p-3 text-sm font-semibold text-rose-950">
+        <div role="alert" className="notice is-defect">
+          <AlertTriangle aria-hidden="true" size={21} />
           <span>
             Persistence degraded: automated crate logging is paused until storage/outbox health recovers
             {quarantinedOutboxCount > 0 ? ` · ${quarantinedOutboxCount} quarantined` : ''}
@@ -91,7 +66,8 @@ const HealthBanners = memo(function HealthBanners({
         </div>
       )}
       {pipelineError && (
-        <div role="alert" className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-rose-300 bg-rose-50 p-3 text-sm font-semibold text-rose-950">
+        <div role="alert" className="notice is-defect">
+          <AlertTriangle aria-hidden="true" size={21} />
           <span>Vision pipeline error: automated inspection is paused while recovery runs.</span>
         </div>
       )}
@@ -215,23 +191,14 @@ export function App() {
     [updateSettings],
   );
 
-  const handleViewAudit = useCallback(() => navigateTo('/audit'), []);
-
   const dataFailed = !authRequired && (
     (path === '/audit' && errors.crates)
     || (['/', '/quality', '/analytics', '/settings'].includes(path) && !live && errors.stats)
   );
 
-  const alertItems: NotificationStackItem[] = useMemo(() => alerts.map((alert) => ({
-    id: alertKey(alert),
-    title: alert.message,
-    description: alert.crate_id && alert.crate_id !== 'N/A' ? `Crate ${alert.crate_id}` : undefined,
-    trailing: alert.timestamp,
-  })), [alerts]);
-
   const authControls = useMemo(() => (authenticated ? (
     <Button variant="secondary" size="sm" onClick={() => void handleLogout()} aria-label="Lock operator session">
-      <LogOut aria-hidden="true" className="size-4" />
+      <LockKeyhole aria-hidden="true" className="size-4" />
       <span className="hidden sm:inline">Lock</span>
     </Button>
   ) : (
@@ -242,46 +209,25 @@ export function App() {
   )), [authenticated, handleLogout, openAuthModal]);
 
   return (
-    <Navbar path={path} live={live} degraded={!countingActive} connectionLabel={connectionLabel} authControls={authControls}>
+    <Navbar path={path} live={live} degraded={!countingActive} connectionLabel={connectionLabel} authControls={authControls}
+      alerts={(!authRequired || authenticated) && <Alerts alerts={alerts} unavailable={Boolean(errors.alerts)} />}>
       {showAuthModal && (
-        <div role="dialog" aria-modal="true" aria-labelledby="operator-auth-title" className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/50 p-4">
-          <form onSubmit={submitOperatorToken} className="w-full max-w-md space-y-4 rounded-xl border border-slate-200 bg-white p-6 shadow-xl">
-            <h2 id="operator-auth-title" className="text-lg font-bold text-slate-900">Operator Sign-In</h2>
-            <p className="text-sm text-slate-600">
-              Enter the operator token configured in <code className="rounded bg-slate-100 px-1 py-0.5 text-xs">AAVIN_API_TOKEN</code> or{' '}
-              <code className="rounded bg-slate-100 px-1 py-0.5 text-xs">.aavin_api_token</code> to unlock control actions.
-            </p>
-            <div>
-              <label htmlFor="operator-token-input" className="mb-1 block text-sm font-medium text-slate-700">Operator Token</label>
-              <input
-                id="operator-token-input"
-                type="password"
-                autoComplete="current-password"
-                value={tokenInput}
-                onChange={(e) => setTokenInput(e.target.value)}
-                className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm focus:border-blue-600 focus:outline-none"
-                placeholder="Paste operator token"
-              />
-            </div>
-            {authError && <p role="alert" className="text-sm text-red-700">{authError}</p>}
-            <div className="flex justify-end gap-2">
-              <Button type="button" variant="secondary" size="sm" onClick={() => setShowAuthModal(false)}>Cancel</Button>
-              <Button type="submit" size="sm" disabled={authPending || !tokenInput.trim()}>
-                {authPending ? 'Verifying…' : 'Unlock'}
-              </Button>
-            </div>
-          </form>
-        </div>
+        <dialog ref={showDialog} aria-labelledby="operator-auth-title" onCancel={() => setShowAuthModal(false)}
+          className="dialog-card m-auto">
+          <OperatorForm token={tokenInput} onToken={setTokenInput} error={authError} pending={authPending}
+            onSubmit={submitOperatorToken} onCancel={() => setShowAuthModal(false)} />
+        </dialog>
       )}
       {dataFailed && (
-        <div role="status" className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-300 bg-amber-50 p-3 text-sm text-amber-950">
+        <div role="status" className="notice is-warning">
+          <AlertTriangle aria-hidden="true" size={21} />
           <span>Some dashboard data could not be refreshed.</span>
           <Button variant="secondary" size="sm" onClick={retry}>Retry</Button>
         </div>
       )}
       {authRequired && !authenticated ? (
-        <section aria-labelledby="dashboard-locked-title" className="console-panel mx-auto my-8 max-w-lg space-y-4 p-6 text-center">
-          <div className="mx-auto grid size-12 place-items-center rounded-full bg-blue-50 text-blue-700">
+        <section aria-labelledby="dashboard-locked-title" className="dialog-card dialog-body mx-auto my-8">
+          <div className="dialog-icon grid place-items-center">
             <KeyRound aria-hidden="true" className="size-6" />
           </div>
           <h2 id="dashboard-locked-title" className="text-lg font-bold text-slate-900">Dashboard Locked</h2>
@@ -293,7 +239,7 @@ export function App() {
       ) : (
         <>
           <HealthBanners statsStore={statsStore} showTelemetry={showTelemetry} />
-          <Suspense fallback={<p role="status" className="rounded-xl border border-slate-200 bg-white p-5">Loading view…</p>}>
+          <Suspense fallback={<EmptyState busy>Loading view…</EmptyState>}>
             {path === '/' && <>
               <LiveOperations
                 statsStore={statsStore}
@@ -304,29 +250,13 @@ export function App() {
                 onResetShift={resetShift}
                 onTogglePrecision={handleTogglePrecision}
               />
-              <section aria-labelledby="shift-summary">
-                <h2 id="shift-summary" className="mb-3 text-lg font-bold">{live ? 'Shift summary' : 'Last reported shift summary'}</h2>
-                <KpiStrip statsStore={statsStore} />
-              </section>
+              <RecentInspections crates={crates} loaded={cratesLoaded} unavailable={Boolean(errors.crates)} />
             </>}
             {path === '/quality' && <QualityControl statsStore={statsStore} crates={crates} live={live} recordsState={errors.crates ? 'unavailable' : cratesLoaded ? 'loaded' : 'loading'} />}
             {path === '/audit' && <AuditLog crates={crates} loaded={cratesLoaded} unavailable={Boolean(errors.crates)} />}
             {path === '/analytics' && <AnalyticsView statsStore={statsStore} live={live} />}
             {path === '/settings' && <SettingsView statsStore={statsStore} live={live} onUpdateSettings={updateSettings} />}
           </Suspense>
-          <div className="fixed bottom-4 right-4 z-40 w-[min(22rem,calc(100vw-2rem))]">
-            <Suspense fallback={null}>
-              <NotificationStack
-                items={alertItems}
-                maxVisible={3}
-                collapsedLabel="Recent alerts"
-                expandedLabel="View audit log"
-                emptyLabel={errors.alerts ? 'Alerts unavailable' : 'All caught up'}
-                onViewAll={handleViewAudit}
-                className="shadow-lg"
-              />
-            </Suspense>
-          </div>
         </>
       )}
       <LazyToaster position="bottom-center" />
