@@ -14,7 +14,7 @@ RED='\033[0;31m'
 BOLD='\033[1m'
 NC='\033[0m'
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$SCRIPT_DIR"
 
 TOTAL_CHECKS=0
@@ -369,7 +369,7 @@ if [ $ERRORS -eq 0 ]; then
     echo -e "   ${CYAN}${BOLD}./launch_dashboard.sh${NC}"
     echo ""
     echo "To run the Live Camera Inspection Test:"
-    echo -e "   ${CYAN}${BOLD}./launch_webcam_test.sh${NC}"
+    echo -e "   ${CYAN}${BOLD}./scripts/launch_webcam_test.sh${NC}"
 else
     echo -e "${RED}${BOLD}   [ACTION REQUIRED] $ERRORS ISSUE(S) DETECTED THAT REQUIRE ATTENTION${NC}"
     echo "==============================================================================="

@@ -1,16 +1,19 @@
 # Aavin Vision AI maintenance reference
 
-## Current implementation
+> [!NOTE]
+> Historical record. For current operational instructions, use the [documentation index](../README.md).
 
-- [Server pipeline](rust_backend/crates/aavin-server/src/pipeline.rs) and [application state](rust_backend/crates/aavin-server/src/state.rs) own capture, sessions and production admission.
-- [Durable admission](rust_backend/crates/aavin-server/src/admission.rs) writes the raw exit to disk before marking the track. [Outbox recovery](rust_backend/crates/aavin-store/src/outbox.rs) handles pending records and unresolved evidence.
-- [Capacity rules](rust_backend/crates/aavin-core/src/lib.rs) have an immutable oracle in [golden_capacity_resolution_240_cases](rust_backend/crates/aavin-core/tests/golden_capacity.rs).
-- [Server regressions](rust_backend/crates/aavin-server/tests/audit_remediation.rs) include `c1_live_file_replay_reports_replay_status_and_blocks_writes`. [Staging tests](rust_backend/crates/aavin-server/tests/staging_and_lock_tests.rs) include `staged_before_writer`.
-- [Release criteria](RELEASE.md) identify hardware tests that require separate qualification.
+## Rust references at the time of archival
+
+- [Server pipeline](https://github.com/sanjithdoescode/Aavin_Aalumai_AI_Vision/blob/0a5dfa64a8df3b00d0e3dc322be1ecfdf4a9fea3/rust_backend/crates/aavin-server/src/pipeline.rs) and [application state](https://github.com/sanjithdoescode/Aavin_Aalumai_AI_Vision/blob/0a5dfa64a8df3b00d0e3dc322be1ecfdf4a9fea3/rust_backend/crates/aavin-server/src/state.rs) own capture, sessions and production admission.
+- [Durable admission](https://github.com/sanjithdoescode/Aavin_Aalumai_AI_Vision/blob/0a5dfa64a8df3b00d0e3dc322be1ecfdf4a9fea3/rust_backend/crates/aavin-server/src/admission.rs) writes the raw exit to disk before marking the track. [Outbox recovery](https://github.com/sanjithdoescode/Aavin_Aalumai_AI_Vision/blob/0a5dfa64a8df3b00d0e3dc322be1ecfdf4a9fea3/rust_backend/crates/aavin-store/src/outbox.rs) handles pending records and unresolved evidence.
+- [Capacity rules](https://github.com/sanjithdoescode/Aavin_Aalumai_AI_Vision/blob/0a5dfa64a8df3b00d0e3dc322be1ecfdf4a9fea3/rust_backend/crates/aavin-core/src/lib.rs) have an immutable oracle in [golden_capacity_resolution_240_cases](https://github.com/sanjithdoescode/Aavin_Aalumai_AI_Vision/blob/0a5dfa64a8df3b00d0e3dc322be1ecfdf4a9fea3/rust_backend/crates/aavin-core/tests/golden_capacity.rs).
+- [Server regressions](https://github.com/sanjithdoescode/Aavin_Aalumai_AI_Vision/blob/0a5dfa64a8df3b00d0e3dc322be1ecfdf4a9fea3/rust_backend/crates/aavin-server/tests/audit_remediation.rs) include `c1_live_file_replay_reports_replay_status_and_blocks_writes`. [Staging tests](https://github.com/sanjithdoescode/Aavin_Aalumai_AI_Vision/blob/0a5dfa64a8df3b00d0e3dc322be1ecfdf4a9fea3/rust_backend/crates/aavin-server/tests/staging_and_lock_tests.rs) include `staged_before_writer`.
+- [Release criteria](https://github.com/sanjithdoescode/Aavin_Aalumai_AI_Vision/blob/0a5dfa64a8df3b00d0e3dc322be1ecfdf4a9fea3/RELEASE.md) identify hardware tests that require separate qualification.
 
 ## Historical Python implementation
 
-The remainder describes a retired architecture. File names, commands, test names and claims of coverage below are archival and may no longer exist. Use the references above for the running service.
+The remainder describes a retired architecture. File names, commands, test names and claims of coverage below are archival and may no longer exist. Use the [engineering guide](../ENGINEERING_MAINTAINER_GUIDE.md) for the running service.
 
 ## 1. System Overview & Relevant Files
 

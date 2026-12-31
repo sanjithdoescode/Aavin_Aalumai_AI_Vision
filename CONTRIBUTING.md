@@ -9,6 +9,7 @@ reproducible builds are mandatory.
 1. Branch from `main` using a descriptive prefix (`fix/`, `feat/`, `chore/`, `perf/`, `docs/`).
 2. Keep changes focused and atomic. Do not stage runtime state (`*.db*`, `*.csv`, `recordings/`, `uploads/`, `web_dashboard/.aavin_data_dir.lock`) or untracked local handoff notes.
 3. Fill out `.github/PULL_REQUEST_TEMPLATE.md` when opening a PR.
+4. Update the relevant guide in the [documentation index](docs/README.md) when changing a documented workflow. Keep edition-specific evidence with the release or handover it describes.
 
 ## Local Verification (Software Gate)
 

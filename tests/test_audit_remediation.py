@@ -245,7 +245,7 @@ def test_l2_python_conveyor_tracker_bounds_observations_and_events_preserve_tota
 
 def test_h8_service_and_launcher_hardening_baseline():
     root = Path(__file__).resolve().parents[1]
-    service = (root / "aavin-vision.service").read_text(encoding="utf-8")
+    service = (root / "deploy" / "aavin-vision.service").read_text(encoding="utf-8")
     for directive in (
         "UMask=0007",
         "NoNewPrivileges=true",
@@ -256,7 +256,7 @@ def test_h8_service_and_launcher_hardening_baseline():
         "RestrictSUIDSGID=true",
     ):
         assert directive in service, f"Missing hardening directive {directive} in aavin-vision.service"
-    launcher = (root / "launch_dashboard.sh").read_text(encoding="utf-8")
+    launcher = (root / "scripts" / "launch_dashboard.sh").read_text(encoding="utf-8")
     assert "umask 0007" in launcher, "launch_dashboard.sh must enforce umask 0007 before spawning backend"
 
 

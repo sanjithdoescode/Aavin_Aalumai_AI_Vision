@@ -12,7 +12,7 @@ YELLOW='\033[1;33m'
 BOLD='\033[1m'
 NC='\033[0m'
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$SCRIPT_DIR"
 
 echo -e "${CYAN}${BOLD}"
@@ -24,7 +24,7 @@ echo -e "${NC}"
 VENV_DIR="$SCRIPT_DIR/.venv_desktop"
 PYTHON_BIN="$VENV_DIR/bin/python"
 if [[ ! -x "$PYTHON_BIN" ]]; then
-    echo "Install the preview environment with AAVIN_OPENCV_PROFILE=desktop ./install_dependencies.sh" >&2
+    echo "Install the preview environment with AAVIN_OPENCV_PROFILE=desktop ./scripts/install_dependencies.sh" >&2
     exit 1
 fi
 
