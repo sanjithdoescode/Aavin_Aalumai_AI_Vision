@@ -149,7 +149,7 @@ Aavin-RFDETR/
 ├── launch_dashboard.sh            # Primary Linux launcher (builds frontend dist + execs aavin-server)
 ├── install_dependencies.sh        # Automated Linux Python 3.11 + CUDA/CPU venv setup via uv
 ├── system_doctor.sh               # Interactive pre-flight diagnostics & auto-fix script
-├── launch_webcam_test.{sh,bat,ps1}# Desktop OpenCV quick-test launchers
+├── launch_webcam_test.sh          # Desktop OpenCV quick-test launcher
 ├── aavin-vision.service           # Production systemd unit (Unix socket mode)
 ├── .env.example                   # Template for /etc/aavin-vision/aavin-vision.env
 ├── CONTRIBUTING.md / SECURITY.md / RELEASE.md / SYSTEM_MITIGATIONS.md

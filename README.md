@@ -15,6 +15,8 @@
 
 Aavin Aalumai uses an overhead camera and RF-DETR Nano to count milk pouches as each crate passes the inspection zone. It checks each crate against a **12 L target** and flags shortages, overfills and mixed varieties. Operators can review the photos behind a verdict and export the shift audit as CSV.
 
+Linux is the supported platform for running and developing Aavin Aalumai.
+
 ![A 12 L crate holds 60 × 200 mL, 24 × 500 mL or 12 × 1000 mL pouches. The grids illustrate counts, not packing layouts.](docs/images/crate-capacity.svg)
 
 | Start here | What you can do |
@@ -26,7 +28,7 @@ Aavin Aalumai uses an overhead camera and RF-DETR Nano to count milk pouches as 
 
 ## Inspect a sample image
 
-Clone the repository and run the examples from its root. The sample photo is included. You only need the dataset for training or evaluation. Windows users can follow the PowerShell steps below.
+Clone the repository and run the examples from its root. The sample photo is included. You only need the dataset for training or evaluation.
 
 ```bash
 git clone https://github.com/sanjithdoescode/Aavin_Aalumai_AI_Vision.git
@@ -60,23 +62,7 @@ The centre crate should pass with **12 of 12 pouches**. Check the result in thre
 The [minimal ONNX example](AAVIN_TRAINED_MODEL_CORE/minimal_inference_example/run_inference_standalone.py) counts detections across the entire photo, including neighbouring crates. Use the inspector above to check the centre crate.
 
 <details>
-<summary><strong>Windows and desktop webcam inspection</strong></summary>
-
-On Windows, use PowerShell with Python 3.11 from the repository root. The webcam launcher looks for the local `.venv` interpreter.
-
-```powershell
-py -3.11 -m venv .venv
-$python = ".\.venv\Scripts\python.exe"
-& $python -m pip install huggingface_hub onnxruntime opencv-python numpy pillow
-.\.venv\Scripts\hf.exe download sanjithkarthik/aavin-detr-nano-544 `
-  model/rfdetr-nano-544.onnx --revision 099893daf9f8f7dbea83bcb74d3c26fe72e6a544 `
-  --local-dir AAVIN_TRAINED_MODEL_CORE
-& $python scripts/aavin_inspector.py `
-  --model AAVIN_TRAINED_MODEL_CORE/model/rfdetr-nano-544.onnx `
-  --source AAVIN_TRAINED_MODEL_CORE/minimal_inference_example/sample_crate.jpg
-```
-
-For a webcam, run `.\launch_webcam_test.bat` and select **2** for ONNX.
+<summary><strong>Desktop webcam inspection</strong></summary>
 
 On Linux with a display, install the desktop OpenCV profile and choose **2** for ONNX, then **0** for the first webcam or **s** for the sample.
 

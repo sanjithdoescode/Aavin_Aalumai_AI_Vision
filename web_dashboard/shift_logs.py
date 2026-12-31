@@ -188,12 +188,11 @@ def _quarantine_corrupt_csv(csv_path: Path) -> Optional[Path]:
     shutil.copy2(csv_path, backup)
     with backup.open("rb") as stream:
         os.fsync(stream.fileno())
-    if os.name == "posix":
-        fd = os.open(backup.parent, os.O_RDONLY)
-        try:
-            os.fsync(fd)
-        finally:
-            os.close(fd)
+    fd = os.open(backup.parent, os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
     return backup
 
 

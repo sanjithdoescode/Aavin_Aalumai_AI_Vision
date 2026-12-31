@@ -241,9 +241,7 @@ Shows live technical health for support staff: active camera source (with passwo
 
 ## 12. Desktop Quick-Test Tool (Webcam / CCTV Window)
 
-For quick camera alignment or testing outside the web browser, run the lightweight desktop inspection window:
-- **Linux:** `./launch_webcam_test.sh`
-- **Windows:** `launch_webcam_test.bat`
+For quick camera alignment or testing outside the web browser, run `./launch_webcam_test.sh` on a Linux desktop.
 
 **Keyboard Controls inside the Camera Window:**
 

@@ -89,8 +89,6 @@ def sha256_file(path: Path) -> str:
 
 
 def _fsync_dir(directory: Path) -> None:
-    if os.name != "posix":
-        return
     fd = os.open(str(directory), os.O_RDONLY)
     try:
         os.fsync(fd)

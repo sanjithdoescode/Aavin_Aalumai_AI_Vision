@@ -568,7 +568,7 @@ def build() -> None:
         '<tr><td><code>web_dashboard/db.py</code> &amp; <code>shift_logs.py</code></td><td><b>Active Utilities</b></td>'
         '<td>Maintained for Python regression tests, parity checks, and offline log/backup tooling.</td></tr>'
         '<tr><td><code>scripts/aavin_inspector.py</code></td><td><b>Active Standalone</b></td>'
-        '<td>Used by <code>launch_webcam_test.{sh,bat,ps1}</code> for desktop OpenCV/ONNX/PyTorch checks.</td></tr>'
+        '<td>Used by <code>launch_webcam_test.sh</code> for desktop OpenCV/ONNX/PyTorch checks.</td></tr>'
         '<tr><td><code>web_dashboard/app.py</code>, <code>Aavin_Vision_Portable/</code></td><td><b>Retired / Removed</b></td>'
         '<td>Deleted in commit <code>82c4182</code>. Only historical docs like <code>SYSTEM_MITIGATIONS.md</code> still mention <code>app.py</code>.</td></tr>'
         '</tbody></table>'

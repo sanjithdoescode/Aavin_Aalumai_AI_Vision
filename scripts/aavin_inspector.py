@@ -1,6 +1,6 @@
 """Aavin Milk Packet Crate Inspector & Counter (Standalone Edge Deployment).
 
-Runs on any standard PC (Windows / Linux) using CPU or GPU via ONNX Runtime.
+Runs on Linux using CPU or GPU via ONNX Runtime.
 Requires ZERO PyTorch and ZERO CUDA dependencies on the target PC.
 
 Dependencies:
@@ -454,12 +454,7 @@ def open_camera(source: str | int):
         return GstRTSPReader(rtsp_url)
 
     if isinstance(source, int) or (isinstance(source, str) and source.isdigit()):
-        cam_id = int(source)
-        if sys.platform == "win32":
-            cap = cv2.VideoCapture(cam_id, cv2.CAP_DSHOW)
-            if cap.isOpened():
-                return cap
-        return cv2.VideoCapture(cam_id)
+        return cv2.VideoCapture(int(source))
     return cv2.VideoCapture(str(source))
 
 
@@ -482,7 +477,7 @@ def _verified_total(counts):
 
 
 def preview_available() -> bool:
-    if sys.platform.startswith("linux") and not (os.getenv("DISPLAY") or os.getenv("WAYLAND_DISPLAY")):
+    if not (os.getenv("DISPLAY") or os.getenv("WAYLAND_DISPLAY")):
         return False
     for line in cv2.getBuildInformation().splitlines():
         if line.strip().startswith("GUI:"):
