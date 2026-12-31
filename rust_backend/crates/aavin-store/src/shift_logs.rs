@@ -444,61 +444,99 @@ pub fn append_crate_to_shift_log(
     dt: NaiveDateTime,
     rec: &CrateRecord,
 ) -> Result<PathBuf> {
-    let info = classify_shift(dt);
-    let csv_path = logs_dir.join(shift_rel_dir(&info)).join("audit_log.csv");
-    let new_row = vec![
-        dt.format("%Y-%m-%d %H:%M:%S").to_string(),
-        rec.crate_id.clone(),
-        info.label,
-        rec.verdict.clone(),
-        rec.total_packets.to_string(),
-        rec.total_liters.to_string(),
-        rec.total_value_rs.to_string(),
-        serde_json::to_string(&rec.breakdown)?,
-    ];
+    let path = shift_csv_path(logs_dir, dt);
+    append_shift_rows(&path, &[(dt, rec)])?;
+    Ok(path)
+}
+
+fn shift_csv_path(logs_dir: &Path, dt: NaiveDateTime) -> PathBuf {
+    logs_dir
+        .join(shift_rel_dir(&classify_shift(dt)))
+        .join("audit_log.csv")
+}
+
+/// Preserve arrival order within each shift, including batches crossing midnight.
+pub fn append_crates_to_shift_logs<'a>(
+    logs_dir: &Path,
+    records: impl IntoIterator<Item = (NaiveDateTime, &'a CrateRecord)>,
+) -> Result<()> {
+    let mut groups = BTreeMap::new();
+    for (dt, rec) in records {
+        groups
+            .entry(shift_csv_path(logs_dir, dt))
+            .or_insert_with(Vec::new)
+            .push((dt, rec));
+    }
+    for (path, rows) in groups {
+        append_shift_rows(&path, &rows)?;
+    }
+    Ok(())
+}
+
+fn append_shift_rows(csv_path: &Path, records: &[(NaiveDateTime, &CrateRecord)]) -> Result<()> {
+    let mut new_rows = Vec::with_capacity(records.len());
+    for (dt, rec) in records {
+        new_rows.push(vec![
+            dt.format("%Y-%m-%d %H:%M:%S").to_string(),
+            rec.crate_id.clone(),
+            classify_shift(*dt).label,
+            rec.verdict.clone(),
+            rec.total_packets.to_string(),
+            rec.total_liters.to_string(),
+            rec.total_value_rs.to_string(),
+            serde_json::to_string(&rec.breakdown)?,
+        ]);
+    }
     let _guard = LOG_WRITE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    // Write metadata first. An interrupted append cannot expose a phantom
-    // inspection, because only CSV records are enumerated by readers.
-    count_index(&csv_path)?.execute(
-        SAVE_COUNTS,
-        rusqlite::params![
-            new_row[0],
-            rec.crate_id,
-            rec.total_packets,
-            rec.verdict,
-            rec.raw_optical_packets,
-            rec.is_compensated,
-            rec.db_row_id
-        ],
-    )?;
-    if csv_path.try_exists()? && fs::metadata(&csv_path)?.len() > 0 {
+    // Only CSV rows are enumerated. Commit their metadata together before
+    // exposing any rows, so interrupted writes cannot create phantom counts.
+    let mut index = count_index(csv_path)?;
+    let tx = index.transaction()?;
+    {
+        let mut save = tx.prepare(SAVE_COUNTS)?;
+        for ((_, rec), row) in records.iter().zip(&new_rows) {
+            save.execute(rusqlite::params![
+                row[0],
+                rec.crate_id,
+                rec.total_packets,
+                rec.verdict,
+                rec.raw_optical_packets,
+                rec.is_compensated,
+                rec.db_row_id
+            ])?;
+        }
+    }
+    tx.commit()?;
+    if csv_path.try_exists()? && fs::metadata(csv_path)?.len() > 0 {
         let known = LAST_APPEND.lock().unwrap_or_else(|e| e.into_inner()).take();
-        let meta = fs::metadata(&csv_path)?;
+        let meta = fs::metadata(csv_path)?;
         if !known.is_some_and(|(path, old)| path == csv_path && Some(old) == csv_file_meta(&meta))
-            && !visit_csv(&csv_path, |_| Ok(()))?
+            && !visit_csv(csv_path, |_| Ok(()))?
         {
-            quarantine_corrupt_csv(&csv_path)?;
+            quarantine_corrupt_csv(csv_path)?;
             let mut rows = Vec::new();
-            visit_csv(&csv_path, |row| {
+            visit_csv(csv_path, |row| {
                 rows.push(Ok(row));
                 Ok(())
             })?;
-            rows.push(Ok(new_row));
-            atomic_write_csv(&csv_path, rows)?;
-            return Ok(csv_path);
+            rows.extend(new_rows.into_iter().map(Ok));
+            atomic_write_csv(csv_path, rows)?;
+            return Ok(());
         }
-        let file = OpenOptions::new().append(true).open(&csv_path)?;
+        let file = OpenOptions::new().append(true).open(csv_path)?;
         let mut wtr = csv::Writer::from_writer(file);
-        wtr.write_record(&new_row)?;
+        for row in new_rows {
+            wtr.write_record(row)?;
+        }
         let mut inner = wtr.into_inner()?;
         std::io::Write::flush(&mut inner)?;
         inner.sync_data()?;
-        checkpoint(&csv_path);
-        invalidate_csv_summary_cache(&csv_path);
-        return Ok(csv_path);
+        checkpoint(csv_path);
+        invalidate_csv_summary_cache(csv_path);
+        return Ok(());
     }
-    atomic_write_csv(&csv_path, [Ok(new_row)])?;
-    Ok(csv_path)
+    atomic_write_csv(csv_path, new_rows.into_iter().map(Ok))?;
+    Ok(())
 }
 
 fn csv_numbers(packets: &str, liters: &str, value: &str) -> Option<(i64, f64, f64)> {
