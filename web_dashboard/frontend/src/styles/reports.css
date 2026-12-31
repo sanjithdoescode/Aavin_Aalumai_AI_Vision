@@ -40,9 +40,9 @@ article.variant-columns { border-top: 1px solid var(--rule); padding-block: 1.15
 .throughput svg { color: var(--action); flex: none; }
 .throughput dd { font-weight: 620; margin: 0; }
 .variant-mix { display: grid; align-items: center; gap: 1.5rem; padding: 1.5rem; }
-.mix-chart { position: relative; width: min(12.5rem,100%); margin: auto; }
-.mix-chart div { position: absolute; inset: 0; display: grid; place-content: center; text-align: center; }
-.mix-chart strong { letter-spacing: -.045em; font-size: 1.45rem; }
+.mix-chart { container-type: inline-size; position: relative; width: min(12.5rem,100%); margin: auto; }
+.mix-chart div { line-height: 1.5; position: absolute; inset: 0; display: grid; place-content: center; text-align: center; }
+.mix-chart strong { letter-spacing: -.045em; font-size: clamp(.85rem, 11cqw, 1.5rem); }
 .variant-mix dl div { display: grid; align-items: center; gap: .18rem .75rem; grid-template-columns: 1fr auto; padding-block: .82rem; }
 .variant-mix dt { display: flex; align-items: center; gap: .6rem; color: var(--foreground); font-weight: 590; }
 .variant-mix dt span { width: .7rem; height: .7rem; border-radius: .18rem; flex: none; }
@@ -55,6 +55,13 @@ article.variant-columns { border-top: 1px solid var(--rule); padding-block: 1.15
 @container (width >= 58rem) or (40rem <= width < 49rem) {
   .variant-mix { grid-template-columns: 2fr 3fr; }
 }
+@container (37rem <= width < 49rem) {
+  .throughput { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); padding: 1rem 0; }
+  .throughput div { display: grid; padding: 0 1.25rem; align-content: space-between; }
+  .throughput div + div { border-top: 0; border-left: 1px solid var(--rule); }
+  .throughput div:last-child { padding-block: 0; }
+  .throughput div:last-child dd { font-size: 1.25rem; }
+}
 @container (width < 49rem) {
   .variant-columns[aria-hidden] { display: none; }
   article.variant-columns { grid-template-columns: 1fr; gap: .75rem; padding: 1rem; }
@@ -62,4 +69,36 @@ article.variant-columns { border-top: 1px solid var(--rule); padding-block: 1.15
   .variant-columns dt { position: static; clip-path: none; width: auto; height: auto; font-size: .73rem; font-weight: 460; }
   .variant-columns dl div:last-child { grid-column: 1/-1; padding-left: 0; }
   .variant-columns dd { margin-top: .25rem; }
+}
+
+.mix-switch { display: flex; padding: .1875rem; gap: .125rem; border-radius: var(--control-radius); background: var(--canvas); }
+.mix-switch label {
+  position: relative;
+  padding: .375rem .75rem;
+  border: 1px solid transparent;
+  border-radius: .3125rem;
+  font-size: .78rem;
+  font-weight: 600;
+  cursor: pointer;
+}
+.mix-switch label:hover { color: var(--action); }
+.mix-switch label:has(:checked) {
+  color: var(--action);
+  background: white;
+  border-color: var(--rule);
+  box-shadow: var(--panel-shadow);
+}
+.mix-switch label:has(:focus-visible) { outline: 2px solid var(--action); outline-offset: 1px; }
+.compliance dl .metric-value { font-size: clamp(1.125rem, 3cqw, 2rem); }
+.compliance dl div { min-width: 0; }
+.variant-mix dl { min-width: 0; overflow-wrap: anywhere; }
+@container (width < 26rem) {
+  .compliance, .reason-list, .variant-mix { padding: 1rem; }
+  .throughput { padding-inline: 1rem; }
+  .throughput div { padding-block: 1rem; }
+  .mix-switch { width: 100%; }
+  .mix-switch label { flex: 1; text-align: center; padding-block: .5rem; }
+}
+@media (forced-colors: active) {
+  .mix-switch label:has(:checked) { border-color: Highlight; }
 }

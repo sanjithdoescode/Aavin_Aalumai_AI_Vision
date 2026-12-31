@@ -48,6 +48,8 @@ function Snapshot({ src, detail = false }: { src?: string; detail?: boolean }) {
     <img
       src={src}
       alt={detail ? 'Inspection snapshot of the milk crate' : ''}
+      width={detail ? undefined : 64}
+      height={detail ? undefined : 40}
       loading={detail ? 'eager' : 'lazy'}
       decoding="async"
       onError={() => setFailed(true)}
@@ -647,9 +649,9 @@ export function AuditLog({ crates, unavailable, loaded }: { crates: CrateRecord[
                     <th scope="row">{crate.crate_id}</th>
                     <td>{crate.timestamp}</td>
                     <td>{crate.dominant_name}</td>
-                    <td>{count(crate.total_packets)} / {count(crate.expected_packets)}</td>
-                    <td>{volume(crate.total_liters)} L</td>
-                    <td>{currency(crate.total_value_rs)}</td>
+                    <td><span className="audit-mobile-label" aria-hidden="true">Pouches</span>{count(crate.total_packets)} / {count(crate.expected_packets)}</td>
+                    <td><span className="audit-mobile-label" aria-hidden="true">Volume</span>{volume(crate.total_liters)} L</td>
+                    <td><span className="audit-mobile-label" aria-hidden="true">Value</span>{currency(crate.total_value_rs)}</td>
                     <td><Verdict crate={crate} /></td>
                   </tr>
                 ))}

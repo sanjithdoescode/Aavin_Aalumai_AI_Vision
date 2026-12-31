@@ -33,7 +33,11 @@ export function useDashboardPath() {
     window.addEventListener('popstate', syncPath);
     return () => window.removeEventListener('popstate', syncPath);
   }, []);
-  return routes.some((item) => item.id === path) ? path : '/';
+  const current = routes.find(item => item.id === path) ?? routes[0];
+  useEffect(() => {
+    document.title = `${current.label} | ${brand.name} · ${brand.description}`;
+  }, [current]);
+  return current.id;
 }
 
 export function navigateTo(href: string) {

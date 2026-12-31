@@ -69,7 +69,10 @@
 .snapshot-details dt { color: var(--ink-muted); font-size: .77rem; }
 .snapshot-details dd { font-weight: 610; font-size: .9rem; margin-top: .25rem; overflow-wrap: anywhere; }
 @media (width < 40rem) { .snapshot-details { grid-template-columns: 1fr 1fr; } }
+.audit-mobile-label { display: none; }
 @container (width < 55rem) {
+  .audit-mobile-label { display: block; color: var(--ink-muted); font-weight: 490; font-size: .73rem; }
+  .audit-table td:is(:nth-child(5), :nth-child(6), :nth-child(7)) { font-weight: 600; }
   .audit-table thead { position: absolute; clip-path: inset(50%); width: 1px; height: 1px; overflow: hidden; }
   .audit-table, .audit-table tbody { display: block; }
   .audit-table tr {
@@ -89,7 +92,8 @@
   #archive-browser, .audit-toolbar, .audit-pagination { padding: .85rem; }
   .audit-toolbar label { max-width: none; flex-basis: 100%; }
   .audit-toolbar .control { flex: 1 0 auto; }
-  .audit-table tr { grid-template-columns: auto 1fr 1fr; }
+  .audit-table tr { grid-template-columns: repeat(3, minmax(0, 1fr)); gap: .625rem .5rem; }
+  .audit-table tr td:is(:nth-child(5), :nth-child(6), :nth-child(7)) { white-space: normal; }
   .audit-table th { grid-column: 2/4; }
   .audit-table td:nth-child(8) { grid-area: 5/1/6/4; justify-self: start; }
   .audit-table tr td:nth-child(7) { text-align: right; }

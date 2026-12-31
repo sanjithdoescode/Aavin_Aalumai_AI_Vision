@@ -1,6 +1,7 @@
 // @vitest-environment node
 import fs from 'node:fs';
 import path from 'node:path';
+import { gzipSync } from 'node:zlib';
 import { describe, it, expect } from 'vitest';
 
 const INITIAL_JS_BUDGET_BYTES = 400_000;
@@ -15,6 +16,25 @@ function extractInitialJsRefs(html) {
 
 describe('production dist bundle checks', () => {
   const distDir = path.resolve(import.meta.dirname, '../../dist');
+
+  it.each([
+    ['index', 100_000, 16_000],
+    ['monitor', 85_000, 11_000],
+  ])('keeps the %s cold load within compressed budgets and preloads its local font', (entry, jsLimit, cssLimit) => {
+    const html = fs.readFileSync(path.join(distDir, entry + '.html'), 'utf8');
+    const cssRefs = [...html.matchAll(/<link[^>]+rel="stylesheet"[^>]+href="(\/assets\/[^"]+\.css)"/g)].map(m => m[1]);
+    const read = ref => fs.readFileSync(path.join(distDir, ref.slice(1)));
+    const bytes = refs => refs.reduce((sum, ref) => sum + gzipSync(read(ref)).length, 0);
+    const jsRefs = extractInitialJsRefs(html);
+    expect(jsRefs.length).toBeGreaterThan(0);
+    expect(cssRefs.length).toBeGreaterThan(0);
+    expect(bytes(jsRefs)).toBeLessThanOrEqual(jsLimit);
+    expect(bytes(cssRefs)).toBeLessThanOrEqual(cssLimit);
+
+    const font = html.match(/<link[^>]+rel="preload"[^>]+as="font"[^>]+crossorigin[^>]+href="(\/assets\/[^"]+\.woff2)"/)?.[1];
+    expect(font).toBeDefined();
+    expect(cssRefs.some(ref => read(ref).toString().includes(font))).toBe(true);
+  });
 
   it('excludes motion from dist/monitor.html and its preloaded JS chunks', () => {
     const monitorHtmlPath = path.join(distDir, 'monitor.html');

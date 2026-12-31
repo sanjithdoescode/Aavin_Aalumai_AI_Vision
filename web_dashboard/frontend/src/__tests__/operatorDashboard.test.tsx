@@ -1,5 +1,5 @@
 import { afterEach, expect, it } from 'vitest';
-import { cleanup, render, screen, within } from '@testing-library/react';
+import { cleanup, fireEvent, render, screen, within } from '@testing-library/react';
 import { PouchGauge } from '../components/PouchGauge';
 import { RecentInspections } from '../components/RecentInspections';
 import { deriveConnectionInfo, selectConnectionSlice } from '../hooks/useSSE';
@@ -30,6 +30,29 @@ it('keeps the latest five recorded inspections separate from the live verdict an
   rerender(<RecentInspections crates={crates} loaded unavailable />);
   expect(screen.queryByRole('table')).toBeNull();
   expect(screen.getByRole('status').textContent).toBe('Recent inspections unavailable.');
+});
+
+it('finds warnings and defects beyond the five visible rows and resets after history clears', () => {
+  const rows: CrateRecord[] = Array.from({ length: 8 }, (_, i) => ({
+    crate_id: `C-${i}`, timestamp: '10:00:00', dominant_id: 'gold_500', dominant_name: 'Aavin Gold 500ml',
+    verified_packets: 24, expected_packets: 24, total_packets: 24, raw_optical_packets: 24,
+    total_liters: 12, total_value_rs: 528, verdict: 'PASSED', verdict_level: 'pass',
+    breakdown: { gold_500: 24 }, snapshot_url: '',
+  }));
+  const flagged = [...rows];
+  flagged[1] = { ...rows[1], verdict: 'MIXED', verdict_level: 'warn' };
+  flagged[7] = { ...rows[7], verdict: 'UNDERFILLED', verdict_level: 'defect' };
+  const history = (crates: CrateRecord[]) => <RecentInspections crates={crates} loaded unavailable={false} />;
+  const { rerender } = render(history(flagged));
+  fireEvent.click(screen.getByRole('button', { name: 'Issues only', pressed: false }));
+  expect(screen.getAllByRole('rowheader').map(row => row.textContent)).toEqual(['C-1', 'C-7']);
+  expect(screen.getByText('2 issues in the last 8 crates')).toBeTruthy();
+  rerender(history(rows));
+  expect(screen.getByRole('status').textContent).toContain('No warnings or defects');
+  rerender(history([]));
+  rerender(history(rows));
+  expect(screen.getByRole('button', { name: 'Issues only', pressed: false })).toBeTruthy();
+  expect(screen.getAllByRole('rowheader')).toHaveLength(5);
 });
 
 it('keeps the status indicator consistent when a live stream reports degraded health', () => {

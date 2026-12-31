@@ -11,6 +11,12 @@
 @custom-variant dark (&:is(.dark *));
 @source "../../index.html";
 @source "../../monitor.html";
+/* Unused component examples and test fixtures should not contribute utilities to either entry. */
+@source not "../__tests__";
+@source not "../components/ui/{folder-component,rail-toc,notification-bell}.tsx";
+@source not "../components/block/discover-button.tsx";
+@source not "../components/motion/{menu,dropdown-menu}";
+@source not "../components/motion/{action-swap,dropdown-menu,notification-stack,motion-provider}.tsx";
 
 /* Custom scrollbars for clean light enterprise UI */
 ::-webkit-scrollbar {
@@ -86,6 +92,7 @@
   --canvas: #f1f4f8;
   --wash: #f7f9fc;
   --action: #155ad2;
+  --action-soft: #eaf2ff;
   --navy: #102239;
   --success-ink: #006a52;
   --success-fill: #009975;
@@ -326,6 +333,15 @@ select.console-input {
   font-size: .86rem;
   font-weight: 500;
 }
+.loading-lines {
+  width: 3rem;
+  height: .375rem;
+  background: var(--rule);
+  border-radius: 3px;
+  box-shadow: 0 -.6rem var(--rule), 0 .6rem var(--rule);
+  animation: loading-lines 1.4s ease-in-out infinite alternate;
+}
+@keyframes loading-lines { to { opacity: .4; } }
 .empty-state.failed { color: var(--warning-ink); }
 .empty-state svg { flex: none; }
 .notice {

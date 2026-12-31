@@ -13,6 +13,7 @@ import {
 } from '../hooks/useSSE';
 import { toast } from '@/lib/toast';
 import { KpiStrip } from '@/components/KpiStrip';
+import emptyCrate from '@/assets/empty-crate.svg';
 import { PouchGauge } from '@/components/PouchGauge';
 import { Meter, VariantMark } from '@/components/ui/operations';
 import { milkVariantName } from '../lib/variants';
@@ -232,6 +233,54 @@ const InspectCrateButton = memo(function InspectCrateButton({
   );
 });
 
+function InspectionReadings({ data }: { data: ReturnType<typeof selectLiveVerdict> }) {
+  const actual = data.verified_packets ?? data.total_packets;
+  const breakdown = Object.entries(data.breakdown ?? {});
+
+  const showDominant = data.dominant_name &&
+    (breakdown.length !== 1 || milkVariantName(breakdown[0][0]) !== data.dominant_name);
+
+  return (
+    <>
+      <div className="inspection-readings">
+        <PouchGauge actual={actual} expected={data.expected_packets} />
+        <dl>
+          <dt>Crate volume</dt>
+          <dd className="volume-reading">
+            {data.total_liters != null ? <AnimatedCounter value={data.total_liters} decimals={1} grouping="indian" /> : '—'} <span>L</span>
+          </dd>
+          <dd className="volume-target">
+            <Meter percent={(data.total_liters ?? 0) / 12 * 100} />
+            12.0 L target
+          </dd>
+          {data.raw_optical_packets !== data.verified_packets && (
+            <dd className="mt-1 font-semibold">Optical pouches: {data.raw_optical_packets ?? 'Unavailable'}</dd>
+          )}
+        </dl>
+      </div>
+      <div className="inspection-variants">
+        <h3 className="eyebrow">Milk variant</h3>
+        {showDominant && <p className="font-bold">{data.dominant_name}</p>}
+        {!showDominant && !breakdown.length && <p>Variant unavailable</p>}
+        {breakdown.length > 0 && (
+          <dl aria-label="Detected pouch breakdown">
+            {breakdown.map(([sku, total]) => (
+              <div key={sku} className="variant-reading">
+                <dt className="flex items-center gap-2">
+                  <VariantMark sku={sku} />
+                  {milkVariantName(sku)}
+                </dt>
+                <dd className="shrink-0"><AnimatedCounter value={total} grouping="indian" /> pouches</dd>
+              </div>
+            ))}
+          </dl>
+        )}
+        {data.overlap_note && <p className="mt-1 text-sm">{data.overlap_note}</p>}
+      </div>
+    </>
+  );
+}
+
 const LiveVerdictPanel = memo(function LiveVerdictPanel({
   statsStore,
   live,
@@ -260,12 +309,6 @@ const LiveVerdictPanel = memo(function LiveVerdictPanel({
     ? 'Waiting for live data'
     : cameraStatus ?? (data.persistenceDegraded ? 'Persistence degraded — logging paused' : (hasInspection ? data.verdict : undefined) ?? 'Awaiting crate');
 
-  const actual = hasInspection ? data.verified_packets ?? data.total_packets : undefined;
-  const breakdown = hasInspection ? Object.entries(data.breakdown ?? {}) : [];
-
-  const showDominant = hasInspection && data.dominant_name &&
-    (breakdown.length !== 1 || milkVariantName(breakdown[0][0]) !== data.dominant_name);
-
   return (
     <section aria-labelledby="live-verdict" className={`console-panel inspection ${verdict.style}`}>
       <header className="panel-heading">
@@ -274,46 +317,19 @@ const LiveVerdictPanel = memo(function LiveVerdictPanel({
           <span className="pass-lock"><Lock aria-hidden="true" size={13} />{data.strictCounting && 'Strict Pure Vision · '}Pass Locked</span>
         ) : <span className="precision-label">{precisionLabel}</span>}
       </header>
+      <p role="status" className="inspection-result">
+        <verdict.icon aria-hidden="true" size={26} />
+        <span>{verdictText}</span>
+      </p>
       <div className="inspection-body">
-        <p role="status" className="inspection-result">
-          <verdict.icon aria-hidden="true" size={24} />
-          <span>{verdictText}</span>
-        </p>
-        <div className="inspection-readings">
-          <PouchGauge actual={actual} expected={hasInspection ? data.expected_packets : undefined} />
-          <dl>
-            <dt>Crate volume</dt>
-            <dd className="volume-reading">
-              {hasInspection && data.total_liters != null ? <AnimatedCounter value={data.total_liters} decimals={1} grouping="indian" /> : '—'} <span>L</span>
-            </dd>
-            <dd className="volume-target">
-              <Meter percent={hasInspection ? (data.total_liters ?? 0) / 12 * 100 : undefined} />
-              12.0 L target
-            </dd>
-            {hasInspection && data.raw_optical_packets !== data.verified_packets && (
-              <dd className="mt-1 font-semibold">Optical pouches: {data.raw_optical_packets ?? 'Unavailable'}</dd>
-            )}
-          </dl>
-        </div>
-        <div className="inspection-variants">
-          <h3 className="eyebrow">Milk variant</h3>
-          {showDominant && <p className="font-bold">{data.dominant_name}</p>}
-          {!showDominant && !breakdown.length && <p>—</p>}
-          {breakdown.length > 0 && (
-            <dl aria-label="Detected pouch breakdown">
-              {breakdown.map(([sku, total]) => (
-                <div key={sku} className="variant-reading">
-                  <dt className="flex items-center gap-2">
-                    <VariantMark sku={sku} />
-                    {milkVariantName(sku)}
-                  </dt>
-                  <dd className="shrink-0"><AnimatedCounter value={total} grouping="indian" /> pouches</dd>
-                </div>
-              ))}
-            </dl>
-          )}
-          {hasInspection && data.overlap_note && <p className="mt-1 text-sm">{data.overlap_note}</p>}
-        </div>
+        {hasInspection ? <InspectionReadings data={data} /> : (
+          <div className="inspection-idle">
+            <img src={emptyCrate} width="184" height="120" alt="" />
+            <p>{countingPaused
+              ? 'Live inspection data is needed to show pouch count and volume.'
+              : 'Pouch count and volume will appear when a crate enters the inspection zone.'}</p>
+          </div>
+        )}
         <InspectCrateButton statsStore={statsStore} live={live} cameraUnavailable={cameraUnavailable} onTriggerInspection={onTriggerInspection} />
       </div>
     </section>
@@ -456,7 +472,7 @@ export const LiveOperations = memo(function LiveOperations({ statsStore, live, c
         <section ref={cameraPanel} aria-labelledby="live-camera" className="console-panel camera-panel">
           <header className="panel-heading">
             <h2 id="live-camera"><Video aria-hidden="true" />Conveyor camera</h2>
-            <div className="flex items-center gap-2">
+            <div className="camera-status">
               <ConveyorBeltBadge statsStore={statsStore} live={live} cameraUnavailable={camera.unavailable} />
               {document.fullscreenEnabled && (
                 <button type="button" className="camera-expand"
