@@ -1,5 +1,8 @@
 # Repository Hygiene, Legacy Python Retirement & Media Split Record
 
+> [!NOTE]
+> Historical record. For current operational instructions, use the [documentation index](../README.md).
+
 ## 1. Legacy Python Dual-Stack Retirement Summary
 
 Following confirmation that the 1-week post-cutover rollback window is complete, the retired Python web server stack and duplicate portable/deployment bundles have been removed from `main`:

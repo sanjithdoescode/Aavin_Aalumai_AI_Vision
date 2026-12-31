@@ -2,7 +2,7 @@
 """Builds the Aavin Aalumai CCTV & Network Deployment Specification PDF.
 
 Usage:  python3 build.py
-Output: Aavin_Aalumai_CCTV_Network_Spec.pdf (written to the repository root)
+Output: Aavin_Aalumai_CCTV_Network_Spec.pdf (written beside this script)
 """
 
 import os
@@ -11,7 +11,7 @@ import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.abspath(os.path.join(HERE, "..", ".."))
-OUT_PDF = os.path.join(ROOT, "Aavin_Aalumai_CCTV_Network_Spec.pdf")
+OUT_PDF = os.path.join(HERE, "Aavin_Aalumai_CCTV_Network_Spec.pdf")
 OUT_HTML = os.path.join(HERE, "spec.html")
 LOGO = os.path.join(ROOT, "web_dashboard", "frontend", "src", "assets", "aavin_aalumai_logo.jpg")
 
@@ -232,7 +232,7 @@ def build():
     cover = (
         '<div class="band"></div>'
         '<div class="cover-inner">'
-        '<img src="file://' + LOGO + '" alt="Aavin Aalumai">'
+        '<img src="' + os.path.relpath(LOGO, HERE) + '" alt="Aavin Aalumai">'
         '<div class="kicker">Aavin Aalumai</div>'
         "<h1>CCTV &amp; Network<br>Deployment Specification</h1>"
         '<div class="sub">Installation of 20 fixed IP cameras and delivery of<br>'

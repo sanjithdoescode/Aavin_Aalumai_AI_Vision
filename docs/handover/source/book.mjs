@@ -60,7 +60,7 @@ export function pic(id, rect, caption = '', width = 100, points = []) {
 export function render(engineer, pages) {
   const guide = engineer ? 'Engineering handover' : 'Operator manual'
   const title = 'Aavin Aalumai • ' + guide
-  const cover = `<article id="p1" class="cover"><div class="brand"><img src="../../../Aavin_dairy_logo.svg" alt="Aavin"><div>Aavin Aalumai</div></div><div class="serial">Madurai &nbsp; / &nbsp; 0${engineer ? 2 : 1}</div>
+  const cover = `<article id="p1" class="cover"><div class="brand"><img src="../../images/Aavin_dairy_logo.svg" alt="Aavin"><div>Aavin Aalumai</div></div><div class="serial">Madurai &nbsp; / &nbsp; 0${engineer ? 2 : 1}</div>
  <div class="headline"><div class="eyebrow">Conveyor inspection &nbsp; / &nbsp; ${engineer ? 'Engineering' : 'Operations'}</div><h1 aria-label="${guide}">${guide.replace(' ', '&nbsp;<br>')}</h1>
  <div class="subtitle">${engineer ? 'From camera capture to a saved inspection.<br>Code, deployment and recovery.' : 'A step-by-step guide to inspecting milk crates and keeping shift records.'}</div></div>
  ${coverArt(engineer)}

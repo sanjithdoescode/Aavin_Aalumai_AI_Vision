@@ -2,7 +2,9 @@
 
 Welcome to **Aavin Vision AI** (Aavin Aalumai), the automated milk crate and pouch inspection system for Aavin dairy conveyor lines.
 
-This manual explains in plain, everyday terms how to open the system, monitor the conveyor belt, understand inspection results, check past shift records, download Excel (CSV) reports, and adjust settings.
+This manual explains how to open the system, monitor the conveyor belt, understand inspection results, check past shift records, download CSV reports, and adjust settings.
+
+For an offline copy, see the [operator handbook](handover/README.md). For installation and maintenance, use the [documentation index](README.md).
 
 ---
 
@@ -241,7 +243,7 @@ Shows live technical health for support staff: active camera source (with passwo
 
 ## 12. Desktop Quick-Test Tool (Webcam / CCTV Window)
 
-For quick camera alignment or testing outside the web browser, run `./launch_webcam_test.sh` on a Linux desktop.
+For quick camera alignment or testing outside the web browser, run `./scripts/launch_webcam_test.sh` on a Linux desktop.
 
 **Keyboard Controls inside the Camera Window:**
 

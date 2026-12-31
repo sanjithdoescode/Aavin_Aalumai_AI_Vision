@@ -4,7 +4,7 @@
 Usage:
     python3 docs/engineering_guide_pdf/build.py
 Output:
-    Aavin_Aalumai_Engineering_Maintainer_Guide.pdf (written to repository root)
+    Aavin_Aalumai_Engineering_Maintainer_Guide.pdf (written beside this script)
 """
 
 from __future__ import annotations
@@ -15,8 +15,8 @@ import subprocess
 import sys
 
 HERE = Path(__file__).resolve().parent
-ROOT = HERE.parent.parent
-OUT_PDF = ROOT / "Aavin_Aalumai_Engineering_Maintainer_Guide.pdf"
+ROOT = HERE.parents[3]
+OUT_PDF = HERE / "Aavin_Aalumai_Engineering_Maintainer_Guide.pdf"
 OUT_HTML = HERE / "guide.html"
 LOGO = ROOT / "web_dashboard" / "frontend" / "src" / "assets" / "aavin_aalumai_logo.jpg"
 
