@@ -395,7 +395,7 @@ export const SettingsView = memo(function SettingsView({ statsStore, live, onUpd
         </div>
         <div className="kiosk-monitor-body">
           {!diagnostics && diagnosticsError ? (
-            <p role="alert" className="field-error">{diagnosticsError}</p>
+            <p className="kiosk-monitor-empty">Kiosk display status unavailable while diagnostics cannot be loaded.</p>
           ) : !diagnostics && loadingDiagnostics ? (
             <p className="kiosk-monitor-empty">Checking kiosk display heartbeats…</p>
           ) : kioskDisplays.length === 0 ? (

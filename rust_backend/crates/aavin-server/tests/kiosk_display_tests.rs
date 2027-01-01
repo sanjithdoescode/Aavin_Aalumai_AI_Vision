@@ -55,7 +55,10 @@ fn classify_network_scope_distinguishes_lan_tailscale_loopback_and_other() {
     assert_eq!(classify_network_scope("10.0.0.5"), "lan");
     assert_eq!(classify_network_scope("172.16.4.20"), "lan");
     assert_eq!(classify_network_scope("100.89.161.55"), "tailscale");
-    assert_eq!(classify_network_scope("fd7a:115c:a1e0::1837:134d"), "tailscale");
+    assert_eq!(
+        classify_network_scope("fd7a:115c:a1e0::1837:134d"),
+        "tailscale"
+    );
     assert_eq!(classify_network_scope("127.0.0.1"), "loopback");
     assert_eq!(classify_network_scope("::1"), "loopback");
     assert_eq!(classify_network_scope("unix"), "loopback");
@@ -90,7 +93,10 @@ async fn kiosk_heartbeat_tracks_lan_vs_tailscale_and_protects_read_endpoints() {
         "GET /api/kiosk/displays HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
     )
     .await;
-    assert!(hdr.contains("401"), "expected 401 for unauthenticated display list, got: {hdr}");
+    assert!(
+        hdr.contains("401"),
+        "expected 401 for unauthenticated display list, got: {hdr}"
+    );
 
     // Invalid client_id must be rejected (400)
     let bad_body = r#"{"client_id":"bad id with spaces!","visible":true}"#;
@@ -102,7 +108,10 @@ async fn kiosk_heartbeat_tracks_lan_vs_tailscale_and_protects_read_endpoints() {
         ),
     )
     .await;
-    assert!(hdr.contains("400"), "expected 400 for invalid client_id, got: {hdr}");
+    assert!(
+        hdr.contains("400"),
+        "expected 400 for invalid client_id, got: {hdr}"
+    );
 
     // Tailscale remote operator heartbeat (behind local proxy header)
     let ts_body = r#"{"client_id":"kiosk-tailscale01","page":"/monitor","visible":true,"focused":false,"fullscreen":false,"live":true,"camera_ok":true,"kiosk_locked":false}"#;
@@ -114,7 +123,10 @@ async fn kiosk_heartbeat_tracks_lan_vs_tailscale_and_protects_read_endpoints() {
         ),
     )
     .await;
-    assert!(hdr.contains("200"), "expected 200 for tailscale heartbeat, got: {hdr}");
+    assert!(
+        hdr.contains("200"),
+        "expected 200 for tailscale heartbeat, got: {hdr}"
+    );
 
     // LAN kiosk heartbeat (active)
     let lan_body = r#"{"client_id":"kiosk-lanfloor01","page":"/monitor","visible":true,"focused":true,"fullscreen":true,"live":true,"camera_ok":true,"kiosk_locked":false}"#;
@@ -126,7 +138,10 @@ async fn kiosk_heartbeat_tracks_lan_vs_tailscale_and_protects_read_endpoints() {
         ),
     )
     .await;
-    assert!(hdr.contains("200"), "expected 200 for lan heartbeat, got: {hdr}");
+    assert!(
+        hdr.contains("200"),
+        "expected 200 for lan heartbeat, got: {hdr}"
+    );
 
     // LAN kiosk hidden tab heartbeat (online, NOT active)
     let hidden_body = r#"{"client_id":"kiosk-lanhidden1","page":"/monitor","visible":false,"focused":false,"fullscreen":false,"live":true,"camera_ok":true,"kiosk_locked":false}"#;
@@ -138,7 +153,10 @@ async fn kiosk_heartbeat_tracks_lan_vs_tailscale_and_protects_read_endpoints() {
         ),
     )
     .await;
-    assert!(hdr.contains("200"), "expected 200 for hidden lan heartbeat, got: {hdr}");
+    assert!(
+        hdr.contains("200"),
+        "expected 200 for hidden lan heartbeat, got: {hdr}"
+    );
 
     // Authenticated read returns sorted displays with LAN first
     let (hdr, body) = http_raw(
@@ -148,7 +166,10 @@ async fn kiosk_heartbeat_tracks_lan_vs_tailscale_and_protects_read_endpoints() {
         ),
     )
     .await;
-    assert!(hdr.contains("200"), "expected 200 for auth display list, got: {hdr}");
+    assert!(
+        hdr.contains("200"),
+        "expected 200 for auth display list, got: {hdr}"
+    );
     let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
     let displays = json["displays"].as_array().unwrap();
     assert_eq!(displays.len(), 3);
@@ -175,7 +196,10 @@ async fn kiosk_heartbeat_tracks_lan_vs_tailscale_and_protects_read_endpoints() {
         ),
     )
     .await;
-    assert!(hdr.contains("200"), "expected 200 for diagnostics, got: {hdr}");
+    assert!(
+        hdr.contains("200"),
+        "expected 200 for diagnostics, got: {hdr}"
+    );
     let diag: serde_json::Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(diag["kiosk_displays"].as_array().unwrap().len(), 3);
 
@@ -213,7 +237,10 @@ async fn kiosk_heartbeat_requires_auth_when_public_reads_disabled() {
         ),
     )
     .await;
-    assert!(hdr.contains("401"), "expected 401 when kiosk_public_reads=false, got: {hdr}");
+    assert!(
+        hdr.contains("401"),
+        "expected 401 when kiosk_public_reads=false, got: {hdr}"
+    );
 
     server.abort();
     let _ = std::fs::remove_dir_all(&data_dir);
