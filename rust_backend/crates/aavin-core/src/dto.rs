@@ -289,6 +289,25 @@ pub struct CameraOption {
     pub online: Option<bool>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct KioskDisplayStatus {
+    pub client_id: String,
+    pub client_ip: String,
+    pub network_scope: String,
+    pub page: String,
+    pub visible: bool,
+    pub focused: bool,
+    pub fullscreen: bool,
+    pub live: bool,
+    pub camera_ok: bool,
+    pub kiosk_locked: bool,
+    pub user_agent: String,
+    pub last_seen: String,
+    pub last_seen_age_ms: u64,
+    pub online: bool,
+    pub active: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DiagnosticsData {
     pub gstreamer_caps: BTreeMap<String, bool>,
@@ -309,6 +328,8 @@ pub struct DiagnosticsData {
     pub decode_mode: String,
     pub stream_subscribers: usize,
     pub app_version: String,
+    #[serde(default)]
+    pub kiosk_displays: Vec<KioskDisplayStatus>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub stage_timings_ms: Option<BTreeMap<String, serde_json::Value>>,
     #[serde(skip_serializing_if = "Option::is_none")]

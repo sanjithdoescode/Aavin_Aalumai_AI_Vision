@@ -19,6 +19,7 @@ import {
 } from '../hooks/useSSE';
 import { useCameraFeed } from '../hooks/useCameraFeed';
 import { useKioskAutoReload } from '../hooks/useKioskAutoReload';
+import { useKioskHeartbeat } from '../hooks/useKioskHeartbeat';
 import type { ProductionStats } from '../types';
 
 const verdictIcons = { normal: ScanLine, pass: CheckCircle2, warn: AlertTriangle, defect: AlertOctagon };
@@ -353,6 +354,12 @@ export function KioskApp({ reloadPage }: { reloadPage?: () => void } = {}) {
   const cameraUnavailable = cameraRawUnavailable || cameraStale;
   useKioskAutoReload({ live, connected, streamError, reconnectCount, reloadPage });
   const [fullscreen, setFullscreen] = useState(false);
+  useKioskHeartbeat({
+    live,
+    cameraOk: !cameraUnavailable && !kioskLocked,
+    kioskLocked,
+    fullscreen,
+  });
 
   async function submitKioskToken(event: FormEvent) {
     event.preventDefault();
