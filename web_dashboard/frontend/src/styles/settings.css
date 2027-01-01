@@ -133,6 +133,20 @@
 .kiosk-display-chips { display: flex; flex-wrap: wrap; gap: .35rem; font-size: .72rem; font-weight: 580; }
 .kiosk-display-chips span { padding: .16rem .48rem; border-radius: 5px; background: #fef3c7; color: #92400e; }
 .kiosk-display-chips span[data-ok="true"] { background: #e6f6ec; color: #166534; }
+.kiosk-probe-result {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: .6rem 1rem;
+  padding: .7rem .9rem;
+  border: 1px solid #bfdbfe;
+  border-radius: 9px;
+  background: #eff6ff;
+  font-size: .8rem;
+  color: var(--foreground);
+}
+.kiosk-probe-main { line-height: 1.45; }
 @container (width >= 42rem) { .diagnostic-list { grid-template-columns: repeat(2, 1fr); } }
 @container (width >= 54rem) { .settings-grid { grid-template-columns: 1fr 1fr; } }
 @container (width >= 64rem) { .diagnostic-list { grid-template-columns: repeat(3, 1fr); } }

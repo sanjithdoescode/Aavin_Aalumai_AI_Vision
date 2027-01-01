@@ -1,6 +1,7 @@
 mod admission;
 pub mod auth;
 pub mod config;
+pub mod kiosk_control;
 pub mod pipeline;
 pub mod routes;
 pub mod shutdown;

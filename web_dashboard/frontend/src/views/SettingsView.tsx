@@ -1,12 +1,19 @@
 import { memo, useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react';
 import '../styles/settings.css';
-import { Camera, ChevronRight, Monitor, SlidersHorizontal, RefreshCw, Save, Terminal, Upload } from 'lucide-react';
+import { Camera, ChevronRight, Monitor, RotateCw, SlidersHorizontal, RefreshCw, Save, Terminal, Upload } from 'lucide-react';
 import { Button } from '@/components/motion/button/base';
 import { AnimatedCounter } from '@/components/ui/animated-counter';
 import { toast } from '@/lib/toast';
 import { selectSettingsSlice, useStatsSelector, type StatsStore } from '../hooks/useSSE';
-import { getJson, postForm, type MutationResult } from '../lib/api';
-import type { CameraOption, DiagnosticsData, KioskDisplayStatus, ProductionStats } from '../types';
+import { getJson, postForm, postJson, type MutationResult } from '../lib/api';
+import type {
+  CameraOption,
+  DiagnosticsData,
+  KioskDisplayStatus,
+  KioskProbeResult,
+  KioskRestartResult,
+  ProductionStats,
+} from '../types';
 
 const KIOSK_REFRESH_INTERVAL_MS = 15_000;
 
@@ -114,6 +121,9 @@ export const SettingsView = memo(function SettingsView({ statsStore, live, onUpd
   const [cameraError, setCameraError] = useState('');
   const [settingsError, setSettingsError] = useState('');
   const [pending, setPending] = useState<'camera' | 'inspection' | 'upload' | null>(null);
+  const [kioskAction, setKioskAction] = useState<'probe' | 'restart' | null>(null);
+  const [kioskProbe, setKioskProbe] = useState<KioskProbeResult | null>(null);
+  const [kioskActionError, setKioskActionError] = useState('');
   const [selectedCamera, setSelectedCamera] = useState<string>();
   const [confidence, setConfidence] = useState<number>();
   const [autoLog, setAutoLog] = useState<boolean>();
@@ -200,6 +210,8 @@ export const SettingsView = memo(function SettingsView({ statsStore, live, onUpd
         setDiagnostics(null);
         setLoadingDiagnostics(false);
         setDiagnosticsError('Operator authentication required to view pipeline diagnostics.');
+        setKioskProbe(null);
+        setKioskActionError('');
         return;
       }
       authBlockedRef.current = false;
@@ -296,9 +308,51 @@ export const SettingsView = memo(function SettingsView({ statsStore, live, onUpd
 
   const kioskDisplays = diagnostics?.kiosk_displays ?? [];
   const lanSummary = getLanKioskSummary(kioskDisplays);
+  const kioskControlConfigured = Boolean(diagnostics?.kiosk_control_configured);
+  const kioskTargetHost = diagnostics?.kiosk_target_host;
   const dirty = confidenceValue !== stats.confidence_threshold
     || autoLogValue !== stats.auto_log_enabled
     || errorCorrectionValue !== (stats.error_correction_enabled ?? true);
+
+  async function handleProbeKiosk() {
+    if (kioskAction) return;
+    setKioskAction('probe');
+    setKioskActionError('');
+    try {
+      const res = await getJson<KioskProbeResult>('/api/kiosk/probe', {
+        method: 'POST',
+        cache: 'no-store',
+        promptAuthOn401: true,
+      });
+      setKioskProbe(res);
+    } catch (error) {
+      setKioskProbe(null);
+      setKioskActionError(error instanceof Error ? error.message : 'Unable to check LAN kiosk.');
+    } finally {
+      setKioskAction(null);
+    }
+  }
+
+  async function handleRestartKiosk() {
+    if (kioskAction) return;
+    setKioskAction('restart');
+    setKioskActionError('');
+    const toastId = toast.loading(kioskTargetHost ? `Reopening kiosk on ${kioskTargetHost}…` : 'Reopening LAN kiosk…');
+    try {
+      const res = await postJson<KioskRestartResult>('/api/kiosk/restart');
+      toast.success(res.message || 'Kiosk reopened.', { id: toastId, duration: 4500 });
+      setKioskProbe(null);
+      window.setTimeout(() => {
+        void fetchDiagnostics(undefined, { promptAuth: false });
+      }, 3500);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : 'Unable to reopen LAN kiosk.';
+      toast.error(message, { id: toastId, duration: 6000 });
+      setKioskActionError(message);
+    } finally {
+      setKioskAction(null);
+    }
+  }
   const cameraChanged = selectedCamera !== undefined && String(activeCamera) !== selectedCamera;
   const inspectionUnavailable = confidenceValue == null || autoLogValue == null;
 
@@ -381,12 +435,32 @@ export const SettingsView = memo(function SettingsView({ statsStore, live, onUpd
       <section aria-labelledby="kiosk-monitor" className="console-panel col-span-full">
         <div className="panel-heading">
           <h2 id="kiosk-monitor"><Monitor aria-hidden="true" />Kiosk display monitor</h2>
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
             {diagnostics && (
               <span role="status" className="kiosk-monitor-badge" data-tone={lanSummary.tone}>
                 {lanSummary.label}
               </span>
             )}
+            <Button
+              type="button"
+              variant="secondary"
+              size="sm"
+              disabled={!kioskControlConfigured || Boolean(kioskAction)}
+              onClick={() => void handleProbeKiosk()}
+            >
+              <Monitor aria-hidden="true" size={15} />
+              <span>{kioskAction === 'probe' ? 'Checking…' : 'Check LAN kiosk'}</span>
+            </Button>
+            <Button
+              type="button"
+              variant="primary"
+              size="sm"
+              disabled={!kioskControlConfigured || Boolean(kioskAction)}
+              onClick={() => void handleRestartKiosk()}
+            >
+              <RotateCw aria-hidden="true" size={15} className={kioskAction === 'restart' ? 'animate-spin' : ''} />
+              <span>{kioskAction === 'restart' ? 'Reopening…' : 'Reopen kiosk'}</span>
+            </Button>
             <Button type="button" variant="ghost" size="sm" disabled={loadingDiagnostics} onClick={() => void fetchDiagnostics(undefined, { promptAuth: true })}>
               <RefreshCw aria-hidden="true" size={15} className={loadingDiagnostics ? 'animate-spin' : ''} />
               <span>{loadingDiagnostics ? 'Refreshing…' : 'Refresh'}</span>
@@ -394,6 +468,33 @@ export const SettingsView = memo(function SettingsView({ statsStore, live, onUpd
           </div>
         </div>
         <div className="kiosk-monitor-body">
+          {diagnostics && !kioskControlConfigured && (
+            <p className="kiosk-monitor-empty">
+              Remote kiosk control is disabled until <code>AAVIN_KIOSK_SSH_HOST</code>, <code>AAVIN_KIOSK_SSH_USER</code>, and <code>AAVIN_KIOSK_URL</code> are configured on the server.
+            </p>
+          )}
+          {kioskActionError && <p role="alert" className="field-error">{kioskActionError}</p>}
+          {kioskProbe && (
+            <div className="kiosk-probe-result" role="status">
+              <div className="kiosk-probe-main">
+                <strong>Remote check{kioskProbe.target_host ? ` (${kioskProbe.target_host})` : ''}:</strong>{' '}
+                <span>{kioskProbe.message}</span>
+              </div>
+              {kioskProbe.configured && (
+                <div className="kiosk-display-chips" aria-label="Remote kiosk checks">
+                  <span data-ok={kioskProbe.host_reachable}>{kioskProbe.host_reachable ? 'Host reachable' : 'Host unreachable'}</span>
+                  <span data-ok={kioskProbe.ssh_ok}>{kioskProbe.ssh_ok ? 'SSH OK' : 'SSH failed'}</span>
+                  {kioskProbe.ssh_ok && (
+                    <>
+                      <span data-ok={kioskProbe.display_open}>{kioskProbe.display_open ? 'Display :0 open' : 'Display :0 closed'}</span>
+                      <span data-ok={kioskProbe.chromium_running}>{kioskProbe.chromium_running ? `Chromium running (${kioskProbe.tab_count} tab${kioskProbe.tab_count === 1 ? '' : 's'})` : 'Chromium stopped'}</span>
+                      <span data-ok={kioskProbe.server_reachable_from_kiosk}>{kioskProbe.server_reachable_from_kiosk ? 'Server reachable' : 'Server unreachable'}</span>
+                    </>
+                  )}
+                </div>
+              )}
+            </div>
+          )}
           {!diagnostics && diagnosticsError ? (
             <p className="kiosk-monitor-empty">Kiosk display status unavailable while diagnostics cannot be loaded.</p>
           ) : !diagnostics && loadingDiagnostics ? (

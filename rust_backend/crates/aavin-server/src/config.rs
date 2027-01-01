@@ -77,6 +77,7 @@ pub struct ServerConfig {
     pub jpeg_quality: i32,
     pub cors_allowed_origins: Vec<String>,
     pub kiosk_public_reads: bool,
+    pub kiosk_control: Option<crate::kiosk_control::KioskControlConfig>,
     pub min_free_disk_bytes: u64,
     pub max_upload_dir_bytes: u64,
     pub allow_replay_persistence: bool,
@@ -274,6 +275,7 @@ impl ServerConfig {
             .ok()
             .and_then(|raw| aavin_core::parse_env_bool(&raw))
             .unwrap_or_else(|| !use_socket && is_loopback_host(&host));
+        let kiosk_control = crate::kiosk_control::KioskControlConfig::from_env();
 
         let mjpeg_idle_timeout = std::time::Duration::from_millis(
             env::var("AAVIN_MJPEG_IDLE_TIMEOUT_MS")
@@ -327,6 +329,7 @@ impl ServerConfig {
             jpeg_quality,
             cors_allowed_origins,
             kiosk_public_reads,
+            kiosk_control,
             min_free_disk_bytes,
             max_upload_dir_bytes,
             allow_replay_persistence,
@@ -379,6 +382,7 @@ impl ServerConfig {
             jpeg_quality: 82,
             cors_allowed_origins: Vec::new(),
             kiosk_public_reads: true,
+            kiosk_control: None,
             min_free_disk_bytes: 64 * 1024 * 1024,
             max_upload_dir_bytes: 512 * 1024 * 1024,
             allow_replay_persistence: false,

@@ -308,6 +308,31 @@ pub struct KioskDisplayStatus {
     pub active: bool,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct KioskProbeResult {
+    pub configured: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_host: Option<String>,
+    pub host_reachable: bool,
+    pub ssh_ok: bool,
+    pub chromium_running: bool,
+    pub tab_count: usize,
+    pub display_open: bool,
+    pub server_reachable_from_kiosk: bool,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct KioskRestartResult {
+    pub success: bool,
+    pub configured: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_host: Option<String>,
+    pub host_reachable: bool,
+    pub chromium_running: bool,
+    pub message: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DiagnosticsData {
     pub gstreamer_caps: BTreeMap<String, bool>,
@@ -330,6 +355,10 @@ pub struct DiagnosticsData {
     pub app_version: String,
     #[serde(default)]
     pub kiosk_displays: Vec<KioskDisplayStatus>,
+    #[serde(default)]
+    pub kiosk_control_configured: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kiosk_target_host: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub stage_timings_ms: Option<BTreeMap<String, serde_json::Value>>,
     #[serde(skip_serializing_if = "Option::is_none")]
