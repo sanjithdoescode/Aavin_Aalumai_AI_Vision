@@ -178,6 +178,24 @@ export interface CameraOption {
   online?: boolean;
 }
 
+export interface KioskDisplayStatus {
+  client_id: string;
+  client_ip: string;
+  network_scope: 'lan' | 'tailscale' | 'loopback' | 'other' | string;
+  page: string;
+  visible: boolean;
+  focused: boolean;
+  fullscreen: boolean;
+  live: boolean;
+  camera_ok: boolean;
+  kiosk_locked: boolean;
+  user_agent: string;
+  last_seen: string;
+  last_seen_age_ms: number;
+  online: boolean;
+  active: boolean;
+}
+
 export interface DiagnosticsData {
   gstreamer_caps: Record<string, boolean>;
   gstreamer_logs: string[];
@@ -194,4 +212,5 @@ export interface DiagnosticsData {
   decode_mode: string;
   stream_subscribers: number;
   app_version: string;
+  kiosk_displays?: KioskDisplayStatus[];
 }

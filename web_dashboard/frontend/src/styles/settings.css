@@ -85,6 +85,54 @@
 .pipeline-logs summary:hover { color: var(--action); }
 .pipeline-logs[open] svg { transform: rotate(90deg); }
 .pipeline-logs pre { padding: 1rem; color: #ecf3ff; background: var(--navy); max-height: 16rem; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; }
+.kiosk-monitor-body { padding: 1rem 1.2rem; display: grid; gap: .75rem; }
+.kiosk-monitor-empty { color: var(--ink-muted); font-size: .82rem; line-height: 1.5; }
+.kiosk-monitor-empty code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: .78rem; padding: .1rem .35rem; background: var(--wash); border-radius: 4px; color: var(--foreground); }
+.kiosk-monitor-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: .35rem;
+  font-size: .74rem;
+  font-weight: 640;
+  padding: .22rem .58rem;
+  border-radius: 999px;
+  background: var(--wash);
+  color: var(--ink-muted);
+  white-space: nowrap;
+}
+.kiosk-monitor-badge[data-tone="ok"] { background: #e6f6ec; color: #166534; }
+.kiosk-monitor-badge[data-tone="warn"] { background: #fef3c7; color: #92400e; }
+.kiosk-monitor-badge[data-tone="offline"] { background: #fee2e2; color: #991b1b; }
+.kiosk-display-list { list-style: none; display: grid; gap: .65rem; margin: 0; padding: 0; }
+.kiosk-display-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: .65rem 1rem;
+  padding: .75rem .9rem;
+  border: 1px solid var(--rule);
+  border-radius: 9px;
+  background: var(--wash);
+}
+.kiosk-display-main { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem .75rem; font-size: .82rem; }
+.kiosk-scope-pill {
+  font-size: .7rem;
+  font-weight: 650;
+  padding: .16rem .45rem;
+  border-radius: 5px;
+  border: 1px solid var(--rule);
+  background: white;
+  color: var(--foreground);
+}
+.kiosk-scope-pill[data-scope="lan"] { border-color: #93c5fd; background: #eff6ff; color: #1d4ed8; }
+.kiosk-scope-pill[data-scope="tailscale"] { border-color: #d8b4fe; background: #faf5ff; color: #7e22ce; }
+.kiosk-display-ip { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-weight: 600; color: var(--foreground); }
+.kiosk-display-id { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: .74rem; color: var(--ink-muted); }
+.kiosk-display-age { font-size: .75rem; color: var(--ink-muted); }
+.kiosk-display-chips { display: flex; flex-wrap: wrap; gap: .35rem; font-size: .72rem; font-weight: 580; }
+.kiosk-display-chips span { padding: .16rem .48rem; border-radius: 5px; background: #fef3c7; color: #92400e; }
+.kiosk-display-chips span[data-ok="true"] { background: #e6f6ec; color: #166534; }
 @container (width >= 42rem) { .diagnostic-list { grid-template-columns: repeat(2, 1fr); } }
 @container (width >= 54rem) { .settings-grid { grid-template-columns: 1fr 1fr; } }
 @container (width >= 64rem) { .diagnostic-list { grid-template-columns: repeat(3, 1fr); } }

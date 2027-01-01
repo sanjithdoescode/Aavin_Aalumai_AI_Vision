@@ -1,12 +1,68 @@
 import { memo, useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react';
 import '../styles/settings.css';
-import { Camera, ChevronRight, SlidersHorizontal, RefreshCw, Save, Terminal, Upload } from 'lucide-react';
+import { Camera, ChevronRight, Monitor, SlidersHorizontal, RefreshCw, Save, Terminal, Upload } from 'lucide-react';
 import { Button } from '@/components/motion/button/base';
 import { AnimatedCounter } from '@/components/ui/animated-counter';
 import { toast } from '@/lib/toast';
 import { selectSettingsSlice, useStatsSelector, type StatsStore } from '../hooks/useSSE';
 import { getJson, postForm, type MutationResult } from '../lib/api';
-import type { CameraOption, DiagnosticsData, ProductionStats } from '../types';
+import type { CameraOption, DiagnosticsData, KioskDisplayStatus, ProductionStats } from '../types';
+
+const KIOSK_REFRESH_INTERVAL_MS = 15_000;
+
+function formatRelativeAge(ageMs: number): string {
+  const secs = Math.max(0, Math.round(ageMs / 1000));
+  if (secs < 5) return 'just now';
+  if (secs < 60) return `${secs}s ago`;
+  const mins = Math.round(secs / 60);
+  if (mins < 60) return `${mins}m ago`;
+  const hours = Math.round(mins / 60);
+  return `${hours}h ago`;
+}
+
+function scopeLabel(scope: string): string {
+  if (scope === 'lan') return 'LAN';
+  if (scope === 'tailscale') return 'Tailscale';
+  if (scope === 'loopback') return 'Local';
+  return 'Remote';
+}
+
+function getLanKioskSummary(displays: KioskDisplayStatus[]) {
+  const lan = displays.filter((d) => d.network_scope === 'lan');
+  if (lan.some((d) => d.active)) {
+    const activeCount = lan.filter((d) => d.active).length;
+    return {
+      tone: 'ok' as const,
+      label: activeCount > 1 ? `LAN kiosk active (${activeCount})` : 'LAN kiosk active',
+    };
+  }
+  if (lan.some((d) => d.online)) {
+    return {
+      tone: 'warn' as const,
+      label: 'LAN kiosk online · Needs attention',
+    };
+  }
+  if (lan.length > 0) {
+    return {
+      tone: 'offline' as const,
+      label: 'LAN kiosk offline',
+    };
+  }
+  return {
+    tone: 'idle' as const,
+    label: 'No LAN kiosk reporting',
+  };
+}
+
+function getDisplayStateBadge(display: KioskDisplayStatus): { tone: 'ok' | 'warn' | 'offline'; label: string } {
+  if (!display.online) return { tone: 'offline', label: 'Offline' };
+  if (display.active) return { tone: 'ok', label: 'Active' };
+  if (display.kiosk_locked) return { tone: 'warn', label: 'Locked' };
+  if (!display.visible) return { tone: 'warn', label: 'Hidden tab' };
+  if (!display.live) return { tone: 'warn', label: 'Stream delayed' };
+  if (!display.camera_ok) return { tone: 'warn', label: 'Camera down' };
+  return { tone: 'warn', label: 'Degraded' };
+}
 
 type Settings = { confidence_threshold?: number; auto_log_enabled?: boolean; error_correction_enabled?: boolean; camera_index?: string | number };
 
@@ -64,6 +120,7 @@ export const SettingsView = memo(function SettingsView({ statsStore, live, onUpd
   const [errorCorrection, setErrorCorrection] = useState<boolean>();
   const camerasSeqRef = useRef(0);
   const diagnosticsSeqRef = useRef(0);
+  const authBlockedRef = useRef(false);
   const activeCamera = cameras.find((camera) => camera.active)?.id ?? stats.camera_index;
   const currentCameraId = selectedCamera ?? (activeCamera !== undefined ? String(activeCamera) : '');
   const currentCamera = cameras.find((camera) => camera.id === currentCameraId);
@@ -107,11 +164,15 @@ export const SettingsView = memo(function SettingsView({ statsStore, live, onUpd
         cache: 'no-store',
         promptAuthOn401: promptAuth,
       });
-      if (!signal?.aborted && seq === diagnosticsSeqRef.current) setDiagnostics(data);
+      if (!signal?.aborted && seq === diagnosticsSeqRef.current) {
+        authBlockedRef.current = false;
+        setDiagnostics(data);
+      }
     } catch (error) {
       if (!signal?.aborted && seq === diagnosticsSeqRef.current) {
         const status = (error as { status?: number } | undefined)?.status;
         if (status === 401) {
+          authBlockedRef.current = true;
           setDiagnostics(null);
           setDiagnosticsError('Operator authentication required to view pipeline diagnostics.');
         } else {
@@ -130,6 +191,7 @@ export const SettingsView = memo(function SettingsView({ statsStore, live, onUpd
     const onAuthChanged = (e: Event) => {
       const detail = (e as CustomEvent<{ authenticated?: boolean }>).detail;
       if (detail?.authenticated === false) {
+        authBlockedRef.current = true;
         camerasSeqRef.current++;
         diagnosticsSeqRef.current++;
         setCameras([]);
@@ -140,11 +202,18 @@ export const SettingsView = memo(function SettingsView({ statsStore, live, onUpd
         setDiagnosticsError('Operator authentication required to view pipeline diagnostics.');
         return;
       }
+      authBlockedRef.current = false;
       void fetchCameras(controller.signal, { promptAuth: false });
       void fetchDiagnostics(controller.signal, { promptAuth: false });
     };
     window.addEventListener('aavin-auth-changed', onAuthChanged);
+    const pollId = window.setInterval(() => {
+      if (!authBlockedRef.current && document.visibilityState === 'visible') {
+        void fetchDiagnostics(controller.signal, { promptAuth: false });
+      }
+    }, KIOSK_REFRESH_INTERVAL_MS);
     return () => {
+      window.clearInterval(pollId);
       window.removeEventListener('aavin-auth-changed', onAuthChanged);
       controller.abort();
     };
@@ -225,6 +294,8 @@ export const SettingsView = memo(function SettingsView({ statsStore, live, onUpd
     ['App version', diagnostics?.app_version ?? stats.app_version],
   ];
 
+  const kioskDisplays = diagnostics?.kiosk_displays ?? [];
+  const lanSummary = getLanKioskSummary(kioskDisplays);
   const dirty = confidenceValue !== stats.confidence_threshold
     || autoLogValue !== stats.auto_log_enabled
     || errorCorrectionValue !== (stats.error_correction_enabled ?? true);
@@ -307,6 +378,57 @@ export const SettingsView = memo(function SettingsView({ statsStore, live, onUpd
           </Button>
         </div>
       </form>
+      <section aria-labelledby="kiosk-monitor" className="console-panel col-span-full">
+        <div className="panel-heading">
+          <h2 id="kiosk-monitor"><Monitor aria-hidden="true" />Kiosk display monitor</h2>
+          <div className="flex items-center gap-2">
+            {diagnostics && (
+              <span role="status" className="kiosk-monitor-badge" data-tone={lanSummary.tone}>
+                {lanSummary.label}
+              </span>
+            )}
+            <Button type="button" variant="ghost" size="sm" disabled={loadingDiagnostics} onClick={() => void fetchDiagnostics(undefined, { promptAuth: true })}>
+              <RefreshCw aria-hidden="true" size={15} className={loadingDiagnostics ? 'animate-spin' : ''} />
+              <span>{loadingDiagnostics ? 'Refreshing…' : 'Refresh'}</span>
+            </Button>
+          </div>
+        </div>
+        <div className="kiosk-monitor-body">
+          {!diagnostics && diagnosticsError ? (
+            <p role="alert" className="field-error">{diagnosticsError}</p>
+          ) : !diagnostics && loadingDiagnostics ? (
+            <p className="kiosk-monitor-empty">Checking kiosk display heartbeats…</p>
+          ) : kioskDisplays.length === 0 ? (
+            <p className="kiosk-monitor-empty">
+              No kiosk browser has sent a heartbeat since the server started. Open <code>/monitor</code> on the plant-floor computer to begin monitoring.
+            </p>
+          ) : (
+            <ul className="kiosk-display-list" aria-label="Reporting kiosk displays">
+              {kioskDisplays.map((display) => {
+                const stateBadge = getDisplayStateBadge(display);
+                return (
+                  <li key={display.client_id} className="kiosk-display-row">
+                    <div className="kiosk-display-main">
+                      <span className="kiosk-monitor-badge" data-tone={stateBadge.tone}>{stateBadge.label}</span>
+                      <span className="kiosk-scope-pill" data-scope={display.network_scope}>{scopeLabel(display.network_scope)}</span>
+                      <span className="kiosk-display-ip">{display.client_ip}</span>
+                      <span className="kiosk-display-id">{display.client_id.slice(0, 14)}</span>
+                      <span className="kiosk-display-age">Last seen {formatRelativeAge(display.last_seen_age_ms)}</span>
+                    </div>
+                    <div className="kiosk-display-chips" aria-label="Display checks">
+                      <span data-ok={display.visible}>{display.visible ? 'Visible' : 'Hidden'}</span>
+                      <span data-ok={display.fullscreen}>{display.fullscreen ? 'Fullscreen' : 'Windowed'}</span>
+                      <span data-ok={display.live}>{display.live ? 'Live data' : 'Data delayed'}</span>
+                      <span data-ok={display.camera_ok}>{display.camera_ok ? 'Camera OK' : 'Camera down'}</span>
+                      <span data-ok={!display.kiosk_locked}>{display.kiosk_locked ? 'Auth locked' : 'Showing kiosk'}</span>
+                    </div>
+                  </li>
+                );
+              })}
+            </ul>
+          )}
+        </div>
+      </section>
       <section aria-labelledby="diagnostics" className="console-panel col-span-full">
         <div className="panel-heading">
           <h2 id="diagnostics"><Terminal aria-hidden="true" />Pipeline diagnostics</h2>

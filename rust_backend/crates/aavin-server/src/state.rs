@@ -7,7 +7,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use aavin_core::{
     APP_VERSION, AlertRecord, BgrImage, BoothState, CrateRecord, DiagnosticsData, FrameStatus,
-    ProductionStats, ShiftTotalsUpdate, default_booth_state, default_variant_counts, py_round,
+    KioskDisplayStatus, ProductionStats, ShiftTotalsUpdate, default_booth_state,
+    default_variant_counts, py_round,
 };
 use aavin_store::{
     AsyncSnapshotWriter, DEFAULT_SHUTDOWN_SQL_SAFETY_MARGIN, DataDirLock, InspectionOutbox,
@@ -76,7 +77,87 @@ pub fn generate_unique_crate_id(now_dt: chrono::DateTime<Local>, track_id: Optio
 }
 pub const RECENT_CRATES_CAP: usize = 50;
 pub const RECENT_ALERTS_CAP: usize = 40;
+pub const KIOSK_DISPLAY_ONLINE_TTL_MS: u64 = 30_000;
+const KIOSK_DISPLAY_RETAIN_SECS: u64 = 24 * 3600;
+const KIOSK_DISPLAY_MAX_CLIENTS: usize = 64;
 const ALERT_QUEUE_CAPACITY: usize = 256;
+
+#[derive(Debug, Clone)]
+pub struct KioskHeartbeatInput {
+    pub client_id: String,
+    pub page: String,
+    pub visible: bool,
+    pub focused: bool,
+    pub fullscreen: bool,
+    pub live: bool,
+    pub camera_ok: bool,
+    pub kiosk_locked: bool,
+}
+
+#[derive(Debug, Clone)]
+struct KioskDisplayEntry {
+    client_id: String,
+    client_ip: String,
+    network_scope: String,
+    page: String,
+    visible: bool,
+    focused: bool,
+    fullscreen: bool,
+    live: bool,
+    camera_ok: bool,
+    kiosk_locked: bool,
+    user_agent: String,
+    last_seen_instant: Instant,
+    last_seen_iso: String,
+}
+
+#[derive(Debug, Default)]
+pub struct KioskDisplayRegistry {
+    entries: HashMap<String, KioskDisplayEntry>,
+}
+
+/// Classify a client IP string into a coarse network scope purely for operator display.
+/// Never used for authentication or authorization.
+pub fn classify_network_scope(ip_str: &str) -> &'static str {
+    let trimmed = ip_str.trim();
+    if trimmed.eq_ignore_ascii_case("localhost") || trimmed.eq_ignore_ascii_case("unix") {
+        return "loopback";
+    }
+    let Ok(ip) = trimmed.parse::<std::net::IpAddr>() else {
+        return "other";
+    };
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            let octets = v4.octets();
+            if v4.is_loopback() {
+                "loopback"
+            } else if octets[0] == 100 && (64..=127).contains(&octets[1]) {
+                // RFC 6598 CGNAT range used by Tailscale
+                "tailscale"
+            } else if v4.is_private() || v4.is_link_local() {
+                "lan"
+            } else {
+                "other"
+            }
+        }
+        std::net::IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return classify_network_scope(&v4.to_string());
+            }
+            let segs = v6.segments();
+            if v6.is_loopback() {
+                "loopback"
+            } else if segs[0] == 0xfd7a && segs[1] == 0x115c && segs[2] == 0xa1e0 {
+                // Tailscale ULA prefix fd7a:115c:a1e0::/48
+                "tailscale"
+            } else if (segs[0] & 0xfe00) == 0xfc00 || (segs[0] & 0xffc0) == 0xfe80 {
+                "lan"
+            } else {
+                "other"
+            }
+        }
+    }
+}
 pub(crate) const MAX_CONCURRENT_CSV_EXPORTS: usize = 4;
 
 struct CommittedInspection {
@@ -525,6 +606,7 @@ pub struct AppState {
     pub pipeline_started: AtomicBool,
     pub pipeline_exited: AtomicBool,
     pub pipeline_error: Mutex<Option<String>>,
+    kiosk_displays: Mutex<KioskDisplayRegistry>,
     pub shutting_down: AtomicBool,
     pub shutdown_tx: watch::Sender<bool>,
     pub cmd_tx: Sender<PipelineCmd>,
@@ -819,6 +901,7 @@ impl AppState {
             pipeline_started: AtomicBool::new(false),
             pipeline_exited: AtomicBool::new(false),
             pipeline_error: Mutex::new(None),
+            kiosk_displays: Mutex::new(KioskDisplayRegistry::default()),
             shutting_down: AtomicBool::new(false),
             shutdown_tx,
             cmd_tx,
@@ -3409,6 +3492,115 @@ impl AppState {
         }
     }
 
+    pub fn record_kiosk_heartbeat(
+        &self,
+        client_ip: String,
+        user_agent: String,
+        input: KioskHeartbeatInput,
+    ) {
+        let now = Instant::now();
+        let now_iso = Local::now().to_rfc3339();
+        let retain_for = Duration::from_secs(KIOSK_DISPLAY_RETAIN_SECS);
+        let scope = classify_network_scope(&client_ip).to_string();
+
+        let mut reg = self
+            .kiosk_displays
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        reg.entries
+            .retain(|_, entry| now.duration_since(entry.last_seen_instant) <= retain_for);
+
+        if !reg.entries.contains_key(&input.client_id)
+            && reg.entries.len() >= KIOSK_DISPLAY_MAX_CLIENTS
+            && let Some(oldest_key) = reg
+                .entries
+                .iter()
+                .min_by_key(|(_, entry)| entry.last_seen_instant)
+                .map(|(k, _)| k.clone())
+        {
+            reg.entries.remove(&oldest_key);
+        }
+
+        reg.entries.insert(
+            input.client_id.clone(),
+            KioskDisplayEntry {
+                client_id: input.client_id,
+                client_ip,
+                network_scope: scope,
+                page: input.page,
+                visible: input.visible,
+                focused: input.focused,
+                fullscreen: input.fullscreen,
+                live: input.live,
+                camera_ok: input.camera_ok,
+                kiosk_locked: input.kiosk_locked,
+                user_agent,
+                last_seen_instant: now,
+                last_seen_iso: now_iso,
+            },
+        );
+    }
+
+    pub fn list_kiosk_displays(&self) -> Vec<KioskDisplayStatus> {
+        let now = Instant::now();
+        let retain_for = Duration::from_secs(KIOSK_DISPLAY_RETAIN_SECS);
+        let mut reg = self
+            .kiosk_displays
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        reg.entries
+            .retain(|_, entry| now.duration_since(entry.last_seen_instant) <= retain_for);
+
+        let mut items: Vec<KioskDisplayStatus> = reg
+            .entries
+            .values()
+            .map(|entry| {
+                let age_ms = now
+                    .duration_since(entry.last_seen_instant)
+                    .as_millis()
+                    .min(u64::MAX as u128) as u64;
+                let online = age_ms <= KIOSK_DISPLAY_ONLINE_TTL_MS;
+                let active =
+                    online && entry.visible && entry.live && entry.camera_ok && !entry.kiosk_locked;
+                KioskDisplayStatus {
+                    client_id: entry.client_id.clone(),
+                    client_ip: entry.client_ip.clone(),
+                    network_scope: entry.network_scope.clone(),
+                    page: entry.page.clone(),
+                    visible: entry.visible,
+                    focused: entry.focused,
+                    fullscreen: entry.fullscreen,
+                    live: entry.live,
+                    camera_ok: entry.camera_ok,
+                    kiosk_locked: entry.kiosk_locked,
+                    user_agent: entry.user_agent.clone(),
+                    last_seen: entry.last_seen_iso.clone(),
+                    last_seen_age_ms: age_ms,
+                    online,
+                    active,
+                }
+            })
+            .collect();
+
+        fn scope_rank(scope: &str) -> u8 {
+            match scope {
+                "lan" => 0,
+                "loopback" => 1,
+                "tailscale" => 2,
+                _ => 3,
+            }
+        }
+
+        items.sort_by(|a, b| {
+            scope_rank(&a.network_scope)
+                .cmp(&scope_rank(&b.network_scope))
+                .then_with(|| b.active.cmp(&a.active))
+                .then_with(|| b.online.cmp(&a.online))
+                .then_with(|| a.last_seen_age_ms.cmp(&b.last_seen_age_ms))
+        });
+        items
+    }
+
     pub fn build_diagnostics_payload(&self) -> DiagnosticsData {
         let gpu = self.gpu.sample(true);
         let subs = self.jpeg_hub.subscriber_count();
@@ -3419,6 +3611,7 @@ impl AppState {
             .unwrap_or_else(|e| e.into_inner())
             .as_deref()
             .map(mask_rtsp_url);
+        let kiosk_displays = self.list_kiosk_displays();
         let rt = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
         DiagnosticsData {
             gstreamer_caps: check_gstreamer_capabilities(),
@@ -3436,6 +3629,7 @@ impl AppState {
             decode_mode: rt.current_frame.decode_mode.clone(),
             stream_subscribers: subs,
             app_version: APP_VERSION.to_string(),
+            kiosk_displays,
             stage_timings_ms: Some(stages),
             db_last_write_ms: Some(self.db.last_write_ms()),
             last_persist_error: rt.last_persist_error.as_deref().map(mask_rtsp_url),

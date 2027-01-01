@@ -28,7 +28,10 @@ use tower_http::cors::{AllowOrigin, CorsLayer};
 
 use crate::auth::OperatorAuth;
 use crate::config::MAX_UPLOAD_BYTES;
-use crate::state::{AppState, ManualTriggerError, PipelineCmd, ResetShiftError, SseEvent};
+use crate::state::{
+    AppState, KIOSK_DISPLAY_ONLINE_TTL_MS, KioskHeartbeatInput, ManualTriggerError, PipelineCmd,
+    ResetShiftError, SseEvent,
+};
 
 static UPLOAD_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 const STATIC_STREAM_CHUNK_BYTES: usize = 64 * 1024;
@@ -96,6 +99,8 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/auth/logout", post(auth_logout))
         .route("/api/v1/diagnostics", get(diagnostics))
         .route("/api/v1/stream", get(sse_stream))
+        .route("/api/kiosk/heartbeat", post(kiosk_heartbeat))
+        .route("/api/kiosk/displays", get(get_kiosk_displays))
         .route("/api/stats", get(get_stats))
         .route("/api/crates", get(get_crates))
         .route("/api/alerts", get(get_alerts))
@@ -744,6 +749,151 @@ async fn diagnostics(State(state): State<Arc<AppState>>, headers: HeaderMap) -> 
             }),
         ),
     }
+}
+
+#[derive(Deserialize)]
+struct KioskHeartbeatBody {
+    client_id: String,
+    #[serde(default)]
+    page: Option<String>,
+    #[serde(default)]
+    visible: bool,
+    #[serde(default)]
+    focused: bool,
+    #[serde(default)]
+    fullscreen: bool,
+    #[serde(default)]
+    live: bool,
+    #[serde(default)]
+    camera_ok: bool,
+    #[serde(default)]
+    kiosk_locked: bool,
+}
+
+fn resolve_display_client_ip(
+    peer: Option<&axum::Extension<axum::extract::ConnectInfo<LoginPeer>>>,
+    headers: &HeaderMap,
+) -> String {
+    let raw_peer = peer
+        .map(|axum::Extension(axum::extract::ConnectInfo(LoginPeer(ip)))| ip.clone())
+        .unwrap_or_else(|| "unknown".to_string());
+    let is_local_proxy = raw_peer == "unix"
+        || raw_peer
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback());
+    // Forwarding headers are ONLY inspected as an informational label behind a local reverse proxy.
+    // They are never used for authentication or authorization.
+    if is_local_proxy {
+        if let Some(real_ip) = headers
+            .get("x-real-ip")
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .filter(|s| s.parse::<std::net::IpAddr>().is_ok())
+        {
+            return real_ip.to_string();
+        }
+        if let Some(fwd) = headers
+            .get("x-forwarded-for")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.split(',').next())
+            .map(str::trim)
+            .filter(|s| s.parse::<std::net::IpAddr>().is_ok())
+        {
+            return fwd.to_string();
+        }
+    }
+    raw_peer
+}
+
+fn sanitize_kiosk_client_id(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 64 {
+        return None;
+    }
+    if !trimmed
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return None;
+    }
+    Some(trimmed.to_string())
+}
+
+async fn kiosk_heartbeat(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    peer: Option<axum::Extension<axum::extract::ConnectInfo<LoginPeer>>>,
+    body: Option<axum::Json<KioskHeartbeatBody>>,
+) -> Response {
+    if let Err(resp) = require_kiosk_read_auth(&state, &headers) {
+        return resp;
+    }
+    let uses_cookie = state.auth.is_cookie_authorized(&headers);
+    if !state.auth.is_token_header_authorized(&headers)
+        && let Err(resp) = enforce_csrf_for_browser_write(&state, &headers, uses_cookie)
+    {
+        return resp;
+    }
+    let Some(axum::Json(payload)) = body else {
+        return no_store_json(
+            StatusCode::BAD_REQUEST,
+            serde_json::json!({
+                "success": false,
+                "message": "Invalid kiosk heartbeat payload",
+            }),
+        );
+    };
+    let Some(client_id) = sanitize_kiosk_client_id(&payload.client_id) else {
+        return no_store_json(
+            StatusCode::BAD_REQUEST,
+            serde_json::json!({
+                "success": false,
+                "message": "Invalid client_id (expected 1-64 alphanumeric, '-' or '_' characters)",
+            }),
+        );
+    };
+    let page = payload
+        .page
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.chars().take(64).collect::<String>())
+        .unwrap_or_else(|| "/monitor".to_string());
+    let user_agent = headers
+        .get(header::USER_AGENT)
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.trim().chars().take(200).collect::<String>())
+        .unwrap_or_default();
+    let client_ip = resolve_display_client_ip(peer.as_ref(), &headers);
+
+    state.record_kiosk_heartbeat(
+        client_ip,
+        user_agent,
+        KioskHeartbeatInput {
+            client_id,
+            page,
+            visible: payload.visible,
+            focused: payload.focused,
+            fullscreen: payload.fullscreen,
+            live: payload.live,
+            camera_ok: payload.camera_ok,
+            kiosk_locked: payload.kiosk_locked,
+        },
+    );
+    no_store_json(StatusCode::OK, serde_json::json!({ "success": true }))
+}
+
+async fn get_kiosk_displays(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    if let Err(resp) = require_operator_auth(&state, &headers) {
+        return resp;
+    }
+    no_store_json(
+        StatusCode::OK,
+        serde_json::json!({
+            "online_ttl_ms": KIOSK_DISPLAY_ONLINE_TTL_MS,
+            "displays": state.list_kiosk_displays(),
+        }),
+    )
 }
 
 async fn prometheus_metrics(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
