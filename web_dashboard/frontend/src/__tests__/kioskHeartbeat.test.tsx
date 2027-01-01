@@ -1,5 +1,5 @@
 import { describe, expect, it, vi, beforeEach, afterEach } from 'vitest';
-import { render, screen, waitFor } from '@testing-library/react';
+import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { useKioskHeartbeat } from '../hooks/useKioskHeartbeat';
 import { createStatsStore } from '../hooks/useSSE';
 import { SettingsView } from '../views/SettingsView';
@@ -94,6 +94,7 @@ describe('useKioskHeartbeat', () => {
 
 describe('SettingsView kiosk display monitor', () => {
   afterEach(() => {
+    cleanup();
     vi.restoreAllMocks();
   });
 
@@ -173,5 +174,70 @@ describe('SettingsView kiosk display monitor', () => {
     expect(screen.getByText('LAN')).toBeTruthy();
     expect(screen.getByText('100.89.161.55')).toBeTruthy();
     expect(screen.getByText('Tailscale')).toBeTruthy();
+  });
+
+  it('runs remote kiosk probe when configured and displays status chips', async () => {
+    const fetchMock = vi.fn((url: string | URL | Request) => {
+      const target = String(url);
+      if (target.includes('/api/cameras')) {
+        return Promise.resolve(new Response(JSON.stringify([]), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        }));
+      }
+      if (target.includes('/api/v1/diagnostics')) {
+        return Promise.resolve(new Response(JSON.stringify({
+          gstreamer_caps: { nvh265dec: true },
+          gstreamer_logs: [],
+          gpu_vram_mb: 1024,
+          gpu_total_mb: 8192,
+          gpu_name: 'RTX',
+          model_mode: 'TRT',
+          camera_source: 'cctv',
+          active_source_label: 'CCTV',
+          pipeline_status: 'LIVE',
+          decode_mode: 'NVDEC',
+          stream_subscribers: 1,
+          app_version: 'test',
+          kiosk_displays: [],
+          kiosk_control_configured: true,
+          kiosk_target_host: '192.168.1.10',
+        }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        }));
+      }
+      if (target.includes('/api/kiosk/probe')) {
+        return Promise.resolve(new Response(JSON.stringify({
+          configured: true,
+          target_host: '192.168.1.10',
+          host_reachable: true,
+          ssh_ok: true,
+          chromium_running: true,
+          tab_count: 1,
+          display_open: true,
+          server_reachable_from_kiosk: true,
+          message: 'Kiosk laptop is reachable and Chromium is running.',
+        }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        }));
+      }
+      return Promise.reject(new Error(`Unexpected URL: ${target}`));
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const store = createStatsStore();
+    render(<SettingsView statsStore={store} live onUpdateSettings={async () => ({ ok: true })} />);
+
+    const checkBtn = await screen.findByRole('button', { name: 'Check LAN kiosk' });
+    await waitFor(() => expect((checkBtn as HTMLButtonElement).disabled).toBe(false));
+    fireEvent.click(checkBtn);
+
+    expect(await screen.findByText('Kiosk laptop is reachable and Chromium is running.')).toBeTruthy();
+    expect(screen.getByText('Host reachable')).toBeTruthy();
+    expect(screen.getByText('SSH OK')).toBeTruthy();
+    expect(screen.getByText('Chromium running (1 tab)')).toBeTruthy();
+    expect(screen.getByText('Server reachable')).toBeTruthy();
   });
 });

@@ -101,6 +101,8 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/v1/stream", get(sse_stream))
         .route("/api/kiosk/heartbeat", post(kiosk_heartbeat))
         .route("/api/kiosk/displays", get(get_kiosk_displays))
+        .route("/api/kiosk/probe", post(probe_kiosk))
+        .route("/api/kiosk/restart", post(restart_kiosk))
         .route("/api/stats", get(get_stats))
         .route("/api/crates", get(get_crates))
         .route("/api/alerts", get(get_alerts))
@@ -891,9 +893,99 @@ async fn get_kiosk_displays(State(state): State<Arc<AppState>>, headers: HeaderM
         StatusCode::OK,
         serde_json::json!({
             "online_ttl_ms": KIOSK_DISPLAY_ONLINE_TTL_MS,
+            "kiosk_control_configured": state.cfg.kiosk_control.is_some(),
+            "kiosk_target_host": state.cfg.kiosk_control.as_ref().map(|c| c.host.clone()),
             "displays": state.list_kiosk_displays(),
         }),
     )
+}
+
+async fn probe_kiosk(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    if let Err(resp) = require_operator_write_auth(&state, &headers) {
+        return resp;
+    }
+    let Some(ref cfg) = state.cfg.kiosk_control else {
+        return no_store_json(
+            StatusCode::OK,
+            aavin_core::KioskProbeResult {
+                configured: false,
+                target_host: None,
+                host_reachable: false,
+                ssh_ok: false,
+                chromium_running: false,
+                tab_count: 0,
+                display_open: false,
+                server_reachable_from_kiosk: false,
+                message: "Remote kiosk control is not configured on the server.".to_string(),
+            },
+        );
+    };
+    let _guard = state.kiosk_control_lock.lock().await;
+    let res = crate::kiosk_control::probe_kiosk_remote(cfg).await;
+    no_store_json(StatusCode::OK, res)
+}
+
+async fn restart_kiosk(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    if let Err(resp) = require_operator_write_auth(&state, &headers) {
+        return resp;
+    }
+    let Some(ref cfg) = state.cfg.kiosk_control else {
+        return no_store_json(
+            StatusCode::SERVICE_UNAVAILABLE,
+            serde_json::json!({
+                "success": false,
+                "configured": false,
+                "message": "Remote kiosk control is not configured on the server.",
+            }),
+        );
+    };
+    let Ok(_guard) = state.kiosk_control_lock.try_lock() else {
+        return no_store_json(
+            StatusCode::TOO_MANY_REQUESTS,
+            serde_json::json!({
+                "success": false,
+                "configured": true,
+                "message": "Another kiosk check or restart is already in progress.",
+            }),
+        );
+    };
+    {
+        let last = state
+            .kiosk_last_restart
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(prev) = *last {
+            let elapsed = prev.elapsed();
+            if elapsed < crate::kiosk_control::KIOSK_RESTART_COOLDOWN {
+                let wait_s = crate::kiosk_control::KIOSK_RESTART_COOLDOWN
+                    .saturating_sub(elapsed)
+                    .as_secs()
+                    .max(1);
+                return no_store_json(
+                    StatusCode::TOO_MANY_REQUESTS,
+                    serde_json::json!({
+                        "success": false,
+                        "configured": true,
+                        "message": format!("Please wait {wait_s}s before restarting the kiosk again."),
+                    }),
+                );
+            }
+        }
+    }
+    {
+        let mut last = state
+            .kiosk_last_restart
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        *last = Some(std::time::Instant::now());
+    }
+    let res = crate::kiosk_control::restart_kiosk_remote(cfg).await;
+    let status = if res.success {
+        StatusCode::OK
+    } else {
+        StatusCode::BAD_GATEWAY
+    };
+    no_store_json(status, res)
 }
 
 async fn prometheus_metrics(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {

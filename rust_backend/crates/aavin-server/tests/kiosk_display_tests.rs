@@ -245,3 +245,78 @@ async fn kiosk_heartbeat_requires_auth_when_public_reads_disabled() {
     server.abort();
     let _ = std::fs::remove_dir_all(&data_dir);
 }
+
+#[tokio::test]
+async fn kiosk_probe_and_restart_require_auth_and_report_unconfigured() {
+    let data_dir = temp_data_dir("control");
+    let mut cfg = ServerConfig::for_test(data_dir.clone(), real_frontend_dist());
+    cfg.kiosk_public_reads = true;
+    cfg.kiosk_control = None;
+    let encoder = MjpegEncoder::start(DEFAULT_JPEG_QUALITY).unwrap();
+    let (cmd_tx, _cmd_rx) = bounded::<PipelineCmd>(8);
+    let state = AppState::init(cfg, encoder.hub(), cmd_tx).unwrap();
+    let token = state.api_token().to_string();
+    let app = build_router(state);
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = tokio::spawn(async move {
+        axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<aavin_server::routes::LoginPeer>(),
+        )
+        .await
+        .unwrap();
+    });
+
+    // Unauthenticated probe and restart must both fail with 401 even when kiosk_public_reads=true.
+    let (hdr, _) = http_raw(
+        port,
+        "POST /api/kiosk/probe HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert!(
+        hdr.contains("401"),
+        "expected 401 for unauthenticated probe, got: {hdr}"
+    );
+    let (hdr, _) = http_raw(
+        port,
+        "POST /api/kiosk/restart HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert!(
+        hdr.contains("401"),
+        "expected 401 for unauthenticated restart, got: {hdr}"
+    );
+
+    // Authenticated probe reports configured=false cleanly.
+    let (hdr, body) = http_raw(
+        port,
+        &format!(
+            "POST /api/kiosk/probe HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {token}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        ),
+    )
+    .await;
+    assert!(
+        hdr.contains("200"),
+        "expected 200 for auth probe, got: {hdr}"
+    );
+    let probe: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(probe["configured"], false);
+
+    // Authenticated restart returns 503 when unconfigured.
+    let (hdr, _) = http_raw(
+        port,
+        &format!(
+            "POST /api/kiosk/restart HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {token}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        ),
+    )
+    .await;
+    assert!(
+        hdr.contains("503"),
+        "expected 503 for unconfigured restart, got: {hdr}"
+    );
+
+    server.abort();
+    let _ = std::fs::remove_dir_all(&data_dir);
+}

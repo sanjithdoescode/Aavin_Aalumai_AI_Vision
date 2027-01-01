@@ -196,6 +196,27 @@ export interface KioskDisplayStatus {
   active: boolean;
 }
 
+export interface KioskProbeResult {
+  configured: boolean;
+  target_host?: string;
+  host_reachable: boolean;
+  ssh_ok: boolean;
+  chromium_running: boolean;
+  tab_count: number;
+  display_open: boolean;
+  server_reachable_from_kiosk: boolean;
+  message: string;
+}
+
+export interface KioskRestartResult {
+  success: boolean;
+  configured: boolean;
+  target_host?: string;
+  host_reachable: boolean;
+  chromium_running: boolean;
+  message: string;
+}
+
 export interface DiagnosticsData {
   gstreamer_caps: Record<string, boolean>;
   gstreamer_logs: string[];
@@ -213,4 +234,6 @@ export interface DiagnosticsData {
   stream_subscribers: number;
   app_version: string;
   kiosk_displays?: KioskDisplayStatus[];
+  kiosk_control_configured?: boolean;
+  kiosk_target_host?: string;
 }
