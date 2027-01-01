@@ -280,16 +280,22 @@ fn require_operator_write_auth(state: &AppState, headers: &HeaderMap) -> Result<
         .into_response())
 }
 
-/// Use the transport peer. An HTTP forwarding header is never an authenticated identity.
-#[derive(Clone)]
-pub struct LoginPeer(String);
+/// Transport peer identity for login rate-limiting.
+/// Direct TCP sockets always key by transport IP (ignoring forwarding headers).
+/// Unix domain sockets (restricted to `0660` for the local reverse proxy) may key
+/// by the proxy-overwritten `X-Real-IP` header when it parses as a valid `IpAddr`.
+#[derive(Clone, Debug)]
+pub enum LoginPeer {
+    Tcp(std::net::IpAddr),
+    Unix,
+}
 
 impl
     axum::extract::connect_info::Connected<axum::serve::IncomingStream<'_, tokio::net::TcpListener>>
     for LoginPeer
 {
     fn connect_info(stream: axum::serve::IncomingStream<'_, tokio::net::TcpListener>) -> Self {
-        Self(stream.remote_addr().ip().to_string())
+        Self::Tcp(stream.remote_addr().ip())
     }
 }
 
@@ -299,7 +305,25 @@ impl
     > for LoginPeer
 {
     fn connect_info(_: axum::serve::IncomingStream<'_, tokio::net::UnixListener>) -> Self {
-        Self("unix".into())
+        Self::Unix
+    }
+}
+
+fn resolve_login_rate_limit_key(peer: Option<&LoginPeer>, headers: &HeaderMap) -> String {
+    match peer {
+        Some(LoginPeer::Tcp(ip)) => ip.to_string(),
+        Some(LoginPeer::Unix) => {
+            let mut values = headers.get_all("x-real-ip").iter();
+            match (values.next(), values.next()) {
+                (Some(val), None) => val
+                    .to_str()
+                    .ok()
+                    .and_then(|raw| raw.trim().parse::<std::net::IpAddr>().ok())
+                    .map_or_else(|| "unix".to_string(), |ip| ip.to_string()),
+                _ => "unix".to_string(),
+            }
+        }
+        None => "direct".to_string(),
     }
 }
 
@@ -338,10 +362,8 @@ async fn auth_login(
     if let Err(resp) = enforce_csrf_for_browser_write(&state, &headers, false) {
         return resp;
     }
-    let key = peer.map_or_else(
-        || "direct".to_string(),
-        |axum::Extension(axum::extract::ConnectInfo(LoginPeer(ip)))| ip,
-    );
+    let login_peer = peer.as_ref().map(|p| &p.0.0);
+    let key = resolve_login_rate_limit_key(login_peer, &headers);
     if let Err(retry_secs) = state.auth.check_rate_limit(&key) {
         let mut resp = (
             StatusCode::TOO_MANY_REQUESTS,

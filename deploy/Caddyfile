@@ -18,6 +18,8 @@ vision.aavin.local {
 	reverse_proxy unix//run/aavin-vision/gunicorn.sock {
 		# Preserve client Host header for CSRF same-origin enforcement
 		header_up Host {http.request.host}
+		# Overwrite any client-supplied X-Real-IP for per-IP login rate limiting on Unix sockets
+		header_up X-Real-IP {remote_host}
 		header_up X-Forwarded-Proto {scheme}
 		# Disable response buffering for SSE (/api/v1/stream) & MJPEG (/video_feed)
 		flush_interval -1
