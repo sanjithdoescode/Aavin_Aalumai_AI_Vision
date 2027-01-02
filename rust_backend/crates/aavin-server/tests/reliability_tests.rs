@@ -979,3 +979,180 @@ fn binary_lifetime_and_source_readiness() {
         assert!(status.success());
     }
 }
+
+async fn http_raw_unix(sock_path: &std::path::Path, raw: &str) -> (String, Vec<u8>) {
+    let mut stream = tokio::net::UnixStream::connect(sock_path)
+        .await
+        .expect("connect unix test server");
+    stream.write_all(raw.as_bytes()).await.unwrap();
+    stream.flush().await.unwrap();
+    let mut buf = Vec::new();
+    stream.read_to_end(&mut buf).await.unwrap();
+    let split = buf
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .expect("http header");
+    (
+        String::from_utf8_lossy(&buf[..split]).to_string(),
+        buf[split + 4..].to_vec(),
+    )
+}
+
+#[tokio::test]
+async fn unix_socket_login_rate_limit_isolated_by_x_real_ip() {
+    let data_dir = temp_data_dir("unix_rate_limit");
+    let sock_path = data_dir.join("auth.sock");
+    let cfg = ServerConfig::for_test(data_dir.clone(), real_frontend_dist());
+    let mut encoder = MjpegEncoder::start(DEFAULT_JPEG_QUALITY).unwrap();
+    let jpeg_hub = encoder.hub();
+    let (cmd_tx, _cmd_rx) = bounded::<PipelineCmd>(16);
+    let state = AppState::init(cfg, jpeg_hub.clone(), cmd_tx).unwrap();
+    let token = state.api_token().to_string();
+
+    let app = build_router(Arc::clone(&state));
+    let listener = tokio::net::UnixListener::bind(&sock_path).unwrap();
+    let (sd_tx, sd_rx) = tokio::sync::oneshot::channel::<()>();
+    let srv = tokio::spawn(async move {
+        let _ = axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<aavin_server::routes::LoginPeer>(),
+        )
+        .with_graceful_shutdown(async move {
+            let _ = sd_rx.await;
+        })
+        .await;
+    });
+
+    // 10 failed attempts for 192.0.2.10 exhaust that client's bucket -> 11th returns 429
+    for i in 0..11 {
+        let (header, _) = http_raw_unix(
+            &sock_path,
+            "POST /api/auth/login HTTP/1.1\r\nHost: localhost\r\nX-Real-IP: 192.0.2.10\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+        )
+        .await;
+        let expected = if i == 10 {
+            "HTTP/1.1 429"
+        } else {
+            "HTTP/1.1 401"
+        };
+        assert!(header.starts_with(expected), "attempt {i}: {header}");
+    }
+
+    // A different client IP behind the same Unix proxy socket must not be locked out
+    let login_body = serde_json::json!({ "token": token }).to_string();
+    let (ok_header, _) = http_raw_unix(
+        &sock_path,
+        &format!(
+            "POST /api/auth/login HTTP/1.1\r\nHost: localhost\r\nX-Real-IP: 192.0.2.20\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{login_body}",
+            login_body.len()
+        ),
+    )
+    .await;
+    assert!(
+        ok_header.starts_with("HTTP/1.1 200 OK"),
+        "expected 200 OK for 192.0.2.20, got: {ok_header}"
+    );
+
+    // Missing or malformed X-Real-IP safely falls back to the shared "unix" bucket
+    for i in 0..5 {
+        let (header, _) = http_raw_unix(
+            &sock_path,
+            "POST /api/auth/login HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+        )
+        .await;
+        assert!(
+            header.starts_with("HTTP/1.1 401"),
+            "missing header attempt {i}: {header}"
+        );
+    }
+    for i in 0..5 {
+        let (header, _) = http_raw_unix(
+            &sock_path,
+            "POST /api/auth/login HTTP/1.1\r\nHost: localhost\r\nX-Real-IP: not-an-ip\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+        )
+        .await;
+        assert!(
+            header.starts_with("HTTP/1.1 401"),
+            "invalid header attempt {i}: {header}"
+        );
+    }
+    let (fallback_429, _) = http_raw_unix(
+        &sock_path,
+        "POST /api/auth/login HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+    )
+    .await;
+    assert!(
+        fallback_429.starts_with("HTTP/1.1 429"),
+        "expected 429 for fallback unix bucket, got: {fallback_429}"
+    );
+
+    // Valid client IP remains unaffected even when the "unix" fallback bucket is exhausted
+    let (ok_other, _) = http_raw_unix(
+        &sock_path,
+        &format!(
+            "POST /api/auth/login HTTP/1.1\r\nHost: localhost\r\nX-Real-IP: 192.0.2.30\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{login_body}",
+            login_body.len()
+        ),
+    )
+    .await;
+    assert!(
+        ok_other.starts_with("HTTP/1.1 200 OK"),
+        "expected 200 OK for 192.0.2.30, got: {ok_other}"
+    );
+
+    let _ = sd_tx.send(());
+    let _ = srv.await;
+    jpeg_hub.close();
+    encoder.stop();
+    drop(state);
+    let _ = std::fs::remove_dir_all(&data_dir);
+}
+
+#[tokio::test]
+async fn tcp_login_rate_limit_ignores_x_real_ip_and_x_forwarded_for() {
+    let data_dir = temp_data_dir("tcp_rate_limit_spoof");
+    let cfg = ServerConfig::for_test(data_dir.clone(), real_frontend_dist());
+    let mut encoder = MjpegEncoder::start(DEFAULT_JPEG_QUALITY).unwrap();
+    let jpeg_hub = encoder.hub();
+    let (cmd_tx, _cmd_rx) = bounded::<PipelineCmd>(16);
+    let state = AppState::init(cfg, jpeg_hub.clone(), cmd_tx).unwrap();
+
+    let app = build_router(Arc::clone(&state));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (sd_tx, sd_rx) = tokio::sync::oneshot::channel::<()>();
+    let srv = tokio::spawn(async move {
+        let _ = axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<aavin_server::routes::LoginPeer>(),
+        )
+        .with_graceful_shutdown(async move {
+            let _ = sd_rx.await;
+        })
+        .await;
+    });
+
+    // Varying X-Real-IP and X-Forwarded-For headers must be ignored on direct TCP sockets
+    for i in 0..11 {
+        let (header, _) = http_raw(
+            port,
+            &format!(
+                "POST /api/auth/login HTTP/1.1\r\nHost: localhost\r\nX-Real-IP: 192.0.2.{i}\r\nX-Forwarded-For: 198.51.100.{i}\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"
+            ),
+        )
+        .await;
+        let expected = if i == 10 {
+            "HTTP/1.1 429"
+        } else {
+            "HTTP/1.1 401"
+        };
+        assert!(header.starts_with(expected), "attempt {i}: {header}");
+    }
+
+    let _ = sd_tx.send(());
+    let _ = srv.await;
+    jpeg_hub.close();
+    encoder.stop();
+    drop(state);
+    let _ = std::fs::remove_dir_all(&data_dir);
+}
